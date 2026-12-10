@@ -170,6 +170,11 @@ public final class ClientPredictionState {
         }, PROFILE_DECODER);
     }
 
+    private static void retireUnusedBackends(Minecraft minecraft, PredictionDiskCache cache,
+            java.util.function.BooleanSupplier current) {
+        if (cache != null && minecraft.getSingleplayerServer() != null) cache.retireUnusedBackends(current);
+    }
+
     /** Called on the client thread, including before the first manager is ready. */
     private static void requestCurrentDimension(Minecraft minecraft, long requestedNanos) {
         if (!VSSClientConfig.CONFIG.isPredictionLoadingEnabled() || !VoxyPredictionBridge.isLevelActive(minecraft.level)) return;
@@ -208,6 +213,7 @@ public final class ClientPredictionState {
                                 PredictionResources.retireUnusedSampler(sampler);
                                 return;
                             }
+                            retireUnusedBackends(minecraft, early.diskCache(), active);
                             VSSLogger.info("VSS prediction generation ready: dimension=" + dimension.location()
                                     + ", rust=" + (sampler instanceof RustTerrainSampler)
                                     + ", residentTiles=" + early.readyCount()
@@ -236,6 +242,7 @@ public final class ClientPredictionState {
                         if (previous != null) previous.close();
                         manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
                         profileReady = true;
+                        retireUnusedBackends(minecraft, cache, active);
                         VSSLogger.info("VSS prediction dimension ready: dimension=" + dimension.location()
                                 + ", rust=" + (sampler instanceof RustTerrainSampler)
                                 + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);

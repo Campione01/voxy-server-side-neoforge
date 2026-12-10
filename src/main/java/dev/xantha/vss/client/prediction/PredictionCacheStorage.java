@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.function.BooleanSupplier;
 import com.google.gson.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.level.storage.LevelResource;
@@ -46,7 +47,8 @@ record PredictionCacheStorage(Path base, Path legacyBase) {
         }
         Path legacy = legacyWorld == null ? null : game.resolve("vss").resolve(FORMAT)
                 .resolve(digest(legacyWorld.getBytes(StandardCharsets.UTF_8)));
-        return new PredictionCacheStorage(base.toAbsolutePath().normalize(), legacy == null ? null : legacy.toAbsolutePath().normalize());
+        return new PredictionCacheStorage(base.toAbsolutePath().normalize(),
+                legacy == null ? null : legacy.toAbsolutePath().normalize());
     }
 
     Path directory(ClientTerrainSampler sampler) {
@@ -71,6 +73,15 @@ record PredictionCacheStorage(Path base, Path legacyBase) {
         } catch (IOException | RuntimeException failure) {
             if (VSSClientConfig.CONFIG.debugLogging) VSSLogger.debug("VSS prediction storage unavailable: " + target + ": " + failure);
             return null;
+        }
+    }
+
+    /** Shares the storage-open lock so a backend cannot be moved while a manager opens it. */
+    static void moveUnusedBackend(Path source, Path target, BooleanSupplier current) throws IOException {
+        synchronized (WORLD_LOCK) {
+            if (current.getAsBoolean() && !PredictionDiskCache.backendInUse(source)
+                    && Files.notExists(target, LinkOption.NOFOLLOW_LINKS))
+                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
         }
     }
 
