@@ -45,6 +45,7 @@ final class PredictionDiskCache implements AutoCloseable {
         PredictionRegionStorage regions;
         final Set<Key> migrations = new HashSet<>();
         boolean maintenanceQueued;
+        long maintenanceRetryAt;
         final Map<Key, Entry> active = new HashMap<>();
         final Map<Key, Long> invalidations = new HashMap<>();
         // Surface settings are namespaces, not dependencies. One source coordinate
@@ -361,20 +362,11 @@ final class PredictionDiskCache implements AutoCloseable {
         if (templateIdentity != null && templateIdentity.length != 32)
             throw new IllegalArgumentException("Invalid surface template identity");
         shared = ROOTS.computeIfAbsent(this.root, ignored -> new Shared());
-        // Opening a world happens on the profile worker. Let the prior session's
-        // accepted writes finish before transferring ownership of this directory.
-        var previous = shared.owner;
-        if (previous != null && previous.finishing) previous.finished.join();
-        synchronized (shared) {
-            if (shared.regions == null) shared.regions = new PredictionRegionStorage(this.root);
-            shared.active.values().forEach(entry -> entry.valid = false);
-            shared.active.clear();
-            shared.owner = this;
-        }
+        attachStorage();
         // Inspect existing regions after the initial world load, without adding to login latency.
         COMPACTIONS.schedule(() -> {
-            if (closed || shared.owner != this) return;
-            try { shared.regions.discoverMaintenance(); }
+            if (!maintenanceCurrent()) return;
+            try { shared.regions.discoverMaintenance(this::maintenanceCurrent); }
             catch (IOException | RuntimeException failure) { error(failure); }
             scheduleMaintenance();
         }, 30, TimeUnit.SECONDS);
@@ -990,27 +982,87 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
-    private void scheduleMaintenance() {
-        if (!shared.regions.hasMaintenance()) return;
-        synchronized (shared) {
-            if (shared.maintenanceQueued || closed || shared.owner != this) return;
-            shared.maintenanceQueued = true;
-            COMPACTIONS.schedule(() -> {
-                try {
-                    if (maintenanceIdle()) shared.regions.compactOne(this::maintenanceIdle);
-                } catch (IOException | RuntimeException failure) { error(failure); }
-                finally {
-                    synchronized (shared) { shared.maintenanceQueued = false; }
-                    if (!closed && shared.owner == this) scheduleMaintenance();
+    private static final long MAINTENANCE_RETRY_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private volatile boolean maintenanceStopped;
+    private PredictionRegionStorage.CompactionStats maintenanceAtOpen;
+
+    private void attachStorage() {
+        // Opening happens on the profile worker. Do not overlap a prior session's handle release.
+        for (;;) {
+            PredictionDiskCache previous;
+            synchronized (shared) {
+                previous = shared.owner;
+                if (previous == null || !previous.finishing) {
+                    if (shared.regions == null) shared.regions = new PredictionRegionStorage(root);
+                    shared.active.values().forEach(entry -> entry.valid = false);
+                    shared.active.clear();
+                    maintenanceAtOpen = shared.regions.compactionStats();
+                    shared.owner = this;
+                    return;
                 }
-            }, 1, TimeUnit.SECONDS);
+            }
+            previous.finished.join();
+        }
+    }
+
+    private boolean maintenanceCurrent() {
+        return !maintenanceStopped && !closed && shared.owner == this;
+    }
+
+    private void scheduleMaintenance() {
+        if (!maintenanceCurrent() || !shared.regions.hasMaintenance()) return;
+        synchronized (shared) {
+            if (shared.maintenanceQueued || !maintenanceCurrent()) return;
+            shared.maintenanceQueued = true;
+            long delay = Math.max(TimeUnit.SECONDS.toNanos(1), shared.maintenanceRetryAt - System.nanoTime());
+            COMPACTIONS.schedule(() -> {
+                boolean complete = true;
+                try {
+                    if (!maintenanceCurrent()) return;
+                    shared.regions.inspectColdMaintenance(this::maintenanceCurrent);
+                    if (shared.regions.hasActiveMaintenance())
+                        complete = shared.regions.compactOne(this::maintenanceCurrent, true);
+                    else if (maintenanceIdle())
+                        complete = shared.regions.compactOne(this::maintenanceIdle, false);
+                } catch (IOException | RuntimeException failure) {
+                    complete = false;
+                    error(failure);
+                } finally {
+                    PredictionDiskCache next;
+                    synchronized (shared) {
+                        shared.maintenanceQueued = false;
+                        if (!complete && shared.owner == this)
+                            shared.maintenanceRetryAt = System.nanoTime() + MAINTENANCE_RETRY_NANOS;
+                        next = shared.owner;
+                    }
+                    if (next != null) next.scheduleMaintenance();
+                }
+            }, delay, TimeUnit.NANOSECONDS);
         }
     }
 
     private boolean maintenanceIdle() {
-        return !closed && shared.owner == this
-                && System.nanoTime() - lastDemandNanos >= MAINTENANCE_IDLE_NANOS
+        return maintenanceCurrent() && System.nanoTime() - lastDemandNanos >= MAINTENANCE_IDLE_NANOS
                 && COMMITS.getActiveCount() == 0 && COMMITS.getQueue().isEmpty();
+    }
+
+    private void closeStorage() {
+        try {
+            synchronized (shared) { if (shared.owner != this) return; }
+            shared.regions.close();
+        } catch (IOException failure) { error(failure); }
+        finally {
+            synchronized (shared) {
+                if (shared.owner == this) {
+                    shared.owner = null;
+                    shared.maintenanceRetryAt = 0;
+                }
+            }
+            var stats = shared.regions.compactionStats();
+            VSSLogger.info(String.format(Locale.ROOT, "VSS prediction cache: compacted %d regions, reclaimed %.2f MiB",
+                    stats.regions() - maintenanceAtOpen.regions(), (stats.bytes() - maintenanceAtOpen.bytes()) / 1048576.0));
+            finished.complete(null);
+        }
     }
 
     private static void addAffectedTerrain(Set<Key> keys, int chunkX, int chunkZ, boolean capture) {
@@ -1145,6 +1197,7 @@ final class PredictionDiskCache implements AutoCloseable {
     }
     /** Stop new snapshots now, drain accepted commits on IO, then release the cache. */
     void finishWrites() {
+        maintenanceStopped = true;
         synchronized (pendingLock) {
             if (closed || finishing) return;
             finishing = true;
@@ -1165,9 +1218,12 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     @Override public void close() {
-        closed = true;
+        maintenanceStopped = true;
         List<PendingWrite> cancelled;
         synchronized (pendingLock) {
+            if (closed) return;
+            finishing = true;
+            closed = true;
             cancelled = new ArrayList<>(pendingWrites.values());
             pendingWrites.clear();
         }
@@ -1188,13 +1244,9 @@ final class PredictionDiskCache implements AutoCloseable {
             if (shared.owner == this) {
                 shared.active.values().forEach(entry -> entry.valid = false);
                 shared.active.clear();
-                shared.owner = null;
-                probesFinished.thenRun(() -> COMMITS.execute(() -> {
-                    // All accepted header reads have ended before handles can close.
-                    // Storage methods synchronize with builders and a newly opened session.
-                    synchronized (shared) { if (shared.owner != null) return; }
-                    try { shared.regions.close(); } catch (IOException failure) { error(failure); }
-                }));
+                // Release file handles after the outstanding probes, outside the commit lane.
+                probesFinished.thenRun(() -> PROBES.execute(this::closeStorage));
+                return;
             }
         }
         finished.complete(null);
