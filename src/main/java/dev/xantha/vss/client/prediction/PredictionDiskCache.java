@@ -10,6 +10,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.InflaterInputStream;
 import net.minecraft.core.BlockPos;
@@ -437,6 +438,21 @@ final class PredictionDiskCache implements AutoCloseable {
             catch (IOException | RuntimeException failure) { error(failure); }
             scheduleMaintenance();
         }, 30, TimeUnit.SECONDS);
+    }
+
+    static boolean backendInUse(Path root) {
+        Shared open = ROOTS.get(root);
+        return open != null && open.owner != null;
+    }
+
+    void retireUnusedBackends(BooleanSupplier current) {
+        COMPACTIONS.execute(() -> {
+            try {
+                PredictionBackendRetirement.sweep(root, () -> maintenanceCurrent() && current.getAsBoolean());
+            } catch (IOException | RuntimeException failure) {
+                error(failure);
+            }
+        });
     }
 
     PredictionCacheMappings mappings() { return mappings; }

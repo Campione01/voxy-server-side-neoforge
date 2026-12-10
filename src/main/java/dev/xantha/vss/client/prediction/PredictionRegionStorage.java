@@ -28,7 +28,7 @@ final class PredictionRegionStorage implements AutoCloseable {
     static final int MAX_RECORD_BYTES = 32 * 1024 * 1024;
     private static final int MAGIC = 0x56535052, VERSION = 1, MAX_OPEN = 32;
     private static final long MIB = 1L << 20;
-    private static final long IDLE_WASTE = 4 * MIB, ACTIVE_WASTE = 8 * MIB, LARGE_WASTE = 64 * MIB;
+    private static final long IDLE_WASTE = 2 * MIB, ACTIVE_WASTE = 8 * MIB, LARGE_WASTE = 64 * MIB;
     private static final long LOCKED_COPY_BYTES = 8 * MIB;
     private static final int COPY_BUFFER_BYTES = 128 * 1024;
     private static final long READER_DRAIN_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
