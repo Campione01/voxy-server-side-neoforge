@@ -54,9 +54,11 @@ public final class PredictionTerrainBackends {
                 // The profile decoder's fallback still enforces required biome routing.
                 ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open",
                         backend.id() + " cancelled its attempt while the profile was current", cancelled);
-            } catch (RuntimeException | LinkageError failure) {
+            } catch (RuntimeException failure) {
                 ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open",
                         backend.id() + " could not open", failure);
+            } catch (Error failure) {
+                throw PredictionFailureState.withBackend(backend.id(), failure);
             }
         }
         return Optional.empty();
