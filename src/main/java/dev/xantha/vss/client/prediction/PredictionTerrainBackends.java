@@ -5,6 +5,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BooleanSupplier;
 import net.minecraft.core.RegistryAccess;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 
@@ -35,6 +36,11 @@ public final class PredictionTerrainBackends {
     }
     static Optional<ClientTerrainSampler> open(DimensionProfile profile, long seed,
             RegistryAccess registries, ClientWorldgenRegistries worldgen, RustWorldgenDocument.SharedInputs inputs) {
+        return open(profile, seed, registries, worldgen, inputs, () -> false);
+    }
+
+    static Optional<ClientTerrainSampler> open(DimensionProfile profile, long seed, RegistryAccess registries,
+            ClientWorldgenRegistries worldgen, RustWorldgenDocument.SharedInputs inputs, BooleanSupplier active) {
         for (PredictionTerrainBackend backend : BACKENDS) {
             try {
                 Optional<ClientTerrainSampler> result = backend.open(profile, seed, registries, worldgen, inputs);
@@ -43,9 +49,14 @@ public final class PredictionTerrainBackends {
                     return result;
                 }
             } catch (java.util.concurrent.CancellationException cancelled) {
-                throw cancelled;
+                if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw cancelled;
+                // A backend may abandon its own attempt while the dimension still needs a sampler.
+                // The profile decoder's fallback still enforces required biome routing.
+                ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open",
+                        backend.id() + " cancelled its attempt while the profile was current", cancelled);
             } catch (RuntimeException | LinkageError failure) {
-                dev.xantha.vss.common.VSSLogger.warn("VSS optional terrain backend " + backend.id() + " unavailable", failure);
+                ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open",
+                        backend.id() + " could not open", failure);
             }
         }
         return Optional.empty();

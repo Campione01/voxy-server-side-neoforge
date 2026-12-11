@@ -30,6 +30,13 @@ final class ClientWorldgenProfileDecoder {
     private ClientWorldgenProfileDecoder() {
     }
 
+    static void warn(ResourceKey<Level> dimension, String stage, String reason, Throwable failure) {
+        String message = "VSS prediction initialization: dimension=" + dimension.location()
+                + ", stage=" + stage + ", reason=" + reason;
+        if (failure == null) VSSLogger.warn(message);
+        else VSSLogger.warn(message, failure);
+    }
+
     static Map<ResourceKey<Level>, ClientTerrainSampler> decode(
             WorldgenProfileS2CPayload payload,
             RegistryAccess clientRegistries) throws IOException {
@@ -128,7 +135,9 @@ final class ClientWorldgenProfileDecoder {
                 java.util.function.BiConsumer<ResourceKey<Level>, ClientTerrainSampler> ready,
                 java.util.function.BiConsumer<ResourceKey<Level>, ClientTerrainSampler> cacheReady) throws IOException {
             if (closed) throw new java.util.concurrent.CancellationException("Closed profile session");
-            for (DimensionProfile profile : payload.dimensions().stream().filter(p -> p.levelKey().equals(dimension)).toList()) {
+            var profiles = payload.dimensions().stream().filter(p -> p.levelKey().equals(dimension)).toList();
+            if (profiles.isEmpty()) warn(dimension, "decode", "accepted profile has no snapshot for dimension", null);
+            for (DimensionProfile profile : profiles) {
                 checkActive(active);
                 var dimensionTiming = new PredictionInitializationTiming(profile.dimension().toString());
                 try {
@@ -161,20 +170,19 @@ final class ClientWorldgenProfileDecoder {
                         }
                     }
                     java.util.Optional<ClientTerrainSampler> custom = PredictionTerrainBackends.open(
-                            profile, profile.seed(), clientRegistries, registries, shared);
+                            profile, profile.seed(), clientRegistries, registries, shared, active);
                     if (custom.isPresent()) {
                         publish(profile, custom.get(), generatorRoot, registryRoot, legacyIdentity, active, ready);
                         dimensionTiming.finish();
                         continue;
                     }
                     if (generatorRoot == null) {
-                        VSSLogger.warn("VSS prediction unavailable for " + profile.dimension()
-                                + ": generator supplied no reproducible snapshot (" + profile.generatorType() + ")");
+                        warn(dimension, "decode", "generator supplied no reproducible snapshot (" + profile.generatorType() + ")", null);
                         continue;
                     }
                     String unsupported = PredictionWorldgenCapabilities.rejection(generatorRoot);
                     if (unsupported != null) {
-                        VSSLogger.warn("VSS prediction unavailable for " + profile.dimension() + ": " + unsupported);
+                        warn(dimension, "capabilities", unsupported, null);
                         continue;
                     }
                     ClientTerrainSampler javaSampler = null;
@@ -184,10 +192,11 @@ final class ClientWorldgenProfileDecoder {
                             var cacheSampler = new PredictionCacheSampler(profile, biomeSource, registries.templates());
                             try {
                                 publish(profile, cacheSampler, generatorRoot, registryRoot, legacyIdentity, active, cacheReady);
-                            } catch (java.util.concurrent.CancellationException cancelled) { throw cancelled; }
-                            catch (RuntimeException failure) {
-                                VSSLogger.warn("VSS early cache display unavailable for " + profile.dimension()
-                                        + "; continuing generation initialization", failure);
+                            } catch (java.util.concurrent.CancellationException cancelled) {
+                                checkActive(active);
+                                warn(dimension, "early-cache", "cache display cancelled; continuing full initialization", cancelled);
+                            } catch (RuntimeException failure) {
+                                warn(dimension, "early-cache", "cache display unavailable; continuing full initialization", failure);
                             }
                             dimensionTiming.mark("cacheContext");
                         }
@@ -196,8 +205,7 @@ final class ClientWorldgenProfileDecoder {
                     } catch (java.util.concurrent.CancellationException cancelled) {
                         throw cancelled;
                     } catch (RuntimeException exception) {
-                        VSSLogger.warn("VSS Java biome/feature context unavailable for "
-                                + profile.dimension(), exception);
+                        warn(dimension, "java-context", "could not create biome and feature context", exception);
                     }
                     dimensionTiming.mark("javaContext");
                     try {
@@ -249,13 +257,11 @@ final class ClientWorldgenProfileDecoder {
                                     + (nativeRejection != null ? nativeRejection : "native library/graph unavailable"));
                         }
                     }
-                    else VSSLogger.warn("VSS prediction unavailable for " + profile.dimension()
-                            + ": Java biome/feature context initialization failed; see preceding exception");
+                    // Failure to construct the required Java context has already been reported above.
                 } catch (java.util.concurrent.CancellationException cancelled) {
                     throw cancelled;
                 } catch (RuntimeException | LinkageError exception) {
-                    VSSLogger.warn("VSS could not reconstruct worldgen for "
-                            + profile.dimension() + "; prediction disabled for this dimension", exception);
+                    warn(dimension, "reconstruction", "could not reconstruct worldgen", exception);
                 }
             }
         }

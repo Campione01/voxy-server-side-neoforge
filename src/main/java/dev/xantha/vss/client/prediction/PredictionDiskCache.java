@@ -428,7 +428,6 @@ final class PredictionDiskCache implements AutoCloseable {
             if (shared.regions == null) shared.regions = new PredictionRegionStorage(this.root, shared.voxels.regionOnly());
             shared.active.values().forEach(entry -> entry.valid = false);
             shared.active.clear();
-            maintenanceAtOpen = shared.regions.compactionStats();
             shared.owner = this;
         }
         // Inspect existing regions after the initial world load, without adding to login latency.
@@ -1143,11 +1142,12 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     private static final long MAINTENANCE_RETRY_NANOS = TimeUnit.SECONDS.toNanos(5);
-    private volatile boolean maintenanceStopped;
-    private final PredictionRegionStorage.CompactionStats maintenanceAtOpen;
+    // The compaction worker publishes a consistent snapshot of completed operations.
+    private volatile PredictionRegionStorage.CompactionStats maintenanceStats =
+            new PredictionRegionStorage.CompactionStats(0, 0);
 
     private boolean maintenanceCurrent() {
-        return !maintenanceStopped && !closed && shared.owner == this;
+        return !finishing && shared.owner == this;
     }
 
     private void scheduleMaintenance() {
@@ -1166,9 +1166,9 @@ final class PredictionDiskCache implements AutoCloseable {
                     shared.regions.inspectColdMaintenance(this::maintenanceCurrent);
                     if (maintenanceIdle()) shared.voxels.maintain();
                     if (shared.regions.hasActiveMaintenance())
-                        complete = shared.regions.compactOne(this::maintenanceCurrent, true);
+                        complete = compactOne(this::maintenanceCurrent, true);
                     else if (maintenanceIdle())
-                        complete = shared.regions.compactOne(this::maintenanceIdle, false);
+                        complete = compactOne(this::maintenanceIdle, false);
                 } catch (IOException | RuntimeException failure) {
                     complete = false;
                     error(failure);
@@ -1183,6 +1183,21 @@ final class PredictionDiskCache implements AutoCloseable {
                     if (next != null) next.scheduleMaintenance();
                 }
             }, delay, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private boolean compactOne(BooleanSupplier keepRunning, boolean activeOnly) throws IOException {
+        var before = shared.regions.compactionStats();
+        try {
+            return shared.regions.compactOne(keepRunning, activeOnly);
+        } finally {
+            var after = shared.regions.compactionStats();
+            if (after.regions() != before.regions()) {
+                var previous = maintenanceStats;
+                maintenanceStats = new PredictionRegionStorage.CompactionStats(
+                        previous.regions() + (after.regions() - before.regions()),
+                        previous.bytes() + (after.bytes() - before.bytes()));
+            }
         }
     }
 
@@ -1328,12 +1343,26 @@ final class PredictionDiskCache implements AutoCloseable {
     }
     /** Stop new snapshots now, drain accepted commits on IO, then release the cache. */
     void finishWrites() {
-        maintenanceStopped = true;
+        PredictionRegionStorage.CompactionStats summary;
         synchronized (pendingLock) {
-            if (closed || finishing) return;
-            finishing = true;
+            summary = beginFinishing();
+            if (summary == null) return;
             COMMITS.execute(this::finishPendingWrites);
         }
+        logCompactionSummary(summary);
+    }
+
+    // Called with pendingLock held. Stop maintenance and count operations recorded by this cutoff.
+    private PredictionRegionStorage.CompactionStats beginFinishing() {
+        if (finishing) return null;
+        finishing = true;
+        return maintenanceStats;
+    }
+
+    private static void logCompactionSummary(PredictionRegionStorage.CompactionStats stats) {
+        VSSLogger.info(String.format(Locale.ROOT,
+                "VSS prediction cache: compacted %d regions, reclaimed %.2f MiB",
+                stats.regions(), stats.bytes() / 1048576.0));
     }
 
     private void finishPendingWrites() {
@@ -1349,11 +1378,11 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     @Override public void close() {
-        maintenanceStopped = true;
+        PredictionRegionStorage.CompactionStats summary;
         List<PendingWrite> cancelled;
         synchronized (pendingLock) {
             if (closed) return;
-            finishing = true;
+            summary = beginFinishing();
             closed = true;
             cancelled = new ArrayList<>(pendingWrites.values());
             pendingWrites.clear();
@@ -1377,9 +1406,6 @@ final class PredictionDiskCache implements AutoCloseable {
                 shared.active.clear();
                 shared.owner = null;
                 shared.maintenanceRetryAt = 0;
-                var stats = shared.regions.compactionStats();
-                VSSLogger.info(String.format(Locale.ROOT, "VSS prediction cache: compacted %d regions, reclaimed %.2f MiB",
-                        stats.regions() - maintenanceAtOpen.regions(), (stats.bytes() - maintenanceAtOpen.bytes()) / 1048576.0));
                 probesFinished.thenRun(() -> COMMITS.execute(() -> {
                     // All accepted header reads have ended before handles can close.
                     // Storage methods synchronize with builders and a newly opened session.
@@ -1392,6 +1418,7 @@ final class PredictionDiskCache implements AutoCloseable {
             }
         }
         finished.complete(null);
+        if (summary != null) logCompactionSummary(summary);
     }
     private void error(Throwable failure) {
         errors.increment();

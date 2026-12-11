@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -143,31 +144,37 @@ public final class ClientPredictionState {
         long receivedNanos = System.nanoTime();
         VSSLogger.info("VSS prediction profile accepted: dimensions=" + payload.dimensions().size()
                 + ", revision=" + payload.revision() + ", first=" + preferred.location());
-        CompletableFuture.runAsync(() -> {
+        PROFILE_DECODER.execute(() -> {
             ClientWorldgenProfileDecoder.Session decoder = null;
             try {
                 // Release the previous world's workers/native sampler before allocating a new registry snapshot.
                 PredictionResources.awaitRetired();
-                if (generation != DECODE_GENERATION.get()) return;
+                if (generation != DECODE_GENERATION.get()) {
+                    ClientWorldgenProfileDecoder.warn(preferred, "registry-prepare", "profile superseded before preparation", null);
+                    return;
+                }
                 decoder = ClientWorldgenProfileDecoder.prepare(payload, clientRegistries,
                         () -> generation == DECODE_GENERATION.get(), inputs);
                 var preparedDecoder = decoder;
                 minecraft.execute(() -> {
                     if (generation != DECODE_GENERATION.get()) {
                         PROFILE_DECODER.execute(preparedDecoder::close);
+                        ClientWorldgenProfileDecoder.warn(preferred, "registry-install", "profile superseded before installation", null);
                         return;
                     }
                     // Login identity may arrive during decoding; resolve only after the session check.
                     preparedProfile = new PreparedProfile(preparedDecoder, generation, PredictionCacheStorage.current());
                     requestCurrentDimension(minecraft, receivedNanos);
                 });
-            } catch (java.util.concurrent.CancellationException ignored) {
+                decoder = null;
+            } catch (CancellationException cancelled) {
+                ClientWorldgenProfileDecoder.warn(preferred, "registry-prepare", "preparation cancelled", cancelled);
+            } catch (Exception | LinkageError | AssertionError failure) {
+                ClientWorldgenProfileDecoder.warn(preferred, "registry-prepare", "preparation failed", failure);
+            } finally {
                 if (decoder != null) decoder.close();
-            } catch (Exception failure) {
-                if (decoder != null) decoder.close();
-                if (generation == DECODE_GENERATION.get()) VSSLogger.error("VSS worldgen profile decode failed", failure);
             }
-        }, PROFILE_DECODER);
+        });
     }
 
     private static void retireUnusedBackends(Minecraft minecraft, PredictionDiskCache cache,
@@ -195,8 +202,11 @@ public final class ClientPredictionState {
                 && levelGeneration == LEVEL_GENERATION.get();
         dimensionInitializing = true;
         PROFILE_DECODER.execute(() -> {
-            if (!active.getAsBoolean()) return;
             try {
+                if (!active.getAsBoolean()) {
+                    ClientWorldgenProfileDecoder.warn(key, "dimension-decode", "profile or level superseded before decoding", null);
+                    return;
+                }
                 PredictionResources.awaitRetired();
                 var earlyManager = new java.util.concurrent.atomic.AtomicReference<PredictionTileManager>();
                 prepared.decoder().decode(key, active, (dimension, sampler) -> {
@@ -207,15 +217,21 @@ public final class ClientPredictionState {
                         // Placement is prepared by its first admitted worker, independently of terrain startup.
                         PredictionVegetation vegetation = null;
                         minecraft.execute(() -> {
-                            if (!active.getAsBoolean() || minecraft.level == null
-                                    || !minecraft.level.dimension().equals(dimension) || MANAGERS.get(dimension) != early
-                                    || !early.enableGeneration(sampler, vegetation)) {
+                            if (!acceptInstall(minecraft, dimension, active, "generation-install")) {
                                 PredictionResources.retireUnusedSampler(sampler);
+                                return;
+                            }
+                            if (MANAGERS.get(dimension) != early || !early.enableGeneration(sampler, vegetation)) {
+                                PredictionResources.retireUnusedSampler(sampler);
+                                ClientWorldgenProfileDecoder.warn(dimension, "generation-install",
+                                        "warm-cache manager was replaced or no longer accepts generation", null);
                                 return;
                             }
                             retireUnusedBackends(minecraft, early.diskCache(), active);
                             VSSLogger.info("VSS prediction generation ready: dimension=" + dimension.location()
                                     + ", rust=" + (sampler instanceof RustTerrainSampler)
+                                    + ", " + sampler.predictionBackendDiagnostics()
+                                    + ", diskCache=open"
                                     + ", residentTiles=" + early.readyCount()
                                     + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
                         });
@@ -233,18 +249,21 @@ public final class ClientPredictionState {
                     timing.mark("cacheAndManager");
                     long queued = System.nanoTime();
                     minecraft.execute(() -> {
-                        if (!active.getAsBoolean()) { manager.close(); return; }
-                        // A dimension switch during initialization must not install an unbounded queue of worlds.
-                        if (minecraft.level == null || !minecraft.level.dimension().equals(dimension)) {
-                            manager.close(); requestedDimensions.remove(dimension); return;
+                        if (!acceptInstall(minecraft, dimension, active, "dimension-install")) {
+                            manager.close();
+                            if (active.getAsBoolean()) requestedDimensions.remove(dimension);
+                            return;
                         }
                         var previous = MANAGERS.put(dimension, manager);
                         if (previous != null) previous.close();
                         manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
                         profileReady = true;
                         retireUnusedBackends(minecraft, cache, active);
+                        String disk = cache != null ? "open" : VSSClientConfig.CONFIG.rememberTerrain ? "unavailable" : "disabled";
                         VSSLogger.info("VSS prediction dimension ready: dimension=" + dimension.location()
                                 + ", rust=" + (sampler instanceof RustTerrainSampler)
+                                + ", " + sampler.predictionBackendDiagnostics()
+                                + ", diskCache=" + disk
                                 + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
                         if (VSSClientConfig.CONFIG.debugLogging) VSSLogger.debug("VSS prediction init installQueueMs="
                                 + (System.nanoTime() - queued) / 1_000_000L + ", dimension=" + dimension.location());
@@ -258,9 +277,11 @@ public final class ClientPredictionState {
                     catch (RuntimeException | Error failure) { cache.close(); throw failure; }
                     earlyManager.set(manager);
                     minecraft.execute(() -> {
-                        if (!active.getAsBoolean() || minecraft.level == null
-                                || !minecraft.level.dimension().equals(dimension) || earlyManager.get() != manager) {
-                            manager.close(); return;
+                        // A different cache namespace may have already selected the full manager.
+                        if (earlyManager.get() != manager
+                                || !acceptInstall(minecraft, dimension, active, "early-cache-install")) {
+                            manager.close();
+                            return;
                         }
                         var previous = MANAGERS.put(dimension, manager);
                         if (previous != null) previous.close();
@@ -270,16 +291,30 @@ public final class ClientPredictionState {
                                 + ", receivedToCacheMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
                     });
                 });
-            } catch (java.util.concurrent.CancellationException ignored) {
-            } catch (Exception failure) {
-                if (active.getAsBoolean())
-                    VSSLogger.error("VSS prediction dimension initialization failed: " + key.location(), failure);
+            } catch (CancellationException cancelled) {
+                ClientWorldgenProfileDecoder.warn(key, "dimension-decode", active.getAsBoolean()
+                        ? "cancelled while profile and level were current" : "profile or level superseded during decoding", cancelled);
+            } catch (Exception | LinkageError | AssertionError failure) {
+                ClientWorldgenProfileDecoder.warn(key, "dimension-decode", "initialization failed", failure);
             } finally {
                 minecraft.execute(() -> {
                     if (active.getAsBoolean()) dimensionInitializing = false;
                 });
             }
         });
+    }
+
+    private static boolean acceptInstall(Minecraft minecraft, ResourceKey<Level> dimension,
+            java.util.function.BooleanSupplier active, String stage) {
+        if (!active.getAsBoolean()) {
+            ClientWorldgenProfileDecoder.warn(dimension, stage, "profile or level superseded before publication", null);
+            return false;
+        }
+        if (minecraft.level == null || !minecraft.level.dimension().equals(dimension)) {
+            ClientWorldgenProfileDecoder.warn(dimension, stage, "client no longer in decoded dimension", null);
+            return false;
+        }
+        return true;
     }
 
     /** Extra detail is scoped; ordinary selection covers the whole camera neighbourhood. */

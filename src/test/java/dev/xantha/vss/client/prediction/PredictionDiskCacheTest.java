@@ -4,11 +4,18 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.state.properties.SlabType;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,6 +62,37 @@ class PredictionDiskCacheTest {
     @org.junit.jupiter.api.AfterEach void awaitBackgroundClose() {
         var barrier = new PredictionDiskCache(directory,77);
         barrier.close(); barrier.flush();
+    }
+
+    @Test void compactionSummaryIsEmittedOnCallingThreadOncePerCacheAfterOwnershipChanges() {
+        var logger = (Logger) LogManager.getLogger("VSS");
+        var level = logger.getLevel();
+        var messages = new CopyOnWriteArrayList<String>();
+        var appender = new AbstractAppender("prediction-compaction-test", null, null, false, Property.EMPTY_ARRAY) {
+            @Override public void append(LogEvent event) {
+                String message = event.getMessage().getFormattedMessage();
+                if (message.startsWith("VSS prediction cache: compacted "))
+                    messages.add(event.getThreadName() + ": " + message);
+            }
+        };
+        String summary = Thread.currentThread().getName()
+                + ": VSS prediction cache: compacted 0 regions, reclaimed 0.00 MiB";
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        try {
+            try (var older = new PredictionDiskCache(directory, 77);
+                 var newer = new PredictionDiskCache(directory, 77)) {
+                older.finishWrites();
+                older.finishWrites();
+                assertEquals(List.of(summary), messages);
+            }
+            assertEquals(List.of(summary, summary), messages);
+        } finally {
+            logger.setLevel(level);
+            logger.removeAppender(appender);
+            appender.stop();
+        }
     }
 
     @Test void successfulLegacyReadMigratesAndDirtyQueuedMigrationCannotResurrect() throws Exception {
