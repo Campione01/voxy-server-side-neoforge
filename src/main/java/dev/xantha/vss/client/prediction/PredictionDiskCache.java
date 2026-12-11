@@ -433,7 +433,7 @@ final class PredictionDiskCache implements AutoCloseable {
         // Inspect existing regions after the initial world load, without adding to login latency.
         COMPACTIONS.schedule(() -> {
             if (!maintenanceCurrent()) return;
-            try { shared.regions.discoverMaintenance(this::maintenanceCurrent); }
+            try { shared.regions.discoverMaintenance(this::maintenanceCurrent, this::error); }
             catch (IOException | RuntimeException failure) { error(failure); }
             scheduleMaintenance();
         }, 30, TimeUnit.SECONDS);
@@ -1163,7 +1163,7 @@ final class PredictionDiskCache implements AutoCloseable {
                 boolean complete = true;
                 try {
                     if (!maintenanceCurrent()) return;
-                    shared.regions.inspectColdMaintenance(this::maintenanceCurrent);
+                    shared.regions.inspectColdMaintenance(this::maintenanceCurrent, this::error);
                     if (maintenanceIdle()) shared.voxels.maintain();
                     if (shared.regions.hasActiveMaintenance())
                         complete = compactOne(this::maintenanceCurrent, true);
