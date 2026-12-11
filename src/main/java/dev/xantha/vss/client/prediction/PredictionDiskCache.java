@@ -1186,10 +1186,10 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
-    private boolean compactOne(BooleanSupplier keepRunning, boolean activeOnly) throws IOException {
+    private boolean compactOne(BooleanSupplier keepRunning, boolean activeOnly) {
         var before = shared.regions.compactionStats();
         try {
-            return shared.regions.compactOne(keepRunning, activeOnly);
+            return shared.regions.compactOne(keepRunning, activeOnly, this::error);
         } finally {
             var after = shared.regions.compactionStats();
             if (after.regions() != before.regions()) {
