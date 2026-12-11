@@ -81,6 +81,7 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
             return Optional.empty();
         }
         ClientTerrainSampler sampler = null;
+        String stage = "terrablender-snapshot";
         try {
             byte[] generatorJson = LodByteCompression.decompress(
                     profile.generatorData(),
@@ -94,19 +95,24 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
             }
             String rejection = PredictionWorldgenCapabilities.rejection(generatorRoot);
             if (rejection != null) {
+                ClientWorldgenProfileDecoder.warn(profile.levelKey(), "terrablender-capabilities", rejection, null);
                 return Optional.empty();
             }
+            stage = "terrablender-biome-source";
             if (generatorRoot.has("vss_terrablender_end") && !"minecraft:the_end".equals(
                     generatorRoot.getAsJsonObject("biome_source").get("type").getAsString()))
                 throw new IllegalArgumentException("TerraBlender End routing requires the End biome source");
             BiomeSource base = BiomeSource.CODEC
                     .parse(worldgen.ops(), generatorRoot.get("biome_source")).getOrThrow();
+            stage = "terrablender-routing";
             BiomeSource routing = generatorRoot.has("vss_terrablender_end")
                     ? new TerraBlenderEndBiomeSource(generatorRoot.getAsJsonObject("vss_terrablender_end"), seed, worldgen)
                     : buildRoutingSource(generatorRoot.getAsJsonObject("vss_terrablender"), base, seed, worldgen);
             if (routing == null) {
+                ClientWorldgenProfileDecoder.warn(profile.levelKey(), stage, "snapshot has no weighted regions", null);
                 return Optional.empty();
             }
+            stage = "terrablender-java-context";
             sampler = ClientWorldgenProfileDecoder.decodeJavaSampler(
                     profile, generatorRoot, worldgen, registries, routing);
             // TerraBlender only reroutes biomes, so the density graph stays
@@ -116,6 +122,7 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
             String terrainRejection = PredictionWorldgenCapabilities.nativeTerrainRejection(
                     generatorRoot, worldgen.snapshotRoot());
             if (terrainRejection == null) {
+                stage = "terrablender-native-context";
                 ClientTerrainSampler nativeTerrain = RustTerrainSampler.open(
                         profile, generatorRoot, worldgen.snapshotRoot(), sampler,
                         inputs);
@@ -127,6 +134,7 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
             } else {
                 terrain = "java (" + terrainRejection + ")";
             }
+            stage = "terrablender-surface-context";
             if (!(sampler instanceof RustTerrainSampler))
                 sampler=PredictionExecutionPlan.resolve(generatorRoot,worldgen.snapshotRoot()).javaSampler(sampler,generatorRoot);
             VSSLogger.info("VSS TerraBlender positional-region backend active for "
@@ -135,12 +143,17 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
             return Optional.of(sampler);
         } catch (java.util.concurrent.CancellationException cancelled) {
             if (sampler != null) PredictionResources.releaseSampler(sampler);
-            throw cancelled;
-        } catch (IOException | RuntimeException failure) {
-            VSSLogger.warn("VSS TerraBlender region layout could not be reconstructed for "
-                    + profile.dimension() + "; required routing remains unavailable", failure);
+            var reason = new java.util.concurrent.CancellationException(stage + ": " + cancelled.getMessage());
+            reason.initCause(cancelled);
+            throw reason;
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            ClientWorldgenProfileDecoder.warn(profile.levelKey(), stage,
+                    "could not reconstruct required TerraBlender routing context", failure);
             if (sampler != null) PredictionResources.releaseSampler(sampler);
             return Optional.empty();
+        } catch (Error failure) {
+            if (sampler != null) PredictionResources.releaseSampler(sampler);
+            throw failure;
         }
     }
 
