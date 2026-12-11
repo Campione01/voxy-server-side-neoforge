@@ -30,7 +30,7 @@ public final class PredictionLodBackends {
             source = Objects.requireNonNull(backend.factory.apply(context), "LOD backend returned no source");
             if (source.cacheRevision() < 1) throw new IllegalArgumentException("Invalid LOD source cache revision");
             return new PredictionLodSampler(context, source);
-        } catch (RuntimeException | LinkageError failure) {
+        } catch (RuntimeException | Error failure) {
             try { if (source != null) source.close(); }
             finally { context.closeUnused(); }
             throw failure;

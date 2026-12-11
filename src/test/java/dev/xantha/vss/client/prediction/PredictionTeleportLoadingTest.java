@@ -119,6 +119,7 @@ class PredictionTeleportLoadingTest {
                 assertEquals(1,executor.getQueue().size());
                 assertEquals(1,((AtomicInteger)get(manager,"activeDetailBuilds")).get());
                 PredictionTileManager.refreshQueuedWork(executor.getQueue(),keys(manager,"pending"),k->true,(k,s)->-1,k->0);
+                assertSame(manager, get(executor.getQueue().peek(), "owner"));
                 manager.setPaused(true);
                 assertTrue(executor.getQueue().isEmpty());
                 assertEquals(0,((AtomicInteger)get(manager,"activeDetailBuilds")).get());

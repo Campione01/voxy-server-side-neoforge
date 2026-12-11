@@ -3,6 +3,7 @@ package dev.xantha.vss.client.prediction;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import net.minecraft.resources.ResourceKey;
@@ -27,16 +28,26 @@ final class PredictionPlanningPipeline {
         this(PredictionClientPreparation.WORKER, coverage);
     }
 
+    PredictionPlanningPipeline(
+            BiFunction<ResourceKey<Level>, Long, PredictionExactCoverageIndex.View> coverage, Consumer<Error> onError) {
+        this(PredictionClientPreparation.WORKER, coverage, onError);
+    }
+
     PredictionPlanningPipeline(Executor executor,
             BiFunction<ResourceKey<Level>, Long, PredictionExactCoverageIndex.View> coverage) {
+        this(executor, coverage, null);
+    }
+
+    private PredictionPlanningPipeline(Executor executor,
+            BiFunction<ResourceKey<Level>, Long, PredictionExactCoverageIndex.View> coverage, Consumer<Error> onError) {
         Objects.requireNonNull(coverage, "coverage");
         // 稀疏覆盖快照仍在后台获取。算法只接收快照，不查询全局客户端或 Voxy 活节点。
         plan = new Lane<>(executor, input -> planCalculation.build(input,
-                coverage.apply(input.dimension(), input.now())));
-        view = new Lane<>(executor, viewCalculation::build);
-        schedule = new Lane<>(executor, PredictionSchedulePreparation::build);
-        loading = new Lane<>(executor, PredictionLoadingPreparation::build);
-        details = new Lane<>(executor, PredictionVoxyWorkPreparation::build);
+                coverage.apply(input.dimension(), input.now())), onError);
+        view = new Lane<>(executor, viewCalculation::build, onError);
+        schedule = new Lane<>(executor, PredictionSchedulePreparation::build, onError);
+        loading = new Lane<>(executor, PredictionLoadingPreparation::build, onError);
+        details = new Lane<>(executor, PredictionVoxyWorkPreparation::build, onError);
     }
 
     /** 传送、暂停及关闭共用一个失效入口；不撤销已经发布的居民瓦片。 */
@@ -56,7 +67,11 @@ final class PredictionPlanningPipeline {
         private long discards;
 
         Lane(Executor executor, Function<I, O> build) {
-            preparation = new PredictionClientPreparation<>(executor, build);
+            this(executor, build, null);
+        }
+
+        Lane(Executor executor, Function<I, O> build, Consumer<Error> onError) {
+            preparation = new PredictionClientPreparation<>(executor, build, onError);
         }
 
         boolean pending() { return preparation.pending(); }

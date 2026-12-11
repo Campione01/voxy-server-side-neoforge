@@ -140,6 +140,7 @@ final class ClientWorldgenProfileDecoder {
             for (DimensionProfile profile : profiles) {
                 checkActive(active);
                 var dimensionTiming = new PredictionInitializationTiming(profile.dimension().toString());
+                String backend = "worldgen-snapshot";
                 try {
                     JsonObject generatorRoot = profile.generatorData().length == 0 ? null : parse(LodByteCompression.decompress(
                             profile.generatorData(), profile.generatorCompression(), profile.generatorRawSize(),
@@ -154,6 +155,7 @@ final class ClientWorldgenProfileDecoder {
                     if (generatorRoot != null) {
                         var plan = dev.xantha.vss.common.worldgen.TerrainPredictionPlan.read(generatorRoot);
                         if (plan.kind() == dev.xantha.vss.common.worldgen.TerrainPredictionPlan.Kind.LOD_SOURCE) {
+                            backend = plan.backend();
                             ClientTerrainSampler lod = PredictionLodBackends.open(new PredictionLodContext(
                                     profile, plan, generatorRoot, registries, clientRegistries));
                             publish(profile, lod, generatorRoot, registryRoot, legacyIdentity, active, ready);
@@ -161,6 +163,7 @@ final class ClientWorldgenProfileDecoder {
                             continue;
                         }
                         if (plan.kind() == dev.xantha.vss.common.worldgen.TerrainPredictionPlan.Kind.FLAT_LAYERS) {
+                            backend = plan.backend();
                             if (!plan.backend().equals("vss:flat_layers") || plan.revision() != 1)
                                 throw new IllegalArgumentException("Unsupported flat terrain contract");
                             var flat = new PredictionFlatTerrainSampler(profile, generatorRoot, registries);
@@ -185,6 +188,7 @@ final class ClientWorldgenProfileDecoder {
                         warn(dimension, "capabilities", unsupported, null);
                         continue;
                     }
+                    backend = "java";
                     ClientTerrainSampler javaSampler = null;
                     try {
                         BiomeSource biomeSource = decodeBiomeSource(profile, generatorRoot, registries);
@@ -232,6 +236,7 @@ final class ClientWorldgenProfileDecoder {
                     String nativeRejection;
                     ClientTerrainSampler rustSampler;
                     try {
+                        backend = "rust";
                         nativeRejection = PredictionWorldgenCapabilities.nativeTerrainRejection(generatorRoot, registryRoot);
                         rustSampler = javaSampler != null && nativeRejection == null
                                 ? RustTerrainSampler.open(profile, generatorRoot, registryRoot, javaSampler, shared) : null;
@@ -248,7 +253,13 @@ final class ClientWorldgenProfileDecoder {
                         continue;
                     }
                     if (javaSampler != null) {
-                        javaSampler=PredictionExecutionPlan.resolve(generatorRoot,registryRoot).javaSampler(javaSampler,generatorRoot);
+                        backend = "java";
+                        try {
+                            javaSampler = PredictionExecutionPlan.resolve(generatorRoot, registryRoot).javaSampler(javaSampler, generatorRoot);
+                        } catch (RuntimeException | Error failure) {
+                            PredictionResources.releaseSampler(javaSampler);
+                            throw failure;
+                        }
                         publish(profile, javaSampler, generatorRoot, registryRoot, legacyIdentity, active, ready);
                         dimensionTiming.finish();
                         if (dev.xantha.vss.config.VSSClientConfig.CONFIG.debugLogging) {
@@ -260,8 +271,10 @@ final class ClientWorldgenProfileDecoder {
                     // Failure to construct the required Java context has already been reported above.
                 } catch (java.util.concurrent.CancellationException cancelled) {
                     throw cancelled;
-                } catch (RuntimeException | LinkageError exception) {
+                } catch (RuntimeException exception) {
                     warn(dimension, "reconstruction", "could not reconstruct worldgen", exception);
+                } catch (Error failure) {
+                    throw PredictionFailureState.withBackend(backend, failure);
                 }
             }
         }
@@ -292,9 +305,12 @@ final class ClientWorldgenProfileDecoder {
             VSSLogger.info("VSS terrain plan: dimension=" + profile.dimension() + ',' + sampler.predictionBackendDiagnostics());
             sampler.legacyCacheIdentity(legacyIdentity);
             ready.accept(profile.levelKey(), sampler);
-        } catch (RuntimeException | Error failure) {
+        } catch (RuntimeException failure) {
             PredictionResources.releaseSampler(sampler);
             throw failure;
+        } catch (Error failure) {
+            PredictionResources.releaseSampler(sampler);
+            throw PredictionFailureState.withBackend(PredictionFailureState.backend(sampler), failure);
         } finally { sampler.legacyCacheIdentity(null); }
     }
 

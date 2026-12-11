@@ -116,6 +116,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final java.util.concurrent.atomic.LongAdder adaptiveDisplayFilled = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder decorationNanos = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder meshingNanos = new java.util.concurrent.atomic.LongAdder();
+    private final PredictionFailureState workerFailures = new PredictionFailureState();
     private final ThreadPoolExecutor executor;
     private final ThreadPoolExecutor cacheExecutor;
     private final PredictionTileStates<PredictionTileKey> tileStates = new PredictionTileStates<>(11,5);
@@ -155,7 +156,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Map<PredictionTileKey, PredictionTile> ready = new ConcurrentHashMap<>();
     private final PredictionVoxySource voxySource = new PredictionVoxySource();
     private final PredictionClientPreparation<PredictionVoxySource.DetailInput,PredictionVoxySource.DemandUpdate>
-            voxyDemand=new PredictionClientPreparation<>(voxySource::refreshDemand);
+            voxyDemand=new PredictionClientPreparation<>(PredictionClientPreparation.WORKER, voxySource::refreshDemand, this::failPlanning);
     private Map<PredictionVoxySource.Detail, Long> rendererDemand = Map.of();
     private List<PredictionVoxyWorkPreparation.RendererTurn> rendererTurns = List.of();
     private int rendererTurnCursor;
@@ -771,7 +772,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final PredictionSpatialIndex<PredictionTileKey> coverageSpatial = new PredictionSpatialIndex<>();
     private int coverageSpatialSize;
     private final PredictionPlanningPipeline planning =
-            new PredictionPlanningPipeline(ClientPredictionState::planningCoverage);
+            new PredictionPlanningPipeline(ClientPredictionState::planningCoverage, this::failPlanning);
     private final PredictionInputSnapshots inputSnapshots = new PredictionInputSnapshots();
     private final PredictionInputSnapshots.Union<PredictionTileKey> planningCandidates = new PredictionInputSnapshots.Union<>();
     private long loadingStateVersion;
@@ -1022,6 +1023,14 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     void serviceCaptures() { queueCaptureDrain(); }
+
+    PredictionFailureState.Failure workerFailure() { return workerFailures.get(dimension); }
+
+    void failWorker(String stage, Error failure) {
+        workerFailures.fail(dimension, stage, PredictionFailureState.backend(sampler), () -> !closed, failure);
+    }
+
+    private void failPlanning(Error failure) { failWorker("planning", failure); }
 
     void setWorkView(PredictionWorkView view) {
         // Render projection includes zoom/bob/tilt; the tick camera is a startup fallback.
@@ -1835,7 +1844,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     : urgentDirty(key) ? Integer.MIN_VALUE + 1 + key.lod() : cachePending.contains(key) ? -100
                 : task.surface ? hint.surface() : hint.terrain();
             if ((priority != task.priority || hint.distance() != task.distanceSquared) && executor.getQueue().remove(task))
-                executor.getQueue().offer(new PredictionTask(key, priority, hint.distance(), task.surface, task.delegate, task.cpuReservation, task.buildSlots));
+                executor.getQueue().offer(new PredictionTask(key, priority, hint.distance(), task.surface, task.delegate, task.cpuReservation, task.buildSlots, task.owner));
         }
         if (queuedRefreshIndex == queuedRefresh.length) { queuedRefresh = new Runnable[0]; queuedRefreshIndex = 0; }
         cleanupPending();
@@ -1869,7 +1878,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 // The pending reservation and delegate stay unchanged. If a
                 // worker already took the task, leave that running task alone.
                 queue.offer(new PredictionTask(task.key, priority, distance, task.surface,
-                        task.delegate, task.cpuReservation, task.buildSlots));
+                        task.delegate, task.cpuReservation, task.buildSlots, task.owner));
             }
         }
     }
@@ -2774,7 +2783,10 @@ public final class PredictionTileManager implements AutoCloseable {
         long now = System.nanoTime();
         if (latestCaptures.keySet().stream().noneMatch(key -> now >= captureRetryAfter.getOrDefault(key, 0L))) return;
         captureDrainQueued = true;
-        try { executor.execute(new PredictionTask(Integer.MIN_VALUE, Long.MAX_VALUE, this::drainCaptures)); }
+        try {
+            executor.execute(new PredictionTask(null, Integer.MIN_VALUE, Long.MAX_VALUE, false,
+                    this::drainCaptures, null, null, this));
+        }
         catch (RejectedExecutionException ignored) { captureDrainQueued = false; }
     }
 
@@ -4289,7 +4301,10 @@ public final class PredictionTileManager implements AutoCloseable {
                     dev.xantha.vss.common.VSSLogger.warn(
                             "VSS prediction builds paused after JVM heap exhaustion; retaining coarse coverage");
                 }
-            } catch (Throwable throwable) {
+            } catch (Error failure) {
+                buildOutcome = PredictionMemoryBudget.BuildOutcome.FAILED;
+                throw failure;
+            } catch (Exception throwable) {
                 buildOutcome = PredictionMemoryBudget.BuildOutcome.FAILED;
                 failedAt.put(key, System.nanoTime());
                 if (closed || paused || Thread.currentThread().isInterrupted()) return;
@@ -4324,7 +4339,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (!closed && !paused) dispatch.finish(new PredictionDispatch.Done<>(key, navigation, revision,
                         captureEpoch, !surface, continueSurface, cacheOnly, buildAdmitted, System.nanoTime()));
             }
-            }, cpuReservation, buildSlots));
+            }, cpuReservation, buildSlots, this));
             if (!cacheOnly) generationEnqueues++;
             if (surface) {
                 surfaceHandoffs.remove(key);
@@ -5069,6 +5084,7 @@ public final class PredictionTileManager implements AutoCloseable {
         private final Runnable delegate;
         private final PredictionCpuBudget.Reservation cpuReservation;
         private final BuildSlots buildSlots;
+        private final PredictionTileManager owner;
 
         PredictionTask(PredictionTileKey key, int priority, double distanceSquared, Runnable delegate) {
             this(key, priority, distanceSquared, false, delegate, null);
@@ -5085,6 +5101,12 @@ public final class PredictionTileManager implements AutoCloseable {
 
         PredictionTask(PredictionTileKey key, int priority, double distanceSquared, boolean surface,
                        Runnable delegate, PredictionCpuBudget.Reservation cpuReservation, BuildSlots buildSlots) {
+            this(key, priority, distanceSquared, surface, delegate, cpuReservation, buildSlots, null);
+        }
+
+        private PredictionTask(PredictionTileKey key, int priority, double distanceSquared, boolean surface,
+                       Runnable delegate, PredictionCpuBudget.Reservation cpuReservation, BuildSlots buildSlots,
+                       PredictionTileManager owner) {
             this.key = key;
             this.priority = priority;
             this.distanceSquared = distanceSquared;
@@ -5092,10 +5114,7 @@ public final class PredictionTileManager implements AutoCloseable {
             this.delegate = delegate;
             this.cpuReservation = cpuReservation;
             this.buildSlots = buildSlots;
-        }
-
-        private PredictionTask(int priority, long distanceSquared, Runnable delegate) {
-            this(null, priority, distanceSquared, false, delegate, null);
+            this.owner = owner;
         }
 
         void releaseAdmission() {
@@ -5105,7 +5124,12 @@ public final class PredictionTileManager implements AutoCloseable {
 
         @Override
         public void run() {
-            delegate.run();
+            try {
+                delegate.run();
+            } catch (Error failure) {
+                if (owner == null) throw failure;
+                owner.failWorker(key == null ? "capture" : "tile", failure);
+            }
         }
 
         @Override

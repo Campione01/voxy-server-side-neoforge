@@ -146,7 +146,7 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
             var reason = new java.util.concurrent.CancellationException(stage + ": " + cancelled.getMessage());
             reason.initCause(cancelled);
             throw reason;
-        } catch (IOException | RuntimeException | LinkageError failure) {
+        } catch (IOException | RuntimeException failure) {
             ClientWorldgenProfileDecoder.warn(profile.levelKey(), stage,
                     "could not reconstruct required TerraBlender routing context", failure);
             if (sampler != null) PredictionResources.releaseSampler(sampler);

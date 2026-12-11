@@ -1,6 +1,7 @@
 package dev.xantha.vss.client.prediction;
 
 import java.util.concurrent.*;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -17,6 +18,7 @@ final class PredictionClientPreparation<I, O> {
     });
     private final Executor executor;
     private final Function<I, O> build;
+    private final Consumer<Error> onError;
     private CompletableFuture<O> pending;
     private volatile long generation;
     private long requestedGeneration;
@@ -24,7 +26,13 @@ final class PredictionClientPreparation<I, O> {
 
     PredictionClientPreparation(Function<I, O> build) { this(WORKER, build); }
     PredictionClientPreparation(Executor executor, Function<I, O> build) {
-        this.executor = executor; this.build = build;
+        this(executor, build, null);
+    }
+
+    PredictionClientPreparation(Executor executor, Function<I, O> build, Consumer<Error> onError) {
+        this.executor = executor;
+        this.build = build;
+        this.onError = onError;
     }
     boolean pending() { return pending != null; }
     boolean request(I input) {
@@ -37,6 +45,10 @@ final class PredictionClientPreparation<I, O> {
             try {
                 var result = build.apply(input);
                 return requestGeneration == generation ? result : null;
+            } catch (Error failure) {
+                if (failure instanceof VirtualMachineError || onError == null) throw failure;
+                if (requestGeneration == generation) onError.accept(failure);
+                return null;
             } finally { preparationNanos.add(System.nanoTime() - started); }
         }, executor);
         return true;
@@ -48,6 +60,7 @@ final class PredictionClientPreparation<I, O> {
         if (requestedGeneration != generation) return null;
         try { return finished.getNow(null); }
         catch (CompletionException failure) {
+            if (failure.getCause() instanceof VirtualMachineError fatal) throw fatal;
             dev.xantha.vss.common.VSSLogger.warn("VSS client preparation failed; retaining the published state", failure);
             return null;
         }
