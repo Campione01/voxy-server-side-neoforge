@@ -1,5 +1,6 @@
 package dev.xantha.vss.mixin.lostcities;
 
+import dev.xantha.vss.common.VSSLogger;
 import java.util.List;
 import java.util.Set;
 import org.objectweb.asm.Opcodes;
@@ -83,14 +84,20 @@ public final class LostCitiesMixinPlugin implements IMixinConfigPlugin {
     @Override public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
         if (!CACHE.equals(targetClassName)) return false;
         try {
-            return legacyCache(MixinService.getService().getBytecodeProvider().getClassNode(targetClassName, false));
-        } catch (ClassNotFoundException | java.io.IOException absent) {
+            ClassNode target = MixinService.getService().getBytecodeProvider().getClassNode(targetClassName, true);
+            return target != null && legacyCache(target);
+        } catch (ClassNotFoundException absent) {
+            return false;
+        } catch (Throwable failure) {
+            VSSLogger.warn("[vss] hook unavailable: lostcities-legacy-cache -> "
+                    + "mcjty/lostcities/varia/TimedCache (class bytes unavailable)", failure);
             return false;
         }
     }
 
     @Override public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo info) {
-        if (CACHE.equals(targetClassName)) protectLegacyCache(targetClass);
+        if (CACHE.equals(targetClassName) && protectLegacyCache(targetClass))
+            VSSLogger.info("[vss] lostcities-legacy-cache active");
     }
 
     @Override public void onLoad(String mixinPackage) { }
