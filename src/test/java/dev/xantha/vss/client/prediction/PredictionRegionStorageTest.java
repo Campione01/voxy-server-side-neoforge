@@ -202,9 +202,9 @@ class PredictionRegionStorageTest {
         assertFalse(new PredictionRegionStorage.Candidate(8 * MIB, 8 * MIB + 1).active());
         assertFalse(new PredictionRegionStorage.Candidate(64 * MIB - 1, 200 * MIB).active());
         assertTrue(new PredictionRegionStorage.Candidate(64 * MIB, 200 * MIB).active());
-        assertFalse(new PredictionRegionStorage.Candidate(4 * MIB - 1, 4096).idle());
-        assertTrue(new PredictionRegionStorage.Candidate(4 * MIB, 16 * MIB).idle());
-        assertFalse(new PredictionRegionStorage.Candidate(4 * MIB, 16 * MIB + 4).idle());
+        assertFalse(new PredictionRegionStorage.Candidate(2 * MIB - 1, 4096).idle());
+        assertTrue(new PredictionRegionStorage.Candidate(2 * MIB, 8 * MIB).idle());
+        assertFalse(new PredictionRegionStorage.Candidate(2 * MIB, 8 * MIB + 4).idle());
         var dense = new PredictionRegionStorage.Candidate(4 * MIB, 200 * MIB);
         assertFalse(dense.idle());
         assertFalse(dense.active());
