@@ -12,6 +12,9 @@ final class PredictionBackendSelection {
             sampler.bindPredictionBackend(sampler.predictionBackendDiagnostics(), cacheIdentity(sampler.predictionCacheNamespace()));
             return;
         }
+        // The biome-chain adapter already canonicalizes both snapshots and must see
+        // the exact host digest suffix when replacing them with its effective inputs.
+        if (generator == null || !generator.has("vss_biome_chain")) registries = stableTags(registries);
         TerrainPredictionPlan plan = generator == null ? TerrainPredictionPlan.noise("vss:legacy", 1, false)
                 : TerrainPredictionPlan.read(generator);
         String executor = sampler instanceof PredictionCacheSampler ? "cache" : sampler instanceof RustTerrainSampler ? "rust"
@@ -58,6 +61,35 @@ final class PredictionBackendSelection {
                 + ",revision=" + plan.revision() + ",executor=" + executor
                 + (execution == null ? "" : "," + execution.diagnostics())
                 + (plan.reason().isEmpty() ? "" : ",reason=" + plan.reason()), cacheIdentity(identity));
+    }
+
+    // Only holder sets are unordered. Never sort feature pipelines, climate regions or
+    // density arrays. Work on a shallow view, leaving the replay inputs untouched.
+    private static JsonObject stableTags(JsonObject registries) {
+        if (registries == null || !(registries.get("registry_tags") instanceof JsonObject groups)) return registries;
+        var tags = new JsonObject();
+        for (var entry : groups.entrySet()) {
+            if (!(entry.getValue() instanceof JsonObject values)) {
+                tags.add(entry.getKey(),entry.getValue());
+                continue;
+            }
+            var sorted = new JsonObject();
+            for (var tag : values.entrySet()) {
+                if (tag.getValue() instanceof com.google.gson.JsonArray members) {
+                    var copy = new com.google.gson.JsonArray();
+                    copy.addAll(members);
+                    if (copy.asList().stream().allMatch(member -> member.isJsonPrimitive()
+                            && member.getAsJsonPrimitive().isString()))
+                        copy.asList().sort(java.util.Comparator.comparing(com.google.gson.JsonElement::getAsString));
+                    sorted.add(tag.getKey(),copy);
+                } else sorted.add(tag.getKey(),tag.getValue());
+            }
+            tags.add(entry.getKey(),sorted);
+        }
+        var view = new JsonObject();
+        registries.entrySet().forEach(entry -> view.add(entry.getKey(),entry.getValue()));
+        view.add("registry_tags",tags);
+        return view;
     }
 
     private static String cacheIdentity(String backend) {

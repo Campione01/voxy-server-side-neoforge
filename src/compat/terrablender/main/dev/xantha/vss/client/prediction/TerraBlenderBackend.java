@@ -45,8 +45,6 @@ import net.minecraft.world.level.biome.Climate;
  */
 public final class TerraBlenderBackend implements PredictionTerrainBackend {
     private static final Gson GSON = new Gson();
-    private static final java.util.Map<ClientWorldgenRegistries, Set<ResourceLocation>> REPORTED =
-            new java.util.WeakHashMap<>();
     private static final String PLACEHOLDER = "terrablender:deferred_placeholder";
 
     @Override
@@ -113,14 +111,6 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
             if (routing == null) {
                 ClientWorldgenProfileDecoder.warn(profile.levelKey(), stage, "snapshot has no weighted regions", null);
                 return Optional.empty();
-            }
-            if (routing instanceof RoutingSource regions) {
-                synchronized (REPORTED) {
-                    if (REPORTED.computeIfAbsent(worldgen, ignored -> new java.util.HashSet<>()).add(profile.dimension()))
-                        VSSLogger.info("VSS TerraBlender missing biomes: dimension=" + profile.dimension()
-                                + ", count=" + regions.missing.size() + ", ids=" + regions.missing
-                                + ", deferredPlaceholders=" + regions.deferred);
-                }
             }
             stage = "terrablender-java-context";
             PredictionCacheSampler.Warmup.terraBlender(true);
@@ -215,12 +205,11 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
         }
         if (unresolved > 0) {
             VSSLogger.warn("VSS TerraBlender region snapshot has " + unresolved
-                    + " biomes missing from the client registry; affected columns use the base region");
+                    + " biomes missing from the client registry; affected columns use the base region"
+                    + ", ids=" + missing + ", deferredPlaceholders=" + deferred);
         }
         var routing = new RoutingSource(base,
                 TerrablenderUniqueness.build(seed, regionSize, weighted), trees);
-        routing.missing = List.copyOf(missing);
-        routing.deferred = deferred;
         bindRtfRegions(routing, section, worldgen);
         return routing;
     }
@@ -265,8 +254,6 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
     }
 
     private static final class RoutingSource extends BiomeSource {
-        private List<String> missing = List.of();
-        private int deferred;
         private final BiomeSource base;
         private final TerrablenderUniqueness.Tree uniqueness;
         private final Climate.ParameterList<Holder<Biome>>[] trees;

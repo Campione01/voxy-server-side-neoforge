@@ -529,6 +529,11 @@ public final class PredictionTileManager implements AutoCloseable {
     private int seamCursor;
     private long nextSeamTurn;
     private PredictionTileKey seamInFlight;
+    private boolean seamTurn;
+    private long seamAdmissions;
+    private final Set<PredictionTileKey> runningTileBuilds = ConcurrentHashMap.newKeySet();
+    private static final Map<ResourceKey<Level>, Long> SEAM_REPORT_TIMES = new java.util.HashMap<>();
+    private long nextSeamReport;
 
     // Rebuild only on a chunk boundary or radius change. No horizon-wide queue scan per turn.
     private void updateSeam(int cx, int cz, int radius) {
@@ -559,7 +564,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 && PredictionWorkOrder.intersectsSeam(key, layout, seamX * 16.0 + 8, seamZ * 16.0 + 8, seamRadius);
     }
 
-    // Borrow at most the first close turn. Leave flight coverage, empty terrain and fair turns alone.
+    // Borrow only the first close turn. Missing terrain still needs a real request
+    // and goes through the usual parent, startup, capture and resource checks.
     private Admission admitSeam(int cx, int cz, long until) {
         if (seamCandidates.isEmpty() || nearGenerationAdmissions != 0 || !generationReady
                 || generationEnqueues < nextSeamTurn || seamInFlight != null && pending.contains(seamInFlight))
@@ -569,25 +575,81 @@ public final class PredictionTileManager implements AutoCloseable {
         int count = Math.min(12, seamCandidates.size());
         long deadline = Math.min(until, System.nanoTime() + 100_000L);
         for (int i = 0; i < count && System.nanoTime() < deadline; i++) {
-            var key = seamCandidates.get(seamCursor);
+            int candidate = seamCursor;
+            var key = seamCandidates.get(candidate);
             seamCursor = (seamCursor + 1) % seamCandidates.size();
             var tile = ready.get(key);
-            if (tile == null || tile.scopeOnly() || pending.contains(key) || dirtyTiles.contains(key)
+            if ((tile == null ? !desiredKeys.contains(key) && !voxyDetail(key) : tile.scopeOnly())
+                    || pending.contains(key) || dirtyTiles.contains(key)
                     || !effectivelyDesired(key) || !seamTarget(key) || !retryReady(key) || idleWork(key)) continue;
-            boolean plants = !PredictionSurfaceRefinement.pending(tile) && surfaceBuildReady(key)
+            boolean plants = tile != null && !PredictionSurfaceRefinement.pending(tile) && surfaceBuildReady(key)
                     && !farTemplatePreview(key) && !useFarSurface(key);
             if (!plants && !terrainBuildNeeded(key)) continue;
             long before = generationEnqueues;
-            var admission = enqueue(key, cx, cz, plants);
+            Admission admission;
+            seamTurn = true;
+            try { admission = enqueue(key, cx, cz, plants); }
+            finally { seamTurn = false; }
             if (admission == Admission.DEFERRED) continue;
+            // Retry a CPU refusal at the same head. Keep each successive bounded
+            // material slice and its vegetation handoff together until blocked or done.
+            seamCursor = candidate;
             if (admission == Admission.QUEUED) {
                 seamInFlight = key;
-                nextSeamTurn = before + (covered ? NEAR_WORK_BURST + 1 : 16);
-                if (before != generationEnqueues) nearGenerationAdmissions++;
+                // A cache-only probe owns the in-flight key but spends no generation turn.
+                if (before != generationEnqueues) {
+                    nextSeamTurn = before + (covered ? NEAR_WORK_BURST + 1 : 16);
+                    nearGenerationAdmissions++;
+                    seamAdmissions++;
+                }
             }
             return admission;
         }
         return Admission.DEFERRED;
+    }
+
+    private void reportSeam(long now) {
+        if (!unifiedVoxy || !generationReady || workView == null || seamCandidates.isEmpty()
+                || nextSeamReport != 0 && now - nextSeamReport < 0) return;
+        // Give the first asynchronous demand snapshot a chance to arrive.
+        if (nextSeamReport == 0 && voxyDetailTargets.isEmpty() && surfaceDesired.isEmpty()) {
+            nextSeamReport = now + TimeUnit.SECONDS.toNanos(3);
+            return;
+        }
+        // A replacement manager can attach to the same dimension during rejoin.
+        synchronized (SEAM_REPORT_TIMES) {
+            Long next = SEAM_REPORT_TIMES.get(dimension);
+            if (next != null && now - next < 0) {
+                nextSeamReport = next;
+                return;
+            }
+            for (var it = SEAM_REPORT_TIMES.values().iterator(); it.hasNext(); )
+                if (now - it.next() >= 0) it.remove();
+            nextSeamReport = now + TimeUnit.MINUTES.toNanos(1);
+            SEAM_REPORT_TIMES.put(dimension, nextSeamReport);
+        }
+        dev.xantha.vss.common.VSSLogger.warn(seamSummary());
+    }
+
+    // Snapshot of requested visible tiles across all lanes. Waiting includes
+    // blocked work and executor queues. Only a worker can mark a tile running.
+    private String seamSummary() {
+        int queued = 0, started = 0, done = 0, missing = 0, refining = 0, plants = 0;
+        for (var key : seamCandidates) {
+            if (!effectivelyDesired(key) || !seamTarget(key)) continue;
+            var tile = ready.get(key);
+            if (tile == null) missing++;
+            else if (tile.scopeOnly() || terrainBuildNeeded(key) || PredictionSurfaceRefinement.pending(tile)) refining++;
+            else if (surfaceBuildReady(key) || needsExactSurface(key)) plants++;
+            else { done++; continue; }
+            if (runningTileBuilds.contains(key)) started++;
+            else queued++;
+        }
+        return "VSS seam scheduling: dimension=" + dimension.location() + ", radius=" + seamRadius
+                + ", staged=" + sampler.stagedSurface() + ", coverage=" + loadingDisplayProgress.coverageReady()
+                + "/" + loadingDisplayProgress.coverageTotal() + ", queued=" + queued + ", started=" + started
+                + ", done=" + done + ", missing=" + missing + ", refining=" + refining
+                + ", plants=" + plants + ", promoted=" + seamAdmissions;
     }
 
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
@@ -1358,6 +1420,7 @@ public final class PredictionTileManager implements AutoCloseable {
         voxySource.flightLead(flying ? flight.publicationLead(layout) : dev.xantha.vss.compat.VoxyPredictionBridge.FlightLead.NONE);
         if (changed && !unifiedVoxy) refreshFarSurfaces();
         refreshVoxyDetails(periodic || planChanged || relocated);
+        reportSeam(now);
         if (periodic || changed || relocated || ownershipChanged || scheduledPlan.isEmpty()) requestPlan(vanillaRadius, now);
         if (scheduledPlan.isEmpty()) {
             pruneReady(Math.floorDiv((int)Math.floor(cameraX),16),Math.floorDiv((int)Math.floor(cameraZ),16));
@@ -1916,6 +1979,9 @@ public final class PredictionTileManager implements AutoCloseable {
             int priority = task.priority == FAIR_WORK_PRIORITY ? FAIR_WORK_PRIORITY
                     : urgentDirty(key) ? Integer.MIN_VALUE + 1 + key.lod() : cachePending.contains(key) ? -100
                 : task.surface ? hint.surface() : hint.terrain();
+            if (key.equals(seamInFlight) && (task.priority == PredictionWorkOrder.OPENING_SEAM_PRIORITY
+                    || task.priority == PredictionWorkOrder.COVERED_SEAM_PRIORITY) && seamTarget(key))
+                priority = Math.min(priority, task.priority);
             if ((priority != task.priority || hint.distance() != task.distanceSquared) && executor.getQueue().remove(task))
                 executor.getQueue().offer(new PredictionTask(key, priority, hint.distance(), task.surface, task.delegate, task.cpuReservation, task.buildSlots, task.owner));
         }
@@ -3871,6 +3937,8 @@ public final class PredictionTileManager implements AutoCloseable {
         // A reserved fair turn must survive both the executor heap and later
         // reprioritization. Repeated dirty parents retain the other three turns.
         int priority = cacheOnly ? -100 : fairGenerationAdmission ? FAIR_WORK_PRIORITY : workPriority(key, surface);
+        if (seamTurn && !cacheOnly) priority = Math.min(priority, coverageEstablished()
+                ? PredictionWorkOrder.COVERED_SEAM_PRIORITY : PredictionWorkOrder.OPENING_SEAM_PRIORITY);
         double distance = PredictionWorkOrder.orderingDistance(key, layout, cameraBlockX, cameraBlockZ, buildFocus);
         VssLodLayout tileLayout = layout;
         // Queue capacity and executing capacity are separate. The worker acquires
@@ -3963,6 +4031,7 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             detailEvent(key,cacheOnly?"cache-running":"generation-running");
             activeBuildThreads.add(Thread.currentThread());
+            runningTileBuilds.add(key);
             try {
                 if (captureDeferred) { captureRefreshDeferrals.increment(); return; }
                 if (!captureCurrent(key, captureEpoch, revision)) {
@@ -4434,6 +4503,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (decorationRequest != null) decorationRequest.close();
                 if (terrainRequest != null) terrainRequest.close();
                 activeBuildThreads.remove(Thread.currentThread());
+                runningTileBuilds.remove(key);
                 if (buildSlots != null) buildSlots.close();
                 if (reservation != null) { reservation.finishBuild(buildOutcome); reservation.close(); }
                 if (cpuLease != null) cpuLease.close();

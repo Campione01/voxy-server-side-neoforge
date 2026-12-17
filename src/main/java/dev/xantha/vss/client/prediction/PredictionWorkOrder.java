@@ -13,6 +13,10 @@ final class PredictionWorkOrder {
     static final int PREVIEW_CELL_AXIS = 32;
     private static final int WORK_BAND_BLOCKS = 64;
     static final int BACKGROUND_PRIORITY = 1_000_000;
+    // Reserve these ranks for the single admitted edge job, never the whole ring.
+    // Local holes start at 5,000, ordinary upgrades at 7,500 (2,500 after coverage).
+    static final int OPENING_SEAM_PRIORITY = 7_000;
+    static final int COVERED_SEAM_PRIORITY = 2_000;
     private PredictionWorkOrder() { }
 
     static int refinementWorkers(int processors, int configured) {

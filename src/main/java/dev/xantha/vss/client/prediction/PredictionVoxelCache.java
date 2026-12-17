@@ -5,6 +5,10 @@ import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.nio.ByteBuffer;
+import java.util.regex.Pattern;
+import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.common.worldgen.WorldgenJson;
 import java.util.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.state.BlockState;
@@ -19,10 +23,38 @@ final class PredictionVoxelCache {
     private static long tagGeneration = -1;
     private static byte[] tags;
 
+    // These host policies bind both complete digests. Read the actual binding after
+    // adapters have substituted the effective generator, routing and registry closure.
+    private static final Pattern CONTENT = Pattern.compile(
+            "^session-block-mappings-r1:[^|]*(?:staged-worldgen-r4|worldgen-compat-r2):"
+                    + "([0-9a-f]{64}):([0-9a-f]{64})(?:[|].*)?$");
+    private static final String[] PARTS = {"world", "generatorOrRouting", "registries", "blockTags"};
+    private static final short STAMP = (short) 0x5653;
+    private static final int PART_BYTES = 3;
+    private static final Set<Object> WARNED = Collections.newSetFromMap(new WeakHashMap<>());
+
     static byte[] identity(ClientTerrainSampler sampler) {
         try {
-            var hash = MessageDigest.getInstance("SHA-256");
             var p = sampler.profile();
+            String namespace = sampler.predictionCacheNamespace();
+            var match = CONTENT.matcher(namespace == null ? "" : namespace);
+            if (match.matches() && !namespace.contains(":initialization-fallback")) {
+                // The profile fingerprint is computed from compressed registry bytes. Mixing it
+                // or the compressed generator back in would undo the canonicalization above.
+                String registry = match.group(2);
+                String routing = namespace.substring(0, match.start(2)) + "<registries>"
+                        + namespace.substring(match.end(2)).replace(":" + registry, ":<registries>");
+                var world = new com.google.gson.JsonArray();
+                world.add(p.seed()); world.add(p.dimension().toString());
+                world.add(p.minY()); world.add(p.height()); world.add(p.generatorType());
+                world.add(p.generatorSettings()); world.add(sampler.floatingTerrain());
+                return stamp(WorldgenJson.bytes(world), routing.getBytes(StandardCharsets.UTF_8),
+                        HexFormat.of().parseHex(registry), tagIdentity());
+            }
+
+            // Legacy and opaque backends may not bind all inputs. Keep their profile
+            // discriminator and the actual generator, including failed chain snapshots.
+            var hash = MessageDigest.getInstance("SHA-256");
             hash.update((p.seed()+":"+p.dimension()+":"+p.minY()+":"+p.height()+":"
                     +p.generatorType()+":"+p.generatorSettings()+":"+p.fingerprint())
                     .getBytes(StandardCharsets.UTF_8));
@@ -33,20 +65,53 @@ final class PredictionVoxelCache {
                             p.generatorCompression(),p.generatorRawSize(),
                             dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
                     var json=com.google.gson.JsonParser.parseString(new String(raw,StandardCharsets.UTF_8));
-                    if (json.isJsonObject() && json.getAsJsonObject().has("vss_freeterraforged_runtime"))
-                        generator=dev.xantha.vss.common.worldgen.WorldgenJson.cacheSha256(json).getBytes(StandardCharsets.UTF_8);
+                    hash.update(WorldgenJson.cacheSha256(json).getBytes(StandardCharsets.UTF_8));
                 } catch (IOException | com.google.gson.JsonParseException invalid) {
                     throw new IllegalArgumentException("Invalid generator cache identity",invalid);
                 }
             }
-            hash.update(generator);
             hash.update(tagIdentity());
-            // Old End heightfields were closed down to minY. Rebuild finished voxels only here;
-            // terrain grids and full decoration caches remain reusable and gain column occupancy.
-            if (sampler.floatingTerrain())
-                hash.update(":floating-columns-r1".getBytes(StandardCharsets.UTF_8));
+            if (sampler.floatingTerrain()) hash.update(":floating-columns-r1".getBytes(StandardCharsets.UTF_8));
             return hash.digest();
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    // Keep the 32-byte V12 field, including its offset in the retirement reader. Short
+    // component prefixes are diagnostic only. The remaining 144 bits bind ALL full hashes.
+    private static byte[] stamp(byte[]... inputs) throws java.security.NoSuchAlgorithmException {
+        var result = ByteBuffer.allocate(32).putShort(STAMP);
+        var component = MessageDigest.getInstance("SHA-256");
+        var combined = MessageDigest.getInstance("SHA-256");
+        combined.update("vss-voxel-content-v2".getBytes(StandardCharsets.UTF_8));
+        for (byte[] input : inputs) {
+            byte[] digest = component.digest(input);
+            combined.update(digest);
+            result.put(digest, 0, PART_BYTES);
+        }
+        return result.put(combined.digest(), 0, result.remaining()).array();
+    }
+
+    static String differences(byte[] stored, byte[] expected) {
+        if (stored.length != 32 || expected.length != 32) return "truncated";
+        if (Arrays.equals(stored,expected)) return "none";
+        if (ByteBuffer.wrap(stored).getShort() != STAMP || ByteBuffer.wrap(expected).getShort() != STAMP)
+            return "legacyOrUnbound";
+        var differences = new StringJoiner("+");
+        for (int i = 0; i < PARTS.length; i++) {
+            int start = 2 + i * PART_BYTES, end = start + PART_BYTES;
+            if (!Arrays.equals(stored,start,end,expected,start,end)) differences.add(PARTS[i]);
+        }
+        return differences.length() == 0 ? "combined" : differences.toString();
+    }
+
+    private static void mismatch(PredictionDiskCache disk, PredictionTileKey key, String component) {
+        var client = net.minecraft.client.Minecraft.getInstance();
+        Object session = client == null ? null : client.getConnection();
+        synchronized (WARNED) {
+            if (!WARNED.add(session == null ? disk : session)) return;
+        }
+        VSSLogger.warn("VSS voxel identity mismatch: dimension=" + key.dimension().location()
+                + ", component=" + component + ", tile=" + key.tileX() + "/" + key.tileZ() + "/" + key.lod());
     }
 
     private static synchronized byte[] tagIdentity() throws java.security.NoSuchAlgorithmException {
@@ -56,7 +121,7 @@ final class PredictionVoxelCache {
             // Sort names, never registry IDs. This runs once per tag reload on a worker.
             BuiltInRegistries.BLOCK.getTags().sorted(Comparator.comparing(p -> p.getFirst().location().toString()))
                     .forEach(pair -> {
-                        hash.update((pair.getFirst().location()+"\n").getBytes(StandardCharsets.UTF_8));
+                        hash.update(("#"+pair.getFirst().location()+"\n").getBytes(StandardCharsets.UTF_8));
                         pair.getSecond().stream().map(h -> BuiltInRegistries.BLOCK.getKey(h.value()).toString())
                                 .sorted().forEach(name -> hash.update((name+"\n").getBytes(StandardCharsets.UTF_8)));
                     });
@@ -240,10 +305,20 @@ final class PredictionVoxelCache {
         if (axis == 0 || (axis & (axis-1)) != 0) throw new IOException("voxel axis invalid");
         int storedSettings = in.readInt();
         boolean legacyPreview = storedSettings != settings && (storedSettings | SURFACE_PREVIEW_VERSION) == settings;
-        if (storedSettings != settings && !legacyPreview) throw new IOException("voxel settings changed");
-        if (!Arrays.equals(identity, in.readNBytes(32))) throw new IOException("voxel world or tag identity changed");
+        if (storedSettings != settings && !legacyPreview) {
+            mismatch(disk, key, "settings");
+            throw new IOException("voxel settings changed");
+        }
+        byte[] storedIdentity = in.readNBytes(32);
+        if (!Arrays.equals(identity, storedIdentity)) {
+            mismatch(disk, key, differences(storedIdentity, identity));
+            throw new IOException("voxel world or tag identity changed");
+        }
         byte[] storedCatalog = in.readBoolean() ? in.readNBytes(32) : null;
-        if (!Arrays.equals(catalog, storedCatalog)) throw new IOException("voxel template catalog changed");
+        if (!Arrays.equals(catalog, storedCatalog)) {
+            mismatch(disk, key, "catalog");
+            throw new IOException("voxel template catalog changed");
+        }
         // Hash the canonical body while decoding it. Settings, world identity and catalog
         // are separate write namespaces, so their canonical prefix contains zeroes.
         MessageDigest digest;
