@@ -4,9 +4,11 @@ import dev.xantha.vss.compat.VoxyPredictionBridge;
 import dev.xantha.vss.compat.XaeroPredictionBridge;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import java.util.*;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -277,9 +279,25 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         final PredictionVoxyColumnRuns.Coverage coverage=new PredictionVoxyColumnRuns.Coverage();
     }
     private static final ThreadLocal<ColumnScratch> COLUMN_SCRATCH=ThreadLocal.withInitial(ColumnScratch::new);
+    // Section and face reads share the same world-space cells. Keep the mapper's
+    // biome alongside the votes, never a mapped value in the shared tile.
+    private static final class CanopyCell extends PredictionFarDecoration.Votes {
+        final long world;
+        final String biome;
+        BlockState projected;
+
+        CanopyCell(int step, int x, int y, int z, String biome) {
+            super(step);
+            world = BlockPos.asLong(x, y, z);
+            this.biome = biome;
+        }
+    }
+
     private static final class VolumeScratch {
         boolean busy;
         Tile[] owners=new Tile[1024],featureOwners=new Tile[1024],templateOwners=new Tile[1024];
+        final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<CanopyCell> canopy =
+                new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>();
         final ArrayList<Tile> featureTiles=new ArrayList<>(),templateTiles=new ArrayList<>();
         final PredictionVoxyMaterials materials=new PredictionVoxyMaterials();
         final it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<Column> mappedColumns=
@@ -302,6 +320,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         void clear() {
             int columns=mappedColumns.size();
             Arrays.fill(owners,null);Arrays.fill(featureOwners,null);Arrays.fill(templateOwners,null);featureTiles.clear();templateTiles.clear();mappedColumns.clear();featureContributors.clear();columnPages.clear();
+            canopy.clear();
             materials.clear();mappedRunCount=0;
             if(mappedRuns.length>65536)mappedRuns=new long[4096];
             if(columns>4096)mappedColumns.trim(4096);
@@ -1770,7 +1789,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if(vegetationVisible(tile,featureOwners[(z-z0)*(x1-x0)+x-x0],bx+x*step+step/2,bz+z*step+step/2)) {contributes=true;break;}
             if(contributes)contributors.merge(tile,2,(a,b)->a|b);
         }
-        // Features retain their horizontal footprint; a one-block trunk must not fill a whole coarse sampling cell.
+        // Clip vegetation to the actual footprint before reducing it to a material.
         // Finer partial blocks override overlapping coarse blocks, never their unknown air.
         for (int tileIndex=snapshot.size()-1;tileIndex>=0;tileIndex--) {
             Tile tile=snapshot.get(tileIndex);
@@ -1798,7 +1817,9 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if(minX>=maxX || minZ>=maxZ || minY>=maxY) continue;
             int tx=Math.max(0,Math.min(tile.axis()-1,Math.floorDiv(fx,tile.step())));
             int tz=Math.max(0,Math.min(tile.axis()-1,Math.floorDiv(fz,tile.step())));
-            long value=dev.xantha.vss.compat.VoxyFluidSurface.body(cachedMapper.map(state,tile.columns()[tz*tile.axis()+tx].biome()),state,step);
+            boolean woody=step>1 && !city && (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS));
+            String biome=tile.columns()[tz*tile.axis()+tx].biome();
+            long value=woody ? 0 : dev.xantha.vss.compat.VoxyFluidSurface.body(cachedMapper.map(state,biome),state,step);
             int surfaceY=Math.floorDiv(ey-1-by,step);
             long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,state,ey,step);
             byte opacity = lighting == null ? 0 : lighting.opacity(state);
@@ -1809,6 +1830,25 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         bx+x*step+step/2,bz+z*step+step/2))continue;
                 for(int y=minY;y<maxY;y++) {
                     int index=outputIndex(width,face,x,y,z);
+                    if (woody) {
+                        int wx = bx + x * step, wy = by + y * step, wz = bz + z * step;
+                        var votes = scratch.canopy.get(index);
+                        if (votes == null) {
+                            votes = new CanopyCell(step, wx, wy, wz, biome);
+                            scratch.canopy.put(index, votes);
+                        }
+                        // A trimmed template already passed its native occupancy test.
+                        if (template && step <= Math.min(16, tile.decorationStep())) {
+                            if (votes.projected == null || state.is(BlockTags.LEAVES)) votes.projected = state;
+                            continue;
+                        }
+                        int endX = Math.min(step, tile.baseX() + ex - wx);
+                        int endZ = Math.min(step, tile.baseZ() + ez - wz);
+                        for (int dz = Math.max(0, tile.baseZ() + fz - wz); dz < endZ; dz++)
+                            for (int dx = Math.max(0, tile.baseX() + fx - wx); dx < endX; dx++)
+                                votes.add(state, dx, dz, Math.max(0, fy - wy), Math.min(step, ey - wy));
+                        continue;
+                    }
                     long cell=y==surfaceY ? surface : value;
                     // Placement replaces the material, not the water column's light.
                     if(lighting==null && (result[index]&SKY_MASK)<(cell&SKY_MASK))
@@ -1818,6 +1858,18 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 }
             }
         }
+        }
+        long air = mapper.hasSkyLight() ? 15L << 56 : 0;
+        for (var entry : scratch.canopy.int2ObjectEntrySet()) {
+            int index = entry.getIntKey();
+            // Terrain (including thin snow), structures and other placed blocks own their cells.
+            if (result[index] != air) continue;
+            var votes = entry.getValue();
+            var state = votes.winner(votes.world);
+            if (state.isAir()) state = votes.projected;
+            if (state == null) continue;
+            result[index] = cachedMapper.map(state, votes.biome);
+            if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
         }
         // Ancestors cover much larger squares than the requested circle. Clip
         // their terrain and features together, including border-only reads.

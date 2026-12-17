@@ -75,14 +75,13 @@ class PredictionFarDecorationNativeTest {
             var votes=new PredictionFarDecoration.Votes(step);
             votes.add(leaf,0,0,0,1);
             for(int repeat=0;repeat<20;repeat++)votes.add(leaf,0,0,0,1);
-            if(step>2)assertFalse(votes.visible(),"Repeated overlap cannot promote one leaf fragment");
+            assertTrue(votes.winner(0).isAir(),"Repeated overlap cannot promote one leaf fragment");
             votes.add(log,step-1,step-1,0,step);
-            assertTrue(votes.visible(),"A slender trunk must survive");
+            assertSame(log, votes.winner(0),"A slender trunk must survive");
             var crown=new PredictionFarDecoration.Votes(step);
-            int columns=Math.max(1,(step*step+7)/8);
+            int columns=step*step/4 + 1;
             for(int i=0;i<columns;i++)crown.add(leaf,i%step,i/step,0,step);
-            assertTrue(crown.visible(),"Retain an airy but supported crown");
-            assertSame(leaf,crown.winner());
+            assertSame(leaf,crown.winner(0),"Retain a crown above one quarter coverage");
         }
     }
 

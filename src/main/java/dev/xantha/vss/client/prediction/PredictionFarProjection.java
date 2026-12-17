@@ -56,7 +56,7 @@ final class PredictionFarProjection {
         final int[] logIndices;
         final int[] logs;
         final int[] stateIds;
-        final boolean[] leaves;
+        final boolean[] wood;
         final int minX, minZ, maxX, maxZ;
 
         Geometry(List<PredictionFarDecoration.Span> source) {
@@ -68,17 +68,17 @@ final class PredictionFarProjection {
             var groundLogs = new it.unimi.dsi.fastutil.ints.IntArrayList();
             logIndices = new int[spans.length];
             stateIds = new int[spans.length];
-            leaves = new boolean[spans.length];
+            wood = new boolean[spans.length];
             Arrays.fill(logIndices, -1);
             for (int i = 0; i < spans.length; i++) {
                 var s = spans[i];
                 stateIds[i] = net.minecraft.world.level.block.Block.getId(s.state());
-                leaves[i] = s.state().is(BlockTags.LEAVES);
+                wood[i] = s.state().is(BlockTags.LOGS);
                 x0 = Math.min(x0, s.x());
                 x1 = Math.max(x1, s.x());
                 z0 = Math.min(z0, s.z());
                 z1 = Math.max(z1, s.z());
-                if (s.bottom() == 0 && s.state().is(BlockTags.LOGS)) {
+                if (s.bottom() == 0 && wood[i]) {
                     logIndices[i] = groundLogs.size();
                     groundLogs.add(i);
                 }
@@ -120,23 +120,38 @@ final class PredictionFarProjection {
      * so both coarsening and finer subdivision use the original voxel union. */
     private static final class FineCell {
         long occupied;
-        boolean nonLeaves;
+        long logs;
+        int logState;
+        Int2LongOpenHashMap otherLogs;
         int firstState;
         long firstMask;
         Int2LongOpenHashMap otherMasks;
 
-        void add(int state, boolean leaf, int x, int z, int bottom, int top) {
-            nonLeaves |= !leaf;
+        void add(int state, boolean wood, int x, int z, int bottom, int top) {
             int bit = (z * FINE + x) * FINE + bottom;
             long mask = ((1L << (top - bottom)) - 1) << bit;
+            if (wood) log(state, mask);
             merge(state, mask);
         }
 
         void overlay(FineCell source) {
-            nonLeaves |= source.nonLeaves;
+            if (source.logs != 0) log(source.logState, source.logs);
+            if (source.otherLogs != null) for (var e : source.otherLogs.int2LongEntrySet())
+                log(e.getIntKey(), e.getLongValue());
             merge(source.firstState, source.firstMask);
             if (source.otherMasks != null) for (var e : source.otherMasks.int2LongEntrySet())
                 merge(e.getIntKey(), e.getLongValue());
+        }
+
+        // Keep support even when an earlier overlapping leaf owns the same bit.
+        void log(int state, long mask) {
+            // Adjacent subdivisions may contain different species or branch axes.
+            if (logs == 0) logState = state;
+            if (state == logState) logs |= mask;
+            else {
+                if (otherLogs == null) otherLogs = new Int2LongOpenHashMap(2);
+                otherLogs.put(state, otherLogs.get(state) | mask);
+            }
         }
 
         void merge(int state, long mask) {
@@ -151,27 +166,40 @@ final class PredictionFarProjection {
             occupied |= mask;
         }
 
-        void vote(PredictionFarDecoration.MaterialVotes votes, long mask) {
-            votes.addStateWeight(firstState, Long.bitCount(firstMask & mask));
-            if (otherMasks != null) for (var entry : otherMasks.int2LongEntrySet())
-                votes.addStateWeight(entry.getIntKey(), Long.bitCount(entry.getLongValue() & mask));
-            votes.containsNonLeaves |= nonLeaves;
+        private static int layers(long mask, int offset) {
+            mask |= mask >>> 32;
+            mask |= mask >>> 16;
+            mask |= mask >>> 8;
+            mask |= mask >>> 4;
+            int bits = (int)mask & 15;
+            return offset < 0 ? bits >>> -offset : bits << offset;
         }
 
-        int winner(long mask) {
-            int chosen = firstState, weight = Long.bitCount(firstMask & mask);
-            if (otherMasks != null) for (var entry : otherMasks.int2LongEntrySet()) {
-                int state = entry.getIntKey();
-                int count = Long.bitCount(entry.getLongValue() & mask);
-                if (count > weight || count == weight && state < chosen) {
-                    chosen = state;
-                    weight = count;
-                }
+        void vote(PredictionFarDecoration.MaterialVotes votes, long mask, int offset) {
+            if ((logs & mask) != 0) votes.log(logState, layers(logs & mask, offset));
+            if (otherLogs != null) for (var entry : otherLogs.int2LongEntrySet()) {
+                long wood = entry.getLongValue() & mask;
+                if (wood != 0) votes.log(entry.getIntKey(), layers(wood, offset));
             }
-            return chosen;
+            long bits = firstMask & mask;
+            votes.addStateWeight(firstState, Long.bitCount(bits), layers(bits, offset));
+            if (otherMasks != null) for (var entry : otherMasks.int2LongEntrySet()) {
+                bits = entry.getLongValue() & mask;
+                votes.addStateWeight(entry.getIntKey(), Long.bitCount(bits), layers(bits, offset));
+            }
         }
 
-        long bytes() { return otherMasks == null ? 64L : 160L + otherMasks.size() * 16L; }
+        int singleState(long bit) {
+            if ((firstMask & bit) != 0) return firstState;
+            for (var entry : otherMasks.int2LongEntrySet())
+                if ((entry.getLongValue() & bit) != 0) return entry.getIntKey();
+            throw new IllegalStateException("Missing occupied state");
+        }
+
+        long bytes() {
+            return 80L + (otherMasks == null ? 0 : 96L + otherMasks.size() * 16L)
+                    + (otherLogs == null ? 0 : 96L + otherLogs.size() * 16L);
+        }
     }
 
     private static long[] subdivisionMasks(int step) {
@@ -186,7 +214,7 @@ final class PredictionFarProjection {
 
     private static final long[] MASKS_1 = subdivisionMasks(1);
     private static final long[] MASKS_2 = subdivisionMasks(2);
-    private record ReductionKey(long id, int step) { }
+    private record ReductionKey(long id, int step, int bx, int bz) { }
 
     private record Phase(TemplateKey template, int x, int y, int z) { }
     private record Fragment(int x, int y, int z, FineCell cell, int spans) { }
@@ -207,7 +235,7 @@ final class PredictionFarProjection {
                 if (y<=bottom) counts.addTo(pos,1);
                 var cell=cells.get(pos);
                 if (cell==null) cells.put(pos,cell=new FineCell());
-                cell.add(geometry.stateIds[i],geometry.leaves[i],x & 3,z & 3,Math.max(y,bottom)-y,Math.min(y+FINE,top)-y);
+                cell.add(geometry.stateIds[i],geometry.wood[i],x & 3,z & 3,Math.max(y,bottom)-y,Math.min(y+FINE,top)-y);
             }
         }
         var fragments=new Fragment[cells.size()];
@@ -259,7 +287,7 @@ final class PredictionFarProjection {
                 if (placement.extensions != null && log >= 0) bottom = placement.extensions[log];
                 int sx = x / FINE * FINE, sz = z / FINE * FINE;
                 int state = geometry.stateIds[i];
-                boolean leaf = geometry.leaves[i];
+                boolean wood = geometry.wood[i];
                 for (int y = Math.floorDiv(bottom, FINE) * FINE; y < top; y += FINE) {
                     long position = BlockPos.asLong(sx, y, sz);
                     var votes = cells.get(position);
@@ -267,7 +295,7 @@ final class PredictionFarProjection {
                         votes = new FineCell();
                         cells.put(position, votes);
                     }
-                    votes.add(state, leaf, x - sx, z - sz, Math.max(y, bottom) - y,
+                    votes.add(state, wood, x - sx, z - sz, Math.max(y, bottom) - y,
                             Math.min(y + FINE, top) - y);
                 }
                 spans++;
@@ -280,8 +308,8 @@ final class PredictionFarProjection {
         return new Occupancy(ids.incrementAndGet(), cells, spans, bytes);
     }
 
-    private PredictionVoxyBoxes reduce(Occupancy occupancy, int step, Runnable check) {
-        if (step < FINE) return subdivide(occupancy, step, check);
+    private PredictionVoxyBoxes reduce(Occupancy occupancy, int step, int bx, int bz, Runnable check) {
+        if (step < FINE) return subdivide(occupancy, step, bx, bz, check);
         var cells = new Long2ObjectOpenHashMap<PredictionFarDecoration.MaterialVotes>();
         int processed = 0;
         for (var entry : occupancy.cells.long2ObjectEntrySet()) {
@@ -294,13 +322,14 @@ final class PredictionFarProjection {
                 votes = new PredictionFarDecoration.MaterialVotes(step);
                 cells.put(target, votes);
             }
-            entry.getValue().vote(votes, -1L);
+            entry.getValue().vote(votes, -1L, Math.floorMod(y, step));
         }
-        return PredictionFarDecoration.packVotes(cells, CHUNK, step);
+        return PredictionFarDecoration.packVotes(cells, CHUNK, step, bx, bz);
     }
 
-    private PredictionVoxyBoxes subdivide(Occupancy occupancy, int step, Runnable check) {
-        var states = new Long2IntOpenHashMap(occupancy.cells.size() * (step == 1 ? 16 : 4));
+    private PredictionVoxyBoxes subdivide(Occupancy occupancy, int step, int bx, int bz, Runnable check) {
+        var exact = step == 1 ? new Long2IntOpenHashMap(occupancy.cells.size() * 16) : null;
+        var states = new Long2ObjectOpenHashMap<PredictionFarDecoration.MaterialVotes>(step == 1 ? 0 : occupancy.cells.size() * 4);
         int axis = FINE / step;
         long[] masks = step == 1 ? MASKS_1 : MASKS_2;
         int processed = 0;
@@ -309,15 +338,21 @@ final class PredictionFarProjection {
             long pos = entry.getLongKey();
             int x = BlockPos.getX(pos), y = BlockPos.getY(pos), z = BlockPos.getZ(pos);
             var fine = entry.getValue();
-            // Any occupied voxel meets the original leaf threshold at these steps.
             for (int i = 0; i < masks.length; i++) {
                 if ((fine.occupied & masks[i]) == 0) continue;
-                states.put(BlockPos.asLong(x + i / axis % axis * step, y + i % axis * step,
-                        z + i / (axis * axis) * step), fine.winner(masks[i]));
+                int dy = i % axis * step;
+                long target = BlockPos.asLong(x + i / axis % axis * step, y + dy, z + i / (axis * axis) * step);
+                if (exact != null) exact.put(target, fine.singleState(masks[i]));
+                else {
+                    var votes = new PredictionFarDecoration.MaterialVotes(step);
+                    fine.vote(votes, masks[i], -dy);
+                    states.put(target, votes);
+                }
             }
         }
-        return PredictionFarDecoration.packStates(states.keySet().toLongArray(),
-                p -> net.minecraft.world.level.block.Block.stateById(states.get(p)), CHUNK, step);
+        if (exact != null) return PredictionFarDecoration.packStates(exact.keySet().toLongArray(),
+                p -> net.minecraft.world.level.block.Block.stateById(exact.get(p)), CHUNK, step);
+        return PredictionFarDecoration.packVotes(states, CHUNK, step, bx, bz);
     }
 
     static boolean aligned(int x, int z, int span, int step) {
@@ -412,13 +447,13 @@ final class PredictionFarProjection {
                     bypasses.increment();
                     var occupancy = resolve(placements, localGeometry, local, check, false);
                     emitted += occupancy.spans;
-                    boxes = reduce(occupancy, step, check);
+                    boxes = reduce(occupancy, step, bx + x, bz + z, check);
                 } else {
                     var key = new OccupancyKey(List.copyOf(placements));
                     var occupancy = resolved.get(key, () -> resolve(key.placements, localGeometry, local, check, true), check);
                     emitted += occupancy.spans;
-                    boxes = reductions.get(new ReductionKey(occupancy.id, step),
-                            () -> reduce(occupancy, step, check), check);
+                    boxes = reductions.get(new ReductionKey(occupancy.id, step, bx + x, bz + z),
+                            () -> reduce(occupancy, step, bx + x, bz + z, check), check);
                 }
                 for (var b : boxes) output.add(new PredictionVoxySource.Box(x + b.minX(), b.minY(),
                         z + b.minZ(), x + b.maxX(), b.maxY(), z + b.maxZ(), b.state()));
