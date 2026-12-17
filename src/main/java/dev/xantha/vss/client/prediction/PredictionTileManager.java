@@ -661,6 +661,12 @@ public final class PredictionTileManager implements AutoCloseable {
                     boxes += n;
                     // Charge only the template share of the packed pages and reserved indexes.
                     if (n > 0) bytes += (raw.boxes().bytes() + raw.featureIndex().bytes()) * n / raw.features().size();
+                    // The other reductions and slope belong entirely to the preview.
+                    var levels = raw.levels();
+                    if (levels != null) {
+                        boxes += levels.count();
+                        bytes += levels.boxBytes() + levels.indexBytes();
+                    }
                 }
             }
             return !tiles.hasNext();
@@ -5019,7 +5025,7 @@ public final class PredictionTileManager implements AutoCloseable {
         var key = parent.key();
         var raw = parent.data().voxyTile;
         if (raw == null || raw.surfaceComplete() || !raw.approximateDecorations()
-                || raw.templateFeatures() == 0 || raw.features().size() != raw.templateFeatures()
+                || raw.boxCount() == 0 || raw.features().size() != raw.templateFeatures()
                 || raw.span() < 256 || raw.span() > 1024 || key.lod() >= layout.levelCount()
                 || effectivelyDesired(key) || desiredKeys.contains(key) || fallbackKeys.contains(key)
                 || ordinaryTargets.containsKey(key) || viewDependencies.contains(key) || surfaceDesired.contains(key)

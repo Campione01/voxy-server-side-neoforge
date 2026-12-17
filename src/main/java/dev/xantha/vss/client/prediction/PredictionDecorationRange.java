@@ -1,7 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.config.VSSClientConfig;
-import java.util.List;
 
 /** One horizontal placement window; terrain and persisted world identities are independent of it. */
 record PredictionDecorationRange(boolean enabled, int radius, int centerX, int centerZ) {
@@ -59,28 +58,51 @@ record PredictionDecorationRange(boolean enabled, int radius, int centerX, int c
         @Override public void close() { if (previous == null) ACTIVE.remove(); else ACTIVE.set(previous); }
     }
 
+    private boolean includes(PredictionVoxySource.Tile tile, PredictionVoxyBoxes boxes, int i) {
+        double x = (double)centerX - tile.baseX(), z = (double)centerZ - tile.baseZ();
+        double dx = Math.max(0, Math.max(boxes.coordinate(i, 0) - x, x - boxes.coordinate(i, 3)));
+        double dz = Math.max(0, Math.max(boxes.coordinate(i, 2) - z, z - boxes.coordinate(i, 5)));
+        return dx * dx + dz * dz <= (double)radius * radius;
+    }
+
+    private PredictionVoxyBoxes clipLevel(PredictionVoxySource.Tile tile, PredictionVoxyBoxes source, int[] bounds) {
+        var kept = new PredictionVoxyBoxes.Builder();
+        for (int i = 0; i < source.size(); i++) {
+            if (!includes(tile, source, i)) continue;
+            kept.addRange(source, i, i + 1);
+            bounds[0] = Math.min(bounds[0], source.coordinate(i, 1));
+            bounds[1] = Math.max(bounds[1], source.coordinate(i, 4));
+        }
+        return kept.build();
+    }
+
     /** Project only the display layer. Keep original snapshots intact for warm reactivation. */
     PredictionVoxySource.Tile display(PredictionVoxySource.Tile tile) {
         if (contains(tile.baseX(), tile.baseZ(), tile.span())) return tile;
+        boolean outside = !allows(tile.baseX(), tile.baseZ(), tile.span());
         var boxes = new PredictionVoxyBoxes.Builder();
         int cities = 0, templates = 0;
-        if (enabled && allows(tile.baseX(), tile.baseZ(), tile.span())) {
-            for (int i = 0; i < tile.features().size(); i++) {
-                var box = tile.features().get(i);
-                double dx = Math.max(0, Math.max((double)tile.baseX() + box.minX() - centerX,
-                        (double)centerX - tile.baseX() - box.maxX()));
-                double dz = Math.max(0, Math.max((double)tile.baseZ() + box.minZ() - centerZ,
-                        (double)centerZ - tile.baseZ() - box.maxZ()));
-                if (dx * dx + dz * dz > (double)radius * radius) continue;
-                boxes.add(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ(), box.state());
+        PredictionFarProjection.Levels levels = null;
+        if (!outside) {
+            var main = tile.boxes();
+            for (int i = 0; i < main.size(); i++) {
+                if (!includes(tile, main, i)) continue;
+                boxes.addRange(main, i, i + 1);
                 if (i < tile.cityFeatures()) cities++;
                 else if (tile.template(i)) templates++;
             }
+            // Each mesh step has its own occupancy votes. Even an empty reduction
+            // must suppress the fine templates. The slope still uses the full grid.
+            var raw = tile.levels();
+            if (raw != null) {
+                int[] bounds = {Integer.MAX_VALUE, Integer.MIN_VALUE};
+                var eight = clipLevel(tile, raw.eight(), bounds);
+                var sixteen = clipLevel(tile, raw.sixteen(), bounds);
+                levels = new PredictionFarProjection.Levels(eight, sixteen, bounds[0], bounds[1], raw.surface());
+            }
         }
-        var features = boxes.size() == 0 ? List.<PredictionVoxySource.Box>of() : boxes.build();
-        boolean outside = !allows(tile.baseX(), tile.baseZ(), tile.span());
         return new PredictionVoxySource.Tile(tile.key(), tile.baseX(), tile.baseZ(), tile.span(), tile.axis(), tile.step(),
-                tile.columns(), features, tile.terrainBytes(), outside || tile.surfaceComplete(), cities,
-                null, !outside && tile.approximateDecorations(), tile.decorationStep(), templates);
+                tile.columns(), boxes.build(), tile.terrainBytes(), outside || tile.surfaceComplete(), cities,
+                null, !outside && tile.approximateDecorations(), tile.decorationStep(), templates, levels);
     }
 }
