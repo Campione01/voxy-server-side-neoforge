@@ -166,11 +166,10 @@ final class PredictionDiskCache implements AutoCloseable {
             if (voxelQuality == 0 || resident == null || axis != resident.cellAxis() || resident.data() == null) return false;
             var voxels = resident.data().voxyTile;
             if (voxels == null) return false;
-            // A finished grid can gain only the exact-decoration bit. Avoid walking all its
-            // samples on every plan when the saved grid also lacks exact decoration.
+            // At equal grid progress, only a later decoration stage can help.
             if (!PredictionSurfaceRefinement.pending(resident)
                     && (voxels.surfaceComplete() && !voxels.approximateDecorations()
-                        || voxelQuality != UNCHECKED && (voxelQuality & 1) == 0)) return false;
+                        || voxelQuality != UNCHECKED && voxelQuality % PredictionVoxelCache.STAGES <= PredictionVoxelCache.stage(voxels))) return false;
             return voxelQuality == UNCHECKED || voxelQuality > PredictionVoxelCache.quality(resident);
         }
     }
@@ -332,7 +331,7 @@ final class PredictionDiskCache implements AutoCloseable {
         try {
             if (header != null) try (var input = new DataInputStream(new ByteArrayInputStream(header))) {
                 int magic=input.readInt(), version=input.readInt();
-                if (magic == MAGIC && (version == PredictionVoxelCache.VERSION || version == 11 || version == 10)
+                if (magic == MAGIC && version == PredictionVoxelCache.VERSION
                         && input.readLong() == fingerprint && input.readInt() == 4
                         && input.readInt() == key.x && input.readInt() == key.z && input.readInt() == key.detail) {
                     int axis = input.readInt();
@@ -394,10 +393,11 @@ final class PredictionDiskCache implements AutoCloseable {
                 rememberVoxelIdentity(lease.key,settings,identity);
             }
             int quality = PredictionVoxelCache.quality(tile);
-            int stride = PredictionSurfaceRefinement.QUALITY_STRIDE * 2;
+            int stages = PredictionVoxelCache.STAGES;
+            int stride = PredictionSurfaceRefinement.QUALITY_STRIDE * stages;
             int gridColumns = (tile.cellAxis() + 2) * (tile.cellAxis() + 2);
-            int checkpointAdvance = (quality % stride) / 2 < gridColumns
-                    ? PredictionSurfaceRefinement.checkpointColumns(gridColumns) * 2 : 0;
+            int checkpointAdvance = (quality % stride) / stages < gridColumns
+                    ? PredictionSurfaceRefinement.checkpointColumns(gridColumns) * stages : 0;
             var result = defer(lease, bytes, quality, stride, checkpointAdvance, () -> {
                 var snapshot = PredictionVoxelCache.Data.snapshot(tile);
                 return new PendingWrite(retain(lease),PredictionVoxelCache.VERSION,
@@ -756,7 +756,8 @@ final class PredictionDiskCache implements AutoCloseable {
                     int previousQuality = Math.max(terrainWriteColumns.getOrDefault(lease.key, 0),
                             Math.max(pendingQuality(pendingWrites.get(lease.key), lease), pendingQuality(activeWrite, lease)));
                     if (columns > 0 && columns < previousQuality) return CompletableFuture.completedFuture(false);
-                    boolean decorationCompleted = lease.key.kind == 4 && (previousQuality & 1) == 0 && (columns & 1) == 1;
+                    boolean decorationCompleted = lease.key.kind == 4
+                            && columns % PredictionVoxelCache.STAGES > previousQuality % PredictionVoxelCache.STAGES;
                     if (checkpointAdvance > 0 && previousQuality > 0 && columns / stride == previousQuality / stride
                             && columns - previousQuality < checkpointAdvance && !decorationCompleted)
                         return CompletableFuture.completedFuture(false);
@@ -922,6 +923,31 @@ final class PredictionDiskCache implements AutoCloseable {
 
     private final LongAdder settingsMiss = new LongAdder(), worldMiss = new LongAdder(), catalogMiss = new LongAdder();
 
+    // Count attempts, not unique tiles. Use the first camera for a consistent startup snapshot.
+    private record Origin(double x, double z) { }
+    private volatile Origin startupOrigin;
+    private final java.util.concurrent.atomic.AtomicLongArray absentByRing =
+            new java.util.concurrent.atomic.AtomicLongArray(9);
+
+    void startupOrigin(double x, double z) { startupOrigin = new Origin(x, z); }
+
+    private void absent(Key key) {
+        missAbsent.increment();
+        misses.increment();
+        var origin = startupOrigin;
+        if (origin == null) return;
+        if (key.kind != 0 && key.kind != 4) {
+            absentByRing.incrementAndGet(8);
+            return;
+        }
+        double span = VssLodLayout.BASE_TILE_BLOCKS << key.detail;
+        double dx = Math.max(0, Math.abs((key.x + 0.5) * span - origin.x) - span / 2);
+        double dz = Math.max(0, Math.abs((key.z + 0.5) * span - origin.z) - span / 2);
+        double d = dx * dx + dz * dz;
+        int ring = d < 512*512 ? 0 : d < 1024*1024 ? 1 : d < 2048*2048 ? 2 : 3;
+        absentByRing.incrementAndGet((key.kind == 4 ? 0 : 4) + ring);
+    }
+
     String startupSummary() {
         String directory = root.getFileName().toString();
         String digest = directory.matches("backend-[0-9a-f]{64}") ? directory.substring(8)
@@ -929,7 +955,8 @@ final class PredictionDiskCache implements AutoCloseable {
         return "directory=" + digest + ", fingerprint=" + Long.toUnsignedString(fingerprint, 16)
                 + ", diskHits=" + hits.sum() + ", diskMisses=" + misses.sum() + ", reasons=" + missReasons()
                 + ", voxelIdentity={settings=" + settingsMiss.sum() + ",worldOrTags=" + worldMiss.sum()
-                + ",catalog=" + catalogMiss.sum() + "}, errors=" + errors.sum();
+                + ",catalog=" + catalogMiss.sum() + "}, errors=" + errors.sum()
+                + ", absentByRing[voxel4/terrain4/other]=" + absentByRing;
     }
 
     // One bounded batch overlaps generator setup. Hold compressed records only; the normal
@@ -978,6 +1005,7 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     void endReadAhead() {
+        startupOrigin = null;
         synchronized (shared) {
             priming = false;
             readAhead.clear();
@@ -992,16 +1020,22 @@ final class PredictionDiskCache implements AutoCloseable {
             PredictionRegionStorage.Record record = null;
             if (lease.key.kind == 4) synchronized (shared) { record = readAhead.remove(lease.key); }
             if (record == null) record = readRecord(lease.key);
-            if (record == null) { missAbsent.increment(); misses.increment(); return null; }
+            if (record == null) { absent(lease.key); return null; }
             try (var input = new DataInputStream(new BufferedInputStream(
                     new InflaterInputStream(new ByteArrayInputStream(record.bytes())), 32 * 1024))) {
             if (input.readInt() != MAGIC) { missCorrupt.increment(); throw new IOException("cache magic mismatch"); }
             int version=input.readInt();
             boolean templateRecord = (lease.key.kind == 1 || lease.key.kind == 2) && templateIdentity != null;
-            boolean validVersion = lease.key.kind == 4 ? version == PredictionVoxelCache.VERSION || version == 11 || version == 10
+            boolean validVersion = lease.key.kind == 4 ? version == PredictionVoxelCache.VERSION
                     : templateRecord ? version == 7 || version == 8
                     : version == schema(lease.key) || lease.key.kind == 3 && version == 6 || version == 5 || version == 4 || version == 3
                     || lease.key.kind == 0 && (version == 1 || version == 2);
+            if (!validVersion && lease.key.kind == 4) {
+                // A schema upgrade is a cold read, not a corrupt payload or an I/O error.
+                missIdentity.increment();
+                misses.increment();
+                return null;
+            }
             if (!validVersion || input.readLong() != fingerprint
                     || input.readInt() != lease.key.kind || input.readInt() != lease.key.x || input.readInt() != lease.key.z
                     || input.readInt() != lease.key.detail) { missIdentity.increment(); throw new IOException("cache identity mismatch"); }
@@ -1029,8 +1063,7 @@ final class PredictionDiskCache implements AutoCloseable {
             return result;
             }
         } catch (NoSuchFileException absent) {
-            missAbsent.increment();
-            misses.increment();
+            absent(lease.key);
         } catch (IOException | RuntimeException failure) {
             error(failure);
             misses.increment();
