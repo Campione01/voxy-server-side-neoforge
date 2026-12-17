@@ -55,6 +55,9 @@ final class PredictionSnowCover {
     private static boolean retainedWeather(PredictionTileManager.PredictionTile previous, int bx, int bz) {
         if (previous == null) return false;
         int step = previous.spacingBlocks(), axis = previous.cellAxis();
+        // A geometry-only parent has no weather samples to transfer.
+        if (step <= 0 || previous.samples() == null || previous.samples().length != (axis + 1) * (axis + 1))
+            return false;
         int x = Math.floorDiv(bx - previous.baseBlockX(), step), z = Math.floorDiv(bz - previous.baseBlockZ(), step);
         return x >= 0 && x < axis && z >= 0 && z < axis
                 && (previous.baseBlockX() + x * step >> 4) == (bx >> 4)
