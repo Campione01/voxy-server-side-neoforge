@@ -4081,10 +4081,6 @@ public final class PredictionTileManager implements AutoCloseable {
                 }
                 decorationRequest = decorationRange.enter();
                 boolean previewSurface=surface && !cacheOnly && farTemplatePreview(key);
-                if (buildSlots != null && buildSlots.farPreview && !previewSurface) {
-                    continueSurface = true;
-                    return;
-                }
                 // Decide at execution time, after queue wait. Keep the existing completion slot
                 // and the resident preview until the normal exact publisher accepts the result.
                 boolean promote = !previewSurface && !cacheOnly && buildSlots != null && buildSlots.farCompletion
@@ -4092,9 +4088,14 @@ public final class PredictionTileManager implements AutoCloseable {
                         previousTerrain.baseBlockX(),previousTerrain.baseBlockZ(),previousTerrain.spanBlocks(),
                         farDecorationRadius(),System.nanoTime());
                 boolean approximateSurface=previewSurface || surface && !cacheOnly && !promote && useFarSurface(key);
+                // A queued preview or wide completion can change bands while the camera moves.
+                // Yield through the same surface-band handoff instead of starting exact work.
+                if (buildSlots != null && buildSlots.farPreview && !previewSurface
+                        || surface && !cacheOnly && !approximateSurface && !PredictionWorkOrder.surfaceTile(key,tileLayout)) {
+                    continueSurface = true;
+                    return;
+                }
                 if (surface && !cacheOnly && !approximateSurface) {
-                    // A queued far completion can cross into the exact band while the camera moves.
-                    if (!PredictionWorkOrder.surfaceTile(key,tileLayout)) return;
                     int span = tileLayout.tileBlocks(key.lod());
                     vegetationForBuild(buildSurfaceSettings).deferIfRenderingBusy(key.tileX() * span,
                             key.tileZ() * span, span, 1,

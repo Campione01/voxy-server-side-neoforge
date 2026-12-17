@@ -309,6 +309,15 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             z = wz + ((int)(hash >>> 32) & (step - 8));
         }
 
+        // Test exposure against the original ground, independently of display material filters.
+        boolean coversGround(Tile ground, int bottom) {
+            if (!state.is(BlockTags.LEAVES) || Long.bitCount(leaves) < 16) return false;
+            int cx = Math.clamp((x - ground.baseX()) / ground.step(), 0, ground.axis() - 1);
+            int cz = Math.clamp((z - ground.baseZ()) / ground.step(), 0, ground.axis() - 1);
+            int surface = PredictionFarDecoration.solidTop(ground.columns()[cz * ground.axis() + cx]);
+            return surface > bottom && surface <= top;
+        }
+
         void add(int minX, int minZ, int maxX, int maxZ, int y, BlockState material, String tint) {
             int left = Math.max(0, minX - x), right = Math.min(8, maxX - x);
             int front = Math.max(0, minZ - z), back = Math.min(8, maxZ - z);
@@ -1928,13 +1937,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (result[index] != air) {
                 // A well covered crown may share the top terrain voxel. Keep
                 // its height and never recolour buried terrain or a thin edge.
-                if (!crown.state.is(BlockTags.LEAVES) || Long.bitCount(crown.leaves) < 16) continue;
-                var ground = owners[i];
-                int cx = Math.clamp((crown.x - ground.baseX()) / ground.step(), 0, ground.axis() - 1);
-                int cz = Math.clamp((crown.z - ground.baseZ()) / ground.step(), 0, ground.axis() - 1);
-                var column = ground.columns()[cz * ground.axis() + cx];
-                int top = PredictionFarDecoration.solidTop(column);
-                if (top <= by + y * step || top > crown.top) continue;
+                if (!crown.coversGround(owners[i], by + y * step)) continue;
             }
             result[index] = cachedMapper.map(crown.state, crown.biome);
             if (lighting != null) lighting.opacity[index] = lighting.opacity(crown.state);
