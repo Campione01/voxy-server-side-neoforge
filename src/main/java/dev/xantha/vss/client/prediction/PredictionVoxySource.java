@@ -1691,7 +1691,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         var featureTiles=scratch.featureTiles;
         for(var tile:snapshot) {
             if(tile.surfaceComplete())featureTiles.add(tile);
-            if((tile.surfaceComplete() || tile.approximateDecorations()) && tile.templateFits(step))scratch.templateTiles.add(tile);
+            if (tile.surfaceComplete() || tile.approximateDecorations()) scratch.templateTiles.add(tile);
         }
         int plane=(face&1)*31;
         int x0=face>=0 && face>>1==0 ? plane : 0,x1=face>=0 && face>>1==0 ? plane+1 : width;
@@ -1703,7 +1703,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         selectOwners(snapshot,bx,bz,step,width,x0,x1,z0,z1,owners);
         selectOwners(featureTiles,bx,bz,step,width,x0,x1,z0,z1,featureOwners);
         // Template coverage knows template absence even while unrelated fallback is unfinished.
-        if(scratch.templateTiles.size()>1) scratch.templateTiles.sort(TEMPLATE_ORDER);
+        // A coarse template can now contain compact crown patches. Use them
+        // only where no normally eligible template or completed tile owns the column.
+        if (scratch.templateTiles.size() > 1) scratch.templateTiles.sort(
+                Comparator.comparing((Tile t) -> !t.templateFits(step)).thenComparing(TEMPLATE_ORDER));
         selectOwners(scratch.templateTiles,bx,bz,step,width,x0,x1,z0,z1,templateOwners);
         for (int z = z0; z < z1; z++) for (int x = x0; x < x1; x++) {
             Tile tile=owners[(z-z0)*(x1-x0)+x-x0];
@@ -1808,6 +1811,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             BlockState state=features.state(featureIndex);
             boolean city=featureIndex<tile.cityFeatures();
             boolean template=tile.template(featureIndex);
+            boolean compactPreview = template && !tile.templateFits(step);
+            if (compactPreview) {
+                // Only the reduced woody patches fit a finer mesh. A full
+                // template cell would recreate the wall during refinement.
+                if (ex - fx > 4 || ez - fz > 4 || !(state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS))) continue;
+            }
             Tile[] selectedOwners = city ? owners : template ? templateOwners : featureOwners;
             int minX=Math.max(x0,Math.floorDiv(tile.baseX()+fx-bx,step));
             int minZ=Math.max(z0,Math.floorDiv(tile.baseZ()+fz-bz,step));
@@ -1830,6 +1839,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         bx+x*step+step/2,bz+z*step+step/2))continue;
                 for(int y=minY;y<maxY;y++) {
                     int index=outputIndex(width,face,x,y,z);
+                    if (compactPreview && step == 1 && result[index] != (mapper.hasSkyLight() ? 15L << 56 : 0)) continue;
                     if (woody) {
                         int wx = bx + x * step, wy = by + y * step, wz = bz + z * step;
                         var votes = scratch.canopy.get(index);
