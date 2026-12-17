@@ -65,15 +65,21 @@ final class PredictionFarDecorations {
         var session=models(current).session();
         try(var scope=session.enter(current,captured,base)) {
             boolean regenerate=!base.approximateDecorations() || base.needsDecorationRefinement()
-                    // A coarse preview used resident columns, not the final anchor sampler.
+                    // Recheck the live capture mask at completion. Shared world-space
+                    // selection pages keep anchors stable across the two projections.
                     || complete && !base.surfaceComplete() && base.decorationStep() >= 4
                     || PredictionDecorationRange.partial(base);
             // A busy neighbouring chunk can defer the entire build. Resolve it before projecting crowns.
             var fallback=complete && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
                     : PredictionVegetation.Tile.EMPTY;
-            if (trees && regenerate && !complete && base.step()>=4) session.usePreviewGround();
-            else if (trees && regenerate && !complete && ground != null && terrain instanceof RustTerrainSampler rust)
-                session.useAnchorGrid(rust, ground);
+            // Only grids coarser than the far-completion limit are preview-only.
+            // At steps 4..16 both passes must sample the same world anchor, not a
+            // cell corner for preview and a different height/soil/biome on completion.
+            if (trees && regenerate && !complete) {
+                if (base.step() > 16) session.usePreviewGround();
+                else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
+                    session.useAnchorGrid(rust, ground);
+            }
             var scattered=trees && regenerate ? session.generateForDisplay(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
             var retained=base.withVegetation(fallback,cities,complete);
             if(scattered!=null) {
