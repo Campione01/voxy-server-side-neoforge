@@ -10,11 +10,73 @@ final class PredictionPreviewGround {
     private final PredictionVoxySource.Tile tile;
     private final Map<String,Integer> biomes = new HashMap<>();
     private final ClientColumnSample[] samples;
+    private final Surface surface;
 
     PredictionPreviewGround(PredictionVoxySource.Tile tile, List<String> names) {
+        this(tile, names, null);
+    }
+
+    PredictionPreviewGround(PredictionVoxySource.Tile tile, List<String> names, ClientColumnSample[] grid) {
         this.tile = tile;
+        surface = grid != null && grid.length == (tile.axis() + 1) * (tile.axis() + 1)
+                ? new Surface(tile, grid) : null;
         for (int i=0; i<names.size(); i++) biomes.putIfAbsent(names.get(i), i);
         samples = new ClientColumnSample[tile.columns().length];
+    }
+
+    Surface surface() { return surface; }
+
+    // The manager retains a one-sample positive margin. Fit the preview's
+    // dry cap and tree roots to the same slope. Never interpolate materials.
+    static final class Surface {
+        private final int step, stride;
+        private final int[] heights;
+
+        Surface(PredictionVoxySource.Tile tile, ClientColumnSample[] grid) {
+            step = tile.step();
+            stride = tile.axis() + 1;
+            heights = new int[grid.length];
+            for (int i = 0; i < grid.length; i++) {
+                var s = grid[i];
+                heights[i] = s != null && s.hasSurface() && !s.hasFluid() && !s.cityGround() && !s.captured()
+                        ? s.surfaceY() : Integer.MIN_VALUE;
+            }
+        }
+
+        int offset(int dx, int dz, int base) {
+            int i = dz / step * stride + dx / step;
+            int a = heights[i], b = heights[i+1], c = heights[i+stride], d = heights[i+stride+1];
+            if (a != base || b == Integer.MIN_VALUE || c == Integer.MIN_VALUE || d == Integer.MIN_VALUE) return 0;
+            int u = dx % step, v = dz % step;
+            int north = (step - u) * a + u * b;
+            int south = (step - u) * c + u * d;
+            return Math.floorDiv(north * (step - v) + south * v, step * step) - a;
+        }
+
+        int displayOffset(PredictionVoxySource.Tile tile, PredictionVoxySource.Column column, int x, int z) {
+            if (tile.step() != step || column.runs().isEmpty()) return 0;
+            var cap = column.runs().getLast();
+            int end = column.runs().getFirst().bottom();
+            for (var run : column.runs()) {
+                if (run.bottom() != end || !run.state().getFluidState().isEmpty() || run.state().isAir()) return 0;
+                end = run.top();
+            }
+            return offset(x - tile.baseX(), z - tile.baseZ(), cap.state().is(net.minecraft.world.level.block.Blocks.SNOW)
+                    ? cap.bottom() : cap.top());
+        }
+
+        long bytes() { return 48L + 4L * heights.length; }
+        @Override public boolean equals(Object other) {
+            return other instanceof Surface s && step == s.step && java.util.Arrays.equals(heights, s.heights);
+        }
+        @Override public int hashCode() { return 31 * step + java.util.Arrays.hashCode(heights); }
+    }
+
+    int anchorY(int x, int z, int fallback) {
+        if (surface == null) return fallback;
+        int dx = Math.clamp(x - tile.baseX(), 0, tile.span() - 1);
+        int dz = Math.clamp(z - tile.baseZ(), 0, tile.span() - 1);
+        return fallback + surface.offset(dx, dz, fallback);
     }
 
     ClientColumnSample sample(int x, int z) {
