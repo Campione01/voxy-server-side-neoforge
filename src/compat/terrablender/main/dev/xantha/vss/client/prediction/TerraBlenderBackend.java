@@ -45,6 +45,8 @@ import net.minecraft.world.level.biome.Climate;
  */
 public final class TerraBlenderBackend implements PredictionTerrainBackend {
     private static final Gson GSON = new Gson();
+    private static final java.util.Map<ClientWorldgenRegistries, Set<ResourceLocation>> REPORTED =
+            new java.util.WeakHashMap<>();
     private static final String PLACEHOLDER = "terrablender:deferred_placeholder";
 
     @Override
@@ -112,6 +114,14 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
                 ClientWorldgenProfileDecoder.warn(profile.levelKey(), stage, "snapshot has no weighted regions", null);
                 return Optional.empty();
             }
+            if (routing instanceof RoutingSource regions) {
+                synchronized (REPORTED) {
+                    if (REPORTED.computeIfAbsent(worldgen, ignored -> new java.util.HashSet<>()).add(profile.dimension()))
+                        VSSLogger.info("VSS TerraBlender missing biomes: dimension=" + profile.dimension()
+                                + ", count=" + regions.missing.size() + ", ids=" + regions.missing
+                                + ", deferredPlaceholders=" + regions.deferred);
+                }
+            }
             stage = "terrablender-java-context";
             PredictionCacheSampler.Warmup.terraBlender(true);
             try {
@@ -170,7 +180,8 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
         JsonArray regionArray = section.getAsJsonArray("regions");
         List<Climate.ParameterList<Holder<Biome>>> trees = new ArrayList<>();
         List<TerrablenderUniqueness.Region> weighted = new ArrayList<>();
-        int unresolved = 0;
+        int unresolved = 0, deferred = 0;
+        var missing = new java.util.TreeSet<String>();
         for (int index = 0; index < regionArray.size(); index++) {
             JsonObject entry = regionArray.get(index).getAsJsonObject();
             Climate.ParameterList<Holder<Biome>> tree = null;
@@ -178,8 +189,13 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
                 List<Pair<Climate.ParameterPoint, Holder<Biome>>> points = new ArrayList<>();
                 for (JsonElement groupElement : entry.getAsJsonArray("groups")) {
                     JsonObject group = groupElement.getAsJsonObject();
-                    Holder<Biome> holder = resolve(biomes, group.get("biome").getAsString());
-                    if (holder == null) unresolved++;
+                    String biomeId = group.get("biome").getAsString();
+                    Holder<Biome> holder = resolve(biomes, biomeId);
+                    if (holder == null) {
+                        unresolved++;
+                        if (PLACEHOLDER.equals(biomeId)) deferred++;
+                        else missing.add(biomeId);
+                    }
                     for (JsonElement flatElement : group.getAsJsonArray("points")) {
                         points.add(Pair.of(parameterPoint(flatElement.getAsJsonArray()), holder));
                     }
@@ -203,6 +219,8 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
         }
         var routing = new RoutingSource(base,
                 TerrablenderUniqueness.build(seed, regionSize, weighted), trees);
+        routing.missing = List.copyOf(missing);
+        routing.deferred = deferred;
         bindRtfRegions(routing, section, worldgen);
         return routing;
     }
@@ -247,6 +265,8 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
     }
 
     private static final class RoutingSource extends BiomeSource {
+        private List<String> missing = List.of();
+        private int deferred;
         private final BiomeSource base;
         private final TerrablenderUniqueness.Tree uniqueness;
         private final Climate.ParameterList<Holder<Biome>>[] trees;

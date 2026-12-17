@@ -523,11 +523,80 @@ public final class PredictionTileManager implements AutoCloseable {
         return Admission.DEFERRED;
     }
 
+    private volatile int seamRadius;
+    private List<PredictionTileKey> seamCandidates = List.of();
+    private volatile int seamX, seamZ;
+    private int seamCursor;
+    private long nextSeamTurn;
+    private PredictionTileKey seamInFlight;
+
+    // Rebuild only on a chunk boundary or radius change. No horizon-wide queue scan per turn.
+    private void updateSeam(int cx, int cz, int radius) {
+        if (seamRadius == radius && cx == seamX && cz == seamZ) return;
+        seamRadius = radius;
+        seamX = cx;
+        seamZ = cz;
+        seamCursor = 0;
+        if (radius <= 0) { seamCandidates = List.of(); return; }
+        var keys = new ArrayList<PredictionTileKey>();
+        int x = cx * 16 + 8, z = cz * 16 + 8;
+        for (int lod = 0; lod < layout.levelCount() && layout.tileBlocks(lod) <= PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS; lod++) {
+            int span = layout.tileBlocks(lod);
+            for (int tz = Math.floorDiv(z-radius-32,span); tz <= Math.floorDiv(z+radius+32,span); tz++)
+                for (int tx = Math.floorDiv(x-radius-32,span); tx <= Math.floorDiv(x+radius+32,span); tx++) {
+                    var key = new PredictionTileKey(dimension,tx,tz,lod);
+                    if (PredictionWorkOrder.intersectsSeam(key,layout,x,z,radius)) keys.add(key);
+                }
+        }
+        seamCandidates = List.copyOf(keys);
+    }
+
+    // Also queried by the pack's transition policy on a terrain worker.
+    private boolean seamTarget(PredictionTileKey key) {
+        return seamRadius > 0 && workView != null && key.lod() >= 0 && key.lod() < layout.levelCount()
+                && (terrainLeaves.contains(key) || surfaceDesired.contains(key) || voxyDetail(key))
+                && !scheduledOccluded.contains(key) && viewBand(key) == PredictionWorkView.VISIBLE
+                && PredictionWorkOrder.intersectsSeam(key, layout, seamX * 16.0 + 8, seamZ * 16.0 + 8, seamRadius);
+    }
+
+    // Borrow at most the first close turn. Leave flight coverage, empty terrain and fair turns alone.
+    private Admission admitSeam(int cx, int cz, long until) {
+        if (seamCandidates.isEmpty() || nearGenerationAdmissions != 0 || !generationReady
+                || generationEnqueues < nextSeamTurn || seamInFlight != null && pending.contains(seamInFlight))
+            return Admission.DEFERRED;
+        boolean covered = coverageEstablished();
+        if (!covered && !sampler.stagedSurface()) return Admission.DEFERRED;
+        int count = Math.min(12, seamCandidates.size());
+        long deadline = Math.min(until, System.nanoTime() + 100_000L);
+        for (int i = 0; i < count && System.nanoTime() < deadline; i++) {
+            var key = seamCandidates.get(seamCursor);
+            seamCursor = (seamCursor + 1) % seamCandidates.size();
+            var tile = ready.get(key);
+            if (tile == null || tile.scopeOnly() || pending.contains(key) || dirtyTiles.contains(key)
+                    || !effectivelyDesired(key) || !seamTarget(key) || !retryReady(key) || idleWork(key)) continue;
+            boolean plants = !PredictionSurfaceRefinement.pending(tile) && surfaceBuildReady(key)
+                    && !farTemplatePreview(key) && !useFarSurface(key);
+            if (!plants && !terrainBuildNeeded(key)) continue;
+            long before = generationEnqueues;
+            var admission = enqueue(key, cx, cz, plants);
+            if (admission == Admission.DEFERRED) continue;
+            if (admission == Admission.QUEUED) {
+                seamInFlight = key;
+                nextSeamTurn = before + (covered ? NEAR_WORK_BURST + 1 : 16);
+                if (before != generationEnqueues) nearGenerationAdmissions++;
+            }
+            return admission;
+        }
+        return Admission.DEFERRED;
+    }
+
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
         if (!flightWork.isEmpty() && generationEnqueues>=nextFlightTurn) {
             var ahead=admitFlight(cx,cz,until);
             if (ahead!=Admission.DEFERRED) return ahead==Admission.QUEUED;
         }
+        var seam = admitSeam(cx, cz, until);
+        if (seam != Admission.DEFERRED) return seam == Admission.QUEUED;
         if (!canopyWork.isEmpty() && activeFarPreviews.get()==0 && generationEnqueues>=nextCanopyTurn) {
             var preview = admitCanopy(cx,cz,until);
             if (preview != Admission.DEFERRED) return preview == Admission.QUEUED;
@@ -769,7 +838,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private PredictionVisibilityFeedback.Snapshot lastScheduledVisibility = visibilityFeedback;
     private volatile Map<PredictionTileKey, Integer> viewBands = Map.of();
     private volatile Set<PredictionTileKey> viewDependencies = Set.of();
-    private Set<PredictionTileKey> scheduledOccluded = Set.of();
+    private volatile Set<PredictionTileKey> scheduledOccluded = Set.of();
     private final Map<PredictionTileKey, Long> recentlyVisible = tileStates.values(4);
     private final PredictionSpatialIndex<PredictionTileKey> coverageSpatial = new PredictionSpatialIndex<>();
     private int coverageSpatialSize;
@@ -1266,6 +1335,7 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean relocated = cameraInitialized && (jumped || Math.abs(cameraY-cameraBlockY)>128);
         cameraInitialized = true;
         cameraBlockX = cameraX; cameraBlockY = cameraY; cameraBlockZ = cameraZ; buildFocus = focus;
+        updateSeam(Math.floorDiv((int)Math.floor(cameraX),16), Math.floorDiv((int)Math.floor(cameraZ),16), vanillaRadius);
         // Filter once against the new camera AND layout, before polling any old results.
         if (relocated || radiusChanged || captureLayoutChanged) abandonOldViewWork();
         if (captureLayoutChanged) captureHandoff.reindex(column -> captureDependencies(
@@ -2132,7 +2202,7 @@ public final class PredictionTileManager implements AutoCloseable {
         desiredGrace.keySet().removeIf(retire);
         fallbackKeys.removeIf(retire);
         boolean changed = false;
-        for (var key : List.copyOf(ready.keySet())) if (retire.test(key)) {
+        for (var key : List.copyOf(ready.keySet())) if (retire.test(key) && !holdsSeamCover(key)) {
             ready.remove(key);
             snapshotChanges.add(key);
             releaseTileResources(key);
@@ -4036,8 +4106,13 @@ public final class PredictionTileManager implements AutoCloseable {
                     mesh.surfaceRefinement = previousTerrain.data().surfaceRefinement;
                     mesh.retainedSampleObjects = previousTerrain.data().retainedSampleObjects;
                     mesh.retainedVolumeBytes = previousTerrain.data().retainedVolumeBytes;
+                    var surfaceSamples = PredictionSnowCover.withWeather(previousTerrain.samples(), surfaceVoxels,
+                            plants, !complete && retainSurface ? previousTerrain : null);
+                    if (surfaceSamples != previousTerrain.samples())
+                        mesh.retainedSampleObjects = PredictionSampleCompaction.compact(surfaceSamples,
+                                mesh.surfaceRefinement == null ? new ClientColumnSample[0] : mesh.surfaceRefinement.clone());
                     var completed = new PredictionTile(key, previousTerrain.heights(), previousTerrain.groundHeights(),
-                            previousTerrain.samples(), mesh, new PredictionDepthBound(previousTerrain.depthBound().minY(),
+                            surfaceSamples, mesh, new PredictionDepthBound(previousTerrain.depthBound().minY(),
                             Math.max(previousTerrain.depthBound().maxY(), surfaceVoxels.features().stream().mapToInt(PredictionVoxySource.Box::maxY).max().orElse(plants.maxY()))), System.nanoTime(), meshIds.incrementAndGet(),
                             previousTerrain.cellAxis(), previousTerrain.spacingBlocks(), previousTerrain.scopeOnly());
                     decorationNanos.add(System.nanoTime() - surfaceStarted);
@@ -4240,6 +4315,7 @@ public final class PredictionTileManager implements AutoCloseable {
                             stepBlocks, meshGridSize, null).samples();
                     for (int i = 0; i < meshHeights.length; i++) meshHeights[i] = meshSamples[i].surfaceY();
                 }
+                meshSamples = PredictionSnowCover.withWeather(meshSamples, voxels, plants, retainSurface ? resident : null);
                 int[] meshGroundHeights = meshHeights;
                 // Retain sampling provenance and immutable voxel columns for Voxy workers.
                 mesh.parentLod = derivedParent == null ? null : derivedParent.proof();
@@ -4499,7 +4575,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 || localX / oldStep >= axis || localZ / oldStep >= axis
                 || resident.samples().length != axis * axis) return null;
         ClientColumnSample sample = resident.samples()[localZ / oldStep * axis + localX / oldStep];
-        return sample != null && (display ? sample.reusableForDisplay() : sample.reusableFor(preview)) ? sample : null;
+        return sample != null && (display ? sample.reusableForDisplay() : sample.reusableFor(preview))
+                ? PredictionSnowCover.terrainSample(sample) : null;
     }
 
     private ClientColumnSample[] sampleGridFast(int baseBlockX, int baseBlockZ,
@@ -4741,6 +4818,29 @@ public final class PredictionTileManager implements AutoCloseable {
         return sample;
     }
 
+    // A planner request, a CPU tile and even a queued mesh are insufficient to release a cover.
+    // DisplayGoal.uploaded is produced only after the renderer has drained updates for this area.
+    boolean holdsSeamCover(PredictionTileKey parent) {
+        if (parent.lod() < 1 || seamCandidates.isEmpty() || !unifiedVoxy || voxyOwnedTiles.contains(parent)
+                || !PredictionWorkOrder.intersectsSeam(parent,layout,seamX*16.0+8,seamZ*16.0+8,seamRadius))
+            return false;
+        var cover = ready.get(parent);
+        if (cover == null || cover.scopeOnly()) return false;
+        for (var child : seamCandidates) {
+            int shift = parent.lod() - child.lod();
+            if (shift <= 0 || child.tileX() >> shift != parent.tileX() || child.tileZ() >> shift != parent.tileZ()
+                    || !terrainLeaves.contains(child) || voxyOwnedTiles.contains(child) || !seamTarget(child)) continue;
+            var tile = ready.get(child);
+            var goal = displayGoals.get(child);
+            if (tile == null || tile.scopeOnly() || dirtyTiles.contains(child) || goal == null || !goal.uploaded()
+                    || goal.meshRevision() != meshRevision.get()
+                    || goal.captureEpoch() != captureEpochs.getOrDefault(child,0L)
+                    || tile.cellAxis() < goal.axis() || PredictionSurfaceRefinement.pending(tile)
+                    || surfaceDesired.contains(child) && !surfaceReady.contains(child)) return true;
+        }
+        return false;
+    }
+
     private synchronized void pruneReady(int centerChunkX, int centerChunkZ) {
         if (retirementScan == null) retirementScan = ready.values().iterator();
         long now = System.nanoTime(), until = now + 1_000_000L;
@@ -4769,7 +4869,7 @@ public final class PredictionTileManager implements AutoCloseable {
             boolean pressure = !voxySource.retiring() && memoryBudget.reclaimTargetBytes() > 0 && !effectivelyDesired(key)
                     && !PredictionWorkOrder.scoped(key, layout, buildFocus) && coveredByAncestor(ready.keySet(), layout, key)
                     && surfaceFallbackReady(key);
-            if (pinned || stored || pressure) {
+            if ((pinned || stored || pressure) && !holdsSeamCover(key)) {
                 removeTile(key); fallbackKeys.remove(key); retired++; if (pinned) retiredOutOfRange.incrementAndGet();
             }
         }
@@ -4834,6 +4934,7 @@ public final class PredictionTileManager implements AutoCloseable {
     /** Some cached plants do not prove that an ancestor can replace all of a
      * child's plants (or its completed empty placement) during in-range eviction. */
     private boolean surfaceFallbackReady(PredictionTileKey key) {
+        if (holdsSeamCover(key)) return false;
         var tile=ready.get(key);
         if(tile==null || !tile.data().voxyTile.surfaceComplete() && !tile.data().voxyTile.hasVegetation())return true;
         for (int lod = key.lod() + 1; lod < layout.levelCount(); lod++) {

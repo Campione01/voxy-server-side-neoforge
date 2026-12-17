@@ -61,6 +61,17 @@ final class PredictionWorkOrder {
         return key.lod() <= 2 && band == PredictionWorkView.VISIBLE && distanceSquared <= radius * radius;
     }
 
+    // A tile may straddle both the vanilla edge and the outer edge of the two-chunk band.
+    static boolean intersectsSeam(PredictionTileKey key, VssLodLayout layout, double x, double z, int radius) {
+        if (radius <= 0 || key.lod() < 0 || key.lod() >= layout.levelCount()) return false;
+        double outer = radius + 32.0;
+        if (distanceSquared(key, layout, x, z) >= outer * outer) return false;
+        double span = layout.tileBlocks(key.lod());
+        double dx = Math.abs((key.tileX() + 0.5) * span - x) + span * 0.5;
+        double dz = Math.abs((key.tileZ() + 0.5) * span - z) + span * 0.5;
+        return dx * dx + dz * dz > (double) radius * radius;
+    }
+
     static int initialCellAxis(int lod) {
         // Large ancestors only establish coverage. Keep the denser first
         // preview for local tiles without charging it to the entire horizon.

@@ -92,7 +92,8 @@ class PredictionVoxySourceTest {
         for (int i = 2; i < 9; i++) assertSame(column, preview.columns()[i]);
         assertSame(preview, PredictionSnowCover.preview(preview, samples, sampler));
         var complete = raw.withVegetation(PredictionVegetation.Tile.EMPTY, null, true);
-        assertSame(complete, PredictionSnowCover.preview(complete, samples, sampler));
+        // An empty vegetation result alone is not evidence that the weather pass ran.
+        assertEquals(runs, PredictionSnowCover.preview(complete, samples, sampler).columns()[0].runs());
     }
 
     @Test void collidingColumnCandidatesPreserveSnowWaterAndHeight() {
