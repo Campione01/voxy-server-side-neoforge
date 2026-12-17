@@ -12,6 +12,7 @@ final class LegacyRtfInitialization {
 
     interface State<P, C> {
         boolean hasMarkers();
+        default boolean contextOwnsPreset() { return false; }
         long seed();
         P preset();
         C context();
@@ -35,14 +36,21 @@ final class LegacyRtfInitialization {
             nativeDimension(state);
             return;
         }
-        inputs.visitAdditional();
-        inputs.applyTerraBlender();
+        if (!state.contextOwnsPreset()) {
+            inputs.visitAdditional();
+            inputs.applyTerraBlender();
+        }
         P preset = inputs.preset();
         if (preset == null) throw failure("required RTF snapshot contains no active preset");
-        state.preset(preset);
+        if (!state.contextOwnsPreset()) state.preset(preset);
         if (state.hasMarkers()) {
             C context = inputs.build(preset, state.seed());
             if (context == null) throw failure("RTF CellSampler markers require a complete context, but the factory returned null");
+            if (state.contextOwnsPreset()) {
+                // The owning router is already known. RTF publishes the context after wrapping.
+                inputs.visitAdditional();
+                inputs.applyTerraBlender();
+            }
             state.context(context);
         }
         validate(state);

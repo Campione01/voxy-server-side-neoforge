@@ -58,6 +58,8 @@ final class LegacyRtfRuntime {
             LegacyRtfInitialization.nativeDimension(view);
             return;
         }
+        // Newer RTF records ownership during the initial router walk, before optional functions.
+        if (view.contextOwnsPreset() && !view.hasMarkers()) return;
         if (registries == null) throw LegacyRtfInitialization.failure("required Overworld snapshot contains no registry access");
         HolderLookup.RegistryLookup<Object> presets = registries.lookupOrThrow(PRESETS);
         HolderLookup.RegistryLookup<Object> noises = registries.lookupOrThrow(NOISES);
@@ -174,13 +176,20 @@ final class LegacyRtfRuntime {
         StateView(Class<?> api, Object state) {
             this.api = api;
             this.state = state;
-            markers = field("hasContext", boolean.class);
+            Field owner = findField("ownsRouter", boolean.class);
+            markers = owner != null ? owner : field("hasContext", boolean.class);
             seed = field("seed", long.class);
-            preset = field("preset", null);
+            preset = owner != null ? null : field("preset", null);
             context = field("generatorContext", null);
         }
 
         private Field field(String name, Class<?> type) {
+            Field field = findField(name, type);
+            if (field == null) throw LegacyRtfInitialization.failure("RTF RandomState field " + name + " is unavailable");
+            return field;
+        }
+
+        private Field findField(String name, Class<?> type) {
             for (Class<?> owner = state.getClass(); owner != null; owner = owner.getSuperclass()) {
                 try {
                     Field field = owner.getDeclaredField(name);
@@ -191,7 +200,7 @@ final class LegacyRtfRuntime {
                     // RTF merges the field into RandomState; keep looking up the hierarchy.
                 }
             }
-            throw LegacyRtfInitialization.failure("RTF RandomState field " + name + " is unavailable");
+            return null;
         }
 
         Object call(String name) {
@@ -219,14 +228,15 @@ final class LegacyRtfRuntime {
 
         @Override public boolean hasMarkers() { return (boolean) get(markers); }
         @Override public long seed() { return (long) get(seed); }
-        @Override public Object preset() { return get(preset); }
+        @Override public boolean contextOwnsPreset() { return preset == null; }
+        @Override public Object preset() { return contextOwnsPreset() ? call("preset") : get(preset); }
         @Override public Object context() { return get(context); }
         @Override public void preset(Object value) { set(preset, value); }
         @Override public void context(Object value) { set(context, value); }
         @Override public void clear() {
             set(markers, false);
             set(context, null);
-            set(preset, null);
+            if (!contextOwnsPreset()) set(preset, null);
         }
     }
 }

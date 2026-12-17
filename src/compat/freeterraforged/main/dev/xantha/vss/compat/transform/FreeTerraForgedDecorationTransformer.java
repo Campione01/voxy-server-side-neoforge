@@ -22,12 +22,14 @@ public final class FreeTerraForgedDecorationTransformer {
         for (String prefix : PREFIXES) if (node.name.startsWith(prefix + "world/worldgen/"))
             suffix = node.name.substring((prefix + "world/worldgen/").length());
         if (suffix == null) return 0;
-        if (suffix.equals("feature/template/TemplateFeature")) return templates(node);
-        if (!STATE_READERS.contains(suffix)) return 0;
-        int changed = 0;
+        boolean template = suffix.equals("feature/template/TemplateFeature");
+        if (!template && !STATE_READERS.contains(suffix)) return 0;
+        int changed = template ? templates(node) : 0;
         for (var names : List.of(Names.NAMED, Names.INTERMEDIARY))
             for (var method : node.methods) {
-                boolean placement = suffix.endsWith("FastPoissonModifier")
+                boolean placement = template
+                        ? method.name.equals("standsInRiver") && method.desc.equals("(L" + names.level + ";" + names.pos + "[J)Z")
+                        : suffix.endsWith("FastPoissonModifier")
                         ? method.name.equals(names.positions) && method.desc.equals("(" + names.placement
                                 + names.random + names.pos + ")Ljava/util/stream/Stream;")
                         : suffix.endsWith("UndergroundFeatureEnclosure")

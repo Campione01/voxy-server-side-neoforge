@@ -14,7 +14,7 @@ class FreeTerraForgedDecorationTransformerTest {
     @Test
     @EnabledIfSystemProperty(named="vss.freeTerraForgedJar", matches=".+")
     void releasedPlacementKeepsAlgorithmsAndGetsOnlyReadOnlyContextBridges() throws Exception {
-        int classes = 0, changes = 0;
+        int classes = 0, changes = 0, riverReads = 0;
         try (var jar = new JarFile(Path.of(System.getProperty("vss.freeTerraForgedJar")).toFile())) {
             for (var entry : jar.stream().filter(e -> e.getName().endsWith(".class")).toList()) {
                 var node = new ClassNode();
@@ -22,7 +22,16 @@ class FreeTerraForgedDecorationTransformerTest {
                 int replaced = FreeTerraForgedDecorationTransformer.instrument(node);
                 if (replaced == 0) continue;
                 classes++; changes += replaced;
-                assertEquals(1, replaced, node.name);
+                var river = node.methods.stream().filter(m -> node.name.endsWith("/feature/template/TemplateFeature")
+                        && m.name.equals("standsInRiver") && m.desc.equals("(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/core/BlockPos;[J)Z"))
+                        .findFirst();
+                if (river.isPresent()) {
+                    riverReads++;
+                    assertEquals(1, java.util.stream.StreamSupport.stream(river.get().instructions.spliterator(), false)
+                            .filter(i -> i instanceof MethodInsnNode c && c.owner.endsWith("/FreeTerraForgedDecorationContext")
+                                    && c.name.equals("randomState")).count());
+                }
+                assertEquals(river.isPresent() ? 2 : 1, replaced, node.name);
                 assertEquals(0, FreeTerraForgedDecorationTransformer.instrument(node), "adaptation is idempotent");
                 for (var method : node.methods) {
                     boolean adapted = java.util.stream.StreamSupport.stream(method.instructions.spliterator(), false)
@@ -32,7 +41,7 @@ class FreeTerraForgedDecorationTransformerTest {
             }
         }
         assertTrue(classes >= 1, "released template/poisson classes must expose the verified context contract");
-        assertEquals(classes, changes);
+        assertEquals(classes + riverReads, changes);
     }
 
     @Test void unknownClassesAndLookalikeCallsAreUntouched() {

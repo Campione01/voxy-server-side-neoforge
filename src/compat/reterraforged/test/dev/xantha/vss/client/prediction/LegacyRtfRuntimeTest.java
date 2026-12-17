@@ -267,6 +267,8 @@ class LegacyRtfRuntimeTest {
     @Test
     @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
     void reTerraForgedStateInitializesFromSnapshotRegistriesAsItsOwnInitializerWould() throws Exception {
+        String library = System.getProperty("vss.testNativeLibrary");
+        if (library != null) RustWorldgenBackend.load(Path.of(library));
         var loader = new RtfLoader(Path.of(System.getProperty("vss.reTerraForgedJar")));
         var api = new FreeTerraForgedCompat.Api(loader);
         assertEquals(FreeTerraForgedVariant.LEGACY, api.variant);
@@ -326,7 +328,9 @@ class LegacyRtfRuntimeTest {
             assertTrue(refused.getMessage().contains("outside the levels"), refused.getMessage());
 
             Object vanilla = newState(type, loader, seed, NoiseRouter.class.cast(mapped.getFirst()), new ArrayList<>());
-            var marker = type.getSuperclass().getDeclaredField("hasContext");
+            var marker = java.util.Arrays.stream(type.getSuperclass().getDeclaredFields())
+                    .filter(f -> f.getName().equals("hasContext") || f.getName().equals("ownsRouter"))
+                    .findFirst().orElseThrow();
             marker.setAccessible(true);
             marker.setBoolean(vanilla, false);
             FreeTerraForgedCompat.scoped(api.overworld, false, () -> { api.initialize(vanilla, access); return null; });
@@ -339,7 +343,7 @@ class LegacyRtfRuntimeTest {
             assertThrows(IllegalStateException.class, () -> LegacyRtfRuntime.validateRouter(api.stateType, state),
                     "a marked router without its context is refused before VSS samples it");
         } finally {
-            for (Object context : contexts) FreeTerraForgedCompat.releaseTileCache(generatorContext.getField("cache").get(context));
+            for (Object context : contexts) new FreeTerraForgedCells(context).close();
             Class<?> cache = loader.loadClass("raccoonman.reterraforged.concurrent.cache.Cache");
             ((java.util.concurrent.ExecutorService) cache.getField("SCHEDULER").get(null)).shutdownNow();
         }

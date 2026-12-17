@@ -71,7 +71,18 @@ final class FreeTerraForgedCells implements AutoCloseable {
     }
 
     @Override public void close() throws ReflectiveOperationException {
-        if (tiled) FreeTerraForgedCompat.releaseTileCache(cache);
-        else context.getClass().getMethod("close").invoke(context);
+        if (tiled) {
+            if (FreeTerraForgedVariant.fromClass(context.getClass()) == FreeTerraForgedVariant.LEGACY) {
+                // Overlay-aware RTF owns a generator lease in addition to the tile cache.
+                try {
+                    context.getClass().getMethod("fluvialOverlay");
+                    context.getClass().getMethod("close").invoke(context);
+                    return;
+                } catch (NoSuchMethodException legacy) {
+                    // Earlier releases expose only the original tile-cache lifecycle.
+                }
+            }
+            FreeTerraForgedCompat.releaseTileCache(cache);
+        } else context.getClass().getMethod("close").invoke(context);
     }
 }
