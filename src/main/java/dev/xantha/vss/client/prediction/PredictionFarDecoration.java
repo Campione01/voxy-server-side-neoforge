@@ -33,8 +33,9 @@ final class PredictionFarDecoration {
             anchorGrid = new PredictionAnchorGrid(rust, displayGround, samples, this::checkCurrent);
     }
     private int previewChecks;
-    void usePreviewGround() {
-        previewGround = new PredictionPreviewGround(displayGround,sampler.cacheBiomes());
+    void usePreviewGround() { usePreviewGround(null); }
+    void usePreviewGround(ClientColumnSample[] grid) {
+        previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid);
     }
     private void checkCurrent() {
         if (Thread.currentThread().isInterrupted() || (previewGround==null || (previewChecks++ & 63)==0) && !currentBuild.getAsBoolean())
@@ -102,7 +103,8 @@ final class PredictionFarDecoration {
         // Each 4x4 patch records distinct horizontal columns and the real leaf
         // layers above them. Repeated leaves on one vertical line count once.
         private int[] patches, stems;
-        private int columns, nearFootprint;
+        private int columns;
+        int nearFootprint;
         private int firstState, firstWeight;
         private int leafState, leafWeight, otherState, otherWeight;
         private int logState = -1, logWeight;
@@ -566,6 +568,7 @@ final class PredictionFarDecoration {
                     if (!supportsSoil(model, soil)) continue;
                     if (soil != surface) y--;
                 }
+                if (previewGround != null && model.woody) y = previewGround.anchorY(x, z, y);
                 buffer.sites.add(new Anchor(x,y,z,hash,model));
             }
         }
@@ -593,12 +596,24 @@ final class PredictionFarDecoration {
         return generate(bx,bz,span,step,coarse,reuseProjection,true);
     }
 
+    PredictionFarProjection.Levels levels;
+
+    Result generateForMesh(int bx, int bz, int span, int step) {
+        return generate(bx, bz, span, step, true, true, false, step >= 4);
+    }
+
     Result generateForDisplay(int bx,int bz,int span,int step) {
         return generate(bx,bz,span,step,true,true,false);
     }
 
     private Result generate(int bx,int bz,int span,int step,boolean coarse,boolean reuseProjection,boolean auditSites) {
+        return generate(bx, bz, span, step, coarse, reuseProjection, auditSites, false);
+    }
+
+    private Result generate(int bx, int bz, int span, int step, boolean coarse, boolean reuseProjection,
+                            boolean auditSites, boolean meshLevels) {
         reset();
+        levels = null;
         var previewSites=previewGround!=null && !auditSites ? new SelectionBuffer() : null;
         var projection = coarse && reuseProjection && PredictionFarProjection.aligned(bx, bz, span, step)
                 ? projections.new Build(bx, bz, span, step, displayGround, captured, this::checkCurrent) : null;
@@ -692,6 +707,12 @@ final class PredictionFarDecoration {
                     emitted++;
                 }
             }
+        }
+        if (projection != null && meshLevels) {
+            var views = projection.finishLevels(previewGround == null ? null : previewGround.surface());
+            levels = views.levels();
+            emitted = projection.emitted;
+            return new Result(views.fine(), List.of());
         }
         var projected = projection != null ? projection.finish()
                 : coarse ? packVotes(coarseVoxels, span, step, bx, bz) : boxes.build();

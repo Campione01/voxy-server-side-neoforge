@@ -76,11 +76,11 @@ final class PredictionFarDecorations {
             // At steps 4..16 both passes must sample the same world anchor, not a
             // cell corner for preview and a different height/soil/biome on completion.
             if (trees && regenerate && !complete) {
-                if (base.step() > 16) session.usePreviewGround();
+                if (base.step() > 16) session.usePreviewGround(ground);
                 else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
                     session.useAnchorGrid(rust, ground);
             }
-            var scattered=trees && regenerate ? session.generateForDisplay(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
+            var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
             var retained=base.withVegetation(fallback,cities,complete);
             if(scattered!=null) {
                 woodyAnchors.add(session.woodyCount);
@@ -102,7 +102,8 @@ final class PredictionFarDecorations {
             if(complete)builds.increment();else previews.increment();
             return new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),base.step(),
                     base.columns(),boxes.build(),base.terrainBytes(),complete || base.surfaceComplete(),retained.cityFeatures(),null,true,
-                    regenerate?base.step():base.decorationStep(),templateFeatures);
+                    regenerate?base.step():base.decorationStep(),templateFeatures,
+                    regenerate ? session.levels : base.levels());
         } finally {
             long elapsed=System.nanoTime()-start;
             if(complete)nanos.add(elapsed);else previewNanos.add(elapsed);

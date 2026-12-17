@@ -113,7 +113,7 @@ final class PredictionSnowCover {
         }
         return columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
-                raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures());
+                raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels());
     }
 
     // A FLAG_SNOW column may already contain a synthetic layer. Actual snow
