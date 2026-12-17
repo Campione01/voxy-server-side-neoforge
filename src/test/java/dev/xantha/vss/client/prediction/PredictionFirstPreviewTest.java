@@ -26,15 +26,20 @@ class PredictionFirstPreviewTest {
     }
 
     static PredictionVoxyWorkPreparation.Result rank(Tile base) {
+        return rank(base, true, Set.of());
+    }
+
+    static PredictionVoxyWorkPreparation.Result rank(Tile base, boolean pending, Set<PredictionTileKey> ready) {
         var layout = VssLodLayout.of(32768, 6, true, false);
         var key = base.key();
-        var samples = new ClientColumnSample[]{PredictionSurfaceRefinement.basic(PredictionVoxelFixtures.sample(68))};
+        var sample = PredictionVoxelFixtures.sample(68);
+        var samples = new ClientColumnSample[]{pending ? PredictionSurfaceRefinement.basic(sample) : sample};
         var tile = new PredictionTile(key, new int[0], new int[0], samples, PredictionVoxelData.forVoxy(base),
                 new PredictionDepthBound(0, 90), 0, 1, base.axis(), base.step());
         var residents = new RenderSnapshot(Level.OVERWORLD, layout, Map.of(key, tile), Map.of());
         return PredictionVoxyWorkPreparation.build(new PredictionVoxyWorkPreparation.Input(
                 layout, null, null, -22185.5, 300, 5823.5, 1000, -64, 320, 768, 0, 0,
-                Set.of(key), Set.of(), Set.of(), Set.of(), residents, Map.of(), 1024));
+                Set.of(key), Set.of(), ready, Set.of(), residents, Map.of(), 1024));
     }
 
     static ClientTerrainSampler sampler() {
@@ -82,6 +87,25 @@ class PredictionFirstPreviewTest {
         assertTrue(preview.approximateDecorations());
         assertFalse(PredictionFarPolicy.preview(preview, -22185.5, 5823.5, 1024, false));
         verify(sampler, never()).sampleDisplay(anyInt(), anyInt());
+    }
+
+    @Test void refinedWideParentsKeepTheirPreviewWhileChildrenGetExactPlacement() {
+        var columns = new Column[64 * 64];
+        Arrays.fill(columns, new Column(List.of(new Run(0, 68, Blocks.GRASS_BLOCK.defaultBlockState())), "minecraft:plains"));
+        var crown = new Box(0, 72, 0, 4, 76, 4, Blocks.OAK_LEAVES.defaultBlockState());
+        for (int lod : new int[]{4, 3, 2}) {
+            var base = terrain(lod, columns);
+            var key = base.key();
+            boolean exact = lod == 2;
+            for (boolean complete : new boolean[]{false, true}) {
+                var refined = new Tile(key, base.baseX(), base.baseZ(), base.span(), 64, 1 << lod,
+                        columns, List.of(crown), 1024, complete, 0, null, true);
+                var ranked = rank(refined, false, complete ? Set.of(key) : Set.of());
+                assertEquals(exact, ranked.surfaces().contains(key), "span " + base.span());
+                assertEquals(exact && complete, ranked.promotions().contains(key));
+                assertFalse(ranked.previews().contains(key));
+            }
+        }
     }
 
     @Test void coarseMeshShowsOneCrownLayerWithSnowGapsAndStableFaceReads() {

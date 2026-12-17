@@ -381,7 +381,8 @@ public final class PredictionTileManager implements AutoCloseable {
         return PredictionFarPolicy.surfaceDistance(distance,tile.data().voxyTile,farDecorationRadius());
     }
     private boolean needsExactSurface(PredictionTileKey key) {
-        if (!decorationAllowed(key)) return false;
+        // Wide parents retain their templates. Exact placement belongs to their smaller descendants.
+        if (!decorationAllowed(key) || !PredictionWorkOrder.surfaceTile(key,layout)) return false;
         var tile=ready.get(key);
         return tile!=null && tile.data().voxyTile!=null && tile.data().voxyTile.approximateDecorations() && !farRegion(key);
     }
@@ -4092,6 +4093,8 @@ public final class PredictionTileManager implements AutoCloseable {
                         farDecorationRadius(),System.nanoTime());
                 boolean approximateSurface=previewSurface || surface && !cacheOnly && !promote && useFarSurface(key);
                 if (surface && !cacheOnly && !approximateSurface) {
+                    // A queued far completion can cross into the exact band while the camera moves.
+                    if (!PredictionWorkOrder.surfaceTile(key,tileLayout)) return;
                     int span = tileLayout.tileBlocks(key.lod());
                     vegetationForBuild(buildSurfaceSettings).deferIfRenderingBusy(key.tileX() * span,
                             key.tileZ() * span, span, 1,

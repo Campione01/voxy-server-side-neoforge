@@ -84,7 +84,8 @@ final class PredictionVoxyWorkPreparation {
             boolean allowed=raw!=null && (input.range()==null || input.range().allows(raw.baseX(),raw.baseZ(),raw.span()));
             boolean outside=allowed && input.farRadius()>0 && input.layout().maxDistanceBlocks()>input.farRadius()
                     && PredictionFarPolicy.outside(input.x(),input.z(),raw.baseX(),raw.baseZ(),raw.span(),input.farRadius());
-            boolean promote=allowed && !outside && raw.approximateDecorations();
+            boolean promote=allowed && !outside && raw.approximateDecorations()
+                    && PredictionWorkOrder.surfaceTile(key,input.layout());
             boolean farDemand=outside && tile.spacingBlocks()<=16 && (!raw.surfaceComplete() || raw.needsDecorationRefinement());
             if (promote && input.surfaceReady().contains(key)) promotions.add(key);
             if (input.pending().contains(key)) continue;
