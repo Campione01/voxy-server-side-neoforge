@@ -156,7 +156,25 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
     private final java.util.concurrent.atomic.AtomicBoolean loggedError = new java.util.concurrent.atomic.AtomicBoolean();
-    private final Map<Key, Integer> terrainHints = new LinkedHashMap<>(256, .75F, true);
+    // Only a voxel record at the best axis can improve a resident at that axis.
+    // Headers carry no surface progress. Learn it on the first validated read.
+    record TerrainHint(int axis, int voxelQuality) {
+        static final TerrainHint NONE = new TerrainHint(0, 0);
+        static final int UNCHECKED = -1;
+
+        boolean sameAxisUpgrade(PredictionTileManager.PredictionTile resident) {
+            if (voxelQuality == 0 || resident == null || axis != resident.cellAxis() || resident.data() == null) return false;
+            var voxels = resident.data().voxyTile;
+            if (voxels == null) return false;
+            // A finished grid can gain only the exact-decoration bit. Avoid walking all its
+            // samples on every plan when the saved grid also lacks exact decoration.
+            if (!PredictionSurfaceRefinement.pending(resident)
+                    && (voxels.surfaceComplete() && !voxels.approximateDecorations()
+                        || voxelQuality != UNCHECKED && (voxelQuality & 1) == 0)) return false;
+            return voxelQuality == UNCHECKED || voxelQuality > PredictionVoxelCache.quality(resident);
+        }
+    }
+    private final Map<Key, TerrainHint> terrainHints = new LinkedHashMap<>(256, .75F, true);
     private final ArrayDeque<Key> probeQueue = new ArrayDeque<>();
     private final Map<Key, Long> pendingProbes = new HashMap<>();
     private boolean probing;
@@ -228,16 +246,20 @@ final class PredictionDiskCache implements AutoCloseable {
                     var probe = batch.get(i);
                     var lease = probe.lease;
                     if (!lease.valid() || !lease.readable) continue;
-                    int axis = axes[i];
+                    int voxelAxis = axes[i];
+                    int axis = voxelAxis;
                     if (axis < VssLodLayout.TILE_QUADS) {
-                        axis = Math.max(axis, voxelHeaderAxis(lease.key,
+                        voxelAxis = Math.max(voxelAxis, voxelHeaderAxis(lease.key,
                                 legacyHeaders.get(Key.voxels(lease.key.x, lease.key.z, lease.key.detail))));
-                        axis = Math.max(axis, terrainHeaderAxis(lease.key, legacyHeaders.get(lease.key)));
+                        axis = Math.max(voxelAxis, terrainHeaderAxis(lease.key, legacyHeaders.get(lease.key)));
                     }
                     synchronized (shared) {
                         // A commit may have replaced the header while this reader was in flight.
                         if (lease.valid() && lease.entry.hintRevision == probe.revision && !terrainHints.containsKey(lease.key)) {
-                            rememberTerrain(lease.key, axis);
+                            int quality = voxelAxis > 0 && voxelAxis == axis
+                                    ? terrainWriteColumns.getOrDefault(Key.voxels(lease.key.x, lease.key.z, lease.key.detail),
+                                            TerrainHint.UNCHECKED) : 0;
+                            rememberTerrain(lease.key, axis == 0 ? TerrainHint.NONE : new TerrainHint(axis, quality));
                             found |= axis > 0;
                         }
                     }
@@ -282,7 +304,8 @@ final class PredictionDiskCache implements AutoCloseable {
 
     boolean terrainKnownMissing(Key key) {
         synchronized (shared) {
-            return !closed && shared.owner == this && terrainHints.getOrDefault(key, -1) == 0;
+            TerrainHint hint = terrainHints.get(key);
+            return !closed && shared.owner == this && hint != null && hint.axis() == 0;
         }
     }
 
@@ -323,13 +346,22 @@ final class PredictionDiskCache implements AutoCloseable {
     PredictionVoxelCache.Data readVoxels(Lease lease, PredictionTileManager.PredictionTileKey key,
                                         int settings, byte[] identity) {
         VoxelWrite observed;
-        synchronized(shared){observed=voxelWrites.get(lease.key);}
+        Key terrain = Key.terrain(key.tileX(), key.tileZ(), key.lod());
+        TerrainHint hint;
+        synchronized(shared){
+            observed=voxelWrites.get(lease.key);
+            hint=terrainHints.get(terrain);
+        }
         var data = read(lease, (input, version) -> PredictionVoxelCache.read(input,key,settings,identity,templateIdentity,this,version));
+        int quality = data == null ? 0 : PredictionVoxelCache.quality(data);
         synchronized (shared) {
             if(!lease.valid())return null;
+            // Commits and invalidations discard the hint. Never apply this read to a newer record.
+            if (hint != null && hint.voxelQuality() != 0 && terrainHints.get(terrain) == hint)
+                rememberTerrain(terrain, new TerrainHint(hint.axis(), quality));
             if (data != null) {
                 rememberVoxelIdentity(lease.key,settings,identity);
-                rememberWriteColumns(lease.key,PredictionVoxelCache.quality(data));
+                rememberWriteColumns(lease.key,quality);
                 var namespace=new VoxelIdentity(settings,java.util.HexFormat.of().formatHex(identity));
                 voxelWrites.putIfAbsent(lease.key,new VoxelWrite(namespace,data.cacheIdentity(),null,CompletableFuture.completedFuture(true)));
                 while(voxelWrites.size()>32768)voxelWrites.remove(voxelWrites.keySet().iterator().next());
@@ -387,17 +419,21 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     int cachedTerrainAxis(Key key) {
+        return cachedTerrainHint(key).axis();
+    }
+
+    TerrainHint cachedTerrainHint(Key key) {
         synchronized (shared) {
             return closed || shared.owner != this || shared.invalidations.containsKey(key)
-                    ? 0 : terrainHints.getOrDefault(key, 0);
+                    ? TerrainHint.NONE : terrainHints.getOrDefault(key, TerrainHint.NONE);
         }
     }
 
-    void forgetTerrain(Key key) { synchronized (shared) { rememberTerrain(key, 0); } }
+    void forgetTerrain(Key key) { synchronized (shared) { rememberTerrain(key, TerrainHint.NONE); } }
 
-    private void rememberTerrain(Key key, int axis) {
+    private void rememberTerrain(Key key, TerrainHint hint) {
         if (closed || shared.owner != this) return;
-        terrainHints.put(key, axis);
+        terrainHints.put(key, hint);
         while (terrainHints.size() > 32768) terrainHints.remove(terrainHints.keySet().iterator().next());
     }
 
@@ -516,7 +552,7 @@ final class PredictionDiskCache implements AutoCloseable {
         if (data != null) synchronized (shared) {
             if (lease.valid()) {
                 rememberWriteColumns(lease.key, PredictionSurfaceRefinement.quality(data.samples()));
-                rememberTerrain(lease.key, (int)Math.sqrt(data.samples().length)-2);
+                rememberTerrain(lease.key, new TerrainHint(data.cellAxis(), 0));
             }
         }
         return data;
@@ -884,12 +920,78 @@ final class PredictionDiskCache implements AutoCloseable {
 
     long stateDecodes() { return stateDecodes.sum(); }
 
+    private final LongAdder settingsMiss = new LongAdder(), worldMiss = new LongAdder(), catalogMiss = new LongAdder();
+
+    String startupSummary() {
+        String directory = root.getFileName().toString();
+        String digest = directory.matches("backend-[0-9a-f]{64}") ? directory.substring(8)
+                : PredictionCacheStorage.digest(root.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return "directory=" + digest + ", fingerprint=" + Long.toUnsignedString(fingerprint, 16)
+                + ", diskHits=" + hits.sum() + ", diskMisses=" + misses.sum() + ", reasons=" + missReasons()
+                + ", voxelIdentity={settings=" + settingsMiss.sum() + ",worldOrTags=" + worldMiss.sum()
+                + ",catalog=" + catalogMiss.sum() + "}, errors=" + errors.sum();
+    }
+
+    // One bounded batch overlaps generator setup. Hold compressed records only; the normal
+    // leased read still checks the full identity, codec and checksum before publication.
+    private final Map<Key, PredictionRegionStorage.Record> readAhead = new HashMap<>();
+    private boolean priming;
+
+    void prime(int x, int z) {
+        List<Key> nearby = new ArrayList<>();
+        for (int lod = 0; lod <= 5; lod++) {
+            int span = VssLodLayout.BASE_TILE_BLOCKS << lod;
+            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++)
+                nearby.add(Key.terrain(Math.floorDiv(x, span) + dx, Math.floorDiv(z, span) + dz, lod));
+        }
+        synchronized (shared) {
+            priming = true;
+            probeTerrain(nearby);
+            probesFinished.thenRunAsync(() -> {
+                int bytes = 0;
+                for (Key tile : nearby) {
+                    synchronized (shared) {
+                        if (!priming || closed || shared.owner != this || readAhead.size() >= 8) return;
+                    }
+                    if (cachedTerrainAxis(tile) == 0) continue;
+                    var key = Key.voxels(tile.x, tile.z, tile.detail);
+                    try (var token = lease(key)) {
+                        if (!token.readable || !token.valid()) continue;
+                        var record = readRecord(key);
+                        if (record == null) continue;
+                        bytes += record.bytes().length;
+                        if (bytes > 8 * 1024 * 1024) return;
+                        synchronized (shared) {
+                            if (!priming) return;
+                            if (token.valid()) readAhead.put(key, record);
+                        }
+                    } catch (IOException | RuntimeException ignored) {
+                        // Demand reads handle unavailable records and report failures.
+                    }
+                }
+            }, PROBES);
+        }
+    }
+
+    void sealReadAhead() {
+        synchronized (shared) { priming = false; }
+    }
+
+    void endReadAhead() {
+        synchronized (shared) {
+            priming = false;
+            readAhead.clear();
+        }
+    }
+
     private <T> T read(Lease lease, Decoder<T> decoder) {
         if (!lease.readable || !lease.valid()) { missStale.increment(); misses.increment(); return null; }
         // Buffer decompressed bytes too: DataInputStream.readInt otherwise
         // enters the inflater once per byte for every column field.
         try {
-            var record = readRecord(lease.key);
+            PredictionRegionStorage.Record record = null;
+            if (lease.key.kind == 4) synchronized (shared) { record = readAhead.remove(lease.key); }
+            if (record == null) record = readRecord(lease.key);
             if (record == null) { missAbsent.increment(); misses.increment(); return null; }
             try (var input = new DataInputStream(new BufferedInputStream(
                     new InflaterInputStream(new ByteArrayInputStream(record.bytes())), 32 * 1024))) {
@@ -907,7 +1009,19 @@ final class PredictionDiskCache implements AutoCloseable {
                 missIdentity.increment();
                 throw new IOException("cache template catalog mismatch");
             }
-            T result = decoder.read(input, version);
+            T result;
+            try {
+                result = decoder.read(input, version);
+            } catch (IOException rejected) {
+                if (lease.key.kind == 4) {
+                    switch (String.valueOf(rejected.getMessage())) {
+                        case "voxel settings changed" -> { settingsMiss.increment(); missIdentity.increment(); }
+                        case "voxel world or tag identity changed" -> { worldMiss.increment(); missIdentity.increment(); }
+                        case "voxel template catalog changed" -> { catalogMiss.increment(); missIdentity.increment(); }
+                    }
+                }
+                throw rejected;
+            }
             if (input.read() != -1) { missCorrupt.increment(); throw new IOException("trailing cache data"); } // also validates zlib checksum
             if (!lease.valid()) { missRaced.increment(); misses.increment(); return null; }
             hits.increment();
@@ -1036,6 +1150,7 @@ final class PredictionDiskCache implements AutoCloseable {
     private void committed(Key key) {
         writes.increment();
         synchronized (shared) {
+            readAhead.remove(key);
             Key hint = key.kind == 4 ? Key.terrain(key.x, key.z, key.detail) : key;
             terrainHints.remove(hint);
             Entry probingEntry = shared.active.get(hint);
@@ -1059,6 +1174,7 @@ final class PredictionDiskCache implements AutoCloseable {
             var expanded = new HashSet<>(keys);
             for (Key key : keys) if (key.kind == 0) expanded.add(Key.voxels(key.x,key.z,key.detail));
             for (Key key : expanded) {
+                readAhead.remove(key);
                 terrainHints.remove(key);
                 if (key.kind == 4) {
                     Key terrain = Key.terrain(key.x,key.z,key.detail);
@@ -1366,6 +1482,7 @@ final class PredictionDiskCache implements AutoCloseable {
         synchronized (decodedStates) { decodedStates.clear(); }
         synchronized (encodedStates) { encodedStates.clear(); }
         synchronized (shared) {
+            endReadAhead();
             terrainHints.clear(); pendingProbes.clear(); probeQueue.clear();
             if (!probing) probesFinished.complete(null);
             terrainWriteColumns.clear();

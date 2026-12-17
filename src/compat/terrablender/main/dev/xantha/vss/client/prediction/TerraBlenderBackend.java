@@ -113,8 +113,13 @@ public final class TerraBlenderBackend implements PredictionTerrainBackend {
                 return Optional.empty();
             }
             stage = "terrablender-java-context";
-            sampler = ClientWorldgenProfileDecoder.decodeJavaSampler(
-                    profile, generatorRoot, worldgen, registries, routing);
+            PredictionCacheSampler.Warmup.terraBlender(true);
+            try {
+                sampler = ClientWorldgenProfileDecoder.decodeJavaSampler(
+                        profile, generatorRoot, worldgen, registries, routing);
+            } finally {
+                PredictionCacheSampler.Warmup.terraBlender(false);
+            }
             // TerraBlender only reroutes biomes, so the density graph stays
             // native-safe: try the Rust terrain core, but only trust its
             // surface materials when it reports the region routing itself.

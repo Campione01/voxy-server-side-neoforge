@@ -55,6 +55,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private final ResourceKey<Level> dimension;
     private volatile ClientTerrainSampler sampler;
     private volatile boolean generationReady;
+    private final boolean earlyRestore;
+    private final java.util.concurrent.atomic.LongAdder terrainResamples = new java.util.concurrent.atomic.LongAdder();
     private volatile PredictionVegetation vegetation;
     private volatile PredictionDecorationRange decorationRange = PredictionDecorationRange.at(0, 0);
     private final PredictionRetirementQueue<PredictionTileKey> decorationUpdates = new PredictionRetirementQueue<>();
@@ -987,6 +989,7 @@ public final class PredictionTileManager implements AutoCloseable {
                           PredictionCpuBudget cpuBudget) {
         this.dimension = dimension;
         this.sampler = sampler;
+        this.earlyRestore = sampler instanceof PredictionCacheSampler && diskCache != null;
         this.generationReady = !(sampler instanceof PredictionCacheSampler);
         this.diskCache = diskCache;
         this.cityHints = new LostCityHints(dimension, sampler.profile().fingerprint());
@@ -2165,10 +2168,7 @@ public final class PredictionTileManager implements AutoCloseable {
     /** Profile worker: validate identity before preparing the full decoration context. */
     boolean acceptsGeneration(ClientTerrainSampler replacement) {
         var current = sampler;
-        return !closed && !generationReady && current.profile().equals(replacement.profile())
-                && java.util.Objects.equals(current.predictionCacheNamespace(), replacement.predictionCacheNamespace())
-                && current.cacheBiomes().equals(replacement.cacheBiomes())
-                && java.util.Arrays.equals(PredictionVoxelCache.identity(current), PredictionVoxelCache.identity(replacement));
+        return !closed && !generationReady && current instanceof PredictionCacheSampler draft && draft.matches(replacement);
     }
 
     /** Client thread: resident voxels, source, cache leases and coverage stay owned by this manager. */
@@ -3642,6 +3642,11 @@ public final class PredictionTileManager implements AutoCloseable {
         startupCacheElapsed = now - startupCacheStarted;
         startupCacheState = expired ? "timeout" : "ready";
         startupGenerationPending = null;
+        diskCache.endReadAhead();
+        dev.xantha.vss.common.VSSLogger.info("VSS startup restore: dimension=" + dimension.location()
+                + ", " + diskCache.startupSummary() + ", early=" + earlyRestore
+                + ", state=" + startupCacheState + ", startupMs=" + startupCacheElapsed / 1_000_000L
+                + ", voxelRestores=" + voxelRestores.sum() + ", terrainResamples=" + terrainResamples.sum());
     }
 
     private boolean canGenerateDuringStartup(PredictionTileKey key, boolean surface) {
@@ -3660,7 +3665,9 @@ public final class PredictionTileManager implements AutoCloseable {
         long until = System.nanoTime() + 250_000L;
         while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT && !cacheCandidates.isEmpty()
                 && inspected++ < maxInspected && System.nanoTime() < until) {
-            boolean fair = nearCacheAdmissions >= NEAR_WORK_BURST;
+            // Keep distant turns within the visible holes until coverage is in flight.
+            boolean fair = nearCacheAdmissions >= NEAR_WORK_BURST
+                    && (!visibleCacheHole(cacheCandidates.getFirst()) || visibleCacheHole(cacheCandidates.getLast()));
             PredictionTileKey key = fair ? cacheCandidates.removeLast() : cacheCandidates.removeFirst();
             if (effectivelyDesired(key) && !pending.contains(key)) {
                 enqueue(key, centerChunkX, centerChunkZ, false, true);
@@ -3669,21 +3676,36 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
-    private record CacheProbe(PredictionTileKey key, int band, double distance) { }
+    private boolean visibleCacheHole(PredictionTileKey key) {
+        return !ready.containsKey(key) && !scheduledOccluded.contains(key)
+                && (workView != null || viewBands.containsKey(key) || PredictionWorkOrder.scoped(key, layout, buildFocus))
+                && viewBand(key) == PredictionWorkView.VISIBLE;
+    }
+
+    private record CacheProbe(PredictionTileKey key, int band, int coverageRank, double distance) { }
     private void probeNearbyCache(Collection<PredictionTileKey> keys) {
         var ordered = new ArrayList<CacheProbe>(keys.size());
-        for (var key : keys) ordered.add(new CacheProbe(key,viewBand(key),
-                PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus)));
-        ordered.sort(Comparator.comparingInt(CacheProbe::band).thenComparingDouble(CacheProbe::distance)
+        for (var key : keys) {
+            int band = viewBand(key);
+            boolean hole = band == PredictionWorkView.VISIBLE && !ready.containsKey(key) && !scheduledOccluded.contains(key);
+            ordered.add(new CacheProbe(key, band, hole ? 0 : 1,
+                    PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus)));
+        }
+        ordered.sort(Comparator.comparingInt(CacheProbe::band).thenComparingInt(CacheProbe::coverageRank)
+                .thenComparingDouble(CacheProbe::distance)
                 .thenComparingInt(probe -> -probe.key().lod()));
         diskCache.probeTerrain(ordered.stream().map(probe -> diskKey(probe.key())).toList());
     }
 
     private boolean cachedUpgrade(PredictionTileKey key) {
-        PredictionTile tile = ready.get(key);
         Long retryAt = cacheMissUntil.get(key);
-        return diskCache != null && (retryAt == null || System.nanoTime() - retryAt >= 0)
-                && diskCache.cachedTerrainAxis(diskKey(key)) > (tile == null ? 0 : tile.cellAxis());
+        if (diskCache == null || retryAt != null && System.nanoTime() - retryAt < 0) return false;
+        PredictionTile tile = ready.get(key);
+        var hint = diskCache.cachedTerrainHint(diskKey(key));
+        if (hint.axis() > (tile == null ? 0 : tile.cellAxis())) return true;
+        return tile != null && hint.axis() == tile.cellAxis() && !dirtyTiles.contains(key)
+                && !scheduledOccluded.contains(key) && viewBand(key) == PredictionWorkView.VISIBLE
+                && hint.sameAxisUpgrade(tile);
     }
 
     private boolean movementUpgrade(PredictionTileKey key, boolean surface) {
@@ -3731,7 +3753,9 @@ public final class PredictionTileManager implements AutoCloseable {
             return enqueue(key,centerChunkX,centerChunkZ,true,true);
         }
         if (!cacheOnly && deferBackground(key, surface)) { detailEvent(key,"view-deferred");viewDeferredAdmissions.increment(); return deferAdmission(key, stage, Wait.VIEW); }
-        if (cacheOnly && (cachePending.size() >= CACHE_RESTORE_IN_FLIGHT || (surface ? !surfaceBuildReady(key) : !cachedUpgrade(key)))) return deferAdmission(key, stage, Wait.CACHE);
+        if (cacheOnly && (cachePending.size() >= CACHE_RESTORE_IN_FLIGHT
+                || !cacheCandidates.isEmpty() && visibleCacheHole(cacheCandidates.getFirst()) && !visibleCacheHole(key)
+                || (surface ? !surfaceBuildReady(key) : !cachedUpgrade(key)))) return deferAdmission(key, stage, Wait.CACHE);
         boolean idle = !cacheOnly && !surface && idleWork(key);
         if (idle && (!idleAdmissionReady() || !idlePending.isEmpty())) return deferAdmission(key, stage, Wait.IDLE);
         if (dirtyTiles.contains(key) && ready.containsKey(key) && captureRefresh.defer(key, System.nanoTime())) {
@@ -3949,9 +3973,14 @@ public final class PredictionTileManager implements AutoCloseable {
                 terrainRequest = sampler.terrainRequest();
                 byte[] voxelIdentity = diskCache == null ? null : voxelContentIdentity();
                 PredictionTile voxelResident = ready.get(key);
-                boolean lookupUpgrade = diskCache != null && !surface && voxelResident != null
-                        && (diskCache.terrainProbePending(diskKey(key)) || cachedUpgrade(key));
-                if (diskCache != null && !dirtyTiles.contains(key) && (voxelResident == null || cacheOnly || lookupUpgrade)) {
+                var hint = diskCache == null || voxelResident == null ? PredictionDiskCache.TerrainHint.NONE
+                        : diskCache.cachedTerrainHint(diskKey(key));
+                boolean sameAxis = cacheOnly && voxelResident != null && hint.axis() == voxelResident.cellAxis();
+                boolean lookupUpgrade = diskCache != null && !surface && voxelResident != null && !cacheOnly
+                        && (diskCache.terrainProbePending(diskKey(key)) || hint.axis() > voxelResident.cellAxis());
+                boolean lookupVoxels = voxelResident == null || lookupUpgrade
+                        || cacheOnly && (!sameAxis || (surface ? hint.sameAxisUpgrade(voxelResident) : cachedUpgrade(key)));
+                if (diskCache != null && !dirtyTiles.contains(key) && lookupVoxels) {
                     long readStarted = System.nanoTime();
                     try (var lease = diskCache.lease(PredictionDiskCache.Key.voxels(key.tileX(),key.tileZ(),key.lod()))) {
                         var saved = diskCache.readVoxels(lease,key,buildSurfaceSettings,voxelIdentity);
@@ -3972,7 +4001,9 @@ public final class PredictionTileManager implements AutoCloseable {
                         }
                     } finally { diskReadNanos.add(System.nanoTime()-readStarted); }
                 }
-                if (finishedCacheOnly) return;
+                // A same-axis miss cannot be repaired by reading the legacy terrain at this axis.
+                // Keep the hint for later coverage, along with the quality just learned.
+                if (finishedCacheOnly || sameAxis && !surface) return;
                 if (surface) {
                     // Decoration owns world-coordinate voxels, not the terrain sampling grid.
                     // Attach it to the current immutable terrain instead of waiting for final
@@ -4129,6 +4160,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 }
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
                 resumableGrid = null;
+                if (!diskHit && derivedParent == null) terrainResamples.increment();
                 gridSampleNanos.add(System.nanoTime() - sampleStartedNanos);
                 if (diskHit) diskHitBuilds.increment(); else diskMissBuilds.increment();
                 long colorStartedNanos = System.nanoTime();

@@ -9,6 +9,9 @@ import net.minecraft.world.level.biome.BiomeSource;
 
 /** Cache identity and palette only. This context must never generate terrain. */
 final class PredictionCacheSampler extends ClientTerrainSampler {
+    private final BiomeSource routing;
+    private PredictionDiskCache prepared;
+    private ClientTerrainSampler verifiedReplacement;
     private final List<Holder<Biome>> holders;
     private final List<String> biomes;
     private final JsonObject templates;
@@ -16,12 +19,120 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
 
     PredictionCacheSampler(DimensionProfile profile, BiomeSource source, JsonObject templates) {
         super(profile.seed(), profile);
+        routing = source;
         holders = List.copyOf(source.possibleBiomes());
         biomes = holders.stream().map(b -> b.unwrapKey()
                 .map(key -> key.location().toString()).orElse("")).toList();
         this.templates = templates;
         floating = profile.levelKey().equals(net.minecraft.world.level.Level.END)
                 && !BetterEndCompat.isBetterEndSource(source);
+    }
+
+    // The actual generator source is already wrapped by the pack's biome-chain hook at this point.
+    // Keep the draft private until the independently bound production sampler confirms every input.
+    static final class Warmup implements AutoCloseable {
+        private static final ThreadLocal<Warmup> CURRENT = new ThreadLocal<>();
+        private final PredictionCacheStorage storage;
+        private final int x, z;
+        private final Warmup previous;
+        private java.util.concurrent.CompletableFuture<PredictionCacheSampler> task;
+        private boolean terraBlender;
+
+        Warmup(PredictionCacheStorage storage, int x, int z) {
+            this.storage = storage;
+            this.x = x;
+            this.z = z;
+            previous = CURRENT.get();
+            CURRENT.set(this);
+        }
+
+        static void terraBlender(boolean entering) {
+            var current = CURRENT.get();
+            if (current != null) current.terraBlender = entering;
+        }
+
+        static void routed(DimensionProfile profile, BiomeSource source, JsonObject templates,
+                           JsonObject generator, JsonObject registries) {
+            var current = CURRENT.get();
+            if (current == null || !current.terraBlender || current.task != null || current.storage == null
+                    || !dev.xantha.vss.config.VSSClientConfig.CONFIG.rememberTerrain) return;
+            var seed = current.storage.base().resolve(profile.dimension().getNamespace())
+                    .resolve(profile.dimension().getPath()).resolve("seed-" + Long.toUnsignedString(profile.seed(), 16));
+            if (!java.nio.file.Files.isDirectory(seed, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+            current.task = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                var draft = new PredictionCacheSampler(profile, source, templates);
+                try {
+                    draft.terrainBackendOverride("terrablender");
+                    draft.bindDimensionType(generator);
+                    PredictionBackendSelection.bind(draft, generator, registries);
+                    draft.prepared = current.storage.openExisting(draft);
+                    if (draft.prepared != null) draft.prepared.prime(current.x, current.z);
+                    return draft;
+                } catch (RuntimeException | LinkageError failure) {
+                    draft.close();
+                    return null;
+                }
+            }, job -> Thread.ofPlatform().daemon().name("vss-cache-prepare").start(job))
+                    .exceptionally(failure -> {
+                        if (failure.getCause() instanceof VirtualMachineError fatal) throw fatal;
+                        return null;
+                    });
+        }
+
+        // The pack assigns a per-dimension serial even to provisional namespace choices.
+        // Complete the provisional binding first so the live sampler always owns the last serial.
+        static void beforeBinding() {
+            var current = CURRENT.get();
+            if (current != null && current.task != null) current.task.join();
+        }
+
+        static void verified(ClientTerrainSampler full, java.util.function.BiConsumer<
+                net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, ClientTerrainSampler> cacheReady) {
+            var current = CURRENT.get();
+            if (current == null || current.task == null || cacheReady == null) return;
+            var draft = current.task.join();
+            if (draft == null || draft.prepared == null || !draft.matches(full)
+                    || !dev.xantha.vss.config.VSSClientConfig.CONFIG.rememberTerrain) {
+                if (draft != null) draft.close();
+                current.task = null;
+                return;
+            }
+            draft.verifiedReplacement = full;
+            draft.prepared.sealReadAhead();
+            cacheReady.accept(full.profile().levelKey(), draft);
+            current.task = null; // callback owns the sampler
+        }
+
+        @Override public void close() {
+            if (previous == null) CURRENT.remove(); else CURRENT.set(previous);
+            if (task != null) {
+                var draft = task.join();
+                if (draft != null) draft.close();
+            }
+        }
+    }
+
+    boolean matches(ClientTerrainSampler full) {
+        if (verifiedReplacement == full) return true;
+        var context = full.decorationContext();
+        return profile().equals(full.profile())
+                && (terrainBackendOverride() == null || terrainBackendOverride().equals(full.terrainBackendOverride())
+                    && routing == context.biomeSourceContext())
+                && java.util.Objects.equals(predictionCacheNamespace(), full.predictionCacheNamespace())
+                && biomes.equals(full.cacheBiomes()) && templates.equals(context.structureTemplates())
+                && java.util.Arrays.equals(PredictionVoxelCache.identity(this), PredictionVoxelCache.identity(full));
+    }
+
+    PredictionDiskCache takePrepared() {
+        var disk = prepared;
+        prepared = null;
+        return disk;
+    }
+
+    @Override public void close() {
+        verifiedReplacement = null;
+        if (prepared != null) takePrepared().close();
+        super.close();
     }
 
     @Override Holder<Biome> cacheBiomeHolder(int index) {

@@ -205,6 +205,8 @@ public final class ClientPredictionState {
         long levelGeneration = LEVEL_GENERATION.get();
         java.util.function.BooleanSupplier active = () -> prepared.generation() == DECODE_GENERATION.get()
                 && levelGeneration == LEVEL_GENERATION.get();
+        int joinX = minecraft.player == null ? 0 : minecraft.player.getBlockX();
+        int joinZ = minecraft.player == null ? 0 : minecraft.player.getBlockZ();
         dimensionInitializing = true;
         PROFILE_DECODER.execute(() -> {
             try {
@@ -214,89 +216,92 @@ public final class ClientPredictionState {
                         return;
                     }
                     PredictionResources.awaitRetired();
-                    var earlyManager = new java.util.concurrent.atomic.AtomicReference<PredictionTileManager>();
-                    prepared.decoder().decode(key, active, (dimension, sampler) -> {
-                        var timing = new PredictionInitializationTiming(dimension.location() + " install");
-                        var early = earlyManager.get();
-                        if (early != null && early.acceptsGeneration(sampler)) {
-                            sampler.bindCacheFingerprint(early.sampler().cacheFingerprint());
-                            // Placement is prepared by its first admitted worker, independently of terrain startup.
-                            PredictionVegetation vegetation = null;
+                    try (var warmup = new PredictionCacheSampler.Warmup(prepared.storage(), joinX, joinZ)) {
+                        var earlyManager = new java.util.concurrent.atomic.AtomicReference<PredictionTileManager>();
+                        prepared.decoder().decode(key, active, (dimension, sampler) -> {
+                            var timing = new PredictionInitializationTiming(dimension.location() + " install");
+                            var early = earlyManager.get();
+                            if (early != null && early.acceptsGeneration(sampler)) {
+                                sampler.bindCacheFingerprint(early.sampler().cacheFingerprint());
+                                // Placement is prepared by its first admitted worker, independently of terrain startup.
+                                PredictionVegetation vegetation = null;
+                                minecraft.execute(() -> {
+                                    if (!acceptInstall(minecraft, dimension, active, "generation-install")) {
+                                        PredictionResources.retireUnusedSampler(sampler);
+                                        return;
+                                    }
+                                    if (MANAGERS.get(dimension) != early || !early.enableGeneration(sampler, vegetation)) {
+                                        PredictionResources.retireUnusedSampler(sampler);
+                                        ClientWorldgenProfileDecoder.warn(dimension, "generation-install",
+                                                "warm-cache manager was replaced or no longer accepts generation", null);
+                                        return;
+                                    }
+                                    retireUnusedBackends(minecraft, early.diskCache(), active);
+                                    VSSLogger.info("VSS prediction generation ready: dimension=" + dimension.location()
+                                            + ", rust=" + (sampler instanceof RustTerrainSampler)
+                                            + ", " + sampler.predictionBackendDiagnostics()
+                                            + ", diskCache=open"
+                                            + ", residentTiles=" + early.readyCount()
+                                            + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
+                                });
+                                timing.finish();
+                                return;
+                            }
+                            if (early != null) { earlyManager.set(null); early.close(); }
+                            PredictionDiskCache cache = prepared.storage() == null ? null : prepared.storage().open(sampler);
+                            PredictionTileManager manager;
+                            try { manager = new PredictionTileManager(dimension, sampler, PredictionMemoryBudget.SHARED, cache); }
+                            catch (RuntimeException | Error failure) {
+                                if (cache != null) cache.close();
+                                throw failure;
+                            }
+                            timing.mark("cacheAndManager");
+                            long queued = System.nanoTime();
                             minecraft.execute(() -> {
-                                if (!acceptInstall(minecraft, dimension, active, "generation-install")) {
-                                    PredictionResources.retireUnusedSampler(sampler);
+                                if (!acceptInstall(minecraft, dimension, active, "dimension-install")) {
+                                    manager.close();
+                                    if (active.getAsBoolean()) requestedDimensions.remove(dimension);
                                     return;
                                 }
-                                if (MANAGERS.get(dimension) != early || !early.enableGeneration(sampler, vegetation)) {
-                                    PredictionResources.retireUnusedSampler(sampler);
-                                    ClientWorldgenProfileDecoder.warn(dimension, "generation-install",
-                                            "warm-cache manager was replaced or no longer accepts generation", null);
-                                    return;
-                                }
-                                retireUnusedBackends(minecraft, early.diskCache(), active);
-                                VSSLogger.info("VSS prediction generation ready: dimension=" + dimension.location()
+                                var previous = MANAGERS.put(dimension, manager);
+                                if (previous != null) previous.close();
+                                manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
+                                profileReady = true;
+                                retireUnusedBackends(minecraft, cache, active);
+                                String disk = cache != null ? "open" : VSSClientConfig.CONFIG.rememberTerrain ? "unavailable" : "disabled";
+                                VSSLogger.info("VSS prediction dimension ready: dimension=" + dimension.location()
                                         + ", rust=" + (sampler instanceof RustTerrainSampler)
                                         + ", " + sampler.predictionBackendDiagnostics()
-                                        + ", diskCache=open"
-                                        + ", residentTiles=" + early.readyCount()
+                                        + ", diskCache=" + disk
                                         + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
+                                if (VSSClientConfig.CONFIG.debugLogging) VSSLogger.debug("VSS prediction init installQueueMs="
+                                        + (System.nanoTime() - queued) / 1_000_000L + ", dimension=" + dimension.location());
                             });
                             timing.finish();
-                            return;
-                        }
-                        if (early != null) { earlyManager.set(null); early.close(); }
-                        PredictionDiskCache cache = prepared.storage() == null ? null : prepared.storage().open(sampler);
-                        PredictionTileManager manager;
-                        try { manager = new PredictionTileManager(dimension, sampler, PredictionMemoryBudget.SHARED, cache); }
-                        catch (RuntimeException | Error failure) {
-                            if (cache != null) cache.close();
-                            throw failure;
-                        }
-                        timing.mark("cacheAndManager");
-                        long queued = System.nanoTime();
-                        minecraft.execute(() -> {
-                            if (!acceptInstall(minecraft, dimension, active, "dimension-install")) {
-                                manager.close();
-                                if (active.getAsBoolean()) requestedDimensions.remove(dimension);
-                                return;
-                            }
-                            var previous = MANAGERS.put(dimension, manager);
-                            if (previous != null) previous.close();
-                            manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
-                            profileReady = true;
-                            retireUnusedBackends(minecraft, cache, active);
-                            String disk = cache != null ? "open" : VSSClientConfig.CONFIG.rememberTerrain ? "unavailable" : "disabled";
-                            VSSLogger.info("VSS prediction dimension ready: dimension=" + dimension.location()
-                                    + ", rust=" + (sampler instanceof RustTerrainSampler)
-                                    + ", " + sampler.predictionBackendDiagnostics()
-                                    + ", diskCache=" + disk
-                                    + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
-                            if (VSSClientConfig.CONFIG.debugLogging) VSSLogger.debug("VSS prediction init installQueueMs="
-                                    + (System.nanoTime() - queued) / 1_000_000L + ", dimension=" + dimension.location());
+                        }, prepared.storage() == null ? null : (dimension, sampler) -> {
+                            PredictionDiskCache cache = sampler instanceof PredictionCacheSampler draft ? draft.takePrepared() : null;
+                            if (cache == null) cache = prepared.storage().openExisting(sampler);
+                            if (cache == null) { PredictionResources.releaseSampler(sampler); return; }
+                            PredictionTileManager manager;
+                            try { manager = new PredictionTileManager(dimension, sampler, PredictionMemoryBudget.SHARED, cache); }
+                            catch (RuntimeException | Error failure) { cache.close(); throw failure; }
+                            earlyManager.set(manager);
+                            minecraft.execute(() -> {
+                                // A different cache namespace may have already selected the full manager.
+                                if (earlyManager.get() != manager
+                                        || !acceptInstall(minecraft, dimension, active, "early-cache-install")) {
+                                    manager.close();
+                                    return;
+                                }
+                                var previous = MANAGERS.put(dimension, manager);
+                                if (previous != null) previous.close();
+                                manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
+                                profileReady = true;
+                                VSSLogger.info("VSS prediction cache ready: dimension=" + dimension.location()
+                                        + ", receivedToCacheMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
+                            });
                         });
-                        timing.finish();
-                    }, prepared.storage() == null ? null : (dimension, sampler) -> {
-                        PredictionDiskCache cache = prepared.storage().openExisting(sampler);
-                        if (cache == null) { PredictionResources.releaseSampler(sampler); return; }
-                        PredictionTileManager manager;
-                        try { manager = new PredictionTileManager(dimension, sampler, PredictionMemoryBudget.SHARED, cache); }
-                        catch (RuntimeException | Error failure) { cache.close(); throw failure; }
-                        earlyManager.set(manager);
-                        minecraft.execute(() -> {
-                            // A different cache namespace may have already selected the full manager.
-                            if (earlyManager.get() != manager
-                                    || !acceptInstall(minecraft, dimension, active, "early-cache-install")) {
-                                manager.close();
-                                return;
-                            }
-                            var previous = MANAGERS.put(dimension, manager);
-                            if (previous != null) previous.close();
-                            manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
-                            profileReady = true;
-                            VSSLogger.info("VSS prediction cache ready: dimension=" + dimension.location()
-                                    + ", receivedToCacheMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
-                        });
-                    });
+                    }
                 });
             } catch (CancellationException cancelled) {
                 ClientWorldgenProfileDecoder.warn(key, "dimension-decode", active.getAsBoolean()

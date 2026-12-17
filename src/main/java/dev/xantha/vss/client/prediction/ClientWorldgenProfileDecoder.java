@@ -175,7 +175,16 @@ final class ClientWorldgenProfileDecoder {
                     java.util.Optional<ClientTerrainSampler> custom = PredictionTerrainBackends.open(
                             profile, profile.seed(), clientRegistries, registries, shared, active);
                     if (custom.isPresent()) {
-                        publish(profile, custom.get(), generatorRoot, registryRoot, legacyIdentity, active, ready);
+                        publish(profile, custom.get(), generatorRoot, registryRoot, legacyIdentity, active, (key, full) -> {
+                            try {
+                                PredictionCacheSampler.Warmup.verified(full, cacheReady);
+                            } catch (RuntimeException | LinkageError unavailable) {
+                                checkActive(active);
+                                warn(key, "early-cache", "continuing full initialization", unavailable);
+                            }
+                            checkActive(active);
+                            ready.accept(key, full);
+                        });
                         dimensionTiming.finish();
                         continue;
                     }
@@ -301,6 +310,8 @@ final class ClientWorldgenProfileDecoder {
         try {
             checkActive(active);
             sampler.bindDimensionType(generatorRoot);
+            PredictionCacheSampler.Warmup.beforeBinding();
+            checkActive(active);
             PredictionBackendSelection.bind(sampler, generatorRoot, registryRoot);
             VSSLogger.info("VSS terrain plan: dimension=" + profile.dimension() + ',' + sampler.predictionBackendDiagnostics());
             sampler.legacyCacheIdentity(legacyIdentity);
@@ -389,6 +400,12 @@ final class ClientWorldgenProfileDecoder {
                         generatorRoot.getAsJsonObject(FreeTerraForgedRuntime.FIELD),
                         profile.dimension(), profile.seed(), registries.access(), type);
                 FreeTerraForgedRuntime.initialize(generator, epoch, randomState);
+            }
+            try {
+                if (registries != null) PredictionCacheSampler.Warmup.routed(profile, generator.getBiomeSource(),
+                        registries.templates(), generatorRoot, registries.snapshotRoot());
+            } catch (RuntimeException | LinkageError unavailable) {
+                warn(profile.levelKey(), "early-cache", "continuing without read-ahead", unavailable);
             }
             LevelHeightAccessor profileHeights = LevelHeightAccessor.create(profile.minY(), profile.height());
             NoiseSettings noiseSettings = settings.noiseSettings().clampToHeightAccessor(profileHeights);

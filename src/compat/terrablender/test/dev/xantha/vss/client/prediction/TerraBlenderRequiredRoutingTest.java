@@ -77,7 +77,7 @@ class TerraBlenderRequiredRoutingTest {
         }
     }
 
-    private static WorldgenProfileS2CPayload routedProfile() {
+    static WorldgenProfileS2CPayload routedProfile() {
         var source = new JsonObject();
         source.addProperty("type", "minecraft:fixed");
         source.addProperty("biome", "minecraft:plains");

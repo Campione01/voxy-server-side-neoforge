@@ -51,6 +51,7 @@ final class PredictionSchedulePreparation {
         final int axis;
         final boolean scoped,dirty,dependency,mediumPath,frontier;
         private int band=-1;
+        private int cacheRank;
         private double distance=Double.NaN,projected=Double.NaN;
         Facts(Input input,PredictionTileKey key) {
             this.input=input;this.key=key;tile=input.residents().tiles().get(key);axis=tile==null?0:tile.cellAxis();
@@ -129,14 +130,25 @@ final class PredictionSchedulePreparation {
         // cached upgrade independently of generation priority and CPU admission.
         if (i.disk() != null) for (var key : i.desired()) {
             if (key.lod() < 0 || key.lod() >= i.layout().levelCount() || i.pending().contains(key)) continue;
-            if (i.now() - i.cacheMiss().getOrDefault(key, Long.MIN_VALUE / 2) >= 0
-                    && i.disk().cachedTerrainAxis(PredictionDiskCache.Key.terrain(key.tileX(), key.tileZ(), key.lod())) > i.axis(key))
-                cached.add(facts.computeIfAbsent(key,k->new Facts(i,k)));
+            if (i.now() - i.cacheMiss().getOrDefault(key, Long.MIN_VALUE / 2) < 0) continue;
+            var hint = i.disk().cachedTerrainHint(PredictionDiskCache.Key.terrain(key.tileX(), key.tileZ(), key.lod()));
+            if (hint.axis() == 0 || hint.axis() < i.axis(key)) continue;
+            var f = facts.computeIfAbsent(key,k->new Facts(i,k));
+            boolean visible = f.band() == PredictionWorkView.VISIBLE && !i.hidden().contains(key);
+            if (hint.axis() == f.axis) {
+                if (!visible || f.dirty || !hint.sameAxisUpgrade(f.tile)) continue;
+                f.cacheRank = 2;
+            } else {
+                // With no camera or classified band, keep distance order for resolution upgrades.
+                boolean visibleHole = f.tile == null && visible && (i.view() != null || i.bands().containsKey(key) || f.scoped);
+                f.cacheRank = visibleHole ? 0 : 1;
+            }
+            cached.add(f);
         }
         work.sort(Comparator.comparingInt(Request::priority).thenComparingDouble(Request::distance)
                 .thenComparingInt(request -> -request.key().lod()));
         cached.forEach(f->{f.band();f.distance();});
-        cached.sort(Comparator.comparingInt(Facts::band).thenComparingDouble(Facts::distance)
+        cached.sort(Comparator.comparingInt(Facts::band).thenComparingInt(f -> f.cacheRank).thenComparingDouble(Facts::distance)
                 .thenComparingInt(f -> f.axis > 0 ? 1 : 0).thenComparingInt(f -> -f.key.lod()));
         var reclaim = new ArrayList<PredictionTileKey>();
         if (i.reclaimNeeded()) {
