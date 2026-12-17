@@ -12,8 +12,12 @@ final class PredictionFarPolicy {
         double distance=distanceSquared(cameraX,cameraZ,tile.baseX(),tile.baseZ(),tile.span());
         if(outside(distance,exactRadius)) return !tile.approximateDecorations()
                 ? !tile.surfaceComplete() : tile.needsDecorationRefinement();
-        // In the exact band only fill bare, bounded tiles once. Never scatter over partial real plants.
-        return !scoped && distance>DIRECT_BLOCKS*DIRECT_BLOCKS && tile.span()<=PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS
+        // Wide parents may be the only visible surface during bootstrap.
+        // Admit their resident-column pass, not a full parent-wide world
+        // sampler pass once the terrain reaches completion resolution.
+        boolean residentPreview = tile.step() > 16;
+        return !scoped && distance>DIRECT_BLOCKS*DIRECT_BLOCKS
+                && (tile.span() <= PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS || residentPreview)
                 && !tile.surfaceComplete() && !tile.approximateDecorations() && !tile.hasVegetation();
     }
 
