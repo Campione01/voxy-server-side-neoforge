@@ -175,17 +175,24 @@ final class PredictionFarProjection {
             return offset < 0 ? bits >>> -offset : bits << offset;
         }
 
-        void vote(PredictionFarDecoration.MaterialVotes votes, long mask, int offset) {
-            if ((logs & mask) != 0) votes.log(logState, layers(logs & mask, offset));
+        private static int footprint(long bits) {
+            // Collapse the four Y bits of each column before extracting X/Z.
+            bits |= bits >>> 2;
+            bits |= bits >>> 1;
+            return (int)Long.compress(bits, 0x1111111111111111L);
+        }
+
+        void vote(PredictionFarDecoration.MaterialVotes votes, long mask, int offset, int patch) {
+            if ((logs & mask) != 0) votes.log(logState, layers(logs & mask, offset), patch);
             if (otherLogs != null) for (var entry : otherLogs.int2LongEntrySet()) {
                 long wood = entry.getLongValue() & mask;
-                if (wood != 0) votes.log(entry.getIntKey(), layers(wood, offset));
+                if (wood != 0) votes.log(entry.getIntKey(), layers(wood, offset), patch);
             }
             long bits = firstMask & mask;
-            votes.addStateWeight(firstState, Long.bitCount(bits), layers(bits, offset));
+            votes.addStateWeight(firstState, Long.bitCount(bits), layers(bits, offset), patch, footprint(bits));
             if (otherMasks != null) for (var entry : otherMasks.int2LongEntrySet()) {
                 bits = entry.getLongValue() & mask;
-                votes.addStateWeight(entry.getIntKey(), Long.bitCount(bits), layers(bits, offset));
+                votes.addStateWeight(entry.getIntKey(), Long.bitCount(bits), layers(bits, offset), patch, footprint(bits));
             }
         }
 
@@ -322,7 +329,8 @@ final class PredictionFarProjection {
                 votes = new PredictionFarDecoration.MaterialVotes(step);
                 cells.put(target, votes);
             }
-            entry.getValue().vote(votes, -1L, Math.floorMod(y, step));
+            int patch = (z % step / FINE) * (step / FINE) + x % step / FINE;
+            entry.getValue().vote(votes, -1L, Math.floorMod(y, step), patch);
         }
         return PredictionFarDecoration.packVotes(cells, CHUNK, step, bx, bz);
     }
@@ -345,7 +353,7 @@ final class PredictionFarProjection {
                 if (exact != null) exact.put(target, fine.singleState(masks[i]));
                 else {
                     var votes = new PredictionFarDecoration.MaterialVotes(step);
-                    fine.vote(votes, masks[i], -dy);
+                    fine.vote(votes, masks[i], -dy, 0);
                     states.put(target, votes);
                 }
             }
