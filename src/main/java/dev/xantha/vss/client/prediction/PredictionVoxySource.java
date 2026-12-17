@@ -293,6 +293,38 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
     }
 
+    // Above the template limit a whole tree can fit inside the terrain's
+    // top voxel. Sample a world-anchored 8x8 part of the footprint, retaining
+    // one exposed material instead of stacking every intersecting tree.
+    private static final class DistantCrown {
+        final int x, z;
+        long leaves;
+        int top = Integer.MIN_VALUE;
+        BlockState state;
+        String biome;
+
+        DistantCrown(int wx, int wz, int step) {
+            long hash = PredictionFarDecoration.mix(BlockPos.asLong(wx, 0, wz));
+            x = wx + ((int)hash & (step - 8));
+            z = wz + ((int)(hash >>> 32) & (step - 8));
+        }
+
+        void add(int minX, int minZ, int maxX, int maxZ, int y, BlockState material, String tint) {
+            int left = Math.max(0, minX - x), right = Math.min(8, maxX - x);
+            int front = Math.max(0, minZ - z), back = Math.min(8, maxZ - z);
+            if (left >= right || front >= back) return;
+            if (material.is(BlockTags.LEAVES)) {
+                long row = (1L << right) - (1L << left);
+                for (int i = front; i < back; i++) leaves |= row << (8 * i);
+            }
+            if (y > top || y == top && Block.getId(material) < Block.getId(state)) {
+                state = material;
+                top = y;
+                biome = tint;
+            }
+        }
+    }
+
     private static final class VolumeScratch {
         boolean busy;
         Tile[] owners=new Tile[1024],featureOwners=new Tile[1024],templateOwners=new Tile[1024];
@@ -1792,6 +1824,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if(vegetationVisible(tile,featureOwners[(z-z0)*(x1-x0)+x-x0],bx+x*step+step/2,bz+z*step+step/2)) {contributes=true;break;}
             if(contributes)contributors.merge(tile,2,(a,b)->a|b);
         }
+        DistantCrown[] distant = step > 16 ? new DistantCrown[area] : null;
+        // A Y face needs the same highest crown as a full section read.
+        int queryBottom = distant == null ? by + y0 * step : by;
+        int queryTop = distant == null ? by + y1 * step : by + width * step;
+        // Keep structures and other placed features authoritative over surface tint.
+        BitSet placed = distant == null ? null : new BitSet();
         // Clip vegetation to the actual footprint before reducing it to a material.
         // Finer partial blocks override overlapping coarse blocks, never their unknown air.
         for (int tileIndex=snapshot.size()-1;tileIndex>=0;tileIndex--) {
@@ -1800,8 +1838,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if(contribution==0) {if(!tile.features().isEmpty())skippedFeatureTiles.increment();continue;}
             featureQueries.increment();
             tile.featureIndex().intersect(
-                bx+x0*step-tile.baseX(),by+y0*step,bz+z0*step-tile.baseZ(),
-                bx+x1*step-tile.baseX(),by+y1*step,bz+z1*step-tile.baseZ(),scratch.hits);
+                bx+x0*step-tile.baseX(),queryBottom,bz+z0*step-tile.baseZ(),
+                bx+x1*step-tile.baseX(),queryTop,bz+z1*step-tile.baseZ(),scratch.hits);
             for(int selected=0;selected<scratch.hits.size();selected++) {
             int featureIndex=scratch.hits.getInt(selected);
             if((contribution & (featureIndex<tile.cityFeatures()?1:2))==0)continue;
@@ -1823,10 +1861,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int maxX=Math.min(x1,-Math.floorDiv(bx-tile.baseX()-ex,step));
             int maxZ=Math.min(z1,-Math.floorDiv(bz-tile.baseZ()-ez,step));
             int minY=Math.max(y0,Math.floorDiv(fy-by,step)), maxY=Math.min(y1,-Math.floorDiv(by-ey,step));
-            if(minX>=maxX || minZ>=maxZ || minY>=maxY) continue;
+            boolean woody=step>1 && !city && (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS));
+            if(minX>=maxX || minZ>=maxZ || minY>=maxY && !(distant != null && woody)) continue;
             int tx=Math.max(0,Math.min(tile.axis()-1,Math.floorDiv(fx,tile.step())));
             int tz=Math.max(0,Math.min(tile.axis()-1,Math.floorDiv(fz,tile.step())));
-            boolean woody=step>1 && !city && (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS));
             String biome=tile.columns()[tz*tile.axis()+tx].biome();
             long value=woody ? 0 : dev.xantha.vss.compat.VoxyFluidSurface.body(cachedMapper.map(state,biome),state,step);
             int surfaceY=Math.floorDiv(ey-1-by,step);
@@ -1837,8 +1875,17 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 Tile selectedOwner=selectedOwners[columnIndex];
                 if(city || template ? selectedOwner!=tile : !vegetationVisible(tile,selectedOwner,
                         bx+x*step+step/2,bz+z*step+step/2))continue;
+                if (distant != null && woody) {
+                    var crown = distant[columnIndex];
+                    if (crown == null)
+                        distant[columnIndex] = crown = new DistantCrown(bx + x * step, bz + z * step, step);
+                    crown.add(tile.baseX() + fx, tile.baseZ() + fz, tile.baseX() + ex, tile.baseZ() + ez,
+                            ey - 1, state, biome);
+                    continue;
+                }
                 for(int y=minY;y<maxY;y++) {
                     int index=outputIndex(width,face,x,y,z);
+                    if (placed != null) placed.set(index);
                     if (compactPreview && step == 1 && result[index] != (mapper.hasSkyLight() ? 15L << 56 : 0)) continue;
                     if (woody) {
                         int wx = bx + x * step, wy = by + y * step, wz = bz + z * step;
@@ -1870,6 +1917,28 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
         }
         long air = mapper.hasSkyLight() ? 15L << 56 : 0;
+        if (distant != null) for (int i = 0; i < area; i++) {
+            var crown = distant[i];
+            if (crown == null || crown.state == null) continue;
+            int y = Math.floorDiv(crown.top - by, step);
+            if (y < y0 || y >= y1) continue;
+            int x = x0 + i % (x1 - x0), z = z0 + i / (x1 - x0);
+            int index = outputIndex(width, face, x, y, z);
+            if (placed.get(index)) continue;
+            if (result[index] != air) {
+                // A well covered crown may share the top terrain voxel. Keep
+                // its height and never recolour buried terrain or a thin edge.
+                if (!crown.state.is(BlockTags.LEAVES) || Long.bitCount(crown.leaves) < 16) continue;
+                var ground = owners[i];
+                int cx = Math.clamp((crown.x - ground.baseX()) / ground.step(), 0, ground.axis() - 1);
+                int cz = Math.clamp((crown.z - ground.baseZ()) / ground.step(), 0, ground.axis() - 1);
+                var column = ground.columns()[cz * ground.axis() + cx];
+                int top = PredictionFarDecoration.solidTop(column);
+                if (top <= by + y * step || top > crown.top) continue;
+            }
+            result[index] = cachedMapper.map(crown.state, crown.biome);
+            if (lighting != null) lighting.opacity[index] = lighting.opacity(crown.state);
+        }
         for (var entry : scratch.canopy.int2ObjectEntrySet()) {
             int index = entry.getIntKey();
             // Terrain (including thin snow), structures and other placed blocks own their cells.

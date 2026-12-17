@@ -516,6 +516,17 @@ final class PredictionFarDecoration {
         return true;
     }
 
+    // A display column may end with a thin weather layer. Test the actual
+    // supporting block, without removing snow or treating snow blocks as soil.
+    private BlockState previewSoil(int x, int z, int top, BlockState surface) {
+        if (previewGround == null || !surface.is(Blocks.SNOW)) return surface;
+        int cx = Math.clamp((x - displayGround.baseX()) / displayGround.step(), 0, displayGround.axis() - 1);
+        int cz = Math.clamp((z - displayGround.baseZ()) / displayGround.step(), 0, displayGround.axis() - 1);
+        for (var run : displayGround.columns()[cz * displayGround.axis() + cx].runs())
+            if (run.top() == top - 1 && !run.state().isAir()) return run.state();
+        return surface;
+    }
+
     // Session-local scratch. Only tile-independent choices may enter the cross-LOD selection cache.
     private static final class SelectionBuffer {
         final ArrayList<Anchor> sites=new ArrayList<>();
@@ -548,9 +559,14 @@ final class PredictionFarDecoration {
                 for(var c:rule.choices){value-=c.weight;if(value<0){choice=c;break;}}
                 var model=choice.models.get((int)Long.remainderUnsigned(mix(hash^31),choice.models.size()));
                 if(omitTiny && model.height<=2 && !model.woody)continue;
-                if(!model.soils.isEmpty() && !supportsSoil(model,
-                        BuiltInRegistries.BLOCK.byId(support.topBlockIndex()).defaultBlockState()))continue;
-                buffer.sites.add(new Anchor(x,support.surfaceY(),z,hash,model));
+                int y = support.surfaceY();
+                if (!model.soils.isEmpty()) {
+                    var surface = BuiltInRegistries.BLOCK.byId(support.topBlockIndex()).defaultBlockState();
+                    var soil = previewSoil(x, z, y, surface);
+                    if (!supportsSoil(model, soil)) continue;
+                    if (soil != surface) y--;
+                }
+                buffer.sites.add(new Anchor(x,y,z,hash,model));
             }
         }
         buffer.selected=chosen;
