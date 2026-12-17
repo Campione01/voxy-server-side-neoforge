@@ -7,6 +7,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
@@ -97,45 +98,71 @@ final class PredictionFarDecoration {
     record Result(List<PredictionVoxySource.Box> boxes,List<Anchor> anchors) {}
     static class MaterialVotes {
         final int step;
-        int occupied;
-        boolean containsNonLeaves;
+        int occupied, leaves, leafLayers, logLayers;
         private int firstState, firstWeight;
+        private int leafState, leafWeight, otherState, otherWeight;
+        private int logState = -1, logWeight;
         private it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap otherWeights;
         MaterialVotes(int step) { this.step = step; }
 
-        void addWeight(BlockState state, int weight) {
-            if (weight > 0) addStateWeight(net.minecraft.world.level.block.Block.getId(state), weight);
+        void log(int state, int layers) {
+            logLayers |= layers;
+            if (logWeight == 0 && (logState < 0 || state < logState)) logState = state;
         }
-        void addStateWeight(int state, int weight) {
+
+        void addStateWeight(int state, int weight, int layers) {
             if (weight == 0) return;
             if (occupied == 0) firstState = state;
             occupied += weight;
-            if (state == firstState) firstWeight += weight;
+            int total;
+            if (state == firstState) total = firstWeight += weight;
             else {
                 if (otherWeights == null) otherWeights = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap(2);
-                otherWeights.addTo(state, weight);
+                total = otherWeights.addTo(state, weight) + weight;
+            }
+            var material = Block.stateById(state);
+            if (material.is(BlockTags.LEAVES)) {
+                leaves += weight;
+                leafLayers |= layers;
+                if (total > leafWeight || total == leafWeight && state < leafState) {
+                    leafState = state;
+                    leafWeight = total;
+                }
+            } else if (material.is(BlockTags.LOGS)) {
+                if (total > logWeight || total == logWeight && state < logState) {
+                    logState = state;
+                    logWeight = total;
+                }
+            } else if (total > otherWeight || total == otherWeight && state < otherState) {
+                otherState = state;
+                otherWeight = total;
             }
         }
         int weightOf(int state) {
             return state == firstState ? firstWeight : otherWeights == null ? 0 : otherWeights.get(state);
         }
-        boolean visible() {
-            return containsNonLeaves || occupied * 8 >= step * step * step;
+
+        // A distant tree can fit inside one cell. Only a woody core can support
+        // a sub-cell crown: require a quarter of a 4-wide core and a leaf majority.
+        private boolean crown(long world) {
+            if (leaves == 0 || leaves <= occupied - leaves) return false;
+            if (step <= 4 && logLayers == (1 << step) - 1) return false;
+            if (logLayers != 0 && step > 4 && leaves >= 4 * step) return true;
+            int volume = step * step * step;
+            return 4 * leaves > volume || 4 * leaves == volume && (mix(world) & 1) == 0;
         }
-        BlockState winner() {
-            if (!visible()) return Blocks.AIR.defaultBlockState();
-            int chosen = firstState, max = firstWeight;
-            if (otherWeights != null) for (var e : otherWeights.int2IntEntrySet()) {
-                if (e.getIntValue() > max || e.getIntValue() == max && e.getIntKey() < chosen) {
-                    chosen = e.getIntKey();
-                    max = e.getIntValue();
-                }
-            }
-            return net.minecraft.world.level.block.Block.stateById(chosen);
+
+        BlockState winner(long world) {
+            if (step == 1) return Block.stateById(firstState);
+            if (crown(world)) return Block.stateById(leafState);
+            if (logLayers != 0) return Block.stateById(logState);
+            return otherWeight == 0 ? Blocks.AIR.defaultBlockState() : Block.stateById(otherState);
         }
+
+        BlockState wood() { return Block.stateById(logState); }
     }
 
-    static final class Votes extends MaterialVotes {
+    static class Votes extends MaterialVotes {
         private final long[] coverage;
         private long firstCoverage;
 
@@ -145,23 +172,23 @@ final class PredictionFarDecoration {
             coverage = step <= 4 ? null : new long[(step * step * step + 63) / 64];
         }
         void add(BlockState state, int x, int z, int bottom, int top) {
-            containsNonLeaves |= !state.is(BlockTags.LEAVES);
+            int id = Block.getId(state);
+            if (state.is(BlockTags.LOGS)) log(id, (1 << top) - (1 << bottom));
+            int layers = 0;
             int weight = 0, bit = (z * step + x) * step + bottom, end = (z * step + x) * step + top;
             while (bit < end) {
                 int count = Math.min(end - bit, 64 - (bit & 63));
                 long mask = (-1L >>> (64 - count)) << (bit & 63);
-                if (coverage == null) {
-                    weight += Long.bitCount(mask & ~firstCoverage);
-                    firstCoverage |= mask;
-                } else {
-                    int word = bit >>> 6;
-                    weight += Long.bitCount(mask & ~coverage[word]);
-                    coverage[word] |= mask;
-                }
+                int word = bit >>> 6;
+                long fresh = mask & ~(coverage == null ? firstCoverage : coverage[word]);
+                if (coverage == null) firstCoverage |= mask;
+                else coverage[word] |= mask;
+                weight += Long.bitCount(fresh);
+                layers |= (int)(fresh >>> (bit & 63)) << (bit % step);
                 bit += count;
             }
             // Overlapping crowns cannot vote multiple times for the same fine voxel.
-            addWeight(state, weight);
+            addStateWeight(id, weight, layers);
         }
     }
 
@@ -625,7 +652,7 @@ final class PredictionFarDecoration {
             }
         }
         var projected = projection != null ? projection.finish()
-                : coarse ? packVotes(coarseVoxels, span, step) : boxes.build();
+                : coarse ? packVotes(coarseVoxels, span, step, bx, bz) : boxes.build();
         if (projection != null) emitted = projection.emitted;
         return new Result(projected,List.copyOf(sites));
     }
@@ -640,27 +667,68 @@ final class PredictionFarDecoration {
 
     static PredictionVoxyBoxes packVotes(
             it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<? extends MaterialVotes> votes,
-            int span, int step) {
-        return packStates(votes.keySet().toLongArray(), p -> votes.get(p).winner(), span, step);
+            int span, int step, int bx, int bz) {
+        long[] keys = votes.keySet().toLongArray();
+        Arrays.sort(keys);
+        var packed = new PackedRuns(span, step);
+        for (long p : keys) {
+            int px = BlockPos.getX(p), pz = BlockPos.getZ(p), y = BlockPos.getY(p);
+            var cell = votes.get(p);
+            var state = cell.winner(BlockPos.asLong(bx + px, y, bz + pz));
+            if (state.isAir()) continue;
+            // Even two adjacent accepted cells can have a gap between their leaf layers.
+            boolean crown = state.is(BlockTags.LEAVES);
+            int layers = crown ? cell.leafLayers : cell.logLayers != 0 ? cell.logLayers : (1 << step) - 1;
+            int wood = crown && step > 1 ? cell.logLayers & ~layers : 0;
+            while ((layers | wood) != 0) {
+                int start = Integer.numberOfTrailingZeros(layers | wood);
+                boolean stem = (wood & (1 << start)) != 0;
+                int end = start + Integer.numberOfTrailingZeros(~((stem ? wood : layers) >>> start));
+                packed.add(px, pz, y + start, y + end, stem ? cell.wood() : state);
+                if (stem) wood &= -1 << end;
+                else layers &= -1 << end;
+            }
+        }
+        return packed.finish();
     }
 
     static PredictionVoxyBoxes packStates(long[] keys, java.util.function.LongFunction<BlockState> stateAt,
                                           int span, int step) {
-        var boxes = new PredictionVoxyBoxes.Builder();
         Arrays.sort(keys);
-        for (int i = 0; i < keys.length;) {
-            long p = keys[i++];
-            int x = BlockPos.getX(p), z = BlockPos.getZ(p), bottom = BlockPos.getY(p), top = bottom + step;
-            BlockState state = stateAt.apply(p);
-            if (state.isAir()) continue;
-            while (i < keys.length && BlockPos.getX(keys[i]) == x && BlockPos.getZ(keys[i]) == z
-                    && BlockPos.getY(keys[i]) == top && stateAt.apply(keys[i]) == state) {
-                top += step;
-                i++;
-            }
-            boxes.add(x, bottom, z, Math.min(span, x + step), top, Math.min(span, z + step), state);
+        var packed = new PackedRuns(span, step);
+        for (long p : keys) {
+            var state = stateAt.apply(p);
+            int y = BlockPos.getY(p);
+            if (!state.isAir()) packed.add(BlockPos.getX(p), BlockPos.getZ(p), y, y + step, state);
         }
-        return boxes.build();
+        return packed.finish();
+    }
+
+    private static final class PackedRuns {
+        private final PredictionVoxyBoxes.Builder boxes = new PredictionVoxyBoxes.Builder();
+        private final int span, step;
+        private int x, z, bottom, top;
+        private BlockState pending;
+
+        PackedRuns(int span, int step) { this.span = span; this.step = step; }
+
+        void add(int px, int pz, int from, int to, BlockState material) {
+            if (pending != material || x != px || z != pz || top != from) {
+                flush();
+                x = px;
+                z = pz;
+                bottom = from;
+                pending = material;
+            }
+            top = to;
+        }
+
+        private void flush() {
+            if (pending != null)
+                boxes.add(x, bottom, z, Math.min(span, x + step), top, Math.min(span, z + step), pending);
+        }
+
+        PredictionVoxyBoxes finish() { flush(); return boxes.build(); }
     }
 
     Map<String,Object> stats() {
