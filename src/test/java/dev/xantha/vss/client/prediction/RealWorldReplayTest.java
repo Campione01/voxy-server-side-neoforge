@@ -148,6 +148,43 @@ class RealWorldReplayTest {
                 RealWorldReplay.transition("t", "P1p", "P1c", area, truth, before, after));
     }
 
+    /** Relative tolerance, the two-sigma floor for small expected counts, the never-zero rule and the one-sided wall check. */
+    @Test void acceptanceUsesRelativeToleranceSamplingFloorAndNeverZero() {
+        var area = new RealWorldReplay.Area("Q", RealWorldReplay.FX0, RealWorldReplay.FZ0,
+                RealWorldReplay.FX0 + 16, RealWorldReplay.FZ0 + 16);
+        java.util.function.BiFunction<Integer, double[], String> pass = (count, p) -> {
+            String[] row = RealWorldReplay.acceptance("v", "truth", area, 4, "m", p[0], count, 1000, p[1], p[2] != 0, p[3] != 0)
+                    .split("	");
+            return row[row.length - 1];
+        };
+        assertEquals("PASS", pass.apply(460, new double[]{.4, .15, 0, 0}));
+        assertEquals("FAIL", pass.apply(461, new double[]{.4, .15, 0, 0}));
+        assertEquals("PASS", pass.apply(340, new double[]{.4, .15, 0, 0}));
+        assertEquals("FAIL", pass.apply(339, new double[]{.4, .15, 0, 0}));
+        // Five expected cells: two standard deviations (4.47) exceed 35% of five.
+        assertEquals("PASS", pass.apply(9, new double[]{.005, .35, 1, 0}));
+        assertEquals("FAIL", pass.apply(10, new double[]{.005, .35, 1, 0}));
+        // Three expected cells may not vanish, although three is within the sampling floor.
+        assertEquals("PASS", pass.apply(0, new double[]{.003, .35, 0, 0}));
+        assertEquals("FAIL", pass.apply(0, new double[]{.003, .35, 1, 0}));
+        assertEquals("PASS", pass.apply(0, new double[]{.0015, .35, 1, 0}));
+        // Walls only fail upwards.
+        assertEquals("PASS", pass.apply(100, new double[]{.4, .15, 0, 1}));
+        assertEquals("FAIL", pass.apply(461, new double[]{.4, .15, 0, 1}));
+        var lod = new RealWorldReplay.Lod(1, 2, 1, new int[]{RealWorldReplay.SNOW, RealWorldReplay.LEAF},
+                new int[]{70, 71}, new int[2], 0);
+        var snowless = new boolean[RealWorldReplay.FSPAN * RealWorldReplay.FSPAN];
+        snowless[0] = snowless[1] = true;
+        int[] count = RealWorldReplay.shareCounts(area, lod, snowless);
+        assertEquals(2, count[0]);
+        assertEquals(1, count[1 + RealWorldReplay.SNOW]);
+        assertEquals(1, RealWorldReplay.leaf(count));
+        assertTrue(RealWorldReplay.falseSnow("v", "truth", area, 1, count).endsWith("0.5000	-	0.0	1	0.01	FAIL"));
+        snowless[0] = false;
+        count = RealWorldReplay.shareCounts(area, lod, snowless);
+        assertTrue(RealWorldReplay.falseSnow("v", "truth", area, 1, count).endsWith("0.0000	-	0.0	0	0.01	PASS"));
+    }
+
     @Test void metricSeparatesVerifiedWeatherFromSamplerSnow(@TempDir Path dir) throws Exception {
         var replay = replay(dir);
         var area = new RealWorldReplay.Area("Q", RealWorldReplay.FX0, RealWorldReplay.FZ0,

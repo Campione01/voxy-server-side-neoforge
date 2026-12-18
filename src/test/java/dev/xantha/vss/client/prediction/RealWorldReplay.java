@@ -738,6 +738,150 @@ class RealWorldReplay {
         return line.toString();
     }
 
+    // ------------------------------------------------------------------ acceptance
+
+    static final int[] ACCEPT_STEPS = {1, 2, 4, 8, 16};
+    static final String SHARE_HEADER = "version\tinput\tarea\tstep\tcolumns\t" + String.join("\t", CLASS_NAMES)
+            + "\tsnowlessCells\tsnowlessSnow";
+    static final String ACCEPT_HEADER = "version\tinput\tarea\tstep\tmetric\treference\tshare\trelative\texpected\tcount"
+            + "\ttolerance\tpass";
+
+    /** {columns, one count per class, snowless cells, snowless cells shown as snow}. */
+    static int[] shareCounts(Area area, Lod lod, boolean[] snowless) {
+        int[] count = new int[CLASS_NAMES.length + 3];
+        for (int iz = 0; iz < lod.nz(); iz++) for (int ix = 0; ix < lod.nx(); ix++) {
+            int i = iz * lod.nx() + ix;
+            if (!area.contains(FX0 + ix * lod.step(), FZ0 + iz * lod.step()) || lod.top()[i] == Integer.MIN_VALUE) continue;
+            count[0]++;
+            count[1 + lod.cls()[i]]++;
+            if (snowless != null && allSnowless(snowless, ix * lod.step(), iz * lod.step(), lod.step())) {
+                count[CLASS_NAMES.length + 1]++;
+                if (lod.cls()[i] == SNOW) count[CLASS_NAMES.length + 2]++;
+            }
+        }
+        return count;
+    }
+
+    static boolean allSnowless(boolean[] snowless, int x0, int z0, int step) {
+        for (int z = z0; z < z0 + step; z++) for (int x = x0; x < x0 + step; x++)
+            if (x >= FSPAN || z >= FSPAN || !snowless[z * FSPAN + x]) return false;
+        return true;
+    }
+
+    static String shareRow(String version, String input, Area area, int step, int[] count) {
+        var line = new StringBuilder(String.join("\t", version, input, area.name(), Integer.toString(step)));
+        for (int value : count) line.append('\t').append(value);
+        return line.toString();
+    }
+
+    static int leaf(int[] count) { return count[1 + PINK] + count[1 + BLUE] + count[1 + RED] + count[1 + LEAF]; }
+    static int bare(int[] count) { return count[1 + GRASS] + count[1 + GROUND]; }
+
+    /** Pass when the count is within the relative tolerance of the expected count, or within two standard deviations
+     * of it when fewer than about 20 cells are expected; a share above 0.2% must never vanish. */
+    static String acceptance(String version, String input, Area area, int step, String metric, double reference,
+                             int count, int columns, double tolerance, boolean nonZero, boolean upperOnly) {
+        double share = columns == 0 ? 0 : (double) count / columns, expected = reference * columns;
+        double slack = Math.max(tolerance * expected, 2 * Math.sqrt(expected));
+        double error = upperOnly ? count - expected : Math.abs(count - expected);
+        boolean pass = error <= slack && !(nonZero && reference > .002 && expected >= 1 && count == 0);
+        String relative = reference == 0 ? "-" : String.format(Locale.ROOT, "%+.1f", 100 * (share / reference - 1));
+        return String.join("\t", version, input, area.name(), Integer.toString(step), metric,
+                String.format(Locale.ROOT, "%.4f", reference), String.format(Locale.ROOT, "%.4f", share), relative,
+                String.format(Locale.ROOT, "%.1f", expected), Integer.toString(count),
+                String.format(Locale.ROOT, "%.2f", tolerance), pass ? "PASS" : "FAIL");
+    }
+
+    static String falseSnow(String version, String input, Area area, int step, int[] count) {
+        int cells = count[CLASS_NAMES.length + 1], snow = count[CLASS_NAMES.length + 2];
+        double share = cells == 0 ? 0 : (double) snow / cells;
+        return String.join("\t", version, input, area.name(), Integer.toString(step), "falseSnow", "0.0000",
+                String.format(Locale.ROOT, "%.4f", share), "-", "0.0", Integer.toString(snow), "0.01",
+                share <= .01 ? "PASS" : "FAIL");
+    }
+
+    /** Lines of every metric for one input, area and step; shares refer to the step-1 truth. */
+    static List<String> acceptanceLines(String version, String input, Area area, int step, int[] count, int[] truth1,
+                                        int[] truthSame) {
+        var lines = new ArrayList<String>();
+        int columns = count[0];
+        double t = truth1[0];
+        lines.add(acceptance(version, input, area, step, "leaf", leaf(truth1) / t, leaf(count), columns, .15, false, false));
+        for (int c : new int[]{PINK, BLUE, RED})
+            lines.add(acceptance(version, input, area, step, CLASS_NAMES[c], truth1[1 + c] / t, count[1 + c], columns, .35,
+                    true, false));
+        lines.add(acceptance(version, input, area, step, "snow", truth1[1 + SNOW] / t, count[1 + SNOW], columns, .15, false, false));
+        lines.add(acceptance(version, input, area, step, "bare", bare(truth1) / t, bare(count), columns, .15, false, false));
+        lines.add(acceptance(version, input, area, step, "walls", leaf(truth1) / t, leaf(count), columns, .15, false, true));
+        lines.add(falseSnow(version, input, area, step, count));
+        if (truthSame != null) lines.add(acceptance(version, input, area, step, "crownSnow",
+                truthSame[0] == 0 ? 0 : (double) truthSame[1 + SNOW] / truthSame[0], count[1 + SNOW], columns, .15, false, false));
+        return lines;
+    }
+
+    /** Columns whose step-1 truth top is not snow and whose biome cannot snow on that top. */
+    boolean[] snowless(Lod truth1) {
+        var result = new boolean[FSPAN * FSPAN];
+        var pos = new BlockPos.MutableBlockPos();
+        for (int z = 0; z < FSPAN; z++) for (int x = 0; x < FSPAN; x++) {
+            int wx = FX0 + x, wz = FZ0 + z, i = z * FSPAN + x;
+            if (!world.known(wx, wz) || truth1.top()[i] == Integer.MIN_VALUE || truth1.cls()[i] == SNOW) continue;
+            result[i] = !snowAt(climates, world.biome[world.at(wx, wz)], pos.set(wx, truth1.top()[i] + 1, wz));
+        }
+        return result;
+    }
+
+    /** The freeze emulation of the version on the classpath, or null before it existed. */
+    static java.lang.reflect.Method crownSnowMethod() {
+        for (var m : PredictionSnowCover.class.getDeclaredMethods())
+            if (m.getName().equals("crownSnow") && m.getParameterCount() == 3) {
+                m.setAccessible(true);
+                return m;
+            }
+        return null;
+    }
+
+    Map<Integer, Lod> strippedLods(String label, java.lang.reflect.Method freeze) throws Exception {
+        var lods = new LinkedHashMap<Integer, Lod>();
+        try (var source = new PredictionVoxySource()) {
+            source.window(FAR_CAMERA.x(), FAR_CAMERA.z(), 32768);
+            for (int z = FZ0; z < FZ0 + FSPAN; z += 256) for (int x = FX0; x < FX0 + FSPAN; x += 256) {
+                var tile = truthTile(world, x, z, truthSnowFeature, true);
+                source.put(freeze == null ? tile : (Tile) freeze.invoke(null, tile, sampler, null));
+            }
+            for (int step : STEPS) lods.put(step, read(source, step));
+            if (Boolean.parseBoolean(System.getProperty("replay.truth", "true"))) render(source, label + "-" + version, "");
+        }
+        return lods;
+    }
+
+    /** Truth, truth without snow on vegetation, and that stripped truth after the version's own freeze emulation. */
+    void acceptance(Map<Integer, Lod> truth) throws Exception {
+        var snowless = snowless(truth.get(1));
+        var inputs = new LinkedHashMap<String, Map<Integer, Lod>>();
+        inputs.put("truth", truth);
+        inputs.put("stripped", strippedLods("stripped", null));
+        var freeze = crownSnowMethod();
+        if (freeze != null) inputs.put("freeze", strippedLods("freeze", freeze));
+        var shares = new ArrayList<String>();
+        shares.add(SHARE_HEADER);
+        var lines = new ArrayList<String>();
+        lines.add(ACCEPT_HEADER);
+        for (var input : inputs.entrySet()) for (var area : AREAS) {
+            if (area.name().equals("S")) continue;
+            int[] truth1 = shareCounts(area, truth.get(1), snowless);
+            for (int step : ACCEPT_STEPS) {
+                int[] count = shareCounts(area, input.getValue().get(step), snowless);
+                shares.add(shareRow(version, input.getKey(), area, step, count));
+                lines.addAll(acceptanceLines(version, input.getKey(), area, step, count, truth1,
+                        input.getKey().equals("freeze") ? shareCounts(area, truth.get(step), snowless) : null));
+            }
+        }
+        Files.write(out.resolve("shares-" + version + ".tsv"), shares);
+        Files.write(out.resolve("acceptance-" + version + ".tsv"), lines);
+        for (var line : lines) if (line.endsWith("FAIL")) System.out.println("ACCEPT " + line);
+    }
+
     // ------------------------------------------------------------------ run
 
     final Path out = Path.of(System.getProperty("replay.out", "build/replay"));
@@ -817,9 +961,13 @@ class RealWorldReplay {
                 for (var area : AREAS) table.add(truthRow(version, truthSnowFeature ? "feature" : "run", area, lod));
             }
             Files.write(out.resolve("truth-" + version + ".tsv"), table);
-            if (Boolean.parseBoolean(System.getProperty("replay.truth", "true"))) render(source, "truth", "");
+            if (Boolean.parseBoolean(System.getProperty("replay.truth", "true"))) render(source, "truth-" + version, "");
         }
         System.out.printf(Locale.ROOT, "REPLAY truth ready seconds=%.1f%n", (System.nanoTime() - started) / 1e9);
+        if (Boolean.parseBoolean(System.getProperty("replay.acceptance", "false"))) {
+            acceptance(truth);
+            System.out.printf(Locale.ROOT, "REPLAY acceptance ready seconds=%.1f%n", (System.nanoTime() - started) / 1e9);
+        }
 
         // The settled view holds the parent, the far completion and the formal children together;
         // the source's own composition picks what each display level shows.
@@ -933,6 +1081,11 @@ class RealWorldReplay {
 
     /** snowAsFeature keeps ground snow as a placed block, like a verified formal placement with its matching box. */
     static Tile truthTile(World world, int baseX, int baseZ, boolean snowAsFeature) {
+        return truthTile(world, baseX, baseZ, snowAsFeature, false);
+    }
+
+    /** stripCrownSnow removes every snow layer above the ground, as a placement without a freeze pass would. */
+    static Tile truthTile(World world, int baseX, int baseZ, boolean snowAsFeature, boolean stripCrownSnow) {
         int span = 256;
         var columns = new Column[span * span];
         for (int z = 0; z < span; z++) for (int x = 0; x < span; x++) {
@@ -952,6 +1105,8 @@ class RealWorldReplay {
         }
         var blocks = placement(world, baseX, baseZ, span);
         if (!snowAsFeature) blocks.entrySet().removeIf(e -> groundSnowLayer(world, e.getKey(), e.getValue()));
+        if (stripCrownSnow) blocks.entrySet().removeIf(e -> e.getValue().is(Blocks.SNOW)
+                && !groundSnowLayer(world, e.getKey(), e.getValue()));
         var plants = PredictionVegetation.Tile.of(blocks, baseX, baseZ, span, 1, 1);
         return new Tile(key(baseX, baseZ, span), baseX, baseZ, span, span, 1, columns, List.of(), 256L + 4L * columns.length)
                 .withVegetation(plants, null, true);
