@@ -87,7 +87,8 @@ final class PredictionVegetation {
         @Override public int size() { return blocks.size(); }
     }
     // The weather pass finished but no freeze feature applied to the chunk: cacheable, yet no proof of absent snow.
-    private static final class ResolvedWeather extends java.util.AbstractMap<BlockPos, BlockState> {
+    private static final class ResolvedWeather extends java.util.AbstractMap<BlockPos, BlockState>
+            implements PredictionDiskCache.ResolvedWeather {
         private final Map<BlockPos, BlockState> blocks;
         ResolvedWeather(Map<BlockPos, BlockState> blocks) { this.blocks = blocks; }
         @Override public Set<Entry<BlockPos, BlockState>> entrySet() { return blocks.entrySet(); }
@@ -398,7 +399,7 @@ final class PredictionVegetation {
                     }
                     if (lease != null && (legacy != null || data == null || !data.canonical() || !data.weatherChecked()))
                         diskCache.writeSurfaceLater(lease, result, !weather || result instanceof VerifiedWeather
-                                || result instanceof ResolvedWeather, !weather || result instanceof VerifiedWeather);
+                                || result instanceof ResolvedWeather);
                 }
             }
             requireCurrent(generationCurrent);

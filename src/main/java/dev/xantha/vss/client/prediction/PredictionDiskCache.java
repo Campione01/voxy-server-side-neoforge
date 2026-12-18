@@ -733,19 +733,17 @@ final class PredictionDiskCache implements AutoCloseable {
         return write(lease, canonical ? 5 : 3, surfaceEncoder(blocks));
     }
 
-    CompletableFuture<Boolean> writeSurfaceLater(Lease lease, Map<BlockPos, BlockState> blocks, boolean canonical) {
-        return writeSurfaceLater(lease, blocks, canonical, canonical);
-    }
+    /** Surface blocks whose weather pass found no applicable freeze feature: checked, but not verified weather. */
+    interface ResolvedWeather { }
 
-    /** A checked record without verified weather finished its weather pass with no applicable freeze feature. */
-    CompletableFuture<Boolean> writeSurfaceLater(Lease lease, Map<BlockPos, BlockState> blocks, boolean checked, boolean verified) {
+    CompletableFuture<Boolean> writeSurfaceLater(Lease lease, Map<BlockPos, BlockState> blocks, boolean canonical) {
         if (blocks.size() > MAX_BLOCKS) return CompletableFuture.completedFuture(false);
-        int version = !checked ? 3 : verified ? 5 : SURFACE_RESOLVED;
         long bytes = 128L + blocks.size() * 112L;
         return defer(lease, bytes, 0, 1, 0, () -> {
             Map<BlockPos, BlockState> snapshot = new LinkedHashMap<>();
             blocks.forEach((pos, state) -> snapshot.put(pos.immutable(), state));
-            return new PendingWrite(retain(lease), version, surfaceEncoder(snapshot), bytes);
+            return new PendingWrite(retain(lease), !canonical ? 3 : blocks instanceof ResolvedWeather ? SURFACE_RESOLVED : 5,
+                    surfaceEncoder(snapshot), bytes);
         });
     }
 
