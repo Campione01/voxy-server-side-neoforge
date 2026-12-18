@@ -98,7 +98,9 @@ class PredictionSeamPacingTest {
 
                 // A whole turn admitted nothing after the paced refusal: the seam may go.
                 assertTrue((long) get(m, "generationEnqueues") < paced);
+                long before = (long) get(m, "generationEnqueues");
                 assertEquals("QUEUED", admit(m), "stalled lanes must not freeze the seam");
+                assertEquals(before + 16, get(m, "nextSeamTurn"), "a borrowed turn re-arms the opening pacing");
                 assertEquals(second, get(m, "seamInFlight"));
                 assertEquals(2L, get(m, "seamAdmissions"));
                 assertEquals(1, get(m, "nearGenerationAdmissions"), "a borrowed turn keeps the close burst");
@@ -117,10 +119,11 @@ class PredictionSeamPacingTest {
                 set(m, "nearGenerationAdmissions", 0);
                 assertTrue((long) get(m, "generationEnqueues") < (long) get(m, "nextSeamTurn"));
                 assertEquals("DEFERRED", admit(m), "turn pacing alone");
-                set(m, "nearGenerationAdmissions", 1);
+                set(m, "nearGenerationAdmissions", 3);
                 set(m, "generationEnqueues", (long) get(m, "nextSeamTurn"));
                 assertEquals("DEFERRED", admit(m), "close burst alone");
                 assertEquals("QUEUED", admit(m));
+                assertEquals(3, get(m, "nearGenerationAdmissions"), "a due fair turn stays due");
             }
         } finally { release.countDown(); }
     }
