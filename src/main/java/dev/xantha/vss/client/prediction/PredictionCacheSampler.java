@@ -61,18 +61,17 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
             if (!java.nio.file.Files.isDirectory(seed, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
             current.task = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                 var draft = new PredictionCacheSampler(profile, source, templates);
-                boolean prepared = false;
                 try {
                     draft.terrainBackendOverride("terrablender");
                     draft.bindDimensionType(generator);
                     PredictionBackendSelection.bind(draft, generator, registries);
                     draft.prepared = current.storage.openExisting(draft);
                     if (draft.prepared != null) draft.prepared.prime(current.x, current.z);
-                    prepared = true;
                     return draft;
-                } finally {
-                    // Any failure, including an Error, releases the opened cache here.
-                    if (!prepared) draft.close();
+                } catch (Throwable failure) {
+                    // Any failure, including an Error, releases the opened cache; a failing cleanup never hides it.
+                    try { draft.close(); } catch (RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
+                    throw failure;
                 }
             }, job -> Thread.ofPlatform().daemon().name("vss-cache-prepare").start(job));
         }

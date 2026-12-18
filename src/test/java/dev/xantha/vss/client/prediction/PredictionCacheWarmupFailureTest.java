@@ -74,4 +74,21 @@ class PredictionCacheWarmupFailureTest {
         verify(prepared).close();
         assertTrue(escaped instanceof AssertionError, "an unexpected error must not become an ordinary cache miss: " + escaped);
     }
+
+    @Test void aFailingCleanupDoesNotHideTheErrorThatCausedIt() throws Exception {
+        var storage = storage();
+        var prepared = mock(PredictionDiskCache.class);
+        doThrow(new AssertionError("prime invariant")).when(prepared).prime(anyInt(), anyInt());
+        doThrow(new IllegalStateException("close failed")).when(prepared).close();
+        when(storage.openExisting(any())).thenReturn(prepared);
+        var warmup = new PredictionCacheSampler.Warmup(storage, 0, 0);
+        Throwable escaped = null;
+        try {
+            route();
+        } finally {
+            try { warmup.close(); } catch (Throwable thrown) { escaped = thrown; }
+        }
+        assertTrue(escaped instanceof AssertionError, "the cleanup failure replaced the original error: " + escaped);
+        assertEquals("close failed", escaped.getSuppressed()[0].getMessage());
+    }
 }
