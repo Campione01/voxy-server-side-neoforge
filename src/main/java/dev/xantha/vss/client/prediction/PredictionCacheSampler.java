@@ -61,36 +61,48 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
             if (!java.nio.file.Files.isDirectory(seed, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
             current.task = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                 var draft = new PredictionCacheSampler(profile, source, templates);
+                boolean prepared = false;
                 try {
                     draft.terrainBackendOverride("terrablender");
                     draft.bindDimensionType(generator);
                     PredictionBackendSelection.bind(draft, generator, registries);
                     draft.prepared = current.storage.openExisting(draft);
                     if (draft.prepared != null) draft.prepared.prime(current.x, current.z);
+                    prepared = true;
                     return draft;
-                } catch (RuntimeException | LinkageError failure) {
-                    draft.close();
-                    return null;
+                } finally {
+                    // Any failure, including an Error, releases the opened cache here.
+                    if (!prepared) draft.close();
                 }
-            }, job -> Thread.ofPlatform().daemon().name("vss-cache-prepare").start(job))
-                    .exceptionally(failure -> {
-                        if (failure.getCause() instanceof VirtualMachineError fatal) throw fatal;
-                        return null;
-                    });
+            }, job -> Thread.ofPlatform().daemon().name("vss-cache-prepare").start(job));
+        }
+
+        // A recoverable failure is reported once and ends the warmup like a miss; other errors propagate.
+        private PredictionCacheSampler draft() {
+            try {
+                return task.join();
+            } catch (java.util.concurrent.CompletionException failed) {
+                task = null;
+                var cause = failed.getCause();
+                if (cause instanceof Error error && !(cause instanceof LinkageError)) throw error;
+                dev.xantha.vss.common.VSSLogger.warn("VSS early cache: preparation failed, continuing without read-ahead: "
+                        + cause);
+                return null;
+            }
         }
 
         // The pack assigns a per-dimension serial even to provisional namespace choices.
         // Complete the provisional binding first so the live sampler always owns the last serial.
         static void beforeBinding() {
             var current = CURRENT.get();
-            if (current != null && current.task != null) current.task.join();
+            if (current != null && current.task != null) current.draft();
         }
 
         static void verified(ClientTerrainSampler full, java.util.function.BiConsumer<
                 net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, ClientTerrainSampler> cacheReady) {
             var current = CURRENT.get();
             if (current == null || current.task == null || cacheReady == null) return;
-            var draft = current.task.join();
+            var draft = current.draft();
             if (draft == null || draft.prepared == null || !draft.matches(full)
                     || !dev.xantha.vss.config.VSSClientConfig.CONFIG.rememberTerrain) {
                 if (draft != null) draft.close();
@@ -106,7 +118,7 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
         @Override public void close() {
             if (previous == null) CURRENT.remove(); else CURRENT.set(previous);
             if (task != null) {
-                var draft = task.join();
+                var draft = draft();
                 if (draft != null) draft.close();
             }
         }
