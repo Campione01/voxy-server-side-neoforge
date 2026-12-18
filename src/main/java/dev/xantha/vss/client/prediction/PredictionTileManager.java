@@ -549,6 +549,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private volatile int seamX, seamZ;
     private int seamCursor;
     private long nextSeamTurn;
+    private long seamPacedAt = -1;
     private PredictionTileKey seamInFlight;
     private boolean seamTurn;
     private long seamAdmissions;
@@ -588,9 +589,20 @@ public final class PredictionTileManager implements AutoCloseable {
     // Borrow only the first close turn. Missing terrain still needs a real request
     // and goes through the usual parent, startup, capture and resource checks.
     private Admission admitSeam(int cx, int cz, long until) {
-        if (seamCandidates.isEmpty() || nearGenerationAdmissions != 0 || !generationReady
-                || generationEnqueues < nextSeamTurn || seamInFlight != null && pending.contains(seamInFlight))
+        if (seamCandidates.isEmpty() || !generationReady || seamInFlight != null && pending.contains(seamInFlight))
             return Admission.DEFERRED;
+        // The pacing counts other admissions. If the whole turn after a paced
+        // refusal admitted nothing, those lanes are stalled: take one turn, then
+        // leave them the next. A borrowed turn does not use up their close burst.
+        boolean borrowed = false;
+        if (nearGenerationAdmissions != 0 || generationEnqueues < nextSeamTurn) {
+            if (seamPacedAt != generationEnqueues) {
+                seamPacedAt = generationEnqueues;
+                return Admission.DEFERRED;
+            }
+            seamPacedAt = -1;
+            borrowed = true;
+        }
         boolean covered = coverageEstablished();
         if (!covered && !sampler.stagedSurface()) return Admission.DEFERRED;
         int count = Math.min(12, seamCandidates.size());
@@ -633,7 +645,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 // A cache-only probe owns the in-flight key but spends no generation turn.
                 if (before != generationEnqueues) {
                     nextSeamTurn = before + (covered ? NEAR_WORK_BURST + 1 : 16);
-                    nearGenerationAdmissions++;
+                    if (!borrowed) nearGenerationAdmissions++;
                     seamAdmissions++;
                 }
             }
