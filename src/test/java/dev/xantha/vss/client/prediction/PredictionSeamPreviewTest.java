@@ -43,7 +43,7 @@ class PredictionSeamPreviewTest {
                 512L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1), disk, PredictionCpuBudget.fixed(1));
         set(m, "unifiedVoxy", true);
         set(m, "workView", PredictionWorkView.of(8, 80, 8, 0, 0, 1, 70, 1.6));
-        set(m, "seamRadius", 128);
+        set(m, "seamPosition", new PredictionTileManager.SeamPosition(0, 0, 128));
         set(m, "seamCandidates", List.of(key));
         for (String name : List.of("desiredKeys", "voxyDetailTargets", "surfaceDesired"))
             ((Set<PredictionTileKey>)get(m, name)).add(key);
