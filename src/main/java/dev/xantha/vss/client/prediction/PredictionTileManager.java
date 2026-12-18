@@ -2428,7 +2428,9 @@ public final class PredictionTileManager implements AutoCloseable {
         synchronized(this) {
             if (diskCache == null || closed || revision != meshRevision.get()
                     || captureEpoch != captureEpochs.getOrDefault(tile.key(),0L)
-                    || ready.get(tile.key()) != tile || dirtyTiles.contains(tile.key())) return;
+                    || ready.get(tile.key()) != tile || dirtyTiles.contains(tile.key())
+                    // Plants without their weather result are never saved as a complete placement.
+                    || tile.data().weatherPending) return;
             if (tile.data().voxyTile.approximateDecorations())
                 window = partialSurfaceRanges.getOrDefault(tile.key(), window);
             lease=diskCache.lease(PredictionDiskCache.Key.voxels(tile.key().tileX(),tile.key().tileZ(),tile.key().lod()));
@@ -4344,7 +4346,7 @@ public final class PredictionTileManager implements AutoCloseable {
                                     scopePromoted && (voxelResident == null || voxelResident.scopeOnly()),voxelResident);
                             if (publishTile(completed,reservation,revision,captureEpoch,false,false,true,PredictionRelief.of(completed))) {
                                 reservation.completeBuild(completed.retainedHeapBytes(),0,false); reservation = null;
-                                if (completed.data().voxyTile != saved.voxels() && !completed.data().weatherPending)
+                                if (completed.data().voxyTile != saved.voxels())
                                     persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                                 voxelRestores.increment(); builtTiles.incrementAndGet();
                                 continueSurface = surfaceBuildReady(key);
@@ -4390,6 +4392,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     if(approximateSurface)complete=surfaceVoxels.surfaceComplete();
                     if(!complete && !approximateSurface && retainSurface)surfaceVoxels=surfaceVoxels.retainFeatures(base);
                     var mesh = PredictionVoxelData.forVoxy(surfaceVoxels);
+                    if (!complete && !approximateSurface && retainSurface)
+                        mesh.weatherPending = PredictionVoxelCache.weatherStillPending(surfaceVoxels, previousTerrain);
                     mesh.terrainRevision = previousTerrain.terrainRevision();
                     mesh.parentLod = previousTerrain.data().parentLod;
                     mesh.surfaceRefinement = previousTerrain.data().surfaceRefinement;
@@ -4596,6 +4600,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 else if (voxels != null && !surface && resident != null && localEdit)
                     voxels = voxels.afterLocalEdit(resident.data().voxyTile, editedCells::contains);
                 PredictionVoxelData mesh = PredictionVoxelData.forVoxy(voxels);
+                if (!surface && retainSurface) mesh.weatherPending = PredictionVoxelCache.weatherStillPending(voxels, resident);
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
                 int meshGridSize = cellAxis + 1;
                 ClientColumnSample[] meshSamples = cropMargin(samples, gridSize, meshGridSize);

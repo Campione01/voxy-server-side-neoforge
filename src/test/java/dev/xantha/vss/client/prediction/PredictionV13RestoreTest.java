@@ -244,10 +244,92 @@ class PredictionV13RestoreTest {
         assertFalse(tile.approximateDecorations());
         assertEquals(resident.data().voxyTile.features(), tile.features(), "the exact plants stay");
         weatherSettled(merged);
+        assertTrue(merged.data().weatherPending, "new grid points wait for placement; a pending merge is never saved");
         assertFalse(PredictionVoxelCache.improves(finer, merged), "the same record must not be restored again");
         assertFalse(new PredictionDiskCache.TerrainHint(16, PredictionVoxelCache.quality(finer)).sameAxisUpgrade(merged));
-        // The merged resident itself round-trips.
-        assertEquivalent(merged, roundTrip(merged, "merged").restore(4, false), sampler);
+    }
+
+    @Test void aLaterRestoreOverAPendingMergeKeepsItPending() {
+        var merged = refining(2).restore(2, false, verifiedExact());
+        assertTrue(merged.data().weatherPending);
+        var later = refining(1);
+        assertTrue(PredictionVoxelCache.improves(later, merged), "more finished terrain outranks the retained plants");
+        var restored = later.restore(3, false, merged);
+        assertEquals(merged.data().voxyTile.features(), restored.data().voxyTile.features());
+        assertTrue(restored.data().weatherPending, "the retained plants still wait for their weather");
+        weatherSettled(restored);
+    }
+
+    @Test void publicationsOverAPendingMergeKeepItPendingUntilPlacementVerifiesIt() throws Exception {
+        var sampler = sampler(0.8F);
+        try (var disk = new PredictionDiskCache(directory.resolve("pending"), 77); var m = new PredictionTileManager(Level.OVERWORLD,
+                sampler, new PredictionMemoryBudget(512L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1), disk)) {
+            set(m, "unifiedVoxy", true);
+            set(m, "generationReady", true);
+            set(m, "decorationRange", full);
+            int finest = m.layout().cellAxis(0);
+            assertTrue(finest > 16, "a finer terrain grid exists");
+            for (var name : List.of("desiredKeys", "terrainLeaves", "surfaceDesired")) ((Set<PredictionTileKey>) get(m, name)).add(KEY);
+            set(m, "terrainTargets", Map.of(KEY, finest));
+            set(m, "ordinaryTargets", Map.of(KEY, finest));
+            var ready = (Map<PredictionTileKey, PredictionTile>) get(m, "ready");
+            var surfaceReady = (Set<PredictionTileKey>) get(m, "surfaceReady");
+            var enqueue = PredictionTileManager.class.getDeclaredMethod("enqueue", PredictionTileKey.class,
+                    int.class, int.class, boolean.class, boolean.class);
+            enqueue.setAccessible(true);
+            // A cache-only placement finds no cached chunks; the tile stays pending and generation places it.
+            ready.put(KEY, pendingMerge());
+            assertEquals("QUEUED", enqueue.invoke(m, KEY, 0, 0, true, true).toString());
+            var placed = settle(m, ready);
+            assertEquals(16, placed.cellAxis());
+            weatherSettled(placed);
+            assertTrue(surfaceReady.contains(KEY));
+            // A finer terrain build keeps the exact placement, pending until placement covers the finer grid.
+            surfaceReady.remove(KEY);
+            ready.put(KEY, pendingMerge());
+            // Forget the chunks placed above, so the terrain build brings no weather of its own.
+            set(m, "vegetation", null);
+            assertEquals("QUEUED", enqueue.invoke(m, KEY, 0, 0, false, false).toString());
+            var finer = settle(m, ready);
+            assertTrue(finer.cellAxis() > 16, m.surfaceDiagnostics());
+            weatherSettled(finer);
+            assertTrue(surfaceReady.contains(KEY));
+        }
+    }
+
+    private static PredictionTile pendingMerge() {
+        var merged = PredictionVoxelCache.Data.snapshot(PredictionVoxelCacheTest.tile(KEY, 16, false))
+                .restore(2, false, verifiedExact());
+        assertTrue(merged.data().weatherPending);
+        return merged;
+    }
+
+    /** Waits until no job is queued and the resident no longer waits for placement. */
+    private static PredictionTile settle(PredictionTileManager m, Map<PredictionTileKey, PredictionTile> ready)
+            throws InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while ((m.pendingCount() > 0 || ready.get(KEY).data().weatherPending) && System.nanoTime() < until) Thread.sleep(5);
+        var tile = ready.get(KEY);
+        assertTrue(tile.data().voxyTile.surfaceComplete() && !tile.data().voxyTile.approximateDecorations());
+        assertFalse(tile.data().weatherPending, "placement never ran: " + m.surfaceDiagnostics());
+        return tile;
+    }
+
+    /** An exact axis-16 record whose terrain refinement still has the given number of unfinished points. */
+    private static PredictionVoxelCache.Data refining(int unfinished) {
+        var tile = PredictionVoxelCacheTest.tile(KEY, 16, false);
+        var progress = new ClientColumnSample[18 * 18];
+        for (int i = 0; i < progress.length; i++) progress[i] = i < unfinished ? pendingSample() : PredictionVoxelFixtures.sample(64);
+        var data = PredictionVoxelCache.Data.snapshot(tile);
+        return new PredictionVoxelCache.Data(data.voxels(), data.heights(), data.groundHeights(), data.samples(),
+                data.bounds(), null, progress);
+    }
+
+    private static ClientColumnSample pendingSample() {
+        return new ClientColumnSample(64, 64, 0, PredictionMaterialPalette.grassBlockIndex(), 0, 0, 0, 0, 0,
+                ClientColumnSample.FLAG_SURFACE_ONLY | ClientColumnSample.FLAG_SURFACE_PENDING, 0,
+                PredictionMaterialPalette.dirtIndex(), PredictionMaterialPalette.stoneIndex(),
+                ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN);
     }
 
     private static void assertEquivalent(PredictionTile live, PredictionTile restored, ClientTerrainSampler sampler) {
@@ -263,6 +345,7 @@ class PredictionV13RestoreTest {
         assertEquals(a.surfaceComplete(), b.surfaceComplete());
         assertEquals(a.templateFeatures(), b.templateFeatures());
         assertEquals(a.decorationStep(), b.decorationStep());
+        assertEquals(live.data().weatherPending, restored.data().weatherPending);
         for (int i = 0; i < live.samples().length; i++) {
             assertEquals(verified(live.samples()[i]), verified(restored.samples()[i]), "weather result at " + i);
             assertEquals(live.samples()[i], restored.samples()[i]);
@@ -299,6 +382,8 @@ class PredictionV13RestoreTest {
         var preview = lookup.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.SNOWY_PLAINS);
         return new ClientTerrainSampler(42, PredictionDecorationQueryTest.PROFILE) {
             @Override public ClientColumnSample sampleSurface(int x, int z) { return PredictionVoxelFixtures.sample(64); }
+            @Override public ClientColumnSample samplePreview(int x, int z, int step) { return PredictionVoxelFixtures.sample(64); }
+            @Override int surfaceColorForLod(int x, int y, int z, boolean preview) { return 0xff669944; }
             @Override List<String> cacheBiomes() { return List.of("minecraft:snowy_plains"); }
             @Override Holder<Biome> cacheBiomeHolder(int index) { return preview; }
             @Override NoiseBasedChunkGenerator generatorContext() { return generator; }

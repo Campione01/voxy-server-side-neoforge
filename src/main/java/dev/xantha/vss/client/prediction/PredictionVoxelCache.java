@@ -245,13 +245,19 @@ final class PredictionVoxelCache {
             payload.surfaceRefinement = refinement;
             // Retained plants claim complete placement, but new grid points have no weather result.
             payload.weatherPending = result != voxels && result.surfaceComplete() && !result.approximateDecorations()
-                    && weatherLost(meshSamples, result, previous);
+                    && (previous.data().weatherPending || weatherLost(meshSamples, result, previous));
             var progress = refinement == null ? new ClientColumnSample[0] : refinement;
             payload.retainedSampleObjects = PredictionSampleCompaction.compact(meshSamples,progress);
             payload.retainedVolumeBytes = PredictionSampleCompaction.volumeBytes(meshSamples,progress);
             return new PredictionTile(voxels.key(), heights, groundHeights == null ? heights : groundHeights,
                     meshSamples, payload, depth, System.nanoTime(), revision, voxels.axis(), voxels.step(), scopeOnly);
         }
+    }
+
+    /** Plants retained from a pending tile still wait for a complete placement to verify their weather. */
+    static boolean weatherStillPending(PredictionVoxySource.Tile retained, PredictionTile previous) {
+        return retained != null && previous != null && previous.data().weatherPending
+                && retained.surfaceComplete() && !retained.approximateDecorations();
     }
 
     private static boolean weatherLost(ClientColumnSample[] samples, PredictionVoxySource.Tile tile, PredictionTile previous) {
