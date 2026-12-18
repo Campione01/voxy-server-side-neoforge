@@ -64,8 +64,9 @@ class PredictionSeamSettingsTest {
         return (Map<Object, Long>)field.get(null);
     }
 
-    @Test void bothProgressWarningsRequireDebugLoggingAndStayRateLimited() throws Exception {
-        assertFalse(VSSClientConfig.CONFIG.debugLogging);
+    @Test void bothProgressWarningsRequireFarDiagnosticsAndStayRateLimited() throws Exception {
+        assertFalse(VSSClientConfig.CONFIG.farDiagnostics);
+        boolean debug = VSSClientConfig.CONFIG.debugLogging;
         var report = PredictionTileManager.class.getDeclaredMethod("reportScheduling", long.class);
         report.setAccessible(true);
         var seam = deadlines(PredictionTileManager.class, "SEAM_REPORT_TIMES");
@@ -84,18 +85,24 @@ class PredictionSeamSettingsTest {
             try (var render = mockStatic(RenderSystem.class); var log = mockStatic(VSSLogger.class)) {
                 render.when(RenderSystem::isOnRenderThread).thenReturn(true);
                 report.invoke(m, 1L);
+                // General debug logging no longer enables the two summaries.
+                VSSClientConfig.CONFIG.debugLogging = true;
+                report.invoke(m, 1L);
                 log.verifyNoInteractions();
                 assertTrue(seam.isEmpty() && rings.isEmpty());
-                VSSClientConfig.CONFIG.debugLogging = true;
+                VSSClientConfig.CONFIG.debugLogging = false;
+                VSSClientConfig.CONFIG.farDiagnostics = true;
                 report.invoke(m, 2L);
                 report.invoke(m, 3L);
                 log.verify(() -> VSSLogger.warn(startsWith("VSS seam scheduling: dimension=minecraft:overworld, radius=160,")));
                 log.verify(() -> VSSLogger.warn(startsWith("VSS far rings: dimension=minecraft:overworld,")));
-                VSSClientConfig.CONFIG.debugLogging = false;
+                VSSClientConfig.CONFIG.farDiagnostics = false;
                 report.invoke(m, 61_000_000_000L);
                 log.verifyNoMoreInteractions();
             }
         } finally {
+            VSSClientConfig.CONFIG.debugLogging = debug;
+            VSSClientConfig.CONFIG.farDiagnostics = false;
             seam.clear();
             seam.putAll(oldSeam);
             rings.clear();

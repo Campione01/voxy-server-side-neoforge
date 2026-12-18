@@ -737,7 +737,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private long nextRingReport, coveredPreviewsRetired;
 
     private void reportScheduling(long now) {
-        if (!VSSClientConfig.CONFIG.debugLogging) {
+        if (!VSSClientConfig.CONFIG.farDiagnostics) {
             // Drop any partial scan on a live config change, keeping the per-minute limits.
             farRings = null;
             return;
