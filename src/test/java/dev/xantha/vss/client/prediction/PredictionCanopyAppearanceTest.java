@@ -38,7 +38,7 @@ class PredictionCanopyAppearanceTest {
         }
     }
 
-    @Test void mixedCrownsKeepMinorityLeavesAndBreakUpSparseRuns() {
+    @Test void mixedCrownsKeepMinorityLeavesAndAcceptedSparseRuns() {
         var pink = Blocks.CHERRY_LEAVES.defaultBlockState();
         var blue = Blocks.SPRUCE_LEAVES.defaultBlockState();
         var boxes = new ArrayList<Box>();
@@ -57,6 +57,21 @@ class PredictionCanopyAppearanceTest {
             if((data[6*1024+i]&(0xfffffL<<27))==0) open++;
         }
         assertTrue(minority>0 && minority<128,"mixed stands must keep their less frequent leaf material");
-        assertTrue(open>0 && open<256,"sparse branches must leave some open columns");
+        assertEquals(0,open,"a sparse layer accepted as a crown is not thinned again");
+    }
+
+    /** winner() accepts these crowns; a position hash must not drop about half of them afterwards. */
+    @Test void acceptedSparseCrownIsNotThinnedAgainByPosition() {
+        var leaf = Blocks.SPRUCE_LEAVES.defaultBlockState();
+        var log = Blocks.SPRUCE_LOG.defaultBlockState();
+        for (int step : new int[]{8, 16}) {
+            var votes = new PredictionFarDecoration.Votes(step);
+            votes.add(log, 0, 0, 0, step);
+            int columns = step * step * 5 / 16;
+            for (int i = 0; i < columns; i++) votes.add(leaf, i % step, i / step, 1, 4);
+            assertSame(leaf, votes.winner(0));
+            for (int p = 0; p < 64; p++)
+                assertSame(leaf, votes.meshWinner(net.minecraft.core.BlockPos.asLong(p * step, 64, 0)), "step " + step + " cell " + p);
+        }
     }
 }

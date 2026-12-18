@@ -191,12 +191,6 @@ final class PredictionFarDecoration {
         BlockState meshWinner(long world) {
             var material = winner(world);
             if (step < 4 || !material.is(BlockTags.LEAVES)) return material;
-            int area = step * step;
-            if (leaves * 4 < area * step && (logLayers != 0 || Integer.bitCount(leafLayers) > 2)) {
-                long rank = mix(world ^ 0x7061746368L);
-                if (Long.remainderUnsigned(rank, 4L * area) >= 6L * columns)
-                    return Blocks.AIR.defaultBlockState();
-            }
             if (leafWeight == leaves) return material;
             // Choose among actual leaf states in proportion to occupied
             // voxels. Sorting keeps the result independent of insertion order.
