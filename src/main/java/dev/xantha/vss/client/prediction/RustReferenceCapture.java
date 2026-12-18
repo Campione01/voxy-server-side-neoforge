@@ -20,17 +20,39 @@ import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionPro
 /** Explicit, bounded reference export; never called by ordinary prediction builds. */
 public final class RustReferenceCapture {
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
+    public static final int MAX_AREA_SIDE = 1024;
+    static final String AREA_COLUMNS_HEADER = "x\tz\tsurfaceY\tfluidY\tfluid\tflags\tbiome\ttopBlock\tunderBlock\tdeepBlock"
+            + "\tsnowAt\tpreviewY\tpreviewFluidY\tpreviewFluid\tpreviewFlags\tpreviewBiome\tpreviewTopBlock";
     private RustReferenceCapture() { }
 
     public static void capture(Path directory, DimensionProfile profile, byte[] generator, byte[] registries,
                                ClientTerrainSampler context, int originX, int originZ) throws Exception {
+        capture(directory, profile, generator, registries, context, originX, originZ, null);
+    }
+
+    /** {@code area} is {x0,z0,x1,z1} from {@link #area(String)}, or null for the fixed 4x4 grids only. */
+    public static void capture(Path directory, DimensionProfile profile, byte[] generator, byte[] registries,
+                               ClientTerrainSampler context, int originX, int originZ, int[] area) throws Exception {
         try (var request = context.terrainRequest()) {
-            captureInRequest(directory, profile, generator, registries, context, originX, originZ);
+            captureInRequest(directory, profile, generator, registries, context, originX, originZ, area);
         }
     }
 
+    /** Parses the debug area "x0,z0,x1,z1" (end exclusive); blank means off. */
+    public static int[] area(String value) {
+        if (value == null || value.isBlank()) return null;
+        String[] parts = value.split(",", -1);
+        if (parts.length != 4) throw new IllegalArgumentException("referenceCaptureArea must be x0,z0,x1,z1: " + value);
+        int[] area = new int[4];
+        for (int i = 0; i < 4; i++) area[i] = Integer.parseInt(parts[i].strip());
+        long width = (long) area[2] - area[0], length = (long) area[3] - area[1];
+        if (width < 1 || length < 1 || width > MAX_AREA_SIDE || length > MAX_AREA_SIDE)
+            throw new IllegalArgumentException("referenceCaptureArea sides must be 1-" + MAX_AREA_SIDE + " blocks: " + value);
+        return area;
+    }
+
     private static void captureInRequest(Path directory, DimensionProfile profile, byte[] generator, byte[] registries,
-                                         ClientTerrainSampler context, int originX, int originZ) throws Exception {
+                                         ClientTerrainSampler context, int originX, int originZ, int[] area) throws Exception {
         Files.createDirectories(directory);
         for (String color : List.of("grass", "foliage")) {
             Path target = directory.resolve(color + "-colormap.png");
@@ -152,6 +174,7 @@ public final class RustReferenceCapture {
                     entry.add("nextLongSequence", values); line(rng, entry);
                 }
             }
+            if (area != null) captureArea(directory, context, area, manifest);
             JsonObject hashes = new JsonObject();
             try (var files = Files.list(directory)) {
                 for (Path file : files.filter(Files::isRegularFile).sorted().toList())
@@ -161,6 +184,110 @@ public final class RustReferenceCapture {
             manifest.addProperty("complete", true);
             write(directory.resolve("manifest.json"), JSON.toJson(manifest).getBytes(StandardCharsets.UTF_8));
         }
+    }
+
+    /**
+     * Every column of the debug area through this capture's own sampler, and the stamp of every chunk
+     * touching it. Live tiles over visited ground may use captured terrain instead of these samples.
+     */
+    private static void captureArea(Path directory, ClientTerrainSampler context, int[] area, JsonObject manifest) throws Exception {
+        long started = System.nanoTime();
+        JsonArray bounds = new JsonArray();
+        for (int value : area) bounds.add(value);
+        manifest.add("area", bounds);
+        manifest.addProperty("areaFormat", "vss-area-1");
+        manifest.addProperty("areaConventions", "bounds x0,z0,x1,z1 end exclusive; rows z-major; flags unsigned hex"
+                + " (snow 0x1, ice 0x2, approximate 0x8000000, surfaceOnly 0x10000000, noSurface 0x20000000);"
+                + " fluid 0 none, 1 water, 2 lava; fluidY equals surfaceY when dry, else sea level; biome sampled at surfaceY-1;"
+                + " snowAt is the biome precipitation at the sampler's snow-check height, not the snow flag;"
+                + " unindexed:N is a sampler-local index; vegetation rows are whole chunk stamps sorted x,z,y,"
+                + " not clipped to the area; a failure row means unknown, not empty");
+        manifest.addProperty("areaUsesCapturedTerrain", false);
+        manifest.addProperty("areaWeatherVerified", false);
+        try (Writer columns = writer(directory.resolve("area-columns.tsv.gz"))) {
+            manifest.addProperty("areaColumns", writeAreaColumns(columns, context, area));
+        }
+        manifest.addProperty("areaColumnsMillis", (System.nanoTime() - started) / 1_000_000L);
+        long stamped = System.nanoTime(), blocks = 0;
+        int chunks = 0, failures = 0;
+        var vegetation = new PredictionVegetation(context);
+        try (Writer features = writer(directory.resolve("area-vegetation.jsonl.gz"))) {
+            for (int cz = Math.floorDiv(area[1], 16); cz <= Math.floorDiv(area[3] - 1, 16); cz++)
+                for (int cx = Math.floorDiv(area[0], 16); cx <= Math.floorDiv(area[2] - 1, 16); cx++) {
+                    checkCancelled();
+                    JsonObject entry = new JsonObject(); entry.addProperty("chunkX", cx); entry.addProperty("chunkZ", cz);
+                    Map<BlockPos, BlockState> placed = null;
+                    try {
+                        placed = vegetation.chunk(cx, cz);
+                    } catch (RuntimeException failure) {
+                        if (cancelled(failure)) throw failure;
+                        // One unsupported feature must not hide the rest of the area; the row records it.
+                        entry.addProperty("failure", failure.toString());
+                        failures++;
+                    }
+                    if (placed != null) {
+                        entry.add("blocks", blocks(placed));
+                        blocks += placed.size();
+                    }
+                    line(features, entry);
+                    chunks++;
+                }
+        }
+        manifest.addProperty("areaChunks", chunks);
+        manifest.addProperty("areaChunkFailures", failures);
+        manifest.addProperty("areaVegetationBlocks", blocks);
+        manifest.addProperty("areaVegetationMillis", (System.nanoTime() - stamped) / 1_000_000L);
+        manifest.addProperty("areaVegetationDiagnostics", vegetation.diagnostics());
+        manifest.addProperty("areaSampleSource", "capture sampler; not the live captured-terrain or weather-verified path");
+        manifest.addProperty("areaMillis", (System.nanoTime() - started) / 1_000_000L);
+    }
+
+    private static boolean cancelled(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause())
+            if (cause instanceof java.util.concurrent.CancellationException || cause instanceof InterruptedException) return true;
+        return Thread.currentThread().isInterrupted();
+    }
+
+    /** One row per block column, z-major from (x0,z0); returns the row count. */
+    static long writeAreaColumns(Writer out, ClientTerrainSampler context, int[] area) throws IOException {
+        var names = new HashMap<Integer, String>();
+        out.write(AREA_COLUMNS_HEADER);
+        out.write('\n');
+        long rows = 0;
+        var row = new StringBuilder(160);
+        for (int z = area[1]; z < area[3]; z++) {
+            checkCancelled();
+            for (int x = area[0]; x < area[2]; x++) {
+                ClientColumnSample sample = context.sampleSurface(x, z), preview = context.samplePreview(x, z);
+                // Same height as the sampler's snow check: the water's top block when submerged.
+                int snowY = sample.fluid() == 1 ? sample.fluidY() - 1 : sample.surfaceY();
+                boolean snowAt = context.snowAt(sample.biomeIndex(), new BlockPos(x, snowY, z));
+                row.setLength(0);
+                row.append(x).append('\t').append(z).append('\t').append(sample.surfaceY()).append('\t')
+                        .append(sample.fluidY()).append('\t').append(sample.fluid()).append('\t')
+                        .append(Integer.toHexString(sample.flags())).append('\t').append(biomeName(context, names, sample.biomeIndex()))
+                        .append('\t').append(block(sample.topBlockIndex())).append('\t').append(block(sample.underBlockIndex()))
+                        .append('\t').append(block(sample.deepBlockIndex())).append('\t').append(snowAt ? 1 : 0).append('\t')
+                        .append(preview.surfaceY()).append('\t').append(preview.fluidY()).append('\t').append(preview.fluid())
+                        .append('\t').append(Integer.toHexString(preview.flags())).append('\t')
+                        .append(biomeName(context, names, preview.biomeIndex())).append('\t')
+                        .append(block(preview.topBlockIndex())).append('\n');
+                out.append(row);
+                rows++;
+            }
+        }
+        return rows;
+    }
+
+    private static String biomeName(ClientTerrainSampler context, Map<Integer, String> names, int index) {
+        String name = names.get(index);
+        if (name == null) {
+            var holder = index == ClientColumnSample.NO_BLOCK ? null : context.cacheBiomeHolder(index);
+            var key = holder == null ? null : holder.unwrapKey().orElse(null);
+            name = holder == null ? "unindexed:" + index : key == null ? "inline" : key.location().toString();
+            names.put(index, name);
+        }
+        return name;
     }
 
     private static void sampleDensity(Writer density, Writer noises, ClientTerrainSampler context,

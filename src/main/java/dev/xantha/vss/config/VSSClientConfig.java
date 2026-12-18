@@ -64,6 +64,8 @@ public class VSSClientConfig extends JsonConfig {
     public boolean debugLogging = false;
     /** Periodic far-ring and seam-scheduling WARN summaries; independent of debugLogging. */
     public boolean farDiagnostics = false;
+    /** Debug-only area for the reference capture command: "x0,z0,x1,z1" in blocks; blank is off. */
+    public String referenceCaptureArea = "";
 
     @Override
     protected String getFileName() {
@@ -109,6 +111,7 @@ public class VSSClientConfig extends JsonConfig {
         help.put("predictionPausedFps", "预测开启时，单人游戏真正暂停后的帧率上限；默认 30，0 关闭；保留更低的原有上限，恢复游戏立即解除。多人游戏菜单不受影响。");
         help.put("debugLogging", "是否输出客户端 VSS 调试日志；默认 false。");
         help.put("farDiagnostics", "是否每分钟输出远景分环（VSS far rings）和交界排程（VSS seam scheduling）两行诊断；默认 false，与 debugLogging 无关。");
+        help.put("referenceCaptureArea", "调试用：/vssclient prediction capture 额外导出的方块区域，格式 \"x0,z0,x1,z1\"（含起点、不含终点，每边 1-1024 格），写出该区域逐列的取样器结果和植被盖印；默认空字符串表示关闭，不影响预测、缓存和显示。");
         return help;
     }
 
@@ -162,6 +165,7 @@ public class VSSClientConfig extends JsonConfig {
         if ("custom".equals(performanceTier) && predictionWorkerThreads == 0)
             predictionWorkerThreads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
         predictionRefinementWorkers = clamp(predictionRefinementWorkers, 0, 32);
+        if (referenceCaptureArea == null) referenceCaptureArea = "";
         if (predictionDetail == null) predictionDetail = "normal";
         predictionDetail = switch (predictionDetail.toLowerCase(java.util.Locale.ROOT)) {
             case "low", "normal", "high", "extreme" -> predictionDetail.toLowerCase(java.util.Locale.ROOT);

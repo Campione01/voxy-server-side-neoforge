@@ -24,6 +24,11 @@ public final class RustReferenceExport {
         var dimension = minecraft.level.dimension().location();
         var selected = payload.dimensions().stream().filter(p -> p.dimension().equals(dimension)).findFirst();
         if (selected.isEmpty()) return CompletableFuture.failedFuture(new IllegalStateException("No profile for current dimension"));
+        String areaText = dev.xantha.vss.config.VSSClientConfig.CONFIG.referenceCaptureArea;
+        final int[] area;
+        if (areaText == null || areaText.isBlank()) area = null;
+        else try { area = RustReferenceCapture.area(areaText); }
+        catch (IllegalArgumentException invalid) { return CompletableFuture.failedFuture(invalid); }
         if (!RUNNING.compareAndSet(false, true)) return CompletableFuture.failedFuture(new IllegalStateException("A reference capture is already running"));
         var access = minecraft.getConnection().registryAccess();
         int x = minecraft.player.getBlockX() - 2, z = minecraft.player.getBlockZ() - 2;
@@ -54,7 +59,7 @@ public final class RustReferenceExport {
                         profile.generatorRawSize(), WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
                 var decoded = ClientWorldgenRegistries.decode(JsonParser.parseString(new String(registries, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject(), access);
                 var context = ClientWorldgenProfileDecoder.decodeJavaSampler(profile, generator, decoded, access);
-                RustReferenceCapture.capture(output, profile, generator, registries, context, x, z);
+                RustReferenceCapture.capture(output, profile, generator, registries, context, x, z, area);
                 return output;
             } catch (Exception failure) { throw new CompletionException(failure); }
             finally { RUNNING.set(false); }
