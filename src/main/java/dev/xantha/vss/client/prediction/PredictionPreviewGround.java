@@ -11,6 +11,7 @@ final class PredictionPreviewGround {
     private final Map<String,Integer> biomes = new HashMap<>();
     private final ClientColumnSample[] samples;
     private final Surface surface;
+    private final ClientColumnSample[] anchors;
 
     PredictionPreviewGround(PredictionVoxySource.Tile tile, List<String> names) {
         this(tile, names, null);
@@ -20,6 +21,7 @@ final class PredictionPreviewGround {
         this.tile = tile;
         surface = grid != null && grid.length == (tile.axis() + 1) * (tile.axis() + 1)
                 ? new Surface(tile, grid) : null;
+        anchors = surface == null ? null : grid;
         for (int i=0; i<names.size(); i++) biomes.putIfAbsent(names.get(i), i);
         samples = new ClientColumnSample[tile.columns().length];
     }
@@ -41,6 +43,15 @@ final class PredictionPreviewGround {
                 heights[i] = s != null && s.hasSurface() && !s.hasFluid() && !s.cityGround() && !s.captured()
                         ? s.surfaceY() : Integer.MIN_VALUE;
             }
+        }
+
+        boolean supports(PredictionVoxySource.Tile tile, int x, int z, int span) {
+            if (tile.step() != step) return false;
+            int dx = x - tile.baseX(), dz = z - tile.baseZ();
+            for (int cz = dz / step; cz <= (dz + span - 1) / step + 1; cz++)
+                for (int cx = dx / step; cx <= (dx + span - 1) / step + 1; cx++)
+                    if (heights[cz * stride + cx] == Integer.MIN_VALUE) return false;
+            return true;
         }
 
         int offset(int dx, int dz, int base) {
@@ -65,6 +76,15 @@ final class PredictionPreviewGround {
                     ? cap.bottom() : cap.top());
         }
 
+        // Interpolated heights cannot exceed their four corners. Include
+        // the retained positive margin and the possible one-block snow cap.
+        int upperBound(int tileStep, int unshifted) {
+            if (step != tileStep) return unshifted;
+            int top = unshifted;
+            for (int h : heights) if (h != Integer.MIN_VALUE) top = Math.max(top, h + 1);
+            return top;
+        }
+
         long bytes() { return 48L + 4L * heights.length; }
         @Override public boolean equals(Object other) {
             return other instanceof Surface s && step == s.step && java.util.Arrays.equals(heights, s.heights);
@@ -77,6 +97,16 @@ final class PredictionPreviewGround {
         int dx = Math.clamp(x - tile.baseX(), 0, tile.span() - 1);
         int dz = Math.clamp(z - tile.baseZ(), 0, tile.span() - 1);
         return fallback + surface.offset(dx, dz, fallback);
+    }
+
+    // Biome IDs are categorical. Pick the nearest known grid point,
+    // including the positive halo, rather than shifting borders a full cell.
+    int biomeAt(int x, int z, int fallback) {
+        if (anchors == null) return fallback;
+        int cx = Math.clamp((x - tile.baseX() + tile.step()/2) / tile.step(), 0, tile.axis());
+        int cz = Math.clamp((z - tile.baseZ() + tile.step()/2) / tile.step(), 0, tile.axis());
+        var sample = anchors[cz * (tile.axis() + 1) + cx];
+        return sample == null || sample.biomeIndex() < 0 || sample.captured() ? fallback : sample.biomeIndex();
     }
 
     ClientColumnSample sample(int x, int z) {

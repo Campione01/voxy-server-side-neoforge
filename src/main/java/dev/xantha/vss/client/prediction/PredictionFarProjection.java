@@ -377,10 +377,22 @@ final class PredictionFarProjection {
     // The fine view remains the ordinary feature list. Coarser views store
     // only one material per accepted cell and reuse the existing box index.
     record Levels(PredictionVoxyBoxes eight, PredictionVoxyBoxes sixteen, int bottom, int top,
-                  PredictionPreviewGround.Surface surface) {
+                  PredictionPreviewGround.Surface surface, long distantBoxes, long distantIndex) {
+        Levels(PredictionVoxyBoxes eight, PredictionVoxyBoxes sixteen, int bottom, int top,
+               PredictionPreviewGround.Surface surface) {
+            this(eight, sixteen, bottom, top, surface, 0, 0);
+        }
+
+        // Far-ring reporting reads these totals directly. Include only the
+        // preview share of the derived view, not city or exact geometry.
+        Levels withDistant(long boxes, long index) {
+            return boxes == distantBoxes && index == distantIndex ? this
+                    : new Levels(eight, sixteen, bottom, top, surface, boxes, index);
+        }
+
         PredictionVoxyBoxes forStep(int step) { return step == 16 ? sixteen : eight; }
-        long boxBytes() { return 32L + eight.bytes() + sixteen.bytes() + (surface == null ? 0 : surface.bytes()); }
-        long indexBytes() { return PredictionVoxyFeatures.of(eight).bytes() + PredictionVoxyFeatures.of(sixteen).bytes(); }
+        long boxBytes() { return 48L + distantBoxes + eight.bytes() + sixteen.bytes() + (surface == null ? 0 : surface.bytes()); }
+        long indexBytes() { return distantIndex + PredictionVoxyFeatures.of(eight).bytes() + PredictionVoxyFeatures.of(sixteen).bytes(); }
         int count() { return eight.size() + sixteen.size(); }
     }
     record Views(PredictionVoxyBoxes fine, Levels levels) { }
@@ -482,7 +494,7 @@ final class PredictionFarProjection {
                     var cell = e.getValue();
                     var votes = new PredictionFarDecoration.MaterialVotes(FINE);
                     cell.vote(votes, -1L, 0, 0);
-                    var state = votes.winner(BlockPos.asLong(bx + ox + x, y, bz + oz + z));
+                    var state = votes.meshWinner(BlockPos.asLong(bx + ox + x, y, bz + oz + z));
                     if (!state.isAir()) {
                         int layers = state.is(BlockTags.LEAVES) ? votes.leafLayers
                                 : state.is(BlockTags.LOGS) ? votes.logLayers : 15;
@@ -525,7 +537,7 @@ final class PredictionFarProjection {
             for (var e : cells.long2ObjectEntrySet()) {
                 long p = e.getLongKey();
                 int x = ox + BlockPos.getX(p), y = BlockPos.getY(p), z = oz + BlockPos.getZ(p);
-                var state = e.getValue().winner(BlockPos.asLong(bx + x, y, bz + z));
+                var state = e.getValue().meshWinner(BlockPos.asLong(bx + x, y, bz + z));
                 if (!state.isAir()) {
                     bottomY = Math.min(bottomY, y);
                     topY = Math.max(topY, y + size);

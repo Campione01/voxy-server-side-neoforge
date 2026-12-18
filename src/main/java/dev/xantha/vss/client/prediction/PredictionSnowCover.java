@@ -73,6 +73,7 @@ final class PredictionSnowCover {
         Column[] columns = null;
         IdentityHashMap<Column, Column> covered = null;
         IdentityHashMap<Column, Column> uncovered = null;
+        java.util.BitSet snowBoxes = null;
         long extra = 0;
         String lastBiome = null;
         int index = -1;
@@ -85,7 +86,13 @@ final class PredictionSnowCover {
             int cell = z * axis + x;
             var column = raw.columns()[cell];
             int y = sample.surfaceY();
-            if (!checked) {
+            if (checked) {
+                // Verification survives a terrain-only disk record. Only an actual
+                // placement at this sample can take over its weather layer.
+                if (snowBoxes == null) snowBoxes = matchingSnow(raw, raw.boxes(),
+                        raw.cityFeatures() + raw.templateFeatures(), samples);
+                if (!snowBoxes.get(cell)) continue;
+            } else {
                 if (lastBiome != column.biome()) {
                     lastBiome = column.biome();
                     index = indices.getOrDefault(lastBiome, -1);
@@ -113,7 +120,52 @@ final class PredictionSnowCover {
         }
         return columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
-                raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels());
+                raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels(), raw.distantView());
+    }
+
+    // Match the sample point and height, not just any snow in the same
+    // chunk. A city roof or a snow-covered tree does not own ground snow.
+    private static java.util.BitSet matchingSnow(Tile tile, PredictionVoxyBoxes boxes, int start,
+                                                  ClientColumnSample[] samples) {
+        var matches = new java.util.BitSet();
+        int step = tile.step(), axis = tile.axis();
+        for (int i = start; i < boxes.size(); i++) {
+            if (!boxes.state(i).is(Blocks.SNOW)) continue;
+            int x0 = Math.max(0, Math.ceilDiv(boxes.coordinate(i, 0), step));
+            int z0 = Math.max(0, Math.ceilDiv(boxes.coordinate(i, 2), step));
+            int x1 = Math.min(axis, Math.ceilDiv(boxes.coordinate(i, 3), step));
+            int z1 = Math.min(axis, Math.ceilDiv(boxes.coordinate(i, 5), step));
+            for (int z = z0; z < z1; z++) for (int x = x0; x < x1; x++) {
+                int cell = z * axis + x;
+                int y;
+                if (samples != null) {
+                    var sample = samples[z * (axis + 1) + x];
+                    if (sample == null) continue;
+                    y = sample.surfaceY();
+                } else {
+                    var original = tile.columns()[cell].sampledSnow();
+                    if (original == null) continue;
+                    y = original.runs().getLast().bottom();
+                }
+                if (boxes.coordinate(i, 1) <= y && y < boxes.coordinate(i, 4)) matches.set(cell);
+            }
+        }
+        return matches;
+    }
+
+    // Window changes reuse the resident preview without re-running weather.
+    static Column[] afterClip(Tile tile, PredictionVoxyBoxes kept, int start) {
+        Column[] result = tile.columns();
+        java.util.BitSet matches = null;
+        for (int i = 0; i < result.length; i++) {
+            var original = result[i].sampledSnow();
+            if (original == null) continue;
+            if (matches == null) matches = matchingSnow(tile, kept, start, null);
+            if (matches.get(i)) continue;
+            if (result == tile.columns()) result = result.clone();
+            result[i] = original;
+        }
+        return result;
     }
 
     // A FLAG_SNOW column may already contain a synthetic layer. Actual snow
@@ -127,7 +179,7 @@ final class PredictionSnowCover {
             if (run.top() == y && run.state().hasProperty(BlockStateProperties.SNOWY))
                 result.set(i, new Run(run.bottom(), y, run.state().setValue(BlockStateProperties.SNOWY, false)));
         }
-        return new Column(List.copyOf(result), column.biome());
+        return new Column(List.copyOf(result), column.biome(), column);
     }
 
     private static Column cover(Column column, int y) {

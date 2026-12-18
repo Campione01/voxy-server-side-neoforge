@@ -186,19 +186,44 @@ final class PredictionFarDecoration {
             return otherWeight == 0 ? Blocks.AIR.defaultBlockState() : Block.stateById(otherState);
         }
 
+        // Occlusion is governed by the projected area, not just the
+        // existence of a branch. Preserve dense cores and thin, compact tips.
+        BlockState meshWinner(long world) {
+            var material = winner(world);
+            if (step < 4 || !material.is(BlockTags.LEAVES)) return material;
+            int area = step * step;
+            if (leaves * 4 < area * step && (logLayers != 0 || Integer.bitCount(leafLayers) > 2)) {
+                long rank = mix(world ^ 0x7061746368L);
+                if (Long.remainderUnsigned(rank, 4L * area) >= 6L * columns)
+                    return Blocks.AIR.defaultBlockState();
+            }
+            if (leafWeight == leaves) return material;
+            // Choose among actual leaf states in proportion to occupied
+            // voxels. Sorting keeps the result independent of insertion order.
+            int pick = (int)Long.remainderUnsigned(mix(world ^ 0x6c656166L), leaves);
+            int[] ids = Arrays.copyOf(otherWeights.keySet().toIntArray(), otherWeights.size() + 1);
+            ids[ids.length - 1] = firstState;
+            Arrays.sort(ids);
+            for (int id : ids) {
+                var candidate = Block.stateById(id);
+                if (candidate.is(BlockTags.LEAVES) && (pick -= weightOf(id)) < 0) return candidate;
+            }
+            return material;
+        }
+
         BlockState wood() { return Block.stateById(logState); }
     }
 
     static class Votes extends MaterialVotes {
-        private final long[] coverage;
+        private long[] coverage;
         private long firstCoverage;
 
         Votes(int step) {
             super(step);
-            // Most distant leaf cells at spacing 4 fit in one word, with no extra allocation.
-            coverage = step <= 4 ? null : new long[(step * step * step + 63) / 64];
         }
         void add(BlockState state, int x, int z, int bottom, int top) {
+            // Projected winners never need a fine-voxel union.
+            if (step > 4 && coverage == null) coverage = new long[(step * step * step + 63) / 64];
             int id = Block.getId(state);
             int patch = (z >> 2) * (step >> 2) + (x >> 2);
             if (state.is(BlockTags.LOGS)) log(id, (1 << top) - (1 << bottom), patch);
@@ -540,7 +565,8 @@ final class PredictionFarDecoration {
         var ground = supplied != null ? supplied : anchorGrid != null ? anchorGrid.get(anchorX,anchorZ)
                 : previewGround==null ? anchorGround.at(cx,cz,this::checkCurrent) : previewGround.sample(anchorX,anchorZ);
         if (previewGround==null) anchorSamples++;
-        int biome=ground.biomeIndex();
+        int biome = previewGround == null ? ground.biomeIndex()
+                : previewGround.biomeAt(anchorX, anchorZ, ground.biomeIndex());
         int chosen=0;
         if(ground.hasSurface() && !ground.hasFluid())for(var rule:biomeRules.getOrDefault(biome,List.of())) {
             // Each rule owns its random stream. A discarded rule cannot shift another tree.
@@ -553,8 +579,10 @@ final class PredictionFarDecoration {
                 int z=candidate==0?anchorZ:cz*5+(int)Long.remainderUnsigned(mix(hash^17),5)-2;
                 var support=candidate==0?ground:previewGround==null ? anchorGround.sample(x,z,this::checkCurrent) : previewGround.sample(x,z);
                 if(candidate!=0 && previewGround==null)anchorSamples++;
+                int localBiome = previewGround == null ? support.biomeIndex()
+                        : previewGround.biomeAt(x, z, support.biomeIndex());
                 if(!support.hasSurface() || support.hasFluid()
-                        || support.biomeIndex()!=biome && !biomeRules.getOrDefault(support.biomeIndex(),List.of()).contains(rule))continue;
+                        || localBiome!=biome && !biomeRules.getOrDefault(localBiome,List.of()).contains(rule))continue;
                 chosen++;
                 double value=unit(mix(hash^23))*rule.count;
                 Choice choice=rule.choices.getLast();
