@@ -215,15 +215,15 @@ final class PredictionFarDecoration {
     }
 
     static class Votes extends MaterialVotes {
-        private final long[] coverage;
+        private long[] coverage;
         private long firstCoverage;
 
         Votes(int step) {
             super(step);
-            // Most distant leaf cells at spacing 4 fit in one word, with no extra allocation.
-            coverage = step <= 4 ? null : new long[(step * step * step + 63) / 64];
         }
         void add(BlockState state, int x, int z, int bottom, int top) {
+            // Projected winners never need a fine-voxel union.
+            if (step > 4 && coverage == null) coverage = new long[(step * step * step + 63) / 64];
             int id = Block.getId(state);
             int patch = (z >> 2) * (step >> 2) + (x >> 2);
             if (state.is(BlockTags.LOGS)) log(id, (1 << top) - (1 << bottom), patch);

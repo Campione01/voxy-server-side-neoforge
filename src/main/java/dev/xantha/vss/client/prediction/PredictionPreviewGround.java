@@ -76,6 +76,15 @@ final class PredictionPreviewGround {
                     ? cap.bottom() : cap.top());
         }
 
+        // Interpolated heights cannot exceed their four corners. Include
+        // the retained positive margin and the possible one-block snow cap.
+        int upperBound(int tileStep, int unshifted) {
+            if (step != tileStep) return unshifted;
+            int top = unshifted;
+            for (int h : heights) if (h != Integer.MIN_VALUE) top = Math.max(top, h + 1);
+            return top;
+        }
+
         long bytes() { return 48L + 4L * heights.length; }
         @Override public boolean equals(Object other) {
             return other instanceof Surface s && step == s.step && java.util.Arrays.equals(heights, s.heights);

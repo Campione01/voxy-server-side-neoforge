@@ -101,8 +101,10 @@ record PredictionDecorationRange(boolean enabled, int radius, int centerX, int c
                 levels = new PredictionFarProjection.Levels(eight, sixteen, bounds[0], bounds[1], raw.surface());
             }
         }
+        var kept = boxes.build();
+        var columns = PredictionSnowCover.afterClip(tile, kept, cities + templates);
         return new PredictionVoxySource.Tile(tile.key(), tile.baseX(), tile.baseZ(), tile.span(), tile.axis(), tile.step(),
-                tile.columns(), boxes.build(), tile.terrainBytes(), outside || tile.surfaceComplete(), cities,
+                columns, kept, tile.terrainBytes(), outside || tile.surfaceComplete(), cities,
                 null, !outside && tile.approximateDecorations(), tile.decorationStep(), templates, levels);
     }
 }

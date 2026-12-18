@@ -194,6 +194,7 @@ class CanopyViewRenderer {
             System.out.println("SUBDIVISION "+version+" step="+step);
             if(step!=16)draw(source,"preview",step);
         }
+        if (Boolean.getBoolean("canopy.previewOnly")) return;
         try(var source=new PredictionVoxySource()){
             for(int x=X;x<X+WIDTH;x+=256)for(int z=Z;z<Z+LENGTH;z+=256){
                 var plants=PredictionVegetation.Tile.of(place(model,x,z),x,z,256,1,1);
