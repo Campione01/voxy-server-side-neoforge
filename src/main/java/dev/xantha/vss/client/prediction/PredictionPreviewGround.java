@@ -45,15 +45,6 @@ final class PredictionPreviewGround {
             }
         }
 
-        boolean supports(PredictionVoxySource.Tile tile, int x, int z, int span) {
-            if (tile.step() != step) return false;
-            int dx = x - tile.baseX(), dz = z - tile.baseZ();
-            for (int cz = dz / step; cz <= (dz + span - 1) / step + 1; cz++)
-                for (int cx = dx / step; cx <= (dx + span - 1) / step + 1; cx++)
-                    if (heights[cz * stride + cx] == Integer.MIN_VALUE) return false;
-            return true;
-        }
-
         int offset(int dx, int dz, int base) {
             int i = dz / step * stride + dx / step;
             int a = heights[i], b = heights[i+1], c = heights[i+stride], d = heights[i+stride+1];

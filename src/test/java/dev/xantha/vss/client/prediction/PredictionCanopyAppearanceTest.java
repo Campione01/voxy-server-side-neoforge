@@ -13,7 +13,8 @@ import static org.junit.jupiter.api.Assertions.*;
 class PredictionCanopyAppearanceTest {
     @BeforeAll static void setup() { PredictionCanopyTest.bootstrap(); }
 
-    @Test void publishedChildCrownAllowsSubdivisionWithoutCompletingTerrainDemand() {
+    /** Subdivision waits for terrain at the requested spacing; a published crown and slope do not stand in for it. */
+    @Test void publishedChildCrownDoesNotAllowSubdivisionBeforeTerrainIsReady() {
         var key = new PredictionTileKey(Level.OVERWORLD, 0, 0, 3);
         var columns = new Column[64];
         Arrays.fill(columns, new Column(List.of(new Run(0, 64, Blocks.GRASS_BLOCK.defaultBlockState())),
@@ -30,8 +31,8 @@ class PredictionCanopyAppearanceTest {
             var tile = new Tile(key,0,0,512,8,64,columns,List.of(box),512,false,0,null,true,64,1,levels);
             try (var source = new PredictionVoxySource()) {
                 source.put(tile);
-                assertEquals(complete,source.requestDetail(VoxyPredictionBridge.position(4,0,0,0),(x,z)->false));
-                assertEquals(complete,source.requestDetail(VoxyPredictionBridge.position(3,0,0,0),(x,z)->false));
+                assertFalse(source.requestDetail(VoxyPredictionBridge.position(4,0,0,0),(x,z)->false));
+                assertFalse(source.requestDetail(VoxyPredictionBridge.position(3,0,0,0),(x,z)->false));
                 assertTrue(source.detailRequests().contains(new Detail(0,0,2)));
                 assertFalse(source.requestDetail(VoxyPredictionBridge.position(2,0,0,0),(x,z)->false));
             }

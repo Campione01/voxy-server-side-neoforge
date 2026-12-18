@@ -970,16 +970,6 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             }
         }
         details.request(key,ready);
-        // Keep the terrain request pending. A published slope and its actual
-        // child canopy representation can already draw the requested mesh.
-        if (!ready && !meshRequest && (spacing == 4 || spacing == 8)) {
-            for (Tile t : candidates) {
-                if (t.levels() == null || t.levels().surface() == null || !t.hasVegetation()) continue;
-                if (t.baseX() <= bx && t.baseZ() <= bz && t.baseX() + (long)t.span() >= bx + span
-                        && t.baseZ() + (long)t.span() >= bz + span
-                        && t.levels().surface().supports(t, (int)bx, (int)bz, span)) return true;
-            }
-        }
         return ready;
     }
 
