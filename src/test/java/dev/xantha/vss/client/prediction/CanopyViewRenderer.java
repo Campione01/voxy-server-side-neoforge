@@ -236,17 +236,27 @@ class CanopyViewRenderer {
     }
 
 
+    /** Yaw 0 looks along +Z; pitch looks down, fov is vertical. */
+    record Camera(double x,double y,double z,double pitch,double fov){}
+    static final Camera FAR=new Camera(CAMERA_X,300,CAMERA_Z,30,70);
+
     /** Back-face culling above, two perspective triangles per exposed face,
      * reciprocal-depth buffer and 2x2 samples per output pixel. */
     static final class Raster {
         static final int W=2560,H=1600;
-        static final double F=H*.5/Math.tan(Math.toRadians(35)), SIN=.5,COS=Math.sqrt(.75);
+        final double F, SIN, COS;
+        final Camera camera;
         final int[] palette, rgb=new int[W*H];
         final byte[] tags=new byte[W*H];
         final float[] depth=new float[W*H];
         record Point(double x,double y,double q){}
-        Raster(int[] palette){
+        Raster(int[] palette){ this(palette,FAR); }
+        Raster(int[] palette,Camera camera){
             this.palette=palette;
+            this.camera=camera;
+            F=H*.5/Math.tan(Math.toRadians(camera.fov()/2));
+            SIN=Math.sin(Math.toRadians(camera.pitch()));
+            COS=Math.cos(Math.toRadians(camera.pitch()));
             for(int y=0;y<H;y++)Arrays.fill(rgb,y*W,(y+1)*W,mix(0x94b5d9,0xe4ebef,Math.min(1,y/230.0)));
         }
         static int mix(int a,int b,double w){
@@ -255,9 +265,9 @@ class CanopyViewRenderer {
             int l=(int)((a&255)*(1-w)+(b&255)*w);
             return r<<16|g<<8|l;
         }
-        static Point project(int x,int y,int z){
-            double dz=z-CAMERA_Z,dy=300-y,q=1/(dz*COS+dy*SIN);
-            return new Point(W*.5+F*(CAMERA_X-x)*q,H*.5+F*(dy*COS-dz*SIN)*q,q);
+        Point project(double x,double y,double z){
+            double dz=z-camera.z(),dy=camera.y()-y,q=1/(dz*COS+dy*SIN);
+            return new Point(W*.5+F*(camera.x()-x)*q,H*.5+F*(dy*COS-dz*SIN)*q,q);
         }
 
         // A common terrain apron meets the exterior faces of the sample.
@@ -305,7 +315,7 @@ class CanopyViewRenderer {
             }
         }
         void save(Path file)throws IOException {
-            int[] counts=new int[7];
+            int[] counts=new int[Math.max(7,palette.length)];
             var result=new BufferedImage(W/2,H/2,BufferedImage.TYPE_INT_RGB);
             for(int y=0;y<H/2;y++)for(int x=0;x<W/2;x++){
                 int i=2*y*W+2*x;

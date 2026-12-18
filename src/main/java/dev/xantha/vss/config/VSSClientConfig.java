@@ -62,6 +62,8 @@ public class VSSClientConfig extends JsonConfig {
     /** True singleplayer pause only; zero disables the pause cap. */
     public int predictionPausedFps = 30;
     public boolean debugLogging = false;
+    /** Periodic far-ring and seam-scheduling WARN summaries; independent of debugLogging. */
+    public boolean farDiagnostics = false;
 
     @Override
     protected String getFileName() {
@@ -106,6 +108,7 @@ public class VSSClientConfig extends JsonConfig {
         help.put("predictionFog", "是否在 Voxy 管线中应用预测远景雾；默认 true。");
         help.put("predictionPausedFps", "预测开启时，单人游戏真正暂停后的帧率上限；默认 30，0 关闭；保留更低的原有上限，恢复游戏立即解除。多人游戏菜单不受影响。");
         help.put("debugLogging", "是否输出客户端 VSS 调试日志；默认 false。");
+        help.put("farDiagnostics", "是否每分钟输出远景分环（VSS far rings）和交界排程（VSS seam scheduling）两行诊断；默认 false，与 debugLogging 无关。");
         return help;
     }
 
