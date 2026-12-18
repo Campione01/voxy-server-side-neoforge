@@ -724,6 +724,16 @@ public final class PredictionTileManager implements AutoCloseable {
     private FarRings farRings;
     private long nextRingReport, coveredPreviewsRetired;
 
+    private void reportScheduling(long now) {
+        if (!VSSClientConfig.CONFIG.debugLogging) {
+            // Drop any partial scan on a live config change, keeping the per-minute limits.
+            farRings = null;
+            return;
+        }
+        reportSeam(now);
+        reportFarRings(now);
+    }
+
     private void reportFarRings(long now) {
         if (!unifiedVoxy || nextRingReport != 0 && now - nextRingReport < 0
                 || !com.mojang.blaze3d.systems.RenderSystem.isOnRenderThread()) return;
@@ -1552,8 +1562,7 @@ public final class PredictionTileManager implements AutoCloseable {
         voxySource.flightLead(flying ? flight.publicationLead(layout) : dev.xantha.vss.compat.VoxyPredictionBridge.FlightLead.NONE);
         if (changed && !unifiedVoxy) refreshFarSurfaces();
         refreshVoxyDetails(periodic || planChanged || relocated);
-        reportSeam(now);
-        reportFarRings(now);
+        reportScheduling(now);
         if (periodic || changed || relocated || ownershipChanged || scheduledPlan.isEmpty()) requestPlan(vanillaRadius, now);
         if (scheduledPlan.isEmpty()) {
             pruneReady(Math.floorDiv((int)Math.floor(cameraX),16),Math.floorDiv((int)Math.floor(cameraZ),16));

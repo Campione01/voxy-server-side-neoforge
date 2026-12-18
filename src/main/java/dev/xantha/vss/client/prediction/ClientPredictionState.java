@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.resources.ResourceKey;
@@ -421,6 +422,11 @@ public final class ClientPredictionState {
         });
     }
 
+    // Start both seam scheduling and surface planning at the server-capped vanilla edge.
+    static int vanillaRadiusBlocks(Options options) {
+        return options.getEffectiveRenderDistance() * 16;
+    }
+
     public static void tick() {
         VoxyPredictionBridge.updatePredictionState();
         Minecraft current = Minecraft.getInstance();
@@ -468,7 +474,7 @@ public final class ClientPredictionState {
                     look.x(), look.y(), look.z(), minecraft.options.fov().get(),
                     target.width / (double) Math.max(1, target.height)));
             if (manager.usesVoxyRendering())
-                manager.tick(camera.x, camera.y, camera.z, pixelsPerBlock, null, minecraft.options.renderDistance().get() * 16);
+                manager.tick(camera.x, camera.y, camera.z, pixelsPerBlock, null, vanillaRadiusBlocks(minecraft.options));
         }
         long now = System.nanoTime();
         requestTimes.forEach((key, started) -> {
