@@ -199,6 +199,16 @@ final class PredictionMemoryBudget {
                 + ",workerLimit=" + buildLimit() + ",availableBuildSlots=" + availableBuildSlots();
     }
 
+    /** Headroom, admission size per build kind (terrain/surface/restore) and current reservations. */
+    synchronized String budgetSummary() {
+        long headroom = Math.max(0, freeHeap.getAsLong() - minimumFree - (adaptive ? workingBytes : 0));
+        long available = adaptive ? headroom : Math.min(limit - used, headroom);
+        return "availableMiB=" + available / MIB + ", requiredMiB=" + buildBytes(BuildKind.TERRAIN) / MIB
+                + "/" + buildBytes(BuildKind.SURFACE) / MIB + "/" + buildBytes(BuildKind.RESTORE) / MIB
+                + ", reservedMiB=" + used / MIB + ", builders=" + activeBuilders + "/" + buildLimit()
+                + ", memoryPaused=" + paused;
+    }
+
     synchronized String costDiagnostics() {
         var out = new StringBuilder("buildCosts={");
         for (var kind : BuildKind.values()) {

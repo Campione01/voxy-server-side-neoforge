@@ -127,6 +127,11 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Map<PredictionTileKey,SurfaceCacheAttempt> surfaceCacheAttempts=new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.LongAdder cacheFastMisses = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder voxelRestores = new java.util.concurrent.atomic.LongAdder();
+    // V13 write requests between far-ring reports, by stage of the saved record, per tile, and those stored.
+    private final java.util.concurrent.atomic.LongAdder[] voxelWriteStages = {new java.util.concurrent.atomic.LongAdder(),
+            new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder()};
+    private final Map<PredictionTileKey, Integer> voxelWriteTiles = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.LongAdder voxelWritesStored = new java.util.concurrent.atomic.LongAdder();
     private record VoxelIdentity(long tags, byte[] bytes) { }
     private volatile VoxelIdentity voxelIdentity;
 
@@ -779,7 +784,23 @@ public final class PredictionTileManager implements AutoCloseable {
         nextRingReport = FarRings.claim(dimension, now);
         if (nextRingReport != now) return;
         nextRingReport = now + TimeUnit.MINUTES.toNanos(1);
-        dev.xantha.vss.common.VSSLogger.warn(scan.finish(dimension, pending, runningTileBuilds, coveredPreviewsRetired));
+        dev.xantha.vss.common.VSSLogger.warn(scan.finish(dimension, pending, runningTileBuilds, coveredPreviewsRetired)
+                + ", " + memoryBudget.budgetSummary() + ", " + voxelWriteSummary());
+    }
+
+    // Counted only while farDiagnostics is on; each report starts a new interval.
+    private String voxelWriteSummary() {
+        int tiles = 0, most = 0;
+        for (var it = voxelWriteTiles.values().iterator(); it.hasNext(); ) {
+            most = Math.max(most, it.next());
+            tiles++;
+            it.remove();
+        }
+        var text = new StringBuilder("v13Writes(exactOpen/preview/previewDone/exactDone)=");
+        for (int stage = 0; stage < voxelWriteStages.length; stage++)
+            text.append(stage == 0 ? "" : "/").append(voxelWriteStages[stage].sumThenReset());
+        return text.append(", v13Tiles=").append(tiles).append(", v13MaxPerTile=").append(most)
+                .append(", v13Stored=").append(voxelWritesStored.sumThenReset()).toString();
     }
 
     private void reportSeam(long now) {
@@ -823,7 +844,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ", staged=" + sampler.stagedSurface() + ", coverage=" + loadingDisplayProgress.coverageReady()
                 + "/" + loadingDisplayProgress.coverageTotal() + ", queued=" + queued + ", started=" + started
                 + ", done=" + done + ", missing=" + missing + ", refining=" + refining
-                + ", plants=" + plants + ", promoted=" + seamAdmissions;
+                + ", plants=" + plants + ", promoted=" + seamAdmissions + ", " + memoryBudget.budgetSummary();
     }
 
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
@@ -2414,10 +2435,17 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         try (lease) {
             var saved = PredictionVoxelCache.persistable(tile, window);
+            if (VSSClientConfig.CONFIG.farDiagnostics) {
+                voxelWriteStages[PredictionVoxelCache.stage(saved.data().voxyTile)].increment();
+                voxelWriteTiles.merge(tile.key(), 1, Integer::sum);
+            }
             diskCache.writeVoxelsLater(lease,saved,settings,identity,()->!closed && revision==meshRevision.get()
                     && captureEpoch==captureEpochs.getOrDefault(tile.key(),0L)
                     && ready.get(tile.key())==tile && !dirtyTiles.contains(tile.key())).thenAccept(written -> {
-                if (written) terrainStored(tile.key(),tile.revision(),revision,captureEpoch);
+                if (written) {
+                    terrainStored(tile.key(),tile.revision(),revision,captureEpoch);
+                    if (VSSClientConfig.CONFIG.farDiagnostics) voxelWritesStored.increment();
+                }
             });
         }
     }
