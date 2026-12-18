@@ -2339,7 +2339,8 @@ public final class PredictionTileManager implements AutoCloseable {
         relief.put(tile.key(), error);
         if (stored) storedTiles.add(tile.key()); else storedTiles.remove(tile.key());
         if (surface) {
-            if(tile.data().voxyTile.surfaceComplete() && !tile.data().voxyTile.needsDecorationRefinement()) surfaceReady.add(tile.key());
+            if(tile.data().voxyTile.surfaceComplete() && !tile.data().voxyTile.needsDecorationRefinement()
+                    && !tile.data().weatherPending) surfaceReady.add(tile.key());
             else surfaceReady.remove(tile.key());
             // Refresh only the closest cached tree representation, not every
             // horizon ancestor on every completed vegetation chunk.
@@ -2351,7 +2352,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         && desiredKeys.contains(ancestor)) { markDerivedDirty(ancestor); break; }
             }
         } else if (tile.data().voxyTile != null && tile.data().voxyTile.surfaceComplete()
-                && !tile.data().voxyTile.needsDecorationRefinement()) surfaceReady.add(tile.key());
+                && !tile.data().voxyTile.needsDecorationRefinement() && !tile.data().weatherPending) surfaceReady.add(tile.key());
         else surfaceReady.remove(tile.key());
         dirtyTiles.remove(tile.key());
         derivedRefresh.remove(tile.key());
@@ -4315,7 +4316,7 @@ public final class PredictionTileManager implements AutoCloseable {
                                     scopePromoted && (voxelResident == null || voxelResident.scopeOnly()),voxelResident);
                             if (publishTile(completed,reservation,revision,captureEpoch,false,false,true,PredictionRelief.of(completed))) {
                                 reservation.completeBuild(completed.retainedHeapBytes(),0,false); reservation = null;
-                                if (completed.data().voxyTile != saved.voxels())
+                                if (completed.data().voxyTile != saved.voxels() && !completed.data().weatherPending)
                                     persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                                 voxelRestores.increment(); builtTiles.incrementAndGet();
                                 continueSurface = surfaceBuildReady(key);

@@ -15,6 +15,8 @@ public final class PredictionVoxelData {
     ClientColumnSample[] surfaceRefinement;
     // Only frozen at publication. Work grids may still change before that point.
     Boolean surfacePending;
+    // Restored exact plants on grid points without a weather result. Placement runs again; never saved.
+    boolean weatherPending;
     private PredictionVoxelData(PredictionVoxySource.Tile tile) { voxyTile = java.util.Objects.requireNonNull(tile); }
     static PredictionVoxelData forVoxy(PredictionVoxySource.Tile tile) { return new PredictionVoxelData(tile); }
     public int cellAxis() { return voxyTile.axis(); }

@@ -166,11 +166,12 @@ final class PredictionDiskCache implements AutoCloseable {
             if (voxelQuality == 0 || resident == null || axis != resident.cellAxis() || resident.data() == null) return false;
             var voxels = resident.data().voxyTile;
             if (voxels == null) return false;
+            int quality = voxelQuality == UNCHECKED ? UNCHECKED : PredictionVoxelCache.upgradeQuality(voxelQuality, voxels);
             // At equal grid progress, only a later decoration stage can help.
             if (!PredictionSurfaceRefinement.pending(resident)
                     && (voxels.surfaceComplete() && !voxels.approximateDecorations()
-                        || voxelQuality != UNCHECKED && voxelQuality % PredictionVoxelCache.STAGES <= PredictionVoxelCache.stage(voxels))) return false;
-            return voxelQuality == UNCHECKED || voxelQuality > PredictionVoxelCache.quality(resident);
+                        || quality != UNCHECKED && quality % PredictionVoxelCache.STAGES <= PredictionVoxelCache.stage(voxels))) return false;
+            return quality == UNCHECKED || quality > PredictionVoxelCache.quality(resident);
         }
     }
     private final Map<Key, TerrainHint> terrainHints = new LinkedHashMap<>(256, .75F, true);

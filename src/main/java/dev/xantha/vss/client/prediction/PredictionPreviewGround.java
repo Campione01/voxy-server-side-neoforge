@@ -35,14 +35,26 @@ final class PredictionPreviewGround {
         private final int[] heights;
 
         Surface(PredictionVoxySource.Tile tile, ClientColumnSample[] grid) {
-            step = tile.step();
-            stride = tile.axis() + 1;
+            this(tile.axis(), tile.step(), grid);
+        }
+
+        Surface(int axis, int step, ClientColumnSample[] grid) {
+            this.step = step;
+            stride = axis + 1;
             heights = new int[grid.length];
-            for (int i = 0; i < grid.length; i++) {
-                var s = grid[i];
-                heights[i] = s != null && s.hasSurface() && !s.hasFluid() && !s.cityGround() && !s.captured()
-                        ? s.surfaceY() : Integer.MIN_VALUE;
-            }
+            for (int i = 0; i < grid.length; i++) heights[i] = height(grid[i]);
+        }
+
+        private static int height(ClientColumnSample s) {
+            return s != null && s.hasSurface() && !s.hasFluid() && !s.cityGround() && !s.captured()
+                    ? s.surfaceY() : Integer.MIN_VALUE;
+        }
+
+        // A retained slope can come from earlier heights than the samples it is saved with.
+        boolean derivedFrom(int axis, int step, ClientColumnSample[] grid) {
+            if (this.step != step || stride != axis + 1 || grid == null || grid.length != heights.length) return false;
+            for (int i = 0; i < grid.length; i++) if (heights[i] != height(grid[i])) return false;
+            return true;
         }
 
         boolean supports(PredictionVoxySource.Tile tile, int x, int z, int span) {

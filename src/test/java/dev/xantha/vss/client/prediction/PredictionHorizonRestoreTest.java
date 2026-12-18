@@ -87,7 +87,8 @@ class PredictionHorizonRestoreTest {
         var clipped = PredictionVoxelCache.persistable(mixed, new PredictionDecorationRange(true, 2100, 0, 0));
         assertFalse(clipped.data().voxyTile.hasVegetation());
         assertFalse(clipped.data().voxyTile.surfaceComplete());
-        var bare = PredictionVoxelCacheTest.tile(key, 8, false);
+        // Only the structure box: a preview never upgrades exact plants, even partial ones.
+        var bare = PredictionVoxelCache.Data.snapshot(PredictionVoxelCacheTest.tile(key, 8, false)).terrainOnly().restore(1, false);
         var exact = PredictionVoxelCacheTest.tile(key, 8, true);
         assertTrue(new PredictionDiskCache.TerrainHint(8, PredictionVoxelCache.quality(first)).sameAxisUpgrade(bare));
         assertFalse(new PredictionDiskCache.TerrainHint(8, PredictionVoxelCache.quality(mixed)).sameAxisUpgrade(exact));

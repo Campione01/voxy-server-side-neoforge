@@ -23,7 +23,7 @@ final class PredictionSnowCover {
         return verified(sample) ? weather(sample, 0) : sample;
     }
 
-    private static boolean verified(ClientColumnSample sample) {
+    static boolean verified(ClientColumnSample sample) {
         return sample != null && (sample.flags() & WEATHER_VERIFIED) != 0;
     }
 
