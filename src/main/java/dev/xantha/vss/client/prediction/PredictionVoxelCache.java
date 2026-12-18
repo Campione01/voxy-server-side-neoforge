@@ -72,8 +72,8 @@ final class PredictionVoxelCache {
                 }
             }
             hash.update(tagIdentity());
-            hash.update((byte)VERSION);
-            hash.update(":weather-result-v1".getBytes(StandardCharsets.UTF_8));
+            // Preserve the legacy world digest. The record header rejects pre-V13 files,
+            // and the earlier V13 draft appended its version byte to this digest.
             if (sampler.floatingTerrain()) hash.update(":floating-columns-r1".getBytes(StandardCharsets.UTF_8));
             return hash.digest();
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }

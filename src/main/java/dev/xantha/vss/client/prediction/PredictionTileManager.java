@@ -4319,8 +4319,8 @@ public final class PredictionTileManager implements AutoCloseable {
                         surfaceVoxels = farDecorations().preview(base,previousTerrain.samples(),cities,tileLayout.trees(),
                                 editedCells::contains,()->currentSurface.getAsBoolean() && farTemplatePreview(key));
                     } else if (approximateSurface) {
-                        var completion = farDecorations().complete(base,cities,tileLayout.trees(),
-                                editedCells::contains,()->currentSurface.getAsBoolean() && farRegion(key));
+                        var completion = farDecorations().build(base,cities,tileLayout.trees(),
+                                editedCells::contains,()->currentSurface.getAsBoolean() && farRegion(key),true,null);
                         surfaceVoxels = completion.tile();
                         plants = completion.placement();
                     } else {

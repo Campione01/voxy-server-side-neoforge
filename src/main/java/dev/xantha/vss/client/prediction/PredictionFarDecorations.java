@@ -45,18 +45,13 @@ final class PredictionFarDecorations {
     PredictionVoxySource.Tile build(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
             LongPredicate captured,BooleanSupplier current) {
-        return complete(base, cities, trees, captured, current).tile();
+        return build(base,cities,trees,captured,current,true,null).tile();
     }
 
     // The exact fallback also ran weather. Pass that proof to the mesh samples
     // without retaining the placement map in the published tile.
     record Completion(PredictionVoxySource.Tile tile, PredictionVegetation.Tile placement) { }
 
-    Completion complete(PredictionVoxySource.Tile base,
-            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, boolean trees,
-            LongPredicate captured, BooleanSupplier current) {
-        return build(base,cities,trees,captured,current,true,null);
-    }
     /** Publish template coverage without executing the remaining exact placement graph. */
     PredictionVoxySource.Tile preview(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
@@ -68,7 +63,7 @@ final class PredictionFarDecorations {
             LongPredicate captured,BooleanSupplier current) {
         return build(base,cities,trees,captured,current,false,ground).tile();
     }
-    private Completion build(PredictionVoxySource.Tile base,
+    Completion build(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
             LongPredicate captured,BooleanSupplier current,boolean complete,ClientColumnSample[] ground) {
         long start=System.nanoTime();

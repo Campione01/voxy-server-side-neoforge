@@ -324,7 +324,8 @@ class PredictionFarDecorationNativeTest {
             org.mockito.Mockito.doAnswer(invocation->{
                 entered.countDown();assertTrue(release.await(60,TimeUnit.SECONDS));return invocation.callRealMethod();
             }).when(service).build(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyBoolean(),
-                    org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any());
+                    org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.eq(true),org.mockito.ArgumentMatchers.isNull());
             field("farDecorations").set(manager,service);
             call(manager,"refreshFarSurfaces",new Class<?>[0]);
             assertEquals(true,call(manager,"surfaceBuildReady",new Class<?>[]{PredictionTileManager.PredictionTileKey.class},key));
