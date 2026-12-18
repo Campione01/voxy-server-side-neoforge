@@ -90,6 +90,62 @@ class PredictionWeatherHandoffTest {
         }
     }
 
+    @Test void verifiedWeatherSurvivesClippingAndStrippedV13Records(@TempDir Path directory) throws Exception {
+        for (boolean snow : new boolean[]{true, false}) {
+            var sampler = sampler(snow ? -0.5F : 0.8F, false);
+            var source = new PredictionVegetation(sampler, null, false);
+            source.chunk(0, 0);
+            var plants = source.cachedDisplayForRendering(0, 0, 64, 1, ignored -> false);
+            var base = terrain();
+            var columns = new Column[64];
+            Arrays.fill(columns, base.columns()[0]);
+            columns[1] = base.columns()[1];
+            var terrain = new Tile(base.key(), 0, 0, 64, 8, 8, columns, List.of(), 1024);
+            var raw = terrain.withVegetation(plants, null, true);
+            var guesses = new ClientColumnSample[81];
+            Arrays.fill(guesses, PredictionVoxelFixtures.sample(64));
+            guesses[1] = sampleWith(ClientColumnSample.FLAG_SNOW);
+            var checked = PredictionSnowCover.withWeather(guesses, raw, plants, null);
+            var display = PredictionSnowCover.preview(raw, checked, sampler);
+            var edge = new PredictionDecorationRange(true, 4, 0, 0);
+            var clipped = edge.display(display);
+            var off = new PredictionDecorationRange(false, 0, 0, 0).display(display);
+            // Cell 0 guessed dry, cell 1 guessed snow. Only cell 0 is inside the window.
+            assertFalse(hasSnow(clipped, 0));
+            assertEquals(snow, clipped.features().stream().anyMatch(b -> b.minX() == 0 && b.minZ() == 0
+                    && b.minY() == 64 && b.state().is(Blocks.SNOW)));
+            assertEquals(snow, hasSnow(clipped, 1));
+            for (int i = 0; i < 2; i++) {
+                assertEquals(snow, hasSnow(off, i));
+                assertEquals(guesses[i], PredictionSnowCover.terrainSample(checked[i]));
+            }
+            assertTrue(hasSnow(off, 2), "unverified neighbor still uses its cold biome");
+            var heights = new int[81];
+            Arrays.fill(heights, 64);
+            var resident = new PredictionTileManager.PredictionTile(raw.key(), heights, heights, checked,
+                    PredictionVoxelData.forVoxy(raw), new PredictionDepthBound(63, 65), 0, 1, 8, 8);
+            var saved = PredictionVoxelCache.persistable(resident, edge);
+            assertTrue(saved.data().voxyTile.features().isEmpty());
+            var dir = directory.resolve(snow ? "snow" : "dry");
+            var key = PredictionDiskCache.Key.voxels(0, 0, 0);
+            var identity = PredictionVoxelCache.identity(sampler);
+            try (var disk = new PredictionDiskCache(dir, 42); var lease = disk.lease(key)) {
+                assertTrue(disk.writeVoxelsLater(lease, saved, 3, identity).get(5, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            try (var disk = new PredictionDiskCache(dir, 42); var lease = disk.lease(key)) {
+                var data = disk.readVoxels(lease, raw.key(), 3, identity);
+                assertNotNull(data);
+                for (var record : List.of(data, data.terrainOnly())) {
+                    var restored = record.restore(2, false);
+                    var view = PredictionSnowCover.preview(restored.data().voxyTile, restored.samples(), sampler);
+                    assertEquals(snow, hasSnow(view, 0));
+                    assertEquals(snow, hasSnow(view, 1));
+                    assertTrue(hasSnow(view, 2));
+                }
+            }
+        }
+    }
+
     private static boolean hasSnow(Tile tile, int cell) {
         return tile.columns()[cell].runs().stream().anyMatch(run -> run.state().is(Blocks.SNOW));
     }

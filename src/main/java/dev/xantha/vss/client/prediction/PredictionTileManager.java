@@ -4314,11 +4314,18 @@ public final class PredictionTileManager implements AutoCloseable {
                     requireBuildCurrent(key, captureEpoch, revision, previousTerrain.cellAxis(), true, cacheOnly, null);
                     if(cacheOnly)surfaceCacheAttempts.put(key,new SurfaceCacheAttempt(captureEpoch,revision,buildSurfaceSettings));
                     var cities = cityHints.cacheSnapshot(base.baseX(), base.baseZ(), base.span()).buildings();
-                    var surfaceVoxels=approximateSurface
-                            ? previewSurface
-                                ? farDecorations().preview(base,previousTerrain.samples(),cities,tileLayout.trees(),editedCells::contains,()->currentSurface.getAsBoolean() && farTemplatePreview(key))
-                                : farDecorations().build(base,cities,tileLayout.trees(),editedCells::contains,()->currentSurface.getAsBoolean() && farRegion(key))
-                            : base.withVegetation(plants,cities,complete);
+                    PredictionVoxySource.Tile surfaceVoxels;
+                    if (previewSurface) {
+                        surfaceVoxels = farDecorations().preview(base,previousTerrain.samples(),cities,tileLayout.trees(),
+                                editedCells::contains,()->currentSurface.getAsBoolean() && farTemplatePreview(key));
+                    } else if (approximateSurface) {
+                        var completion = farDecorations().complete(base,cities,tileLayout.trees(),
+                                editedCells::contains,()->currentSurface.getAsBoolean() && farRegion(key));
+                        surfaceVoxels = completion.tile();
+                        plants = completion.placement();
+                    } else {
+                        surfaceVoxels = base.withVegetation(plants,cities,complete);
+                    }
                     if(approximateSurface)complete=surfaceVoxels.surfaceComplete();
                     if(!complete && !approximateSurface && retainSurface)surfaceVoxels=surfaceVoxels.retainFeatures(base);
                     var mesh = PredictionVoxelData.forVoxy(surfaceVoxels);
@@ -4328,7 +4335,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     mesh.retainedSampleObjects = previousTerrain.data().retainedSampleObjects;
                     mesh.retainedVolumeBytes = previousTerrain.data().retainedVolumeBytes;
                     var surfaceSamples = PredictionSnowCover.withWeather(previousTerrain.samples(), surfaceVoxels,
-                            plants, !complete && retainSurface ? previousTerrain : null);
+                            plants, (!complete || approximateSurface) && retainSurface ? previousTerrain : null);
                     if (surfaceSamples != previousTerrain.samples())
                         mesh.retainedSampleObjects = PredictionSampleCompaction.compact(surfaceSamples,
                                 mesh.surfaceRefinement == null ? new ClientColumnSample[0] : mesh.surfaceRefinement.clone());

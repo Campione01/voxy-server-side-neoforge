@@ -13,22 +13,28 @@ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 
 /** Surface rules precede FREEZE_TOP_LAYER. Preview snow only in the display projection. */
 final class PredictionSnowCover {
-    // Mesh samples already survive a voxel round trip. Never put this bit in the
-    // raw terrain grid: a later placement can have a different capture mask.
+    // Preserve the sampler's FLAG_SNOW. The second bit records whether the
+    // verified result differs, so returning to raw terrain is lossless.
     private static final int WEATHER_VERIFIED = 1 << 17;
+    private static final int WEATHER_DIFFERS = 1 << 21;
+    private static final int WEATHER_MASK = WEATHER_VERIFIED | WEATHER_DIFFERS;
 
     static ClientColumnSample terrainSample(ClientColumnSample sample) {
-        return verified(sample) ? toggleWeather(sample) : sample;
+        return verified(sample) ? weather(sample, 0) : sample;
     }
 
     private static boolean verified(ClientColumnSample sample) {
         return sample != null && (sample.flags() & WEATHER_VERIFIED) != 0;
     }
 
-    private static ClientColumnSample toggleWeather(ClientColumnSample s) {
+    private static boolean verifiedSnow(ClientColumnSample sample) {
+        return sample.snow() ^ ((sample.flags() & WEATHER_DIFFERS) != 0);
+    }
+
+    private static ClientColumnSample weather(ClientColumnSample s, int bits) {
         return new ClientColumnSample(s.surfaceY(), s.fluidY(), s.biomeIndex(), s.topBlockIndex(),
                 s.structureIndex(), s.treeKind(), s.treeDensity(), s.treeHeight(), s.fluid(),
-                s.flags() ^ WEATHER_VERIFIED, s.groundFeatureKind(), s.underBlockIndex(), s.deepBlockIndex(),
+                (s.flags() & ~WEATHER_MASK) | bits, s.groundFeatureKind(), s.underBlockIndex(), s.deepBlockIndex(),
                 s.surfaceBottom(), s.lowerTop(), s.lowerBottom(), s.spanFloor(), s.volume());
     }
 
@@ -38,31 +44,43 @@ final class PredictionSnowCover {
         int axis = raw.axis(), stride = axis + 1;
         if (samples.length != stride * stride) return samples;
         ClientColumnSample[] result = samples;
+        var pos = new BlockPos.MutableBlockPos();
         for (int z = 0; z < axis; z++) for (int x = 0; x < axis; x++) {
             int i = z * stride + x;
             var sample = samples[i];
             if (sample == null || sample.captured() || sample.cityGround()
                     || (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0) continue;
             int bx = raw.baseX() + x * raw.step(), bz = raw.baseZ() + z * raw.step();
-            boolean checked = plants.weatherVerified(bx, bz) || retainedWeather(retained, bx, bz);
-            if (checked == verified(sample)) continue;
+            boolean snow;
+            if (plants.weatherVerified(bx, bz)) {
+                // Read the placement at this ground point before clipping or stripping.
+                var state = plants.blocks().get(pos.set(bx, sample.surfaceY(), bz));
+                snow = state != null && state.is(Blocks.SNOW);
+            } else {
+                var previous = retainedWeather(retained, bx, sample.surfaceY(), bz);
+                if (previous == null) continue;
+                snow = verifiedSnow(previous);
+            }
+            int bits = WEATHER_VERIFIED | (snow != sample.snow() ? WEATHER_DIFFERS : 0);
+            if ((sample.flags() & WEATHER_MASK) == bits) continue;
             if (result == samples) result = samples.clone();
-            result[i] = toggleWeather(sample);
+            result[i] = weather(sample, bits);
         }
         return result;
     }
 
-    private static boolean retainedWeather(PredictionTileManager.PredictionTile previous, int bx, int bz) {
-        if (previous == null) return false;
+    // Verification is chunk-wide, but the snow result belongs to a single point.
+    private static ClientColumnSample retainedWeather(PredictionTileManager.PredictionTile previous,
+                                                       int bx, int y, int bz) {
+        if (previous == null) return null;
         int step = previous.spacingBlocks(), axis = previous.cellAxis();
-        // A geometry-only parent has no weather samples to transfer.
         if (step <= 0 || previous.samples() == null || previous.samples().length != (axis + 1) * (axis + 1))
-            return false;
-        int x = Math.floorDiv(bx - previous.baseBlockX(), step), z = Math.floorDiv(bz - previous.baseBlockZ(), step);
-        return x >= 0 && x < axis && z >= 0 && z < axis
-                && (previous.baseBlockX() + x * step >> 4) == (bx >> 4)
-                && (previous.baseBlockZ() + z * step >> 4) == (bz >> 4)
-                && verified(previous.samples()[z * (axis + 1) + x]);
+            return null;
+        int dx = bx - previous.baseBlockX(), dz = bz - previous.baseBlockZ();
+        if (dx < 0 || dz < 0 || dx >= axis * step || dz >= axis * step || dx % step != 0 || dz % step != 0)
+            return null;
+        var old = previous.samples()[dz / step * (axis + 1) + dx / step];
+        return verified(old) && old.surfaceY() == y ? old : null;
     }
 
     static Tile preview(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler) {
@@ -72,7 +90,8 @@ final class PredictionSnowCover {
         var indices = sampler.cacheBiomeIndices();
         Column[] columns = null;
         IdentityHashMap<Column, Column> covered = null;
-        IdentityHashMap<Column, Column> uncovered = null;
+        IdentityHashMap<Column, Column> dry = null;
+        IdentityHashMap<Column, Column> delegated = null;
         java.util.BitSet snowBoxes = null;
         long extra = 0;
         String lastBiome = null;
@@ -82,27 +101,36 @@ final class PredictionSnowCover {
             if (sample == null || sample.captured() || sample.cityGround() || sample.hasFluid()
                     || !sample.hasSurface() || (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0) continue;
             boolean checked = verified(sample);
-            if (checked != sample.snow()) continue;
+            if (!checked && sample.snow()) continue;
+            boolean wet = checked && verifiedSnow(sample);
+            if (checked && !wet && !sample.snow()) continue;
             int cell = z * axis + x;
             var column = raw.columns()[cell];
             int y = sample.surfaceY();
-            if (checked) {
-                // Verification survives a terrain-only disk record. Only an actual
-                // placement at this sample can take over its weather layer.
+            boolean boxed = false;
+            if (wet) {
                 if (snowBoxes == null) snowBoxes = matchingSnow(raw, raw.boxes(),
                         raw.cityFeatures() + raw.templateFeatures(), samples);
-                if (!snowBoxes.get(cell)) continue;
-            } else {
+                boxed = snowBoxes.get(cell);
+                if (!boxed && sample.snow()) continue;
+            } else if (!checked) {
                 if (lastBiome != column.biome()) {
                     lastBiome = column.biome();
                     index = indices.getOrDefault(lastBiome, -1);
                 }
                 if (index < 0 || !sampler.snowAt(index, pos.set(raw.baseX() + x * raw.step(), y, raw.baseZ() + z * raw.step()))) continue;
             }
-            var cache = checked ? uncovered : covered;
+            // Only a positive result handed to a box may come back after clipping.
+            boolean bare = checked && !wet;
+            var cache = bare ? dry : boxed ? delegated : covered;
             var replacement = cache == null ? null : cache.get(column);
             if (replacement == null) {
-                replacement = checked ? removeSampleSnow(column, y) : cover(column, y);
+                if (bare) {
+                    replacement = removeSampleSnow(column, y, false);
+                } else {
+                    var snowy = sample.snow() ? column : cover(column, y, wet);
+                    replacement = boxed ? removeSampleSnow(snowy, y, true) : snowy;
+                }
                 if (replacement == column) continue;
                 if (columns == null) {
                     columns = raw.columns().clone();
@@ -110,7 +138,8 @@ final class PredictionSnowCover {
                 }
                 if (cache == null) {
                     cache = new IdentityHashMap<>();
-                    if (checked) uncovered = cache;
+                    if (bare) dry = cache;
+                    else if (boxed) delegated = cache;
                     else covered = cache;
                 }
                 cache.put(column, replacement);
@@ -170,7 +199,7 @@ final class PredictionSnowCover {
 
     // A FLAG_SNOW column may already contain a synthetic layer. Actual snow
     // from the feature is in the independent boxes and remains untouched.
-    private static Column removeSampleSnow(Column column, int y) {
+    private static Column removeSampleSnow(Column column, int y, boolean restoreOnClip) {
         var runs = column.runs();
         var result = new ArrayList<>(runs);
         if (!result.removeIf(run -> run.bottom() == y && run.top() == y + 1 && run.state().is(Blocks.SNOW))) return column;
@@ -179,10 +208,10 @@ final class PredictionSnowCover {
             if (run.top() == y && run.state().hasProperty(BlockStateProperties.SNOWY))
                 result.set(i, new Run(run.bottom(), y, run.state().setValue(BlockStateProperties.SNOWY, false)));
         }
-        return new Column(List.copyOf(result), column.biome(), column);
+        return new Column(List.copyOf(result), column.biome(), restoreOnClip ? column : null);
     }
 
-    private static Column cover(Column column, int y) {
+    private static Column cover(Column column, int y, boolean verified) {
         var runs = column.runs();
         int cap = -1;
         for (int i = 0; i < runs.size(); i++) {
@@ -194,7 +223,7 @@ final class PredictionSnowCover {
         var top = runs.get(cap);
         var state = top.state();
         if (state.isAir() || !state.getFluidState().isEmpty() || state.is(Blocks.SNOW) || state.is(Blocks.SNOW_BLOCK)
-                || state.is(Blocks.POWDER_SNOW) || !PredictionMaterialPalette.supportsSnow(BuiltInRegistries.BLOCK.getId(state.getBlock()))) return column;
+                || state.is(Blocks.POWDER_SNOW) || !verified && !PredictionMaterialPalette.supportsSnow(BuiltInRegistries.BLOCK.getId(state.getBlock()))) return column;
         var result = new ArrayList<>(runs);
         if (state.hasProperty(BlockStateProperties.SNOWY)) {
             if (top.bottom() < y - 1) result.set(cap, new Run(top.bottom(), y - 1, state));

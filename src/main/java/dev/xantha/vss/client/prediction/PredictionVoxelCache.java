@@ -73,6 +73,7 @@ final class PredictionVoxelCache {
             }
             hash.update(tagIdentity());
             hash.update((byte)VERSION);
+            hash.update(":weather-result-v1".getBytes(StandardCharsets.UTF_8));
             if (sampler.floatingTerrain()) hash.update(":floating-columns-r1".getBytes(StandardCharsets.UTF_8));
             return hash.digest();
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
@@ -84,7 +85,7 @@ final class PredictionVoxelCache {
         var result = ByteBuffer.allocate(32).putShort(STAMP);
         var component = MessageDigest.getInstance("SHA-256");
         var combined = MessageDigest.getInstance("SHA-256");
-        combined.update("vss-voxel-content-v3".getBytes(StandardCharsets.UTF_8));
+        combined.update("vss-voxel-content-v4".getBytes(StandardCharsets.UTF_8));
         for (byte[] input : inputs) {
             byte[] digest = component.digest(input);
             combined.update(digest);
@@ -202,9 +203,8 @@ final class PredictionVoxelCache {
         }
         Data terrainOnly() {
             var base = voxels.withVegetation(PredictionVegetation.Tile.EMPTY, null, false);
-            var clean = samples.clone();
-            for (int i = 0; i < clean.length; i++) clean[i] = PredictionSnowCover.terrainSample(clean[i]);
-            return new Data(base, heights, groundHeights, clean, bounds, null, refinement);
+            // Removing display boxes must not discard the freeze result.
+            return new Data(base, heights, groundHeights, samples, bounds, null, refinement);
         }
 
         PredictionTile restore(long revision, boolean scopeOnly) {
@@ -228,10 +228,12 @@ final class PredictionVoxelCache {
             if(result==voxels)payload.cacheContentIdentity=cacheIdentity;
             payload.surfaceRefinement = refinement;
             var progress = refinement == null ? new ClientColumnSample[0] : refinement;
-            payload.retainedSampleObjects = PredictionSampleCompaction.compact(samples,progress);
-            payload.retainedVolumeBytes = PredictionSampleCompaction.volumeBytes(samples,progress);
+            var meshSamples = result == voxels ? samples :
+                    PredictionSnowCover.withWeather(samples, result, PredictionVegetation.Tile.EMPTY, previous);
+            payload.retainedSampleObjects = PredictionSampleCompaction.compact(meshSamples,progress);
+            payload.retainedVolumeBytes = PredictionSampleCompaction.volumeBytes(meshSamples,progress);
             return new PredictionTile(voxels.key(), heights, groundHeights == null ? heights : groundHeights,
-                    samples, payload, depth, System.nanoTime(), revision, voxels.axis(), voxels.step(), scopeOnly);
+                    meshSamples, payload, depth, System.nanoTime(), revision, voxels.axis(), voxels.step(), scopeOnly);
         }
     }
 

@@ -45,6 +45,16 @@ final class PredictionFarDecorations {
     PredictionVoxySource.Tile build(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
             LongPredicate captured,BooleanSupplier current) {
+        return complete(base, cities, trees, captured, current).tile();
+    }
+
+    // The exact fallback also ran weather. Pass that proof to the mesh samples
+    // without retaining the placement map in the published tile.
+    record Completion(PredictionVoxySource.Tile tile, PredictionVegetation.Tile placement) { }
+
+    Completion complete(PredictionVoxySource.Tile base,
+            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, boolean trees,
+            LongPredicate captured, BooleanSupplier current) {
         return build(base,cities,trees,captured,current,true,null);
     }
     /** Publish template coverage without executing the remaining exact placement graph. */
@@ -56,9 +66,9 @@ final class PredictionFarDecorations {
     PredictionVoxySource.Tile preview(PredictionVoxySource.Tile base, ClientColumnSample[] ground,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
             LongPredicate captured,BooleanSupplier current) {
-        return build(base,cities,trees,captured,current,false,ground);
+        return build(base,cities,trees,captured,current,false,ground).tile();
     }
-    private PredictionVoxySource.Tile build(PredictionVoxySource.Tile base,
+    private Completion build(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
             LongPredicate captured,BooleanSupplier current,boolean complete,ClientColumnSample[] ground) {
         long start=System.nanoTime();
@@ -100,10 +110,11 @@ final class PredictionFarDecorations {
             else boxes.addRange(retained.features(),retained.cityFeatures(),retained.features().size());
             if(!current.getAsBoolean())throw new java.util.concurrent.CancellationException("far decoration changed");
             if(complete)builds.increment();else previews.increment();
-            return new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),base.step(),
+            var tile = new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),base.step(),
                     base.columns(),boxes.build(),base.terrainBytes(),complete || base.surfaceComplete(),retained.cityFeatures(),null,true,
                     regenerate?base.step():base.decorationStep(),templateFeatures,
                     regenerate ? session.levels : base.levels());
+            return new Completion(tile, fallback);
         } finally {
             long elapsed=System.nanoTime()-start;
             if(complete)nanos.add(elapsed);else previewNanos.add(elapsed);
