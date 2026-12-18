@@ -74,12 +74,22 @@ final class PredictionVegetation {
     private final PredictionTreeModels treeModels;
     private final PredictionDiskCache diskCache;
     private final int settings;
+    private final int freezeFeatures;
     private final Map<Long, Map<BlockPos, BlockState>> chunks = new LinkedHashMap<>(64, .75F, true);
     // A successful pass may write zero blocks. Keep its proof on the immutable
     // source itself so eviction, invalidation and display snapshots agree.
     private static final class VerifiedWeather extends java.util.AbstractMap<BlockPos, BlockState> {
         private final Map<BlockPos, BlockState> blocks;
         VerifiedWeather(Map<BlockPos, BlockState> blocks) { this.blocks = blocks; }
+        @Override public Set<Entry<BlockPos, BlockState>> entrySet() { return blocks.entrySet(); }
+        @Override public BlockState get(Object pos) { return blocks.get(pos); }
+        @Override public boolean containsKey(Object pos) { return blocks.containsKey(pos); }
+        @Override public int size() { return blocks.size(); }
+    }
+    // The weather pass finished but no freeze feature applied to the chunk: cacheable, yet no proof of absent snow.
+    private static final class ResolvedWeather extends java.util.AbstractMap<BlockPos, BlockState> {
+        private final Map<BlockPos, BlockState> blocks;
+        ResolvedWeather(Map<BlockPos, BlockState> blocks) { this.blocks = blocks; }
         @Override public Set<Entry<BlockPos, BlockState>> entrySet() { return blocks.entrySet(); }
         @Override public BlockState get(Object pos) { return blocks.get(pos); }
         @Override public boolean containsKey(Object pos) { return blocks.containsKey(pos); }
@@ -186,6 +196,9 @@ final class PredictionVegetation {
                 && featureSteps.get(weatherStep).stream().anyMatch(PredictionVegetation::freeze);
         this.settings = 3 | (reuseTrees ? 28 : 0) | (terrain.interiorTerrain() ? 96 : 0)
                 | runtimeSettings(terrain.profile().dimension()) | (weather ? WEATHER_SETTINGS_VERSION : 0);
+        int freezes = 0;
+        if (weather) for (var feature : featureSteps.get(weatherStep)) if (freeze(feature)) freezes++;
+        this.freezeFeatures = freezes;
         var placedFeatures = access == null ? null : access.registry(Registries.PLACED_FEATURE).orElse(null);
         for (var step : featureSteps) for (var feature : step) {
             if (placedFeatures != null) {
@@ -377,14 +390,15 @@ final class PredictionVegetation {
                             if (treeModels != null) result = PredictionLeafStates.settle(result);
                         }
                         if (weather) {
-                            result = legacy == null && data.weatherChecked() ? new VerifiedWeather(result)
-                                    : restoreWeather(x, z, result, generationCurrent);
+                            result = legacy != null || !data.weatherChecked() ? restoreWeather(x, z, result, generationCurrent)
+                                    : data.weatherVerified() ? new VerifiedWeather(result) : new ResolvedWeather(result);
                             if (legacy != null && !data.weatherChecked() && result instanceof VerifiedWeather)
                                 diskCache.writeSurfaceLater(legacy, result, true);
                         }
                     }
                     if (lease != null && (legacy != null || data == null || !data.canonical() || !data.weatherChecked()))
-                        diskCache.writeSurfaceLater(lease, result, !weather || result instanceof VerifiedWeather);
+                        diskCache.writeSurfaceLater(lease, result, !weather || result instanceof VerifiedWeather
+                                || result instanceof ResolvedWeather, !weather || result instanceof VerifiedWeather);
                 }
             }
             requireCurrent(generationCurrent);
@@ -463,10 +477,12 @@ final class PredictionVegetation {
         var origin = new BlockPos(chunkX * 16, terrain.profile().minY(), chunkZ * 16);
         var random = new WorldgenRandom(new XoroshiroRandomSource(0));
         long seed = random.setDecorationSeed(terrain.profile().seed(), origin.getX(), origin.getZ());
+        int outside = 0;
         for (int index = 0; index < features.size(); index++) {
             requireCurrent(current);
             var feature = features.get(index);
-            if (!freeze(feature) || !belongsToColumn(level, feature, origin)) continue;
+            if (!freeze(feature)) continue;
+            if (!belongsToColumn(level, feature, origin)) { outside++; continue; }
             random.setFeatureSeed(seed, index, step);
             level.beginFeature();
             boolean success = false;
@@ -482,7 +498,7 @@ final class PredictionVegetation {
         // Keep cached structures, cuts and exact leaf states. Only replay the
         // bounded weather feature; never rebuild trees, terrain or structures.
         var result = Map.copyOf(level.placed());
-        return checked ? new VerifiedWeather(result) : result;
+        return checked ? new VerifiedWeather(result) : outside == freezeFeatures ? new ResolvedWeather(result) : result;
     }
 
     private Map<BlockPos, BlockState> generate(int chunkX, int chunkZ, java.util.function.BooleanSupplier current) {
@@ -494,6 +510,7 @@ final class PredictionVegetation {
         var enabled = enabledFeatures().indices();
         var pruning = biomePruning.job();
         boolean checked = false;
+        int outside = 0;
         // Native and Java placements share complete cave columns and ordered edits.
         try (var nativeStage = terrain instanceof RustTerrainSampler rust && rust.nativeDecorationCompatible()
                 ? new RustVegetationStage(rust, level, chunkX, chunkZ, treeModels != null) : null) {
@@ -512,15 +529,16 @@ final class PredictionVegetation {
                     PlacedFeature feature = features.get(index);
                     if(PredictionFarDecoration.replace(feature))continue;
                     if (!missingRegistryFailures.isEmpty() && missingRegistryFailures.contains(feature)) continue;
-                    if (pruning.excludes(feature,level,origin)) continue;
+                    boolean freezes = step == GenerationStep.Decoration.TOP_LAYER_MODIFICATION.ordinal() && freeze(feature);
+                    if (pruning.excludes(feature,level,origin)) { if (freezes) outside++; continue; }
                     boolean reusableTree = treeModels != null && treeModels.supports(feature);
                     level.useDisplayTerrain(reusableTree);
                     if (!biomeFiltered.contains(feature)) {
                         // Unfiltered modded features must still belong to a local biome.
                         if (columnBiomes == null) columnBiomes = new HashMap<>();
-                        if (!belongsToColumn(level, feature, origin, columnBiomes)) continue;
+                        if (!belongsToColumn(level, feature, origin, columnBiomes)) { if (freezes) outside++; continue; }
                     }
-                    boolean weather = step == GenerationStep.Decoration.TOP_LAYER_MODIFICATION.ordinal() && freeze(feature);
+                    boolean weather = freezes;
                     if (!reusableTree && nativeStage != null && nativeStage.place(index)) {
                         if (weather && feature.placement().isEmpty()) checked = true;
                         continue;
@@ -577,7 +595,8 @@ final class PredictionVegetation {
         generatedChunks.increment();
         generatedBlocks.add(exterior.size());
         var result = Map.copyOf(exterior);
-        return checked ? new VerifiedWeather(result) : result;
+        return checked ? new VerifiedWeather(result)
+                : (settings & WEATHER_SETTINGS_VERSION) != 0 && outside == freezeFeatures ? new ResolvedWeather(result) : result;
     }
 
     private static void requireCurrent(java.util.function.BooleanSupplier current) {
