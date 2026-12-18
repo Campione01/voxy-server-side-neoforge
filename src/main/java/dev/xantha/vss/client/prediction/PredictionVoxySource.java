@@ -315,6 +315,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         private final BitSet coverage = new BitSet();
         private it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<CanopyCell> raw;
         private int top = Integer.MIN_VALUE;
+        private long representative;
         private BlockState state;
         private String biome;
 
@@ -327,8 +328,13 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         private void vote(int wx, int wy, int wz, BlockState material, String tint) {
             if (!material.is(BlockTags.LEAVES)) return;
             coverage.set(((wz - z) / 8) * (step / 8) + (wx - x) / 8);
-            if (wy > top || wy == top && Block.getId(material) < Block.getId(state)) {
-                top = wy;
+            top = Math.max(top, wy);
+            // Do not let the highest tree (or lowest registry ID) colour
+            // every mixed stand. Each occupied patch owns a stable rank.
+            long rank = PredictionFarDecoration.mix(BlockPos.asLong(wx, wy, wz));
+            if (state == null || Long.compareUnsigned(rank, representative) < 0
+                    || rank == representative && Block.getId(material) < Block.getId(state)) {
+                representative = rank;
                 state = material;
                 biome = tint;
             }
@@ -357,7 +363,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         int surface(Tile ground) {
             if (raw != null) for (var cell : raw.values()) {
                 long p = cell.world;
-                vote(BlockPos.getX(p), BlockPos.getY(p), BlockPos.getZ(p), cell.winner(p), cell.biome);
+                vote(BlockPos.getX(p), BlockPos.getY(p), BlockPos.getZ(p), cell.meshWinner(p), cell.biome);
             }
             if (state == null || ground == null) return Integer.MIN_VALUE;
             int gx = Math.floorDiv(x, step), gz = Math.floorDiv(z, step);
@@ -833,6 +839,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             }
         }
         details.request(key,ready);
+        // Keep the terrain request pending. A published slope and its actual
+        // child canopy representation can already draw the requested mesh.
+        if (!ready && !meshRequest && (spacing == 4 || spacing == 8)) {
+            for (Tile t : candidates) {
+                if (t.levels() == null || t.levels().surface() == null || !t.hasVegetation()) continue;
+                if (t.baseX() <= bx && t.baseZ() <= bz && t.baseX() + (long)t.span() >= bx + span
+                        && t.baseZ() + (long)t.span() >= bz + span
+                        && t.levels().surface().supports(t, (int)bx, (int)bz, span)) return true;
+            }
+        }
         return ready;
     }
 
@@ -1999,7 +2015,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             // Terrain (including thin snow), structures and other placed blocks own their cells.
             if (result[index] != air) continue;
             var votes = entry.getValue();
-            var state = votes.winner(votes.world);
+            var state = votes.meshWinner(votes.world);
             if (state.isAir()) state = votes.projected;
             if (state == null) continue;
             result[index] = cachedMapper.map(state, votes.biome);

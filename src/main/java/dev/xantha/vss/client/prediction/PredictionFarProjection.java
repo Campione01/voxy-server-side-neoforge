@@ -482,7 +482,7 @@ final class PredictionFarProjection {
                     var cell = e.getValue();
                     var votes = new PredictionFarDecoration.MaterialVotes(FINE);
                     cell.vote(votes, -1L, 0, 0);
-                    var state = votes.winner(BlockPos.asLong(bx + ox + x, y, bz + oz + z));
+                    var state = votes.meshWinner(BlockPos.asLong(bx + ox + x, y, bz + oz + z));
                     if (!state.isAir()) {
                         int layers = state.is(BlockTags.LEAVES) ? votes.leafLayers
                                 : state.is(BlockTags.LOGS) ? votes.logLayers : 15;
@@ -525,7 +525,7 @@ final class PredictionFarProjection {
             for (var e : cells.long2ObjectEntrySet()) {
                 long p = e.getLongKey();
                 int x = ox + BlockPos.getX(p), y = BlockPos.getY(p), z = oz + BlockPos.getZ(p);
-                var state = e.getValue().winner(BlockPos.asLong(bx + x, y, bz + z));
+                var state = e.getValue().meshWinner(BlockPos.asLong(bx + x, y, bz + z));
                 if (!state.isAir()) {
                     bottomY = Math.min(bottomY, y);
                     topY = Math.max(topY, y + size);
