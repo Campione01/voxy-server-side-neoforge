@@ -92,6 +92,7 @@ class RealWorldReplayTest {
         cold.addProperty("temperature", 0F);
         replay.climates = new Biome[]{RealWorldReplay.climate(cold)};
         replay.sampler = RealWorldReplay.sampler(replay.world, replay.climates);
+        replay.placementSnow = true;
         return replay;
     }
 
@@ -109,6 +110,42 @@ class RealWorldReplayTest {
         assertEquals(RealWorldReplay.DARK, RealWorldReplay.classify(world.blockAbove(x + 12, 67, z + 12)));
         assertEquals("biomeswevegone:fir_log", world.nameAbove(x + 12, 66, z + 12));
         assertTrue(world.unknown.isEmpty(), world.unknown.toString());
+    }
+
+    /** The snow layer on the crown hides it from the top class; the crown class still sees six pink and three red. */
+    @Test void truthTableCountsSnowCappedCrownsInBothSnowForms(@TempDir Path dir) throws Exception {
+        var replay = replay(dir);
+        var area = new RealWorldReplay.Area("Q", RealWorldReplay.FX0, RealWorldReplay.FZ0,
+                RealWorldReplay.FX0 + 16, RealWorldReplay.FZ0 + 16);
+        for (boolean feature : new boolean[]{false, true}) {
+            RealWorldReplay.Lod truth;
+            try (var source = new PredictionVoxySource()) {
+                source.put(RealWorldReplay.truthTile(replay.world, RealWorldReplay.FX0, RealWorldReplay.FZ0, feature));
+                truth = RealWorldReplay.read(source, 1);
+            }
+            String[] row = RealWorldReplay.truthRow("t", feature ? "feature" : "run", area, truth).split("\t");
+            assertEquals("256", row[4], String.join(" ", row));
+            assertEquals("137", row[5], String.join(" ", row));
+            assertEquals("0", row[6], String.join(" ", row));
+            assertEquals("9", row[11], String.join(" ", row));
+            assertEquals("6", row[12], String.join(" ", row));
+            assertEquals("3", row[14], String.join(" ", row));
+        }
+    }
+
+    /** Truth/before/after per cell: pink lost to air, red gained, pink recoloured blue, and one cell without truth. */
+    @Test void transitionCountsLossesAgainstTruthPerCell() {
+        int none = Integer.MIN_VALUE;
+        var truth = new RealWorldReplay.Lod(1, 4, 1, new int[]{RealWorldReplay.PINK, RealWorldReplay.RED, RealWorldReplay.PINK,
+                RealWorldReplay.AIR}, new int[]{70, 70, 70, none}, new int[4], 0);
+        var before = new RealWorldReplay.Lod(1, 4, 1, new int[]{RealWorldReplay.PINK, RealWorldReplay.AIR, RealWorldReplay.PINK,
+                RealWorldReplay.SNOW}, new int[]{70, none, 70, 66}, new int[4], 0);
+        var after = new RealWorldReplay.Lod(1, 4, 1, new int[]{RealWorldReplay.AIR, RealWorldReplay.RED, RealWorldReplay.BLUE,
+                RealWorldReplay.AIR}, new int[]{none, 70, 70, none}, new int[4], 0);
+        var area = new RealWorldReplay.Area("Q", RealWorldReplay.FX0, RealWorldReplay.FZ0,
+                RealWorldReplay.FX0 + 16, RealWorldReplay.FZ0 + 16);
+        assertEquals("t\tP1p\tP1c\tQ\t1\t3\t3\t2\t1\t0\t1",
+                RealWorldReplay.transition("t", "P1p", "P1c", area, truth, before, after));
     }
 
     @Test void metricSeparatesVerifiedWeatherFromSamplerSnow(@TempDir Path dir) throws Exception {
@@ -140,5 +177,10 @@ class RealWorldReplayTest {
         String terrain = RealWorldReplay.metrics("t", "T", area, truth, bare);
         assertEquals("100.0", terrain.split("\t")[9], terrain);
         assertEquals("53.5", terrain.split("\t")[10], terrain);
+        // Truth to bare terrain loses the 119 correct non-snow tops; the reverse regains them and loses 119 snow tops.
+        assertEquals("t\tF0\tT\tQ\t1\t256\t119\t119\t0\t0\t0",
+                RealWorldReplay.transition("t", "F0", "T", area, truth, truth, bare));
+        assertEquals("t\tT\tF0\tQ\t1\t256\t119\t0\t119\t119\t0",
+                RealWorldReplay.transition("t", "T", "F0", area, truth, bare, truth));
     }
 }

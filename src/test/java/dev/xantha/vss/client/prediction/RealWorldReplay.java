@@ -151,8 +151,12 @@ class RealWorldReplay {
             String name = tag.getString("Name");
             var id = ResourceLocation.tryParse(name);
             if (id == null) return Blocks.STONE.defaultBlockState();
-            if (BuiltInRegistries.BLOCK.containsKey(id))
-                return NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag);
+            if (BuiltInRegistries.BLOCK.containsKey(id)) {
+                var real = NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag);
+                if (real.is(Blocks.AZALEA_LEAVES) || real.is(Blocks.FLOWERING_AZALEA_LEAVES) || real.is(Blocks.ACACIA_LEAVES))
+                    return OTHER_LEAVES;
+                return real;
+            }
             String p = id.getPath();
             if (p.contains("leaves")) {
                 if (p.equals("skyris_leaves") || p.equals("flowering_skyris_leaves") || p.contains("pink")) return PINK_LEAVES;
@@ -539,12 +543,10 @@ class RealWorldReplay {
                 Integer.numberOfTrailingZeros(span / 64));
     }
 
-    /** Off reproduces the in-game stamp: all twelve captured stamp chunks carry no snow, even on cold samples. */
-    static final boolean PLACEMENT_SNOW = !"false".equals(System.getProperty("replay.placementSnow"));
-
-    static Map<BlockPos, BlockState> predicted(World world, int baseX, int baseZ, int span) {
+    /** Off models the in-game stamp: all twelve captured stamp chunks carry no snow, even on cold samples. */
+    static Map<BlockPos, BlockState> predicted(World world, int baseX, int baseZ, int span, boolean snow) {
         var blocks = placement(world, baseX, baseZ, span);
-        if (!PLACEMENT_SNOW) blocks.values().removeIf(state -> state.is(Blocks.SNOW));
+        if (!snow) blocks.values().removeIf(state -> state.is(Blocks.SNOW));
         return blocks;
     }
 
@@ -610,13 +612,15 @@ class RealWorldReplay {
 
     // ------------------------------------------------------------------ section reads
 
-    record Lod(int step, int nx, int nz, int[] cls, int[] top, int sections) {
+    /** cls/top: highest occupied voxel; crown: highest occupied voxel that is not snow (AIR when none). */
+    record Lod(int step, int nx, int nz, int[] cls, int[] top, int[] crown, int sections) {
         int index(int x, int z) { return Math.floorDiv(z - FZ0, step) * nx + Math.floorDiv(x - FX0, step); }
     }
     static Lod read(PredictionVoxySource source, int step) {
         int lod = Integer.numberOfTrailingZeros(step), side = 32 * step, nx = FSPAN / step, nz = FSPAN / step, sections = 0;
-        int[] cls = new int[nx * nz], top = new int[nx * nz];
+        int[] cls = new int[nx * nz], top = new int[nx * nz], crown = new int[nx * nz];
         Arrays.fill(top, Integer.MIN_VALUE);
+        Arrays.fill(crown, -1);
         for (int sx = Math.floorDiv(FX0, side); sx <= Math.floorDiv(FX0 + FSPAN - 1, side); sx++)
             for (int sz = Math.floorDiv(FZ0, side); sz <= Math.floorDiv(FZ0 + FSPAN - 1, side); sz++)
                 for (int sy = Math.floorDiv(TOP_Y - 1, side); sy >= Math.floorDiv(MIN_Y, side); sy--) {
@@ -628,18 +632,25 @@ class RealWorldReplay {
                         if (iz < 0 || iz >= nz) continue;
                         for (int x = 0; x < 32; x++) {
                             int ix = sx * 32 + x - FX0 / step;
-                            if (ix < 0 || ix >= nx || top[iz * nx + ix] != Integer.MIN_VALUE) continue;
+                            int i = iz * nx + ix;
+                            if (ix < 0 || ix >= nx || crown[i] != -1) continue;
                             for (int y = 31; y >= 0; y--) {
                                 int value = (int) (data[y << 10 | z << 5 | x] >>> 27 & 255);
                                 if (value == 0) continue;
-                                cls[iz * nx + ix] = value;
-                                top[iz * nx + ix] = (sy * 32 + y) * step;
-                                break;
+                                if (top[i] == Integer.MIN_VALUE) {
+                                    cls[i] = value;
+                                    top[i] = (sy * 32 + y) * step;
+                                }
+                                if (value != SNOW) {
+                                    crown[i] = value;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-        return new Lod(step, nx, nz, cls, top, sections);
+        for (int i = 0; i < crown.length; i++) if (crown[i] == -1) crown[i] = AIR;
+        return new Lod(step, nx, nz, cls, top, crown, sections);
     }
 
     // ------------------------------------------------------------------ metrics
@@ -651,6 +662,50 @@ class RealWorldReplay {
             + "\tsnowPrecision%\ttruthLeaf\tpredLeaf\tbothLeaf\tleafRecall%\ttruthPink\tpredPink\tbothPink\tpinkRecall%"
             + "\ttruthBlue\tpredBlue\tbothBlue\tblueRecall%\ttruthRed\tpredRed\tbothRed\tredRecall%"
             + "\ttruthGreenLeaf\tpredGreenLeaf\tbothGreenLeaf\tgreenLeafRecall%\ttruthGrass\tpredGrass\tpredEmpty";
+
+    static final String TRUTH_HEADER = "version\ttruthSnow\tarea\tstep\tcolumns\tsnowTop\tleafTop\tpinkTop\tblueTop"
+            + "\tredTop\tgreenTop\tcrownLeaf\tcrownPink\tcrownBlue\tcrownRed\tcrownGreen";
+
+    /** Reduced real blocks only: top class counts, and the class under a snow cap. */
+    static String truthRow(String version, String snowMode, Area area, Lod lod) {
+        int n = 0;
+        int[] top = new int[10], crown = new int[10];
+        for (int iz = 0; iz < lod.nz(); iz++) for (int ix = 0; ix < lod.nx(); ix++) {
+            int i = iz * lod.nx() + ix;
+            if (!area.contains(FX0 + ix * lod.step(), FZ0 + iz * lod.step()) || lod.top()[i] == Integer.MIN_VALUE) continue;
+            n++;
+            top[lod.cls()[i]]++;
+            crown[lod.crown()[i]]++;
+        }
+        return String.join("\t", version, snowMode, area.name(), Integer.toString(lod.step()), Integer.toString(n),
+                Integer.toString(top[SNOW]), Integer.toString(top[PINK] + top[BLUE] + top[RED] + top[LEAF]),
+                Integer.toString(top[PINK]), Integer.toString(top[BLUE]), Integer.toString(top[RED]), Integer.toString(top[LEAF]),
+                Integer.toString(crown[PINK] + crown[BLUE] + crown[RED] + crown[LEAF]), Integer.toString(crown[PINK]),
+                Integer.toString(crown[BLUE]), Integer.toString(crown[RED]), Integer.toString(crown[LEAF]));
+    }
+
+    static final String TRANSITION_HEADER = "version\tfrom\tto\tarea\tstep\tcolumns\tchanged\tlostCorrect\tgainedCorrect"
+            + "\tsnowLost\tleafLost";
+
+    /** Cells that change between two consecutive stages, judged against truth. */
+    static String transition(String version, String from, String to, Area area, Lod truth, Lod before, Lod after) {
+        int n = 0, changed = 0, lost = 0, gained = 0, snowLost = 0, leafLost = 0;
+        for (int iz = 0; iz < truth.nz(); iz++) for (int ix = 0; ix < truth.nx(); ix++) {
+            int i = iz * truth.nx() + ix;
+            if (!area.contains(FX0 + ix * truth.step(), FZ0 + iz * truth.step()) || truth.top()[i] == Integer.MIN_VALUE) continue;
+            n++;
+            int t = truth.cls()[i], a = before.cls()[i], b = after.cls()[i];
+            if (a == b) continue;
+            changed++;
+            if (a == t) lost++;
+            if (b == t) gained++;
+            if (a == SNOW) snowLost++;
+            if (isLeaf(a) && !isLeaf(b)) leafLost++;
+        }
+        return String.join("\t", version, from, to, area.name(), Integer.toString(truth.step()), Integer.toString(n),
+                Integer.toString(changed), Integer.toString(lost), Integer.toString(gained), Integer.toString(snowLost),
+                Integer.toString(leafLost));
+    }
 
     static String metrics(String version, String stage, Area area, Lod truth, Lod predicted) {
         int n = 0, tSnow = 0, pSnow = 0, bothSnow = 0, agreeSnow = 0, tLeaf = 0, pLeaf = 0, bothLeaf = 0, empty = 0;
@@ -693,6 +748,8 @@ class RealWorldReplay {
     ClientTerrainSampler sampler;
     PredictionFarDecorations service;
     PredictionVegetation.Tile lastFallback;
+    boolean placementSnow = !"false".equals(System.getProperty("replay.placementSnow"));
+    final boolean truthSnowFeature = "feature".equals(System.getProperty("replay.truthSnow"));
 
     @Test void replay() throws Exception {
         dev.xantha.vss.testutil.TerrainPredictionFixtures.bootstrap();
@@ -710,6 +767,11 @@ class RealWorldReplay {
                 world.chunks, world.loaded.size(), world.missing, world.vegetationBlocks, world.biomes, world.states.size(),
                 (System.nanoTime() - started) / 1e9);
         System.out.println("REPLAY unmapped modded blocks (drawn as stone) " + world.unknown);
+        long unknownColumns = 0;
+        for (int z = FZ0; z < FZ0 + FSPAN; z++) for (int x = FX0; x < FX0 + FSPAN; x++) if (!world.known(x, z)) unknownColumns++;
+        System.out.println("REPLAY footprint unknownColumns=" + unknownColumns);
+        String columnsOut = System.getProperty("replay.columns", "");
+        if (!columnsOut.isEmpty()) exportColumns(Path.of(columnsOut), regions);
         climates = climates(world.biomes, registries.isEmpty() ? null : Path.of(registries), bwg);
         sampler = sampler(world, climates);
         var density = trunkDensity(world);
@@ -718,13 +780,13 @@ class RealWorldReplay {
         var vegetation = mock(PredictionVegetation.class);
         when(vegetation.tileForRendering(anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean(), any(), any())).thenAnswer(call -> {
             int x = call.getArgument(0), z = call.getArgument(1), span = call.getArgument(2);
-            return lastFallback = verified(world, predicted(world, x, z, span), x, z, span);
+            return lastFallback = verified(world, predicted(world, x, z, span, placementSnow), x, z, span);
         });
         var field = PredictionFarDecorations.class.getDeclaredField("vegetation");
         field.setAccessible(true);
         field.set(service, vegetation);
         System.out.println("REPLAY api withWeather=" + hasWeather() + " farCompletionWeather=" + farCompletionCarriesWeather()
-                + " placementSnow=" + PLACEMENT_SNOW);
+                + " placementSnow=" + placementSnow + " truthSnow=" + (truthSnowFeature ? "feature" : "run"));
         String capture = System.getProperty("replay.capture", "");
         if (!capture.isEmpty()) captureCheck(Path.of(capture));
 
@@ -732,17 +794,29 @@ class RealWorldReplay {
         metricLines.add(METRIC_HEADER);
         var provenance = new ArrayList<String>();
         provenance.add("version\tstage\tkind\tlod\ttileSpan\trequestedSpacing\tdecorationStep\tapproximate\tsurfaceComplete"
-                + "\tboxes\tdisplayStep\tsectionsServed\tdetailReadyH\tdetailReadyT");
+                + "\tboxes\tdisplayStep\tnonNullSections\tsubdivisionAllowedH\tsubdivisionAllowedT");
+        var transitions = new ArrayList<String>();
+        transitions.add(TRANSITION_HEADER);
+        Map<Integer, Lod> previous = null;
+        String previousStage = null;
         var trace = new ArrayList<String>();
         trace.add("version\tstage\ttileStep\tx\tz\ttruthGroundY\ttruthSnow\ttruthTop\tsampleY\tsamplerSnow\tbiome\tsnowAt"
-                + "\tverified\tdiffers\trawSnowRun\tpreviewSnowRun\tformalStateAtY\tmatchingBox\tdisplayOffset"
-                + "\tdisplayedGroundY\tfinalSnowVoxel\tshown(step:pred/truth@topY)");
+                + "\tverified\tdiffers\trawSnowRun\tpreviewSnowRun\tregionStateAtY\tmatchingBox\tdisplayOffset"
+                + "\tdisplayedGroundY\tdisplayColumnSnowRun\tshown(step:pred/truth@topVoxelBaseY)");
 
         var truth = new LinkedHashMap<Integer, Lod>();
         try (var source = new PredictionVoxySource()) {
             source.window(FAR_CAMERA.x(), FAR_CAMERA.z(), 32768);
-            for (int z = FZ0; z < FZ0 + FSPAN; z += 256) for (int x = FX0; x < FX0 + FSPAN; x += 256) source.put(truthTile(world, x, z));
-            for (int step : STEPS) truth.put(step, read(source, step));
+            for (int z = FZ0; z < FZ0 + FSPAN; z += 256) for (int x = FX0; x < FX0 + FSPAN; x += 256)
+                source.put(truthTile(world, x, z, truthSnowFeature));
+            var table = new ArrayList<String>();
+            table.add(TRUTH_HEADER);
+            for (int step : STEPS) {
+                var lod = read(source, step);
+                truth.put(step, lod);
+                for (var area : AREAS) table.add(truthRow(version, truthSnowFeature ? "feature" : "run", area, lod));
+            }
+            Files.write(out.resolve("truth-" + version + ".tsv"), table);
             if (Boolean.parseBoolean(System.getProperty("replay.truth", "true"))) render(source, "truth", "");
         }
         System.out.printf(Locale.ROOT, "REPLAY truth ready seconds=%.1f%n", (System.nanoTime() - started) / 1e9);
@@ -776,9 +850,13 @@ class RealWorldReplay {
                                 Integer.toString(stage.span()), Integer.toString(stage.step()), Integer.toString(first.decorationStep()),
                                 Boolean.toString(first.approximateDecorations()), Boolean.toString(first.surfaceComplete()),
                                 Integer.toString(boxes), Integer.toString(displayStep), Integer.toString(lod.sections()),
-                                Boolean.toString(ready(source, displayStep, -22080, 6680)),
-                                Boolean.toString(ready(source, displayStep, -22300, 6850))));
+                                ready(source, displayStep, -22080, 6680), ready(source, displayStep, -22300, 6850)));
                     }
+                    if (previous != null) for (int displayStep : STEPS) for (var area : AREAS)
+                        transitions.add(transition(version, previousStage, stage.name(), area, truth.get(displayStep),
+                                previous.get(displayStep), lods.get(displayStep)));
+                    previous = lods;
+                    previousStage = stage.name();
                     for (var p : published) traceSnow(trace, p, truth, lods);
                     render(source, version, stage.name());
                 }
@@ -789,24 +867,29 @@ class RealWorldReplay {
                 for (int displayStep : STEPS) {
                     var lod = read(settled, displayStep);
                     for (var area : AREAS) metricLines.add(metrics(version, "settled", area, truth.get(displayStep), lod));
+                    if (previous != null) for (var area : AREAS)
+                        transitions.add(transition(version, previousStage, "settled", area, truth.get(displayStep),
+                                previous.get(displayStep), lod));
                     provenance.add(String.join("\t", version, "settled", "P1p+F+F0", "-", "-", "-", "-", "-", "-", "-",
                             Integer.toString(displayStep), Integer.toString(lod.sections()),
-                            Boolean.toString(ready(settled, displayStep, -22080, 6680)),
-                            Boolean.toString(ready(settled, displayStep, -22300, 6850))));
+                            ready(settled, displayStep, -22080, 6680), ready(settled, displayStep, -22300, 6850)));
                 }
                 render(settled, version, "settled");
             }
         }
         Files.write(out.resolve("metrics-" + version + ".tsv"), metricLines);
         Files.write(out.resolve("provenance-" + version + ".tsv"), provenance);
+        Files.write(out.resolve("transitions-" + version + ".tsv"), transitions);
         Files.write(out.resolve("snowtrace-H-" + version + ".tsv"), trace);
         for (var line : metricLines) if (!line.contains("\tS\t")) System.out.println("METRIC " + line);
         System.out.printf(Locale.ROOT, "REPLAY done version=%s seconds=%.1f%n", version, (System.nanoTime() - started) / 1e9);
     }
 
-    static boolean ready(PredictionVoxySource source, int step, int x, int z) {
+    /** Subdivision readiness; requestDetail answers true outside LODs 1..4 without judging anything. */
+    static String ready(PredictionVoxySource source, int step, int x, int z) {
         int lod = Integer.numberOfTrailingZeros(step), side = 32 * step;
-        return source.requestDetail(VoxyPredictionBridge.position(lod, Math.floorDiv(x, side), Math.floorDiv(160, side),
+        if (lod < 1 || lod > 4) return "-";
+        return "" + source.requestDetail(VoxyPredictionBridge.position(lod, Math.floorDiv(x, side), Math.floorDiv(160, side),
                 Math.floorDiv(z, side)), RealWorldReplay::noRealColumn);
     }
     static boolean noRealColumn(int chunkX, int chunkZ) { return false; }
@@ -832,7 +915,7 @@ class RealWorldReplay {
                 lastFallback = null;
             }
             case "exact" -> {
-                var plants = verified(world, predicted(world, baseX, baseZ, stage.span()), baseX, baseZ, stage.span());
+                var plants = verified(world, predicted(world, baseX, baseZ, stage.span(), placementSnow), baseX, baseZ, stage.span());
                 raw = terrain.withVegetation(plants, null, true);
                 samples = withWeather(display, raw, plants);
             }
@@ -845,6 +928,11 @@ class RealWorldReplay {
 
     /** Truth: real columns with the ground snow layer as a terrain run; everything else above ground as features. */
     static Tile truthTile(World world, int baseX, int baseZ) {
+        return truthTile(world, baseX, baseZ, false);
+    }
+
+    /** snowAsFeature keeps ground snow as a placed block, like a verified formal placement with its matching box. */
+    static Tile truthTile(World world, int baseX, int baseZ, boolean snowAsFeature) {
         int span = 256;
         var columns = new Column[span * span];
         for (int z = 0; z < span; z++) for (int x = 0; x < span; x++) {
@@ -858,12 +946,12 @@ class RealWorldReplay {
                 runs.add(new Run(g - 4, g - 1, world.state(world.under[i])));
                 runs.add(new Run(g - 1, g, world.state(world.top[i])));
                 if (world.fluid[i] != 0) runs.add(new Run(g, world.fluidY[i], (world.fluid[i] == 2 ? Blocks.LAVA : Blocks.WATER).defaultBlockState()));
-                else if (world.groundSnow[i]) runs.add(new Run(g, g + 1, Blocks.SNOW.defaultBlockState()));
+                else if (world.groundSnow[i] && !snowAsFeature) runs.add(new Run(g, g + 1, Blocks.SNOW.defaultBlockState()));
             }
             columns[z * span + x] = new Column(List.copyOf(runs), biome);
         }
         var blocks = placement(world, baseX, baseZ, span);
-        blocks.entrySet().removeIf(e -> groundSnowLayer(world, e.getKey(), e.getValue()));
+        if (!snowAsFeature) blocks.entrySet().removeIf(e -> groundSnowLayer(world, e.getKey(), e.getValue()));
         var plants = PredictionVegetation.Tile.of(blocks, baseX, baseZ, span, 1, 1);
         return new Tile(key(baseX, baseZ, span), baseX, baseZ, span, span, 1, columns, List.of(), 256L + 4L * columns.length)
                 .withVegetation(plants, null, true);
@@ -987,6 +1075,60 @@ class RealWorldReplay {
         }
         Files.write(out.resolve("capture-check.tsv"), lines);
         for (var line : lines) System.out.println("CAPTURE " + line);
+    }
+
+    /** Real columns of the measured footprint and of each capture's 2x2 chunks, for joins with in-game outputs. */
+    void exportColumns(Path file, Path regions) throws IOException {
+        var lines = new ArrayList<String>();
+        lines.add("source\tx\tz\tgroundY\ttop\tsnow\tbiome\tfluid\tcrown\tcrownY\tlog\tlogY");
+        dumpColumns(lines, "footprint", world, FX0, FZ0, FSPAN, FSPAN);
+        String capture = System.getProperty("replay.capture", "");
+        if (!capture.isEmpty()) {
+            List<Path> dirs;
+            try (var list = Files.list(Path.of(capture))) { dirs = list.filter(Files::isDirectory).sorted().toList(); }
+            for (Path dir : dirs) {
+                var manifest = JsonParser.parseString(Files.readString(dir.resolve("manifest.json"))).getAsJsonObject();
+                // RustReferenceCapture stamps the 2x2 chunks starting at the origin's chunk.
+                int x0 = Math.floorDiv(manifest.get("originX").getAsInt(), 16) * 16;
+                int z0 = Math.floorDiv(manifest.get("originZ").getAsInt(), 16) * 16;
+                dumpColumns(lines, dir.getFileName().toString(), World.load(regions, x0, z0, 32, 32), x0, z0, 32, 32);
+            }
+        }
+        Files.write(file, lines);
+        System.out.println("REPLAY columns rows=" + (lines.size() - 1) + " file=" + file);
+    }
+
+    static void dumpColumns(List<String> lines, String source, World world, int x0, int z0, int w, int l) {
+        var crown = new HashMap<Long, int[]>();
+        var log = new HashMap<Long, int[]>();
+        for (int cz = Math.floorDiv(z0, 16); cz <= Math.floorDiv(z0 + l - 1, 16); cz++)
+            for (int cx = Math.floorDiv(x0, 16); cx <= Math.floorDiv(x0 + w - 1, 16); cx++) {
+                int[] v = world.vegetation.get(World.chunk(cx, cz));
+                if (v == null) continue;
+                for (int i = 0; i < v.length; i += 4) {
+                    long column = World.chunk(v[i], v[i + 2]);
+                    String name = world.stateNames.get(v[i + 3]);
+                    if (world.state(v[i + 3]).is(Blocks.SNOW)) continue;
+                    int[] best = crown.get(column);
+                    if (best == null || v[i + 1] > best[0]) crown.put(column, new int[]{v[i + 1], v[i + 3]});
+                    if (name.endsWith("_log") || name.endsWith("_wood") || name.endsWith("_stem")) {
+                        int[] wood = log.get(column);
+                        if (wood == null || v[i + 1] > wood[0]) log.put(column, new int[]{v[i + 1], v[i + 3]});
+                    }
+                }
+            }
+        for (int z = z0; z < z0 + l; z++) for (int x = x0; x < x0 + w; x++) {
+            if (!world.known(x, z)) {
+                lines.add(String.join("\t", source, Integer.toString(x), Integer.toString(z), "-", "-", "-", "-", "-", "-", "-", "-", "-"));
+                continue;
+            }
+            int i = world.at(x, z);
+            int[] c = crown.get(World.chunk(x, z)), g = log.get(World.chunk(x, z));
+            lines.add(String.join("\t", source, Integer.toString(x), Integer.toString(z), Integer.toString(world.ground[i]),
+                    world.stateNames.get(world.top[i]), world.groundSnow[i] ? "1" : "0", world.biomes.get(world.biome[i]),
+                    Integer.toString(world.fluid[i]), c == null ? "-" : world.stateNames.get(c[1]), c == null ? "-" : Integer.toString(c[0]),
+                    g == null ? "-" : world.stateNames.get(g[1]), g == null ? "-" : Integer.toString(g[0])));
+        }
     }
 
     // ------------------------------------------------------------------ renders
