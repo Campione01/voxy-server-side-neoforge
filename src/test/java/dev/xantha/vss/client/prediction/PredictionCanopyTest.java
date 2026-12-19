@@ -24,16 +24,20 @@ class PredictionCanopyTest {
     static final VoxyPredictionBridge.Mapper MAPPER = (state, biome) -> ((long)Block.getId(state) + 1) << 27;
 
     static long[] volume(int span, int step, List<Box> boxes, boolean template, BlockState ground) {
+        return volume(0, span, step, boxes, template, ground);
+    }
+
+    private static long[] volume(int bx, int span, int step, List<Box> boxes, boolean template, BlockState ground) {
         var columns = new Column[span * span];
         var surface = ground.is(Blocks.SNOW)
                 ? List.of(new Run(0, 15, Blocks.DIRT.defaultBlockState()), new Run(15, 16, ground))
                 : List.of(new Run(0, 16, ground));
         Arrays.fill(columns, new Column(surface, "minecraft:plains"));
-        var key = new PredictionTileManager.PredictionTileKey(Level.OVERWORLD, 0, 0, 0);
+        var key = new PredictionTileManager.PredictionTileKey(Level.OVERWORLD, Math.floorDiv(bx, span), 0, 0);
         try (var source = new PredictionVoxySource()) {
-            source.put(new Tile(key, 0, 0, span, span, 1, columns, boxes, 256, true, 0,
+            source.put(new Tile(key, bx, 0, span, span, 1, columns, boxes, 256, true, 0,
                     null, template, template ? step : 1, template ? boxes.size() : 0));
-            return source.section(VoxyPredictionBridge.position(Integer.numberOfTrailingZeros(step), 0, 0, 0), MAPPER);
+            return source.section(VoxyPredictionBridge.position(Integer.numberOfTrailingZeros(step), bx / (32 * step), 0, 0), MAPPER);
         }
     }
 
@@ -61,17 +65,17 @@ class PredictionCanopyTest {
                 if (x%step < step/2 && z%step < step/2) spans.add(new Span(x,z,32,32+step,leaf));
             var tree = new Template(spans, 32+step, true, Set.of());
             var projection = new PredictionFarProjection();
-            for (int bx : new int[]{0, -size}) {
+            for (int bx : new int[]{0, -32 * step}) {
                 var build = projection.new Build(bx, 0, size, step, null, p -> false, () -> {});
                 build.add(new Anchor(bx,0,0,1,tree),0,tree::spans);
                 build.add(new Anchor(bx,0,0,2,tree),0,tree::spans);
                 var boxes = build.finish();
-                var rendered = volume(size,step,boxes,true,Blocks.SNOW_BLOCK.defaultBlockState());
+                var rendered = volume(bx,size,step,boxes,true,Blocks.SNOW_BLOCK.defaultBlockState());
                 int occupied = 0;
                 for (int x=0; x<8; x++) for (int z=0; z<8; z++)
                     if ((rendered[32/step*1024+32*z+x] & (0xfffffL<<27)) != 0) occupied++;
                 assertEquals(16, occupied, "duplicate crowns still occupy one quarter of the columns");
-                if (bx == 0) assertArrayEquals(volume(size,step,raw(spans),false,Blocks.SNOW_BLOCK.defaultBlockState()),rendered);
+                assertArrayEquals(volume(bx,size,step,raw(spans),false,Blocks.SNOW_BLOCK.defaultBlockState()),rendered);
             }
         }
     }

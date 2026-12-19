@@ -49,7 +49,13 @@ class PredictionCoarseCanopyTest {
                     boolean inside = probeX >= start && probeX < start + 4 && (q >>> 16) < 4;
                     assertEquals(inside ? MAPPER.map(leaf, "") : 0L, at(data, start / step, 32 / step, 0));
                 }
-                if (step <= 8) assertEquals(0, at(data, 12 / step, 32 / step, 0));
+                if (step <= 8) {
+                    // The single fringe column can land on a probe. The adjacent open gap cannot.
+                    int q = PredictionFarDecoration.probe(12 / step, 0, step);
+                    boolean fringe = q == 12 % step;
+                    assertEquals(fringe ? MAPPER.map(leaf, "") : 0L, at(data, 12 / step, 32 / step, 0));
+                    assertEquals(0, at(data, 16 / step, 32 / step, 0));
+                }
                 if (step <= 4) assertEquals(0, at(data, 0, 32 / step + 1, 0));
             }
         }
