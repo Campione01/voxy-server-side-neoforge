@@ -88,6 +88,8 @@ final class PredictionDiskCache implements AutoCloseable {
     private final PredictionCacheMappings mappings;
     private final PredictionBlockMappings blockMappings;
     private final byte[] templateIdentity;
+    // Older readers treat these versions as a miss, never as verified weather.
+    private static final int SURFACE_RESOLVED = 9, TEMPLATE_SURFACE_RESOLVED = 10;
     private final Shared shared;
     private volatile boolean closed;
     private volatile boolean finishing;
@@ -166,11 +168,12 @@ final class PredictionDiskCache implements AutoCloseable {
             if (voxelQuality == 0 || resident == null || axis != resident.cellAxis() || resident.data() == null) return false;
             var voxels = resident.data().voxyTile;
             if (voxels == null) return false;
+            int quality = voxelQuality == UNCHECKED ? UNCHECKED : PredictionVoxelCache.upgradeQuality(voxelQuality, voxels);
             // At equal grid progress, only a later decoration stage can help.
             if (!PredictionSurfaceRefinement.pending(resident)
                     && (voxels.surfaceComplete() && !voxels.approximateDecorations()
-                        || voxelQuality != UNCHECKED && voxelQuality % PredictionVoxelCache.STAGES <= PredictionVoxelCache.stage(voxels))) return false;
-            return voxelQuality == UNCHECKED || voxelQuality > PredictionVoxelCache.quality(resident);
+                        || quality != UNCHECKED && quality % PredictionVoxelCache.STAGES <= PredictionVoxelCache.stage(voxels))) return false;
+            return quality == UNCHECKED || quality > PredictionVoxelCache.quality(resident);
         }
     }
     private final Map<Key, TerrainHint> terrainHints = new LinkedHashMap<>(256, .75F, true);
@@ -701,7 +704,8 @@ final class PredictionDiskCache implements AutoCloseable {
         return data == null ? null : data.blocks();
     }
 
-    record SurfaceData(Map<BlockPos, BlockState> blocks, boolean canonical, boolean weatherChecked) { }
+    /** weatherChecked: the weather pass finished; weatherVerified: it also proves where snow is absent. */
+    record SurfaceData(Map<BlockPos, BlockState> blocks, boolean canonical, boolean weatherChecked, boolean weatherVerified) { }
 
     SurfaceData readSurfaceData(Lease lease) {
         return read(lease, (input, version) -> {
@@ -714,7 +718,9 @@ final class PredictionDiskCache implements AutoCloseable {
                 BlockPos pos = new BlockPos(input.readInt(), input.readInt(), input.readInt());
                 blocks.put(pos, palette[index(input.readInt(), palette.length)]);
             }
-            return new SurfaceData(Map.copyOf(blocks), version >= 4 && version != 8, version >= 5 && version != 8);
+            boolean checked = version >= 5 && version != 8;
+            return new SurfaceData(Map.copyOf(blocks), version >= 4 && version != 8, checked,
+                    checked && version != SURFACE_RESOLVED && version != TEMPLATE_SURFACE_RESOLVED);
         });
     }
 
@@ -727,13 +733,17 @@ final class PredictionDiskCache implements AutoCloseable {
         return write(lease, canonical ? 5 : 3, surfaceEncoder(blocks));
     }
 
+    /** Surface blocks whose weather pass found no applicable freeze feature: checked, but not verified weather. */
+    interface ResolvedWeather { }
+
     CompletableFuture<Boolean> writeSurfaceLater(Lease lease, Map<BlockPos, BlockState> blocks, boolean canonical) {
         if (blocks.size() > MAX_BLOCKS) return CompletableFuture.completedFuture(false);
         long bytes = 128L + blocks.size() * 112L;
         return defer(lease, bytes, 0, 1, 0, () -> {
             Map<BlockPos, BlockState> snapshot = new LinkedHashMap<>();
             blocks.forEach((pos, state) -> snapshot.put(pos.immutable(), state));
-            return new PendingWrite(retain(lease), canonical ? 5 : 3, surfaceEncoder(snapshot), bytes);
+            return new PendingWrite(retain(lease), !canonical ? 3 : blocks instanceof ResolvedWeather ? SURFACE_RESOLVED : 5,
+                    surfaceEncoder(snapshot), bytes);
         });
     }
 
@@ -1027,8 +1037,9 @@ final class PredictionDiskCache implements AutoCloseable {
             int version=input.readInt();
             boolean templateRecord = (lease.key.kind == 1 || lease.key.kind == 2) && templateIdentity != null;
             boolean validVersion = lease.key.kind == 4 ? version == PredictionVoxelCache.VERSION
-                    : templateRecord ? version == 7 || version == 8
+                    : templateRecord ? version == 7 || version == 8 || lease.key.kind == 1 && version == TEMPLATE_SURFACE_RESOLVED
                     : version == schema(lease.key) || lease.key.kind == 3 && version == 6 || version == 5 || version == 4 || version == 3
+                    || lease.key.kind == 1 && version == SURFACE_RESOLVED
                     || lease.key.kind == 0 && (version == 1 || version == 2);
             if (!validVersion && lease.key.kind == 4) {
                 // A schema upgrade is a cold read, not a corrupt payload or an I/O error.
@@ -1125,7 +1136,7 @@ final class PredictionDiskCache implements AutoCloseable {
 
     private void encode(Lease lease, int version, Encoder encoder, OutputStream target) throws IOException {
         boolean templateRecord = (lease.key.kind == 1 || lease.key.kind == 2) && templateIdentity != null;
-        if (templateRecord) version = version >= 5 ? 7 : 8;
+        if (templateRecord) version = version == SURFACE_RESOLVED ? TEMPLATE_SURFACE_RESOLVED : version >= 5 ? 7 : 8;
         // Batch primitive writes before crossing into zlib. Voxel and decoration
         // records favor reload throughput, while the other schemas retain their compression policy.
         var compressor = new java.util.zip.Deflater(lease.key.kind == 2 || lease.key.kind == 4 ? 1 : java.util.zip.Deflater.DEFAULT_COMPRESSION);

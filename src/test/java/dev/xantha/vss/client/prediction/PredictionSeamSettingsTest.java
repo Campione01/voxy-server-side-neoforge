@@ -46,14 +46,14 @@ class PredictionSeamSettingsTest {
         options.setServerRenderDistance(10);
         try (var m = manager()) {
             m.tick(8, 80, 8, 1000, null, ClientPredictionState.vanillaRadiusBlocks(options));
-            assertEquals(160, get(m, "seamRadius"));
+            assertEquals(160, ((PredictionTileManager.SeamPosition) get(m, "seamPosition")).radius());
             var candidates = (List<PredictionTileKey>)get(m, "seamCandidates");
             assertTrue(candidates.contains(new PredictionTileKey(Level.OVERWORLD, 0, 2, 0)));
             assertFalse(candidates.contains(new PredictionTileKey(Level.OVERWORLD, 0, 6, 0)));
             assertEquals(24, options.renderDistance().get());
             options.setServerRenderDistance(0);
             m.tick(8, 80, 8, 1000, null, ClientPredictionState.vanillaRadiusBlocks(options));
-            assertEquals(384, get(m, "seamRadius"));
+            assertEquals(384, ((PredictionTileManager.SeamPosition) get(m, "seamPosition")).radius());
             assertTrue(((List<?>)get(m, "seamCandidates")).contains(new PredictionTileKey(Level.OVERWORLD, 0, 6, 0)));
         }
     }
@@ -81,7 +81,7 @@ class PredictionSeamSettingsTest {
             set(m, "workView", PredictionWorkView.of(8, 80, 8, 0, 0, 1, 70, 1.6));
             set(m, "seamCandidates", List.of(tile.key()));
             set(m, "surfaceDesired", Set.of(tile.key()));
-            set(m, "seamRadius", 160);
+            set(m, "seamPosition", new PredictionTileManager.SeamPosition(0, 0, 160));
             try (var render = mockStatic(RenderSystem.class); var log = mockStatic(VSSLogger.class)) {
                 render.when(RenderSystem::isOnRenderThread).thenReturn(true);
                 report.invoke(m, 1L);

@@ -159,7 +159,7 @@ final class PredictionVoxelCache {
         var data = tile.data();
         var voxels = data.voxyTile;
         if (layered(voxels) && window.contains(voxels.baseX(), voxels.baseZ(), voxels.span())
-                && !PredictionDecorationRange.partial(voxels)) return tile;
+                && !PredictionDecorationRange.partial(voxels) && reproducibleSlope(voxels, tile.samples())) return tile;
         if (!voxels.approximateDecorations() && (!(voxels.surfaceComplete() || voxels.hasVegetation())
                 || window.contains(voxels.baseX(), voxels.baseZ(), voxels.span()))) return tile;
 
@@ -180,10 +180,24 @@ final class PredictionVoxelCache {
                 tile.spacingBlocks(), tile.scopeOnly());
     }
 
+    // The reader rebuilds a saved slope from the saved samples.
+    private static boolean reproducibleSlope(PredictionVoxySource.Tile voxels, ClientColumnSample[] samples) {
+        var surface = voxels.levels().surface();
+        return surface == null || voxels.step() != voxels.decorationStep()
+                || surface.derivedFrom(voxels.axis(), voxels.step(), samples);
+    }
+
     static boolean improves(Data saved, PredictionTile resident) {
         if (resident == null) return true;
         if (saved.voxels().axis() != resident.cellAxis()) return saved.voxels().axis() > resident.cellAxis();
-        return quality(saved) > quality(resident);
+        return upgradeQuality(quality(saved), resident.data().voxyTile) > quality(resident);
+    }
+
+    /** Templates add no stage over exact plants, complete or partial, nor while far decorations are off. */
+    static int upgradeQuality(int quality, PredictionVoxySource.Tile resident) {
+        int stage = quality % STAGES;
+        return (stage == 1 || stage == 2) && (!dev.xantha.vss.config.VSSClientConfig.CONFIG.predictionFarDecorations
+                || resident != null && !resident.approximateDecorations() && resident.hasVegetation()) ? quality - stage : quality;
     }
 
     record Data(PredictionVoxySource.Tile voxels, int[] heights, int[] groundHeights,
@@ -214,8 +228,8 @@ final class PredictionVoxelCache {
             var old = previous == null ? null : previous.data().voxyTile;
             var result = voxels;
             if (voxels.approximateDecorations() && old != null && !old.approximateDecorations()
-                    && old.surfaceComplete()) {
-                // A finer cached grid must never replace live exact plants with templates.
+                    && (old.surfaceComplete() || old.hasVegetation())) {
+                // A finer cached grid must never replace live exact plants, complete or partial, with templates.
                 result = voxels.withVegetation(PredictionVegetation.Tile.EMPTY, null, false).retainFeatures(old);
             } else if (!voxels.approximateDecorations() || old != null && old.approximateDecorations()
                     && (old.surfaceComplete() && !voxels.surfaceComplete() || old.templatePriority() < voxels.templatePriority())) {
@@ -224,17 +238,45 @@ final class PredictionVoxelCache {
             var depth = result == voxels ? bounds : new PredictionDepthBound(
                     Math.min(bounds.minY(),previous.depthBound().minY()),
                     Math.max(bounds.maxY(),previous.depthBound().maxY()));
+            var meshSamples = result == voxels ? samples :
+                    PredictionSnowCover.withWeather(samples, result, PredictionVegetation.Tile.EMPTY, previous);
             var payload = PredictionVoxelData.forVoxy(result);
             if(result==voxels)payload.cacheContentIdentity=cacheIdentity;
             payload.surfaceRefinement = refinement;
+            // Retained plants claim complete placement, but new grid points have no weather result.
+            payload.weatherPending = result != voxels && result.surfaceComplete() && !result.approximateDecorations()
+                    && (previous.data().weatherPending || weatherLost(meshSamples, result, previous));
             var progress = refinement == null ? new ClientColumnSample[0] : refinement;
-            var meshSamples = result == voxels ? samples :
-                    PredictionSnowCover.withWeather(samples, result, PredictionVegetation.Tile.EMPTY, previous);
             payload.retainedSampleObjects = PredictionSampleCompaction.compact(meshSamples,progress);
             payload.retainedVolumeBytes = PredictionSampleCompaction.volumeBytes(meshSamples,progress);
             return new PredictionTile(voxels.key(), heights, groundHeights == null ? heights : groundHeights,
                     meshSamples, payload, depth, System.nanoTime(), revision, voxels.axis(), voxels.step(), scopeOnly);
         }
+    }
+
+    /** Plants retained from a pending tile still wait for a complete placement to verify their weather. */
+    static boolean weatherStillPending(PredictionVoxySource.Tile retained, PredictionTile previous) {
+        return retained != null && previous != null && previous.data().weatherPending
+                && retained.surfaceComplete() && !retained.approximateDecorations();
+    }
+
+    private static boolean weatherLost(ClientColumnSample[] samples, PredictionVoxySource.Tile tile, PredictionTile previous) {
+        var old = previous.samples();
+        int step = previous.spacingBlocks(), stride = previous.cellAxis() + 1, axis = tile.axis();
+        if (old == null || step <= 0 || old.length != stride * stride || samples.length != (axis + 1) * (axis + 1)) return false;
+        boolean decided = false;
+        for (var sample : old) if (PredictionSnowCover.verified(sample)) { decided = true; break; }
+        if (!decided) return false;
+        for (int z = 0; z < axis; z++) for (int x = 0; x < axis; x++) {
+            var sample = samples[z * (axis + 1) + x];
+            if (sample == null || sample.captured() || sample.cityGround() || sample.hasFluid() || !sample.hasSurface()
+                    || (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0 || PredictionSnowCover.verified(sample)) continue;
+            int dx = tile.baseX() + x * tile.step() - previous.baseBlockX();
+            int dz = tile.baseZ() + z * tile.step() - previous.baseBlockZ();
+            // Off the old grid, or on it but with a different height than the verified point.
+            if (dx % step != 0 || dz % step != 0 || PredictionSnowCover.verified(old[dz / step * stride + dx / step])) return true;
+        }
+        return false;
     }
 
     static int quality(Data data) {
@@ -451,21 +493,24 @@ final class PredictionVoxelCache {
         // Only an unfinished staged surface can contain the old four-block height preview.
         if (legacyPreview && PredictionSurfaceRefinement.pending(refinement == null ? samples : refinement))
             throw new IOException("staged surface preview changed");
-        var tile = new PredictionVoxySource.Tile(key,key.tileX()*span,key.tileZ()*span,span,axis,span/axis,
-                columns,boxes.build(),palette.bytes(),complete,cities);
+        // Read the whole suffix first: each Tile construction reduces the distant view.
+        int step = span / axis;
+        PredictionVoxySource.Tile tile;
         if (approximate) {
-            int step = in.readInt(), templates = count(in.readInt(), features - cities);
+            int preview = in.readInt(), templates = count(in.readInt(), features - cities);
             boolean slope = in.readBoolean();
-            if (span > 1024 || step < 4 || step > 128 || (step & (step - 1)) != 0
-                    || step < tile.step() || slope && step != tile.step()) throw new IOException("Invalid preview grid");
+            if (span > 1024 || preview < 4 || preview > 128 || (preview & (preview - 1)) != 0
+                    || preview < step || slope && preview != step) throw new IOException("Invalid preview grid");
             int[] range = {Integer.MAX_VALUE, Integer.MIN_VALUE};
             var eight = readLayer(in, states, span, 8, MAX_FEATURES - features, range);
             var sixteen = readLayer(in, states, span, 16, MAX_FEATURES - features - eight.size(), range);
             var levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
-                    slope ? new PredictionPreviewGround.Surface(tile, samples) : null);
-            tile = new PredictionVoxySource.Tile(key, tile.baseX(), tile.baseZ(), span, axis, tile.step(),
-                    columns, tile.features(), palette.bytes(), complete, cities, tile.featureIndex(), true,
-                    step, templates, levels);
+                    slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
+            tile = new PredictionVoxySource.Tile(key, key.tileX() * span, key.tileZ() * span, span, axis, step,
+                    columns, boxes.build(), palette.bytes(), complete, cities, null, true, preview, templates, levels);
+        } else {
+            tile = new PredictionVoxySource.Tile(key, key.tileX() * span, key.tileZ() * span, span, axis, step,
+                    columns, boxes.build(), palette.bytes(), complete, cities);
         }
         var data = new Data(tile,heights,ground,samples,bounds,null,refinement);
         if (in.read() != -1) throw new IOException("voxel record has trailing data");

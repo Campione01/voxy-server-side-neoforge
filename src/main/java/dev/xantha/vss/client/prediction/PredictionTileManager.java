@@ -127,6 +127,11 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Map<PredictionTileKey,SurfaceCacheAttempt> surfaceCacheAttempts=new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.LongAdder cacheFastMisses = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder voxelRestores = new java.util.concurrent.atomic.LongAdder();
+    // V13 write requests between far-ring reports, by stage of the saved record, per tile, and those stored.
+    private final java.util.concurrent.atomic.LongAdder[] voxelWriteStages = {new java.util.concurrent.atomic.LongAdder(),
+            new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder()};
+    private final Map<PredictionTileKey, Integer> voxelWriteTiles = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.LongAdder voxelWritesStored = new java.util.concurrent.atomic.LongAdder();
     private record VoxelIdentity(long tags, byte[] bytes) { }
     private volatile VoxelIdentity voxelIdentity;
 
@@ -544,12 +549,20 @@ public final class PredictionTileManager implements AutoCloseable {
         return Admission.DEFERRED;
     }
 
-    private volatile int seamRadius;
+    // Workers read the centre and radius together; separate fields could mix two camera positions.
+    record SeamPosition(int chunkX, int chunkZ, int radius) {
+        static final SeamPosition NONE = new SeamPosition(0, 0, 0);
+        double blockX() { return chunkX * 16.0 + 8; }
+        double blockZ() { return chunkZ * 16.0 + 8; }
+    }
+    private volatile SeamPosition seamPosition = SeamPosition.NONE;
     private List<PredictionTileKey> seamCandidates = List.of();
-    private volatile int seamX, seamZ;
     private int seamCursor;
     private long nextSeamTurn;
+    private long seamPacedAt = -1;
     private PredictionTileKey seamInFlight;
+    // Admitted seam keys until they leave pending. A key that stopped being a target can become one again.
+    private final ArrayList<PredictionTileKey> seamJobs = new ArrayList<>();
     private boolean seamTurn;
     private long seamAdmissions;
     private final Set<PredictionTileKey> runningTileBuilds = ConcurrentHashMap.newKeySet();
@@ -558,10 +571,9 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Rebuild only on a chunk boundary or radius change. No horizon-wide queue scan per turn.
     private void updateSeam(int cx, int cz, int radius) {
-        if (seamRadius == radius && cx == seamX && cz == seamZ) return;
-        seamRadius = radius;
-        seamX = cx;
-        seamZ = cz;
+        var seam = seamPosition;
+        if (seam.radius() == radius && seam.chunkX() == cx && seam.chunkZ() == cz) return;
+        seamPosition = new SeamPosition(cx, cz, radius);
         seamCursor = 0;
         if (radius <= 0) { seamCandidates = List.of(); return; }
         var keys = new ArrayList<PredictionTileKey>();
@@ -579,18 +591,29 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Also queried by the pack's transition policy on a terrain worker.
     private boolean seamTarget(PredictionTileKey key) {
-        return seamRadius > 0 && workView != null && key.lod() >= 0 && key.lod() < layout.levelCount()
+        var seam = seamPosition;
+        return seam.radius() > 0 && workView != null && key.lod() >= 0 && key.lod() < layout.levelCount()
                 && (terrainLeaves.contains(key) || surfaceDesired.contains(key) || voxyDetail(key))
                 && !scheduledOccluded.contains(key) && viewBand(key) == PredictionWorkView.VISIBLE
-                && PredictionWorkOrder.intersectsSeam(key, layout, seamX * 16.0 + 8, seamZ * 16.0 + 8, seamRadius);
+                && PredictionWorkOrder.intersectsSeam(key, layout, seam.blockX(), seam.blockZ(), seam.radius());
     }
 
     // Borrow only the first close turn. Missing terrain still needs a real request
     // and goes through the usual parent, startup, capture and resource checks.
     private Admission admitSeam(int cx, int cz, long until) {
-        if (seamCandidates.isEmpty() || nearGenerationAdmissions != 0 || !generationReady
-                || generationEnqueues < nextSeamTurn || seamInFlight != null && pending.contains(seamInFlight))
-            return Admission.DEFERRED;
+        if (seamCandidates.isEmpty() || !generationReady || currentSeamJob()) return Admission.DEFERRED;
+        // The pacing counts other admissions. If the whole turn after a paced
+        // refusal admitted nothing, those lanes are stalled: take one turn, then
+        // leave them the next. A borrowed turn does not use up their close burst.
+        boolean borrowed = false;
+        if (nearGenerationAdmissions != 0 || generationEnqueues < nextSeamTurn) {
+            if (seamPacedAt != generationEnqueues) {
+                seamPacedAt = generationEnqueues;
+                return Admission.DEFERRED;
+            }
+            seamPacedAt = -1;
+            borrowed = true;
+        }
         boolean covered = coverageEstablished();
         if (!covered && !sampler.stagedSurface()) return Admission.DEFERRED;
         int count = Math.min(12, seamCandidates.size());
@@ -613,6 +636,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (!plants && !preview && !terrainBuildNeeded(key)) continue;
             long before = generationEnqueues;
             Admission admission;
+            var heldPreview = seamPreviewKey;
             seamTurn = true;
             seamPreviewKey = preview ? key : null;
             try {
@@ -622,7 +646,9 @@ public final class PredictionTileManager implements AutoCloseable {
                         : enqueue(key, cx, cz, plants || preview);
             } finally {
                 seamTurn = false;
-                if (!surfacePending.contains(key)) seamPreviewKey = null;
+                // Another candidate's attempt must not take the preview from a queued seam job.
+                if (!preview || !surfacePending.contains(key))
+                    seamPreviewKey = heldPreview != null && surfacePending.contains(heldPreview) ? heldPreview : null;
             }
             if (admission == Admission.DEFERRED) continue;
             // Retry a CPU refusal at the same head. Keep each successive bounded
@@ -630,16 +656,27 @@ public final class PredictionTileManager implements AutoCloseable {
             seamCursor = candidate;
             if (admission == Admission.QUEUED) {
                 seamInFlight = key;
+                if (!seamJobs.contains(key)) seamJobs.add(key);
                 // A cache-only probe owns the in-flight key but spends no generation turn.
                 if (before != generationEnqueues) {
                     nextSeamTurn = before + (covered ? NEAR_WORK_BURST + 1 : 16);
-                    nearGenerationAdmissions++;
+                    if (!borrowed) nearGenerationAdmissions++;
                     seamAdmissions++;
                 }
             }
             return admission;
         }
         return Admission.DEFERRED;
+    }
+
+    // An earlier seam job holds the lane only while it is queued or running for the current seam.
+    private boolean currentSeamJob() {
+        for (int i = seamJobs.size() - 1; i >= 0; i--) {
+            var key = seamJobs.get(i);
+            if (!pending.contains(key)) seamJobs.remove(i);
+            else if (seamTarget(key)) return true;
+        }
+        return false;
     }
 
     // Counts are a rolling residency snapshot. Pin the camera, not the tiles, for the scan.
@@ -747,7 +784,23 @@ public final class PredictionTileManager implements AutoCloseable {
         nextRingReport = FarRings.claim(dimension, now);
         if (nextRingReport != now) return;
         nextRingReport = now + TimeUnit.MINUTES.toNanos(1);
-        dev.xantha.vss.common.VSSLogger.warn(scan.finish(dimension, pending, runningTileBuilds, coveredPreviewsRetired));
+        dev.xantha.vss.common.VSSLogger.warn(scan.finish(dimension, pending, runningTileBuilds, coveredPreviewsRetired)
+                + ", " + memoryBudget.budgetSummary() + ", " + voxelWriteSummary());
+    }
+
+    // Counted only while farDiagnostics is on; each report starts a new interval.
+    private String voxelWriteSummary() {
+        int tiles = 0, most = 0;
+        for (var it = voxelWriteTiles.values().iterator(); it.hasNext(); ) {
+            most = Math.max(most, it.next());
+            tiles++;
+            it.remove();
+        }
+        var text = new StringBuilder("v13Writes(exactOpen/preview/previewDone/exactDone)=");
+        for (int stage = 0; stage < voxelWriteStages.length; stage++)
+            text.append(stage == 0 ? "" : "/").append(voxelWriteStages[stage].sumThenReset());
+        return text.append(", v13Tiles=").append(tiles).append(", v13MaxPerTile=").append(most)
+                .append(", v13Stored=").append(voxelWritesStored.sumThenReset()).toString();
     }
 
     private void reportSeam(long now) {
@@ -787,11 +840,11 @@ public final class PredictionTileManager implements AutoCloseable {
             if (runningTileBuilds.contains(key)) started++;
             else queued++;
         }
-        return "VSS seam scheduling: dimension=" + dimension.location() + ", radius=" + seamRadius
+        return "VSS seam scheduling: dimension=" + dimension.location() + ", radius=" + seamPosition.radius()
                 + ", staged=" + sampler.stagedSurface() + ", coverage=" + loadingDisplayProgress.coverageReady()
                 + "/" + loadingDisplayProgress.coverageTotal() + ", queued=" + queued + ", started=" + started
                 + ", done=" + done + ", missing=" + missing + ", refining=" + refining
-                + ", plants=" + plants + ", promoted=" + seamAdmissions;
+                + ", plants=" + plants + ", promoted=" + seamAdmissions + ", " + memoryBudget.budgetSummary();
     }
 
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
@@ -2307,7 +2360,8 @@ public final class PredictionTileManager implements AutoCloseable {
         relief.put(tile.key(), error);
         if (stored) storedTiles.add(tile.key()); else storedTiles.remove(tile.key());
         if (surface) {
-            if(tile.data().voxyTile.surfaceComplete() && !tile.data().voxyTile.needsDecorationRefinement()) surfaceReady.add(tile.key());
+            if(tile.data().voxyTile.surfaceComplete() && !tile.data().voxyTile.needsDecorationRefinement()
+                    && !tile.data().weatherPending) surfaceReady.add(tile.key());
             else surfaceReady.remove(tile.key());
             // Refresh only the closest cached tree representation, not every
             // horizon ancestor on every completed vegetation chunk.
@@ -2319,7 +2373,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         && desiredKeys.contains(ancestor)) { markDerivedDirty(ancestor); break; }
             }
         } else if (tile.data().voxyTile != null && tile.data().voxyTile.surfaceComplete()
-                && !tile.data().voxyTile.needsDecorationRefinement()) surfaceReady.add(tile.key());
+                && !tile.data().voxyTile.needsDecorationRefinement() && !tile.data().weatherPending) surfaceReady.add(tile.key());
         else surfaceReady.remove(tile.key());
         dirtyTiles.remove(tile.key());
         derivedRefresh.remove(tile.key());
@@ -2374,17 +2428,26 @@ public final class PredictionTileManager implements AutoCloseable {
         synchronized(this) {
             if (diskCache == null || closed || revision != meshRevision.get()
                     || captureEpoch != captureEpochs.getOrDefault(tile.key(),0L)
-                    || ready.get(tile.key()) != tile || dirtyTiles.contains(tile.key())) return;
+                    || ready.get(tile.key()) != tile || dirtyTiles.contains(tile.key())
+                    // Plants without their weather result are never saved as a complete placement.
+                    || tile.data().weatherPending) return;
             if (tile.data().voxyTile.approximateDecorations())
                 window = partialSurfaceRanges.getOrDefault(tile.key(), window);
             lease=diskCache.lease(PredictionDiskCache.Key.voxels(tile.key().tileX(),tile.key().tileZ(),tile.key().lod()));
         }
         try (lease) {
             var saved = PredictionVoxelCache.persistable(tile, window);
+            if (VSSClientConfig.CONFIG.farDiagnostics) {
+                voxelWriteStages[PredictionVoxelCache.stage(saved.data().voxyTile)].increment();
+                voxelWriteTiles.merge(tile.key(), 1, Integer::sum);
+            }
             diskCache.writeVoxelsLater(lease,saved,settings,identity,()->!closed && revision==meshRevision.get()
                     && captureEpoch==captureEpochs.getOrDefault(tile.key(),0L)
                     && ready.get(tile.key())==tile && !dirtyTiles.contains(tile.key())).thenAccept(written -> {
-                if (written) terrainStored(tile.key(),tile.revision(),revision,captureEpoch);
+                if (written) {
+                    terrainStored(tile.key(),tile.revision(),revision,captureEpoch);
+                    if (VSSClientConfig.CONFIG.farDiagnostics) voxelWritesStored.increment();
+                }
             });
         }
     }
@@ -4329,6 +4392,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     if(approximateSurface)complete=surfaceVoxels.surfaceComplete();
                     if(!complete && !approximateSurface && retainSurface)surfaceVoxels=surfaceVoxels.retainFeatures(base);
                     var mesh = PredictionVoxelData.forVoxy(surfaceVoxels);
+                    if (!complete && !approximateSurface && retainSurface)
+                        mesh.weatherPending = PredictionVoxelCache.weatherStillPending(surfaceVoxels, previousTerrain);
                     mesh.terrainRevision = previousTerrain.terrainRevision();
                     mesh.parentLod = previousTerrain.data().parentLod;
                     mesh.surfaceRefinement = previousTerrain.data().surfaceRefinement;
@@ -4535,6 +4600,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 else if (voxels != null && !surface && resident != null && localEdit)
                     voxels = voxels.afterLocalEdit(resident.data().voxyTile, editedCells::contains);
                 PredictionVoxelData mesh = PredictionVoxelData.forVoxy(voxels);
+                if (!surface && retainSurface) mesh.weatherPending = PredictionVoxelCache.weatherStillPending(voxels, resident);
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
                 int meshGridSize = cellAxis + 1;
                 ClientColumnSample[] meshSamples = cropMargin(samples, gridSize, meshGridSize);
@@ -5052,8 +5118,9 @@ public final class PredictionTileManager implements AutoCloseable {
     // A planner request, a CPU tile and even a queued mesh are insufficient to release a cover.
     // DisplayGoal.uploaded is produced only after the renderer has drained updates for this area.
     boolean holdsSeamCover(PredictionTileKey parent) {
+        var seam = seamPosition;
         if (parent.lod() < 1 || seamCandidates.isEmpty() || !unifiedVoxy || voxyOwnedTiles.contains(parent)
-                || !PredictionWorkOrder.intersectsSeam(parent,layout,seamX*16.0+8,seamZ*16.0+8,seamRadius))
+                || !PredictionWorkOrder.intersectsSeam(parent,layout,seam.blockX(),seam.blockZ(),seam.radius()))
             return false;
         var cover = ready.get(parent);
         if (cover == null || cover.scopeOnly()) return false;

@@ -37,7 +37,7 @@ class PredictionSeamContinuationTest {
                 512L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1), disk, cpu);
         set(m, "unifiedVoxy", true);
         set(m, "workView", PredictionWorkView.of(8, 80, 8, 0, 0, 1, 70, 1.6));
-        set(m, "seamRadius", 128);
+        set(m, "seamPosition", new PredictionTileManager.SeamPosition(0, 0, 128));
         var keys = List.of(edge, other, finished);
         set(m, "seamCandidates", keys);
         ((Set<PredictionTileKey>) get(m, "desiredKeys")).addAll(keys);
