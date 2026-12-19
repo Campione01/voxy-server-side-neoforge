@@ -52,6 +52,9 @@ final class PredictionVegetation {
     private static final int WEATHER_SETTINGS_VERSION = 1 << 22;
     // Old Overworld placements can predate the captured soil used by their tree predicates.
     private static final int CAPTURED_GROUND_SETTINGS_VERSION = 1 << 23;
+    // Retire old dry placements and the completed voxel views built from them.
+    // This bit must survive the legacy lookup that clears WEATHER_SETTINGS_VERSION.
+    private static final int FORMAL_FREEZE_SETTINGS_VERSION = 1 << 24;
     private static final int DIMENSION_FILTER_SETTINGS = ModList.get() != null
             && (ModList.get().isLoaded("freeterraforged") || ModList.get().isLoaded("reterraforged"))
             ? DIMENSION_FILTER_SETTINGS_VERSION : 0;
@@ -122,7 +125,8 @@ final class PredictionVegetation {
     static int predicateSettings() { return PREDICATE_SETTINGS; }
 
     static int runtimeSettings() {
-        return CAPTURED_GROUND_SETTINGS_VERSION | STRUCTURE_RUNTIME_SETTINGS_VERSION | REGISTRY_CONTEXT_SETTINGS_VERSION
+        return FORMAL_FREEZE_SETTINGS_VERSION | CAPTURED_GROUND_SETTINGS_VERSION
+                | STRUCTURE_RUNTIME_SETTINGS_VERSION | REGISTRY_CONTEXT_SETTINGS_VERSION
                 | STABLE_GROUND_SETTINGS_VERSION | PREDICATE_SETTINGS | DIMENSION_FILTER_SETTINGS
                 | TEMPLATE_FOOTPRINT_SETTINGS_VERSION | TREE_HEIGHT_SETTINGS_VERSION | WWOO_SURFACE_SETTINGS_VERSION
                 | (PredictionConfiguredFeaturePlacement.streamsPresent()
@@ -461,6 +465,7 @@ final class PredictionVegetation {
             var trace = PredictionSnowDiagnostics.beforeFreeze(level, origin);
             boolean checked = feature.placeWithBiomeCheck(level, generator, random, origin)
                     && feature.placement().stream().allMatch(modifier -> modifier instanceof net.minecraft.world.level.levelgen.placement.BiomeFilter);
+            if (checked) level.finishFreeze(origin);
             PredictionSnowDiagnostics.afterFreeze(level, trace, checked, "placed");
             return checked;
         }
@@ -469,6 +474,7 @@ final class PredictionVegetation {
         java.util.function.Consumer<BlockPos> terminal = pos -> {
             var trace = PredictionSnowDiagnostics.beforeFreeze(level, pos);
             boolean completed = PredictionConfiguredFeaturePlacement.place(feature.feature().value(), level, generator, random, pos);
+            if (completed) level.finishFreeze(pos);
             PredictionSnowDiagnostics.afterFreeze(level, trace, completed, "terminal");
             if (completed && pos.getX() == origin.getX() && pos.getZ() == origin.getZ()) checked[0] = true;
         };

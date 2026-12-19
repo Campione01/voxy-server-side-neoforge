@@ -520,6 +520,45 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         return result;
     }
 
+    // Detached snapshot biomes can retain the season mod's rainless default.
+    // A second mod then vetoes shouldSnow even in a registered wet climate.
+    // Keep the original pass (including ice and modded plants) and reconcile
+    // only empty, supported positions with contradictory precipitation data.
+    void finishFreeze(BlockPos origin) {
+        var pos = new BlockPos.MutableBlockPos();
+        for (int dx = 0; dx < 16; dx++) for (int dz = 0; dz < 16; dz++) {
+            int x = origin.getX() + dx, z = origin.getZ() + dz;
+            int y = getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
+            if (isOutsideBuildHeight(y)) continue;
+            pos.set(x, y, z);
+            var holder = getBiome(pos);
+            var biome = holder.value();
+            if (biome.hasPrecipitation() || !biome.getModifiedClimateSettings().hasPrecipitation()
+                    || biome.warmEnoughToRain(pos) || !getBlockState(pos).isAir()
+                    || getBrightness(net.minecraft.world.level.LightLayer.BLOCK, pos) >= 10
+                    || !Blocks.SNOW.defaultBlockState().canSurvive(this, pos)
+                    || !hasWetSeasonTag(holder)) continue;
+            setBlock(pos, Blocks.SNOW.defaultBlockState(), 2);
+            var below = pos.below();
+            var state = getBlockState(below);
+            var snowy = net.minecraft.world.level.block.SnowyDirtBlock.SNOWY;
+            if (state.hasProperty(snowy)) setBlock(below, state.setValue(snowy, true), 2);
+        }
+    }
+
+    private static boolean hasWetSeasonTag(Holder<Biome> biome) {
+        boolean wet = false;
+        var tags = biome.tags().iterator();
+        while (tags.hasNext()) {
+            var id = tags.next().location();
+            if (!id.getNamespace().equals("eclipticseasons")) continue;
+            String path = id.getPath();
+            if (path.equals("rain/rainless") || path.equals("rainless")) return false;
+            if (path.startsWith("rain/")) wet = true;
+        }
+        return wet;
+    }
+
     @Override public int getMinBuildHeight() { return terrain.profile().minY(); }
     @Override public int getHeight() { return terrain.profile().height(); }
     @Override public int getSeaLevel() { return terrain.seaLevel(); }
