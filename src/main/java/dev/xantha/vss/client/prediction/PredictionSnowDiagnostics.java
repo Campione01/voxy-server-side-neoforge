@@ -82,12 +82,21 @@ final class PredictionSnowDiagnostics {
         List<Target> targets = null;
         for (var p : points()) if (p.in(origin.getX(), origin.getZ(), 16)) {
             try {
-                int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING, p.x, p.z);
-                var pos = new BlockPos(p.x, y, p.z);
+                var pos = level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, new BlockPos(p.x, 0, p.z));
+                var holder = level.getBiome(pos);
+                var target = level.getBlockState(pos);
+                var support = level.getBlockState(pos.below());
+                int light = level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, pos);
                 var sample = level.column(p.x, p.z);
                 var details = p.label() + " groundY=" + sample.surfaceY() + " flags=0x" + Integer.toHexString(sample.flags())
-                        + " support=" + level.getBlockState(pos.below()) + " target=" + level.getBlockState(pos)
-                        + climate(level.getBiome(pos), pos, level.getSeaLevel());
+                        + " heightmapY=" + pos.getY() + " support=" + support + " target=" + target
+                        + " inBuildHeight=" + !level.isOutsideBuildHeight(pos)
+                        + " blockLight=" + light + " airOrSnow=" + (target.isAir() || target.is(Blocks.SNOW))
+                        + " canSurvive=" + Blocks.SNOW.defaultBlockState().canSurvive(level, pos)
+                        + " warm=" + (holder == null ? "unknown" : holder.value().warmEnoughToRain(pos))
+                        + " hasPrecipitation=" + (holder == null ? "unknown" : holder.value().hasPrecipitation())
+                        + " shouldSnow=" + (holder == null ? "unknown" : holder.value().shouldSnow(level,pos))
+                        + climate(holder, pos, level.getSeaLevel());
                 if (targets == null) targets = new ArrayList<>();
                 targets.add(new Target(pos, level.placed().get(pos), details));
             } catch (RuntimeException ex) {
