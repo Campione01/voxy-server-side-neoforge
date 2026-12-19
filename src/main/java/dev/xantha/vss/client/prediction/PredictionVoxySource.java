@@ -1989,7 +1989,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             var run = column.runs().getLast();
             BlockState state;
             String biome;
-            if (top != Integer.MIN_VALUE && top > run.top() + ground.previewOffset(column, wx, wz, step)) {
+            int surfaceTop = run.top() + ground.previewOffset(column, wx, wz, step);
+            // A flower or grass already occupying the snow position wins at step 1.
+            // Match that order on the sampled column, without exposing buried wood.
+            boolean occupiedSnow = top == surfaceTop && run.state().is(Blocks.SNOW)
+                    && scratch.probeState[i] != null && !scratch.probeState[i].blocksMotion();
+            if (top != Integer.MIN_VALUE && (top > surfaceTop || occupiedSnow)) {
                 state = scratch.probeState[i];
                 biome = scratch.probeBiome[i];
             } else {

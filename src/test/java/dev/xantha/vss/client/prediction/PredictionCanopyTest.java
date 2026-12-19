@@ -110,6 +110,22 @@ class PredictionCanopyTest {
         assertEquals(0, material(data, 0, 7));
     }
 
+    @Test void grassAtSnowHeightKeepsItsFineShare() {
+        var grass = Blocks.SHORT_GRASS.defaultBlockState();
+        var snow = Blocks.SNOW.defaultBlockState();
+        for (int step : new int[]{1, 2, 4, 8, 16}) {
+            var boxes = new ArrayList<Box>();
+            for (int z = 0; z < 32; z++) for (int x = 0; x < 32; x += 2)
+                boxes.add(new Box(x, 15, z, x+1, 16, z+1, grass));
+            var data = volume(32, step, boxes, false, snow);
+            for (int z = 0; z < 32/step; z++) for (int x = 0; x < 32/step; x++) {
+                int dx = PredictionFarDecoration.probe(x, z, step) & 65535;
+                var expected = ((x*step + dx) & 1) == 0 ? grass : snow;
+                assertEquals(MAPPER.map(expected, ""), material(data, z*32+x, 15/step), "step " + step);
+            }
+        }
+    }
+
     @Test void sparseEdgesRespectGroundSnowAndTrunks() {
         var log = Blocks.OAK_LOG.defaultBlockState();
         var leaf = Blocks.OAK_LEAVES.defaultBlockState();
