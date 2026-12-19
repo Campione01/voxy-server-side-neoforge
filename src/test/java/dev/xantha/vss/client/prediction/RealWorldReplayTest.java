@@ -185,6 +185,18 @@ class RealWorldReplayTest {
         assertTrue(RealWorldReplay.falseSnow("v", "truth", area, 1, count).endsWith("0.0000	-	0.0	0	0.01	PASS"));
     }
 
+    @Test void farExcessSeparatesNewLeafPositionsFromLostOnes() {
+        PredictionCanopyTest.bootstrap();
+        var area = new RealWorldReplay.Area("T", RealWorldReplay.FX0, RealWorldReplay.FZ0,
+                RealWorldReplay.FX0 + 32, RealWorldReplay.FZ0 + 8);
+        var truth = new RealWorldReplay.Lod(8, 4, 1, new int[]{RealWorldReplay.LEAF, RealWorldReplay.SNOW,
+                RealWorldReplay.GRASS, RealWorldReplay.LEAF}, new int[4], new int[4], 1);
+        var fc = new RealWorldReplay.Lod(8, 4, 1, new int[]{RealWorldReplay.GROUND, RealWorldReplay.BLUE,
+                RealWorldReplay.LEAF, RealWorldReplay.LEAF}, new int[4], new int[4], 1);
+        var row = RealWorldReplay.metrics("test", "FC", area, truth, fc);
+        assertTrue(row.endsWith("\t1\t2\t1"), row);
+    }
+
     @Test void liveStampDoesNotCertifyDryWeather(@TempDir Path dir) throws Exception {
         String previous = System.setProperty("replay.liveWeather", "true");
         try {

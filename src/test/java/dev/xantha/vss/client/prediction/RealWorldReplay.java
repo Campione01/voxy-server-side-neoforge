@@ -671,7 +671,7 @@ class RealWorldReplay {
     static final String METRIC_HEADER = "version\tstage\tarea\tstep\tcolumns\ttruthSnow\tpredSnow\tbothSnow\tsnowAgree%\tsnowRecall%"
             + "\tsnowPrecision%\ttruthLeaf\tpredLeaf\tbothLeaf\tleafRecall%\ttruthPink\tpredPink\tbothPink\tpinkRecall%"
             + "\ttruthBlue\tpredBlue\tbothBlue\tblueRecall%\ttruthRed\tpredRed\tbothRed\tredRecall%"
-            + "\ttruthGreenLeaf\tpredGreenLeaf\tbothGreenLeaf\tgreenLeafRecall%\ttruthGrass\tpredGrass\tpredEmpty";
+            + "\ttruthGreenLeaf\tpredGreenLeaf\tbothGreenLeaf\tgreenLeafRecall%\ttruthGrass\tpredGrass\tpredEmpty\tpredBare\textraLeaf\tmissingLeaf";
 
     static final String TRUTH_HEADER = "version\ttruthSnow\tarea\tstep\tcolumns\tsnowTop\tleafTop\tpinkTop\tblueTop"
             + "\tredTop\tgreenTop\tcrownLeaf\tcrownPink\tcrownBlue\tcrownRed\tcrownGreen";
@@ -745,6 +745,7 @@ class RealWorldReplay {
         for (int c : LEAF_CLASSES) line.append('\t').append(t[c]).append('\t').append(p[c]).append('\t').append(both[c])
                 .append('\t').append(pct(both[c], t[c]));
         line.append('\t').append(t[GRASS]).append('\t').append(p[GRASS]).append('\t').append(empty);
+        line.append('\t').append(p[GROUND] + p[GRASS]).append('\t').append(pLeaf - bothLeaf).append('\t').append(tLeaf - bothLeaf);
         return line.toString();
     }
 
@@ -866,8 +867,7 @@ class RealWorldReplay {
     }
 
     /** Truth, truth without snow on vegetation, and that stripped truth after the version's own freeze emulation. */
-    void acceptance(Map<Integer, Lod> truth) throws Exception {
-        var snowless = snowless(truth.get(1));
+    void acceptance(Map<Integer, Lod> truth, boolean[] snowless) throws Exception {
         var inputs = new LinkedHashMap<String, Map<Integer, Lod>>();
         inputs.put("truth", truth);
         inputs.put("stripped", strippedLods("stripped", null));
@@ -975,13 +975,16 @@ class RealWorldReplay {
             if (Boolean.parseBoolean(System.getProperty("replay.truth", "true"))) render(source, "truth-" + version, "");
         }
         System.out.printf(Locale.ROOT, "REPLAY truth ready seconds=%.1f%n", (System.nanoTime() - started) / 1e9);
-        if (Boolean.parseBoolean(System.getProperty("replay.acceptance", "false"))) {
-            acceptance(truth);
+        boolean[] snowless = Boolean.getBoolean("replay.acceptance") ? snowless(truth.get(1)) : null;
+        var stageShares = new ArrayList<String>();
+        stageShares.add(SHARE_HEADER);
+        if (snowless != null && !Boolean.getBoolean("replay.stagesOnly")) {
+            acceptance(truth, snowless);
             System.out.printf(Locale.ROOT, "REPLAY acceptance ready seconds=%.1f%n", (System.nanoTime() - started) / 1e9);
         }
 
-        // The settled view holds the parent, the far completion and the formal children together;
-        // the source's own composition picks what each display level shows.
+        // The settled view holds the terrain parent and formal children.
+        // FC is a distinct intermediate view, not a second set of settled trees.
         try (var settled = new PredictionVoxySource()) {
             settled.window(FAR_CAMERA.x(), FAR_CAMERA.z(), 32768);
             for (var stage : STAGES) {
@@ -1004,6 +1007,7 @@ class RealWorldReplay {
                     for (int displayStep : STEPS) {
                         var lod = read(source, displayStep);
                         lods.put(displayStep, lod);
+                        stageShares(stageShares, stage.name(), lod, snowless);
                         for (var area : AREAS) metricLines.add(metrics(version, stage.name(), area, truth.get(displayStep), lod));
                         provenance.add(String.join("\t", version, stage.name(), stage.kind(), Integer.toString(first.key().lod()),
                                 Integer.toString(stage.span()), Integer.toString(stage.step()), Integer.toString(first.decorationStep()),
@@ -1022,9 +1026,10 @@ class RealWorldReplay {
                 System.out.printf(Locale.ROOT, "REPLAY stage %s tiles=%d seconds=%.1f%n", stage.name(), published.size(),
                         (System.nanoTime() - started) / 1e9);
             }
-            if (only.isEmpty()) {
+            if (only.isEmpty() || only.containsAll(List.of("P1p", "F", "F0"))) {
                 for (int displayStep : STEPS) {
                     var lod = read(settled, displayStep);
+                    stageShares(stageShares, "settled", lod, snowless);
                     for (var area : AREAS) metricLines.add(metrics(version, "settled", area, truth.get(displayStep), lod));
                     if (previous != null) for (var area : AREAS)
                         transitions.add(transition(version, previousStage, "settled", area, truth.get(displayStep),
@@ -1036,12 +1041,19 @@ class RealWorldReplay {
                 render(settled, version, "settled");
             }
         }
+        if (snowless != null) Files.write(out.resolve("stage-shares-" + version + ".tsv"), stageShares);
         Files.write(out.resolve("metrics-" + version + ".tsv"), metricLines);
         Files.write(out.resolve("provenance-" + version + ".tsv"), provenance);
         Files.write(out.resolve("transitions-" + version + ".tsv"), transitions);
         Files.write(out.resolve("snowtrace-H-" + version + ".tsv"), trace);
         for (var line : metricLines) if (!line.contains("\tS\t")) System.out.println("METRIC " + line);
         System.out.printf(Locale.ROOT, "REPLAY done version=%s seconds=%.1f%n", version, (System.nanoTime() - started) / 1e9);
+    }
+
+    private void stageShares(List<String> rows, String stage, Lod lod, boolean[] snowless) {
+        if (snowless == null || lod.step() > 16) return;
+        for (var area : AREAS) if (!area.name().equals("S"))
+            rows.add(shareRow(version, stage, area, lod.step(), shareCounts(area, lod, snowless)));
     }
 
     /** Subdivision readiness; requestDetail answers true outside LODs 1..4 without judging anything. */
