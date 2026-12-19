@@ -1368,7 +1368,10 @@ class RealWorldReplay {
 
     void render(PredictionVoxySource source, String label, String stage) throws IOException {
         if (System.getProperty("replay.render", "true").equals("false")) return;
-        if (Boolean.getBoolean("replay.settledOnly") && !stage.equals("settled")) return;
+        // Use the same reducer for the reference and prediction. A reference
+        // saved by a different build can have very different crown coverage.
+        if (Boolean.getBoolean("replay.settledOnly") && !stage.equals("settled")
+                && !label.equals("truth-" + version)) return;
         Path dir = Path.of(System.getProperty("replay.renders", out.resolve("renders").toString()));
         Files.createDirectories(dir);
         for (var entry : List.of(Map.entry("far", FAR_CAMERA), Map.entry("seam", SEAM_CAMERA))) {
@@ -1381,8 +1384,23 @@ class RealWorldReplay {
                     for (int sz = Math.floorDiv(FZ0, side); sz <= Math.floorDiv(FZ0 + FSPAN - 1, side); sz++)
                         drawSection(view, source, camera, lod, sx, sz);
             }
+            if (camera == FAR_CAMERA) centralField(view, label, stage);
             view.save(dir.resolve(entry.getKey() + "-" + label + (stage.isEmpty() ? "" : "-" + stage) + ".png"));
         }
+    }
+
+    // The central field on the 1280x800 far image. Classify the supersamples
+    // before downsampling so shaded sides cannot be mistaken for leaf tops.
+    private static void centralField(CanopyViewRenderer.Raster view, String label, String stage) {
+        int snow = 0, leaves = 0, dark = 0, n = 0;
+        for (int y = 170*2; y < 199*2; y++) for (int x = 500*2; x < 641*2; x++) {
+            int tag = view.tags[y * CanopyViewRenderer.Raster.W + x];
+            n++;
+            if (tag == SNOW) snow++;
+            else if (isLeaf(tag)) leaves++;
+            else if (tag == DARK) dark++;
+        }
+        System.out.printf("REPLAY field %s %s samples=%d snow=%d leaf=%d dark=%d%n", label, stage, n, snow, leaves, dark);
     }
 
     /** Voxy-like level choice: the display step doubles with each doubling of distance past 64 blocks. */
