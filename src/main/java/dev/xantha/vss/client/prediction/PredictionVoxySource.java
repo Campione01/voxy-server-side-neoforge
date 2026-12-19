@@ -332,6 +332,19 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
     }
 
+    private static Column probeColumn(Tile tile, int localX, int localZ) {
+        int x = Math.clamp(Math.floorDiv(localX, tile.step()), 0, tile.axis() - 1);
+        int z = Math.clamp(Math.floorDiv(localZ, tile.step()), 0, tile.axis() - 1);
+        return tile.columns()[z * tile.axis() + x];
+    }
+
+    // The highest placed block and the snow layer at a display column's probe within one voxel.
+    private static final class ProbeHit {
+        int top = Integer.MIN_VALUE, snow = Integer.MIN_VALUE;
+        BlockState state, snowState;
+        String biome;
+    }
+
     // Fold tree geometry once per immutable feature set. The mesh thread
     // sees only ordinary boxes and a sparse column summary per 32x32 patch.
     // Separate the two owners so partial formal placement can coexist with templates.
@@ -510,8 +523,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     private static final class VolumeScratch {
         boolean busy;
         Tile[] owners=new Tile[1024],featureOwners=new Tile[1024],templateOwners=new Tile[1024];
-        final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<CanopyCell> canopy =
+        final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<ProbeHit> canopy =
                 new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>();
+        int[] capTop=new int[1024],probes=new int[1024],probeTop=new int[1024],probeVoxel=new int[1024];
+        BlockState[] probeState=new BlockState[1024];
+        String[] probeBiome=new String[1024];
+        final BitSet authored=new BitSet();
         DistantCrown[] distant;
         final BitSet faceCaps = new BitSet();
         final ArrayList<Tile> featureTiles=new ArrayList<>(),templateTiles=new ArrayList<>();
@@ -536,7 +553,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         void clear() {
             int columns=mappedColumns.size();
             Arrays.fill(owners,null);Arrays.fill(featureOwners,null);Arrays.fill(templateOwners,null);featureTiles.clear();templateTiles.clear();mappedColumns.clear();featureContributors.clear();columnPages.clear();
-            canopy.clear();
+            canopy.clear();authored.clear();Arrays.fill(probeState,null);Arrays.fill(probeBiome,null);
             if (distant != null) for (var crown : distant) if (crown != null) {
                 crown.state = null;
                 crown.biome = null;
@@ -1928,6 +1945,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         int y0=face>=0 && face>>1==1 ? plane : 0,y1=face>=0 && face>>1==1 ? plane+1 : width;
         int area=(x1-x0)*(z1-z0);
         if(scratch.owners.length<area) {scratch.owners=new Tile[area];scratch.featureOwners=new Tile[area];scratch.templateOwners=new Tile[area];}
+        if(scratch.capTop.length<area) {
+            scratch.capTop=new int[area];scratch.probes=new int[area];scratch.probeTop=new int[area];scratch.probeVoxel=new int[area];
+            scratch.probeState=new BlockState[area];scratch.probeBiome=new String[area];
+        }
+        if(step>1) {
+            Arrays.fill(scratch.capTop,0,area,Integer.MIN_VALUE);
+            Arrays.fill(scratch.probeTop,0,area,Integer.MIN_VALUE);
+            for(int i=0;i<area;i++)scratch.probes[i]=PredictionFarDecoration.probe(Math.floorDiv(bx,step)+x0+i%(x1-x0),
+                    Math.floorDiv(bz,step)+z0+i/(x1-x0),step);
+        }
         Tile[] owners=scratch.owners,featureOwners=scratch.featureOwners,templateOwners=scratch.templateOwners;
         selectOwners(snapshot,bx,bz,step,width,x0,x1,z0,z1,owners);
         selectOwners(featureTiles,bx,bz,step,width,x0,x1,z0,z1,featureOwners);
@@ -1959,6 +1986,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     var runs=reducedColumn(tile,step,minX,minZ,maxX,maxZ,mapper,cachedMapper,aligned,scratch.columnPages);
                     int baseY=Math.floorDiv(by,step);
                     runs.write(index,result,x,z,baseY,width,face);
+                    if(step>1)scratch.capTop[(z-z0)*(x1-x0)+x-x0]=runs.top(index);
                     // Consume consecutive output cells from this page. Stop at an owner
                     // change (a finer tile) or a partial final cell, which needs its own footprint.
                     if(aligned) {
@@ -1967,6 +1995,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         while(x+1<next && owners[(z-z0)*(x1-x0)+x+1-x0]==tile) {
                             x++;
                             runs.write(++index,result,x,z,baseY,width,face);
+                            if(step>1)scratch.capTop[(z-z0)*(x1-x0)+x-x0]=runs.top(index);
                         }
                         if(x!=start)columnHits.add(x-start);
                     }
@@ -1983,6 +2012,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     if (sampleOffset == 0 && step > 1 && water(run)) first = waterBottom(column.runs(), r, step, first);
                     int bottom = Math.max(y0, first - Math.floorDiv(by, step));
                     int top = Math.min(y1, -Math.floorDiv(by + sampleOffset - run.top() - shift, step));
+                    if (step > 1) {
+                        int whole = -Math.floorDiv(sampleOffset - run.top() - shift, step), at = (z-z0)*(x1-x0)+x-x0;
+                        if (whole > first) scratch.capTop[at] = Math.max(scratch.capTop[at], whole);
+                    }
                     if (bottom >= top) continue;
                     long value = dev.xantha.vss.compat.VoxyFluidSurface.body(scratch.mappedRuns[materialOffset+r],run.state(),step);
                     int surfaceY=-Math.floorDiv(by + sampleOffset - run.top() - shift, step)-1;
@@ -2069,7 +2102,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             var indexTree = reduced != null ? reduced.index : projected ? PredictionVoxyFeatures.of(view) : tile.featureIndex();
             indexTree.intersect(
                 bx+x0*step-tile.baseX(),queryBottom,bz+z0*step-tile.baseZ(),
-                bx+x1*step-tile.baseX(),queryTop,bz+z1*step-tile.baseZ(),scratch.hits);
+                bx+x1*step-tile.baseX(),queryTop+(step>1 ? 1 : 0),bz+z1*step-tile.baseZ(),scratch.hits);
             for(int selected=0;selected<scratch.hits.size();selected++) {
             int featureIndex=scratch.hits.getInt(selected);
             if (!projected && view != null && tile.template(featureIndex)) continue;
@@ -2093,6 +2126,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int maxZ=Math.min(z1,-Math.floorDiv(bz-tile.baseZ()-ez,step));
             int minY=Math.max(y0,Math.floorDiv(fy-by,step)), maxY=Math.min(y1,-Math.floorDiv(by-ey,step));
             boolean woody=step>1 && !city && (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS));
+            // Below the distant summaries every other placed block is sampled at the probe as well, so a
+            // flower or a layer anywhere in the footprint cannot own the whole voxel. Liquids keep their surface.
+            boolean probed = woody || step > 1 && step <= 16 && !city && state.getFluidState().isEmpty()
+                    && (!state.blocksMotion() || state.is(Blocks.SNOW));
+            // A snow layer colours the voxel of the block it rests on, the exposed top it belongs to.
+            boolean layer=probed && ey-fy==1 && state.is(Blocks.SNOW);
+            if (layer) {
+                minY=Math.floorDiv(fy-1-by,step);
+                maxY=minY<y0 || minY>=y1 ? minY : minY+1;
+            }
             if(minX>=maxX || minZ>=maxZ || minY>=maxY) continue;
             int tx=Math.max(0,Math.min(tile.axis()-1,Math.floorDiv(fx,tile.step())));
             int tz=Math.max(0,Math.min(tile.axis()-1,Math.floorDiv(fz,tile.step())));
@@ -2106,27 +2149,40 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 Tile selectedOwner=selectedOwners[columnIndex];
                 if(city || template ? selectedOwner!=tile : !vegetationVisible(tile,selectedOwner,
                         bx+x*step+step/2,bz+z*step+step/2))continue;
+                int qx=0,qz=0;
+                if (probed) {
+                    // Only boxes containing the column's probe draw it: a sparse crown keeps its share of the area.
+                    int probe=scratch.probes[columnIndex];
+                    qx=bx+x*step+(probe&0xffff)-tile.baseX();qz=bz+z*step+(probe>>>16)-tile.baseZ();
+                    if (qx<fx || qx>=ex || qz<fz || qz>=ez) continue;
+                }
                 for(int y=minY;y<maxY;y++) {
                     int index=outputIndex(width,face,x,y,z);
                     if (placed != null) placed.set(index);
                     if (compactPreview && step == 1 && result[index] != (mapper.hasSkyLight() ? 15L << 56 : 0)) continue;
-                    if (woody) {
-                        int wx = bx + x * step, wy = by + y * step, wz = bz + z * step;
-                        var votes = scratch.canopy.get(index);
-                        if (votes == null) {
-                            votes = new CanopyCell(step, wx, wy, wz, biome);
-                            scratch.canopy.put(index, votes);
+                    if (probed) {
+                        var hit = scratch.canopy.get(index);
+                        if (hit == null) scratch.canopy.put(index, hit = new ProbeHit());
+                        int top = layer ? fy + 1 : Math.min(ey, by + (y + 1) * step);
+                        if (layer) {
+                            if (fy <= hit.snow) continue;
+                            hit.snow = fy;
+                            hit.snowState = state;
+                        } else {
+                            if (top < hit.top || top == hit.top && hit.state != null
+                                    && Block.getId(hit.state) <= Block.getId(state)) continue;
+                            hit.top = top;
+                            hit.state = state;
                         }
-                        // A trimmed template already passed its native occupancy test.
-                        if (projected || template && step <= Math.min(16, tile.decorationStep())) {
-                            if (votes.projected == null || state.is(BlockTags.LEAVES)) votes.projected = state;
-                            continue;
+                        String at = probeColumn(tile, qx, qz).biome();
+                        if (hit.biome == null || !layer) hit.biome = at;
+                        if (top > scratch.probeTop[columnIndex] || top == scratch.probeTop[columnIndex]
+                                && Block.getId(state) < Block.getId(scratch.probeState[columnIndex])) {
+                            scratch.probeTop[columnIndex] = top;
+                            scratch.probeVoxel[columnIndex] = Math.floorDiv((layer ? fy : top) - 1, step);
+                            scratch.probeState[columnIndex] = state;
+                            scratch.probeBiome[columnIndex] = at;
                         }
-                        int endX = Math.min(step, tile.baseX() + ex - wx);
-                        int endZ = Math.min(step, tile.baseZ() + ez - wz);
-                        for (int dz = Math.max(0, tile.baseZ() + fz - wz); dz < endZ; dz++)
-                            for (int dx = Math.max(0, tile.baseX() + fx - wx); dx < endX; dx++)
-                                votes.add(state, dx, dz, Math.max(0, fy - wy), Math.min(step, ey - wy));
                         continue;
                     }
                     long cell=y==surfaceY ? surface : value;
@@ -2134,6 +2190,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     if(lighting==null && (result[index]&SKY_MASK)<(cell&SKY_MASK))
                         cell=(cell&~SKY_MASK)|(result[index]&SKY_MASK);
                     result[index]=cell;
+                    if(step>1)scratch.authored.set(index);
                     if(lighting!=null) lighting.opacity[index]=opacity;
                 }
             }
@@ -2154,15 +2211,47 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             result[index] = cachedMapper.map(crown.state, crown.biome);
             if (lighting != null) lighting.opacity[index] = lighting.opacity(crown.state);
         }
+        // Terrain, structures and other placed blocks own their cells.
         for (var entry : scratch.canopy.int2ObjectEntrySet()) {
             int index = entry.getIntKey();
-            // Terrain (including thin snow), structures and other placed blocks own their cells.
             if (result[index] != air) continue;
-            var votes = entry.getValue();
-            var state = votes.meshWinner(votes.world);
-            if (state.isAir()) state = votes.projected;
+            var hit = entry.getValue();
+            var state = hit.snowState != null && hit.snow >= hit.top ? hit.snowState : hit.state;
             if (state == null) continue;
-            result[index] = cachedMapper.map(state, votes.biome);
+            result[index] = cachedMapper.map(state, hit.biome);
+            if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
+        }
+        // The exposed terrain voxel shows what its probe column shows on top: a crown or a layer at or
+        // below the voxel, otherwise the probe's own ground. Expected top areas then follow the fine columns.
+        if (step > 1 && step <= 16) for (int i = 0; i < area; i++) {
+            Tile ground = owners[i];
+            if (ground == null || scratch.capTop[i] == Integer.MIN_VALUE) continue;
+            int x = x0 + i % (x1 - x0), z = z0 + i / (x1 - x0), y = scratch.capTop[i] - 1 - Math.floorDiv(by, step);
+            if (y < y0 || y >= y1) continue;
+            int index = outputIndex(width, face, x, y, z);
+            // Liquid cells keep their surface encoding.
+            if (result[index] == air || (result[index] & 16) != 0 || scratch.authored.get(index)) continue;
+            int top = scratch.probeTop[i];
+            if (top != Integer.MIN_VALUE && scratch.probeVoxel[i] > scratch.capTop[i] - 1) continue;
+            int probe = scratch.probes[i];
+            int wx = bx + x * step + (probe & 0xffff), wz = bz + z * step + (probe >>> 16);
+            var column = probeColumn(ground, wx - ground.baseX(), wz - ground.baseZ());
+            if (column.runs().isEmpty()) continue;
+            var run = column.runs().getLast();
+            BlockState state;
+            String biome;
+            if (top != Integer.MIN_VALUE && top > run.top() + ground.previewOffset(column, wx, wz, step)) {
+                state = scratch.probeState[i];
+                biome = scratch.probeBiome[i];
+            } else {
+                state = run.state();
+                biome = column.biome();
+            }
+            if (state.isAir() || !state.getFluidState().isEmpty()) continue;
+            long cell = cachedMapper.map(state, biome);
+            if (lighting == null && (result[index] & SKY_MASK) < (cell & SKY_MASK))
+                cell = (cell & ~SKY_MASK) | (result[index] & SKY_MASK);
+            result[index] = cell;
             if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
         }
         // Ancestors cover much larger squares than the requested circle. Clip

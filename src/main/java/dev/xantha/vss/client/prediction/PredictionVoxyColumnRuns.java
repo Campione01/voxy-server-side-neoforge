@@ -33,6 +33,11 @@ final class PredictionVoxyColumnRuns {
             this.columns=columns;this.offsets=offsets;this.starts=starts;this.ends=ends;this.values=values;
         }
         long bytes() {return 128L+offsets.length*4L+values.length*16L;}
+        /** Exclusive top of the column's highest run, in voxels; MIN_VALUE when empty. */
+        int top(int column) {
+            int last=offsets[column+1];
+            return last>offsets[column] ? ends[last-1] : Integer.MIN_VALUE;
+        }
         void write(int column,long[] target,int x,int z,int baseY,int width,int face) {
             int first=offsets[column],last=offsets[column+1];
             if(face>=0 && face>>1==1) {

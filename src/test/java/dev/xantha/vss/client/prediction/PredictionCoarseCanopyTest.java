@@ -43,8 +43,12 @@ class PredictionCoarseCanopyTest {
                 var input = template ? boxes : raw(spans);
                 var data = volume(32, step, input, template, snow);
                 assertArrayEquals(data, volume(32, step, input, template, snow));
-                assertEquals(MAPPER.map(leaf, ""), at(data, 0, 32 / step, 0), "step " + step);
-                assertEquals(MAPPER.map(leaf, ""), at(data, 24 / step, 32 / step, 0));
+                for (int start : new int[]{0, 24}) {
+                    int q = PredictionFarDecoration.probe(start / step, 0, step);
+                    int probeX = start / step * step + (q & 65535);
+                    boolean inside = probeX >= start && probeX < start + 4 && (q >>> 16) < 4;
+                    assertEquals(inside ? MAPPER.map(leaf, "") : 0L, at(data, start / step, 32 / step, 0));
+                }
                 if (step <= 8) assertEquals(0, at(data, 12 / step, 32 / step, 0));
                 if (step <= 4) assertEquals(0, at(data, 0, 32 / step + 1, 0));
             }

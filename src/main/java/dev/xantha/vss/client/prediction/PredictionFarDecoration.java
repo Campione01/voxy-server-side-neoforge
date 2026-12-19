@@ -102,9 +102,9 @@ final class PredictionFarDecoration {
         int occupied, leaves, leafLayers, logLayers;
         // Each 4x4 patch records distinct horizontal columns and the real leaf
         // layers above them. Repeated leaves on one vertical line count once.
-        private int[] patches, stems;
+        private int[] patches, stems, logPatches;
         private int columns;
-        int nearFootprint;
+        int nearFootprint, logFootprint;
         private int firstState, firstWeight;
         private int leafState, leafWeight, otherState, otherWeight;
         private int logState = -1, logWeight;
@@ -118,6 +118,23 @@ final class PredictionFarDecoration {
             }
             logLayers |= layers;
             if (logWeight == 0 && (logState < 0 || state < logState)) logState = state;
+        }
+
+        /** The footprint holds the wood's horizontal columns in the 4x4 patch, like a leaf footprint. */
+        void log(int state, int layers, int patch, int footprint) {
+            log(state, layers, patch);
+            if (step <= 4) logFootprint |= footprint;
+            else if (step == 8 || step == 16) {
+                if (logPatches == null) logPatches = new int[(step / 4) * (step / 4)];
+                logPatches[patch] |= footprint;
+            }
+        }
+
+        /** Moves footprints recorded in an enclosing 4x4 cell to the origin of this smaller cell. */
+        void alignFootprints(int x, int z) {
+            int shift = (z & 3) * 4 + (x & 3);
+            nearFootprint >>>= shift;
+            logFootprint >>>= shift;
         }
 
         void addStateWeight(int state, int weight, int layers, int patch, int footprint) {
@@ -134,7 +151,7 @@ final class PredictionFarDecoration {
             if (material.is(BlockTags.LEAVES)) {
                 leaves += weight;
                 leafLayers |= layers;
-                if (step == 4) {
+                if (step == 4 || step == 2) {
                     nearFootprint |= footprint;
                     columns = Integer.bitCount(nearFootprint);
                 } else if (step == 8 || step == 16) {
@@ -186,11 +203,28 @@ final class PredictionFarDecoration {
             return otherWeight == 0 ? Blocks.AIR.defaultBlockState() : Block.stateById(otherState);
         }
 
-        // Occlusion is governed by the projected area, not just the
-        // existence of a branch. Preserve dense cores and thin, compact tips.
+        // A display cell shows its probe column (see probe): leaves or wood only where that column has
+        // them, so a sparse crown keeps its share of the area and never becomes a solid cell.
         BlockState meshWinner(long world) {
-            var material = winner(world);
-            if (step < 4 || !material.is(BlockTags.LEAVES)) return material;
+            if (step < 2 || step > 16 || leaves == 0 && logLayers == 0) return winner(world);
+            int probe = probe(Math.floorDiv(BlockPos.getX(world), step), Math.floorDiv(BlockPos.getZ(world), step), step);
+            int dx = probe & 0xffff, dz = probe >>> 16, bit = 1 << ((dz & 3) * 4 + (dx & 3));
+            int patch = (dz >> 2) * (step >> 2) + (dx >> 2);
+            int leafColumns = step <= 4 ? nearFootprint : patches == null ? 0 : patches[patch];
+            int woodColumns = step <= 4 ? logFootprint : logPatches == null ? 0 : logPatches[patch];
+            if ((woodColumns & bit) != 0 && logLayers == (1 << step) - 1) return wood();
+            if ((leafColumns & bit) != 0) return leaf(world);
+            return (woodColumns & bit) != 0 ? Block.stateById(logState) : Blocks.AIR.defaultBlockState();
+        }
+
+        // Index of the 4x4 patch that holds the display probe at steps 8 and 16.
+        int probePatch(long world) {
+            int probe = probe(Math.floorDiv(BlockPos.getX(world), step), Math.floorDiv(BlockPos.getZ(world), step), step);
+            return ((probe >>> 16) >> 2) * (step >> 2) + ((probe & 0xffff) >> 2);
+        }
+
+        private BlockState leaf(long world) {
+            var material = Block.stateById(leafState);
             if (leafWeight == leaves) return material;
             // Choose among actual leaf states in proportion to occupied
             // voxels. Sorting keeps the result independent of insertion order.
@@ -220,7 +254,7 @@ final class PredictionFarDecoration {
             if (step > 4 && coverage == null) coverage = new long[(step * step * step + 63) / 64];
             int id = Block.getId(state);
             int patch = (z >> 2) * (step >> 2) + (x >> 2);
-            if (state.is(BlockTags.LOGS)) log(id, (1 << top) - (1 << bottom), patch);
+            if (state.is(BlockTags.LOGS)) log(id, (1 << top) - (1 << bottom), patch, 1 << ((z & 3) * 4 + (x & 3)));
             int layers = 0;
             int weight = 0, bit = (z * step + x) * step + bottom, end = (z * step + x) * step + top;
             while (bit < end) {
@@ -237,6 +271,20 @@ final class PredictionFarDecoration {
             // Overlapping crowns cannot vote multiple times for the same fine voxel.
             addStateWeight(id, weight, layers, patch, 1 << ((z & 3) * 4 + (x & 3)));
         }
+    }
+
+    /**
+     * The fine column (dx | dz << 16) that stands for display column (gx, gz) at this step, the same at every
+     * height and in every build. An ordered 4x4 rank spreads neighbouring choices over the footprint, and the
+     * jitter inside each rank gives every fine column the same probability, so expected top areas are kept.
+     */
+    static int probe(int gx, int gz, int step) {
+        int area = step * step;
+        int rank = (((gx ^ gz) & 1) << 3) | ((gz & 1) << 2) | ((gx ^ gz) & 2) | ((gz >> 1) & 1);
+        rank ^= (int)mix(BlockPos.asLong(gx >> 2, step, gz >> 2) ^ 0x70726f6265L) & 15;
+        int jitter = (int)mix(BlockPos.asLong(gx, step, gz) ^ 0x6a69747465L) & (area - 1);
+        int k = (rank * area + jitter) >> 4;
+        return Integer.compress(k, 0x5555) | Integer.compress(k, 0xaaaa) << 16;
     }
 
     static boolean replace(PlacedFeature feature) {
@@ -759,7 +807,9 @@ final class PredictionFarDecoration {
         for (long p : keys) {
             int px = BlockPos.getX(p), pz = BlockPos.getZ(p), y = BlockPos.getY(p);
             MaterialVotes cell = votes.get(p);
-            var state = cell.winner(BlockPos.asLong(bx + px, y, bz + pz));
+            long world = BlockPos.asLong(bx + px, y, bz + pz);
+            var state = cell.meshWinner(world);
+            if (state.isAir() && cell.logLayers != 0) state = cell.wood();
             if (state.isAir()) continue;
             // Even two adjacent accepted cells can have a gap between their leaf layers.
             boolean crown = state.is(BlockTags.LEAVES);
@@ -767,14 +817,14 @@ final class PredictionFarDecoration {
             int wood = crown && step > 1 ? cell.logLayers & ~layers : 0;
             if (crown && step >= 8 && cell.patches != null) {
                 // Preserve the occupied parts of a coarse crown for a finer mesh
-                // using this preview. Keep at least its strongest patch.
-                int threshold = 0;
+                // using this preview. Keep at least its strongest patch and the probe's.
+                int threshold = 0, probe = cell.probePatch(world);
                 for (int patch : cell.patches)
                     threshold = Math.max(threshold, Integer.bitCount(patch & 0xffff));
                 threshold = Math.min(4, threshold);
                 for (int i = 0; i < cell.patches.length; i++) {
                     int patch = cell.patches[i];
-                    int leaves = Integer.bitCount(patch & 0xffff) >= threshold ? patch >>> 16 : 0;
+                    int leaves = Integer.bitCount(patch & 0xffff) >= threshold || i == probe ? patch >>> 16 : 0;
                     int logs = cell.stems == null ? 0 : cell.stems[i] & ~leaves;
                     int sx = px + i % (step / 4) * 4, sz = pz + i / (step / 4) * 4;
                     if (logs != 0) packed.layers(sx, sz, y, logs, 4, cell.wood());

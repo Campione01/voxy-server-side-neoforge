@@ -48,45 +48,47 @@ class PredictionCanopyTest {
                 s.x() + 1, s.top(), s.z() + 1, s.state())).toList();
     }
 
-    private static void fill(List<Span> spans, int x, int y, int step, int count) {
-        for (int i = 0; count > 0; i++, count -= step)
-            spans.add(new Span(x + i % step, i / step, y, y + Math.min(step, count),
-                    Blocks.CHERRY_LEAVES.defaultBlockState()));
-    }
-
     private static long material(long[] data, int x, int y) {
         return data[(y << 10) | x] & (0xfffffL << 27);
     }
 
-    @Test void occupancyAndWorldTiesAreIdenticalOnBothPaths() {
-        for (int step : new int[]{2, 4, 8, 16}) {
-            int quarter = step * step * step / 4;
+    @Test void occupiedColumnAreaIsIdenticalOnBothPaths() {
+        var leaf = Blocks.CHERRY_LEAVES.defaultBlockState();
+        for (int step : new int[]{2,4,8,16}) {
+            int size = step * 8;
             var spans = new ArrayList<Span>();
-            fill(spans, 0, 16, step, quarter - 1);
-            fill(spans, 0, 16, step, quarter - 1); // Duplicates have no weight.
-            fill(spans, step, 16, step, quarter + 1);
-            fill(spans, 0, 32, step, quarter);
-            var tree = new Template(spans, 48, true, Set.of());
+            for (int x=0; x<size; x++) for (int z=0; z<size; z++)
+                if (x%step < step/2 && z%step < step/2) spans.add(new Span(x,z,32,32+step,leaf));
+            var tree = new Template(spans, 32+step, true, Set.of());
             var projection = new PredictionFarProjection();
-            var projected = project(projection, 0, step, tree);
-            assertEquals(projected, project(projection, 0, step, tree));
-            var ground = Blocks.SNOW_BLOCK.defaultBlockState();
-            long leaf = MAPPER.map(Blocks.CHERRY_LEAVES.defaultBlockState(), "");
-            for (boolean template : new boolean[]{false, true}) {
-                var boxes = template ? projected : raw(spans);
-                long[] data = volume(32, step, boxes, template, ground);
-                assertArrayEquals(data, volume(32, step, boxes, template, ground));
-                assertEquals(0, material(data, 0, 16 / step), "sparse step " + step);
-                assertEquals(leaf, material(data, 1, 16 / step));
-                assertEquals((PredictionFarDecoration.mix(BlockPos.asLong(0, 32, 0)) & 1) == 0 ? leaf : 0,
-                        material(data, 0, 32 / step));
-            }
-            // Identical chunk-local input, different world origin and shared reduction cache.
-            for (int bx : new int[]{-32, 32}) {
-                boolean shown = project(projection, bx, step, tree).stream().anyMatch(b -> b.minY() == 32);
-                assertEquals((PredictionFarDecoration.mix(BlockPos.asLong(bx, 32, 0)) & 1) == 0, shown);
+            for (int bx : new int[]{0, -size}) {
+                var build = projection.new Build(bx, 0, size, step, null, p -> false, () -> {});
+                build.add(new Anchor(bx,0,0,1,tree),0,tree::spans);
+                build.add(new Anchor(bx,0,0,2,tree),0,tree::spans);
+                var boxes = build.finish();
+                var rendered = volume(size,step,boxes,true,Blocks.SNOW_BLOCK.defaultBlockState());
+                int occupied = 0;
+                for (int x=0; x<8; x++) for (int z=0; z<8; z++)
+                    if ((rendered[32/step*1024+32*z+x] & (0xfffffL<<27)) != 0) occupied++;
+                assertEquals(16, occupied, "duplicate crowns still occupy one quarter of the columns");
+                if (bx == 0) assertArrayEquals(volume(size,step,raw(spans),false,Blocks.SNOW_BLOCK.defaultBlockState()),rendered);
             }
         }
+    }
+
+    @Test void minorityTopIsNotBuriedByTheThickerLayerBelow() {
+        var pink = Blocks.CHERRY_LEAVES.defaultBlockState();
+        var green = Blocks.SPRUCE_LEAVES.defaultBlockState();
+        var features = new ArrayList<Box>();
+        for (int z = 0; z < 64; z += 8) for (int x = 0; x < 64; x += 8) {
+            features.add(new Box(x, 32, z, x+8, 39, z+8, green));
+            features.add(new Box(x, 39, z, x+4, 40, z+4, pink));
+        }
+        var data = volume(64, 8, features, false, Blocks.DIRT.defaultBlockState());
+        int count = 0;
+        for (int z = 0; z < 8; z++) for (int x = 0; x < 8; x++)
+            if ((data[4*1024+z*32+x] & (0xfffffL<<27)) == MAPPER.map(pink, "")) count++;
+        assertEquals(16, count, "one quarter of the exposed area, not one twenty-ninth of the volume");
     }
 
     @Test void packingKeepsCrownEdgesAndInteriorAir() {
@@ -108,10 +110,13 @@ class PredictionCanopyTest {
         var log = Blocks.OAK_LOG.defaultBlockState();
         var leaf = Blocks.OAK_LEAVES.defaultBlockState();
         for (int step : new int[]{2, 4, 8, 16}) {
-            var spans = List.of(new Span(0, 0, 15, 16, leaf), new Span(step, 0, 16, 32, log),
-                    new Span(step + 1, 0, 16, 17, leaf));
+            int probe = PredictionFarDecoration.probe(1, 0, step);
+            int x = step + (probe & 65535), z = probe >>> 16;
+            var spans = List.of(new Span(0, 0, 15, 16, leaf), new Span(x, z, 16, 32, log),
+                    new Span(x ^ 1, z, 16, 17, leaf));
             var boxes = project(new PredictionFarProjection(), 0, step, new Template(spans, 32, true, Set.of()));
-            assertEquals(List.of(new Box(step, 16, 0, 2 * step, 32, step, log)), boxes);
+            assertEquals(List.of(new Box(step, 16, 0, 2 * step, 32, step, log)),
+                    boxes.stream().filter(b -> b.state() == log).toList());
             for (var ground : List.of(Blocks.DIRT.defaultBlockState(), Blocks.SNOW.defaultBlockState())) {
                 for (boolean template : new boolean[]{false, true}) {
                     var data = volume(32, step, template ? boxes : raw(spans), template, ground);

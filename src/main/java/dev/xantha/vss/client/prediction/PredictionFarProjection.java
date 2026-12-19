@@ -189,10 +189,10 @@ final class PredictionFarProjection {
         }
 
         void vote(PredictionFarDecoration.MaterialVotes votes, long mask, int offset, int patch) {
-            if ((logs & mask) != 0) votes.log(logState, layers(logs & mask, offset), patch);
+            if ((logs & mask) != 0) votes.log(logState, layers(logs & mask, offset), patch, footprint(logs & mask));
             if (otherLogs != null) for (var entry : otherLogs.int2LongEntrySet()) {
                 long wood = entry.getLongValue() & mask;
-                if (wood != 0) votes.log(entry.getIntKey(), layers(wood, offset), patch);
+                if (wood != 0) votes.log(entry.getIntKey(), layers(wood, offset), patch, footprint(wood));
             }
             long bits = firstMask & mask;
             votes.addStateWeight(firstState, Long.bitCount(bits), layers(bits, offset), patch, footprint(bits));
@@ -360,6 +360,7 @@ final class PredictionFarProjection {
                 else {
                     var votes = new PredictionFarDecoration.MaterialVotes(step);
                     fine.vote(votes, masks[i], -dy, 0);
+                    votes.alignFootprints(i / axis % axis * step, i / (axis * axis) * step);
                     states.put(target, votes);
                 }
             }
@@ -481,8 +482,6 @@ final class PredictionFarProjection {
             var middle = new PredictionVoxyBoxes.Builder();
             var far = new PredictionVoxyBoxes.Builder();
             var local = new HashMap<Phase, Stencil>();
-            var cells8 = new Long2ObjectOpenHashMap<PredictionFarDecoration.MaterialVotes>();
-            var cells16 = new Long2ObjectOpenHashMap<PredictionFarDecoration.MaterialVotes>();
             for (var entry : inputs.entrySet()) {
                 check.run();
                 int ox = entry.getKey() % chunks * CHUNK, oz = entry.getKey() / chunks * CHUNK;
@@ -492,59 +491,60 @@ final class PredictionFarProjection {
                     long p = e.getLongKey();
                     int x = BlockPos.getX(p), y = BlockPos.getY(p), z = BlockPos.getZ(p);
                     var cell = e.getValue();
-                    var votes = new PredictionFarDecoration.MaterialVotes(FINE);
-                    cell.vote(votes, -1L, 0, 0);
-                    var state = votes.meshWinner(BlockPos.asLong(bx + ox + x, y, bz + oz + z));
-                    if (!state.isAir()) {
-                        int layers = state.is(BlockTags.LEAVES) ? votes.leafLayers
-                                : state.is(BlockTags.LOGS) ? votes.logLayers : 15;
-                        int footprint = state.is(BlockTags.LEAVES) ? votes.nearFootprint
-                                : state.is(BlockTags.LOGS) ? cell.logFootprint() : 0xffff;
-                        int columns = (footprint | footprint >>> 4 | footprint >>> 8 | footprint >>> 12) & 15;
-                        int left = Integer.numberOfTrailingZeros(columns);
-                        int right = 32 - Integer.numberOfLeadingZeros(columns);
-                        int front = Integer.numberOfTrailingZeros(footprint) / 4;
-                        int back = (35 - Integer.numberOfLeadingZeros(footprint)) / 4;
-                        // Limit the box to its actual footprint when the mesh is finer than four.
-                        while (layers != 0) {
-                            int start = Integer.numberOfTrailingZeros(layers);
-                            int end = start + Integer.numberOfTrailingZeros(~(layers >>> start));
-                            fine.add(ox + x + left, y + start, oz + z + front,
-                                    ox + x + right, y + end, oz + z + back, state);
-                            layers &= -1 << end;
-                        }
-                    }
-                    accumulate(cells8, cell, x, y, z, 8);
-                    accumulate(cells16, cell, x, y, z, 16);
+                    // Keep each material's real rows. Combining all horizontal
+                    // footprints with all heights creates leaves in empty columns.
+                    fineMaterial(fine, ox+x, y, oz+z, cell.firstState, cell.firstMask);
+                    if (cell.otherMasks != null) for (var e2 : cell.otherMasks.int2LongEntrySet())
+                        fineMaterial(fine, ox+x, y, oz+z, e2.getIntKey(), e2.getLongValue());
+                    sample(middle, cell, ox+x, y, oz+z, 8);
+                    sample(far, cell, ox+x, y, oz+z, 16);
                 }
-                emit(cells8, middle, ox, oz, 8);
-                emit(cells16, far, ox, oz, 16);
             }
             return new Views(fine.build(), new Levels(middle.build(), far.build(), bottomY, topY, surface));
         }
 
-        private static void accumulate(Long2ObjectOpenHashMap<PredictionFarDecoration.MaterialVotes> cells,
-                                       FineCell cell, int x, int y, int z, int size) {
-            long key = BlockPos.asLong(x & -size, y & -size, z & -size);
-            var votes = cells.get(key);
-            if (votes == null) cells.put(key, votes = new PredictionFarDecoration.MaterialVotes(size));
-            int patch = (z % size / FINE) * (size / FINE) + x % size / FINE;
-            cell.vote(votes, -1L, Math.floorMod(y, size), patch);
-        }
-
-        private void emit(Long2ObjectOpenHashMap<PredictionFarDecoration.MaterialVotes> cells,
-                          PredictionVoxyBoxes.Builder output, int ox, int oz, int size) {
-            for (var e : cells.long2ObjectEntrySet()) {
-                long p = e.getLongKey();
-                int x = ox + BlockPos.getX(p), y = BlockPos.getY(p), z = oz + BlockPos.getZ(p);
-                var state = e.getValue().meshWinner(BlockPos.asLong(bx + x, y, bz + z));
-                if (!state.isAir()) {
-                    bottomY = Math.min(bottomY, y);
-                    topY = Math.max(topY, y + size);
-                    output.add(x, y, z, x + size, y + size, z + size, state);
+        // Equal vertical masks on neighbouring columns share a box.
+        private static void fineMaterial(PredictionVoxyBoxes.Builder fine, int x, int y, int z, int id, long bits) {
+            var state = net.minecraft.world.level.block.Block.stateById(id);
+            while (bits != 0) {
+                int at = Long.numberOfTrailingZeros(bits) / 4;
+                int left = at % 4, row = at / 4;
+                int layers = (int)(bits >>> (at * 4)) & 15;
+                int right = left + 1;
+                while (right < 4 && ((bits >>> ((row * 4 + right) * 4)) & 15) == layers) right++;
+                int width = (right - left) * 4;
+                long mask = (1L << width) - 1;
+                long pattern = bits >>> (at * 4) & mask;
+                int next = row;
+                while (next < 4) {
+                    int shift = (next * 4 + left) * 4;
+                    if ((bits >>> shift & mask) != pattern) break;
+                    bits &= ~(mask << shift);
+                    next++;
+                }
+                while (layers != 0) {
+                    int start = Integer.numberOfTrailingZeros(layers);
+                    int end = start + Integer.numberOfTrailingZeros(~(layers >>> start));
+                    fine.add(x+left, y+start, z+row, x+right, y+end, z+next, state);
+                    layers &= -1 << end;
                 }
             }
-            cells.clear();
+        }
+
+        // Preserve the actual material and height of the selected fine
+        // column, including the support immediately below a snow layer.
+        private void sample(PredictionVoxyBoxes.Builder output, FineCell cell, int x, int y, int z, int size) {
+            int q = PredictionFarDecoration.probe(Math.floorDiv(bx+x, size), Math.floorDiv(bz+z, size), size);
+            int dx = (q & 65535) - x % size, dz = (q >>> 16) - z % size;
+            if (dx < 0 || dx >= FINE || dz < 0 || dz >= FINE) return;
+            long column = cell.occupied & (15L << ((dz * 4 + dx) * 4));
+            if (column == 0) return;
+            long bit = Long.highestOneBit(column);
+            int top = y + (Long.numberOfTrailingZeros(bit) & 3) + 1;
+            bottomY = Math.min(bottomY, top - 1);
+            topY = Math.max(topY, top);
+            output.add(x+dx, top-1, z+dz, x+dx+1, top, z+dz+1,
+                    net.minecraft.world.level.block.Block.stateById(cell.singleState(bit)));
         }
 
         PredictionVoxyBoxes finish() {

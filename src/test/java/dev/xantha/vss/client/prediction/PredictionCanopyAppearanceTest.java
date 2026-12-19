@@ -39,7 +39,7 @@ class PredictionCanopyAppearanceTest {
         }
     }
 
-    @Test void mixedCrownsKeepMinorityLeavesAndAcceptedSparseRuns() {
+    @Test void mixedCrownsKeepMinorityLeavesAndSparseArea() {
         var pink = Blocks.CHERRY_LEAVES.defaultBlockState();
         var blue = Blocks.SPRUCE_LEAVES.defaultBlockState();
         var boxes = new ArrayList<Box>();
@@ -58,21 +58,23 @@ class PredictionCanopyAppearanceTest {
             if((data[6*1024+i]&(0xfffffL<<27))==0) open++;
         }
         assertTrue(minority>0 && minority<128,"mixed stands must keep their less frequent leaf material");
-        assertEquals(0,open,"a sparse layer accepted as a crown is not thinned again");
+        assertEquals(192,open,"a 4x4 footprint in each 8x8 cell covers one quarter of the layer");
     }
 
-    /** winner() accepts these crowns; a position hash must not drop about half of them afterwards. */
-    @Test void acceptedSparseCrownIsNotThinnedAgainByPosition() {
+    @Test void aVerticalCrownUsesOneRepresentativeColumnAtEveryHeight() {
         var leaf = Blocks.SPRUCE_LEAVES.defaultBlockState();
-        var log = Blocks.SPRUCE_LOG.defaultBlockState();
         for (int step : new int[]{8, 16}) {
             var votes = new PredictionFarDecoration.Votes(step);
-            votes.add(log, 0, 0, 0, step);
-            int columns = step * step * 5 / 16;
-            for (int i = 0; i < columns; i++) votes.add(leaf, i % step, i / step, 1, 4);
-            assertSame(leaf, votes.winner(0));
-            for (int p = 0; p < 64; p++)
-                assertSame(leaf, votes.meshWinner(net.minecraft.core.BlockPos.asLong(p * step, 64, 0)), "step " + step + " cell " + p);
+            for (int z = 0; z < step / 2; z++) for (int x = 0; x < step; x++)
+                votes.add(leaf, x, z, 1, 4);
+            int count = 0;
+            for (int x = -8; x < 8; x++) for (int z = -8; z < 8; z++) {
+                var low = votes.meshWinner(net.minecraft.core.BlockPos.asLong(x*step, 64, z*step));
+                var high = votes.meshWinner(net.minecraft.core.BlockPos.asLong(x*step, 96, z*step));
+                assertSame(low, high);
+                if (low == leaf) count++;
+            }
+            assertEquals(128, count, "the same half-covered layer is not expanded or independently thinned");
         }
     }
 }
