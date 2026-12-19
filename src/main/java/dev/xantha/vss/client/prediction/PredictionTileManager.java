@@ -3112,8 +3112,10 @@ public final class PredictionTileManager implements AutoCloseable {
                         if (refreshed) { refillGeneration = true; dispatch.signal(); }
                         if (changed || refreshed) {
                             if (edited || refreshed) editedCells.add(captureKey);
-                            // Even identical sampled ground may contain changed trees/buildings.
-                            capturedTerrainChanged(it.unimi.dsi.fastutil.longs.LongSets.singleton(captureKey), edited || refreshed);
+                            // New ground invalidates old placements without treating
+                            // an ordinary capture as a player edit in editedCells.
+                            boolean placementChanged = edited || refreshed || changed && !sampler.basicInteriorTerrain();
+                            capturedTerrainChanged(it.unimi.dsi.fastutil.longs.LongSets.singleton(captureKey), placementChanged);
                         }
                         latestCaptures.remove(captureKey);
                         pendingCaptureBytes -= captureBytes(current);
@@ -4156,6 +4158,7 @@ public final class PredictionTileManager implements AutoCloseable {
             PredictionDiskCache.Lease diskLease = null;
             ClientTerrainSampler.SamplingScope terrainRequest = null;
             PredictionDecorationRange.Scope decorationRequest = null;
+            PredictionDecorationLevel.GroundScope groundRequest = null;
             var buildOutcome = PredictionMemoryBudget.BuildOutcome.CANCELLED;
             boolean continueSurface = false;
             boolean buildAdmitted = false;
@@ -4226,6 +4229,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     return;
                 }
                 decorationRequest = decorationRange.enter();
+                if (surface && !sampler.basicInteriorTerrain())
+                    groundRequest = new PredictionDecorationLevel.GroundScope(sampler, capturedTerrain);
                 boolean previewSurface=surface && !cacheOnly && farTemplatePreview(key);
                 // Decide at execution time, after queue wait. Keep the existing completion slot
                 // and the resident preview until the normal exact publisher accepts the result.
@@ -4659,6 +4664,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (cpuReservation != null) cpuReservation.close();
                 if (captureEpoch != captureEpochs.getOrDefault(key, 0L))
                     captureDiscardNanos.add(System.nanoTime() - buildStartedNanos);
+                if (groundRequest != null) groundRequest.close();
                 if (diskLease != null) diskLease.close();
                 if (decorationRequest != null) decorationRequest.close();
                 if (terrainRequest != null) terrainRequest.close();

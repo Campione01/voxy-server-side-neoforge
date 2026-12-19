@@ -148,6 +148,12 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
 
     PredictionDecorationLevel(ClientTerrainSampler terrain, ClientTerrainSampler context,
                               RegistryAccess access, int chunkX, int chunkZ, VssLodSampleCache sharedColumns) {
+        this(terrain, context, access, chunkX, chunkZ, sharedColumns, GroundScope.current(terrain));
+    }
+
+    PredictionDecorationLevel(ClientTerrainSampler terrain, ClientTerrainSampler context,
+                              RegistryAccess access, int chunkX, int chunkZ, VssLodSampleCache sharedColumns,
+                              CapturedGround capturedGround) {
         super(terrain.profile().seed(), access, Blocks.GRASS_BLOCK.defaultBlockState());
         this.terrain = terrain;
         this.context = context;
@@ -155,6 +161,45 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         this.originZ = chunkZ * 16;
         this.biomes = new BiomeManager(this, BiomeManager.obfuscateSeed(getSeed()));
         this.sharedColumns = sharedColumns;
+        this.capturedGround = terrain.basicInteriorTerrain() ? null : capturedGround;
+    }
+
+    /** Walked real columns: a captured column's first natural ground block, or null where nothing was captured. */
+    interface CapturedGround { ClientColumnSample column(int x, int z); }
+    private final CapturedGround capturedGround;
+    // Feature and fallback placement construct their own levels on this worker.
+    // Never expose captures to a different world, a standalone sampler or an export.
+    static final class GroundScope implements AutoCloseable, CapturedGround {
+        private static final ThreadLocal<GroundScope> ACTIVE = new ThreadLocal<>();
+        private final GroundScope previous;
+        private final ClientTerrainSampler owner;
+        private final PredictionCapturedTerrain.GridReader reader;
+
+        GroundScope(ClientTerrainSampler owner, PredictionCapturedTerrain captures) {
+            this.owner = owner;
+            reader = captures.new GridReader();
+            previous = ACTIVE.get();
+            ACTIVE.set(this);
+        }
+
+        static CapturedGround current(ClientTerrainSampler terrain) {
+            var scope = ACTIVE.get();
+            return scope != null && scope.owner == terrain ? scope : null;
+        }
+
+        @Override public ClientColumnSample column(int x, int z) { return reader.exact(x, z); }
+        @Override public void close() {
+            if (previous == null) ACTIVE.remove();
+            else ACTIVE.set(previous);
+        }
+    }
+
+    private ClientColumnSample capturedColumn(int x, int z) {
+        checkColumnBounds(x, z);
+        if (capturedGround == null) return null;
+        var sample = capturedGround.column(x, z);
+        return sample != null && sample.captured()
+                && (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0 ? sample : null;
     }
 
     @Override public net.minecraft.world.level.dimension.DimensionType dimensionType() {
@@ -167,7 +212,12 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
     }
 
     private ClientColumnSample columnActive(int x, int z) {
-        checkColumnBounds(x, z);
+        ClientColumnSample walked = capturedColumn(x, z);
+        if (walked != null) return walked;
+        return predictedColumn(x, z);
+    }
+
+    private ClientColumnSample predictedColumn(int x, int z) {
         if (interiorTerrain()) {
             int slot = columnSlot(x, z);
             if (columns == null) columns = new ClientColumnSample[COLUMN_CACHE_SIZE];
@@ -359,15 +409,18 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         if (pos.getY() < getMinBuildHeight() || pos.getY() >= getMaxBuildHeight()) {
             return Blocks.AIR.defaultBlockState();
         }
-        if (interiorTerrain()) {
-            int block = columnActive(pos.getX(), pos.getZ()).volume().blockAt(pos.getY());
+        ClientColumnSample walked = capturedColumn(pos.getX(), pos.getZ());
+        // Staged Overworld sampling also uses volumes. Keep the underground
+        // volume below the captured cap, but never let it cover a walked anchor.
+        if (interiorTerrain() && (walked == null || pos.getY() < walked.surfaceY() - 4)) {
+            int block = predictedColumn(pos.getX(), pos.getZ()).volume().blockAt(pos.getY());
             return block == ClientColumnSample.NO_BLOCK ? Blocks.AIR.defaultBlockState()
                     : BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
         }
-        if (terrain instanceof RustTerrainSampler rust) {
+        if (walked == null && terrain instanceof RustTerrainSampler rust) {
             return rust.proxyBlock(nativeColumn(rust, pos.getX(), pos.getZ()), pos.getY());
         }
-        ClientColumnSample sample = columnActive(pos.getX(), pos.getZ());
+        ClientColumnSample sample = walked != null ? walked : predictedColumn(pos.getX(), pos.getZ());
         if (pos.getY() >= sample.surfaceY()) {
             if (sample.hasFluid() && pos.getY() < sample.fluidY()) {
                 if (sample.ice() && pos.getY() == sample.fluidY() - 1) return Blocks.ICE.defaultBlockState();
@@ -377,7 +430,9 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         }
         if (!sample.hasSurface()) return Blocks.AIR.defaultBlockState();
         int depth = sample.surfaceY() - 1 - pos.getY();
-        int block = depth == 0 ? PredictionMaterialPalette.surfaceBlock(sample)
+        // Snow on walked ground fell after generation; the vegetation stage saw the ground block.
+        int block = depth == 0
+                ? (walked != null ? PredictionMaterialPalette.groundBlock(sample) : PredictionMaterialPalette.surfaceBlock(sample))
                 : depth < 4 ? sample.underBlockIndex() : sample.deepBlockIndex();
         return block == ClientColumnSample.NO_BLOCK ? Blocks.STONE.defaultBlockState()
                 : BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
@@ -444,7 +499,8 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
                 && heightQueryXs[querySlot] == x && heightQueryZs[querySlot] == z
                 && heightQueryTypes[querySlot] == typeId
                 && heightQueryColumnVersions[querySlot] == columnVersion) return heightQueryValues[querySlot];
-        if (columnVersion == 0 && terrain instanceof RustTerrainSampler rust && !interiorTerrain()) {
+        if (columnVersion == 0 && terrain instanceof RustTerrainSampler rust && !interiorTerrain()
+                && capturedColumn(x, z) == null) {
             int result = rust.proxyHeight(nativeColumn(rust, x, z), type);
             cacheHeightQuery(querySlot, x, z, typeId, result, columnVersion);
             return result;
