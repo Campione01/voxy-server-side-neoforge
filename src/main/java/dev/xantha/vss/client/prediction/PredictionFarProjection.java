@@ -2,6 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -481,6 +482,8 @@ final class PredictionFarProjection {
             var fine = new PredictionVoxyBoxes.Builder();
             var middle = new PredictionVoxyBoxes.Builder();
             var far = new PredictionVoxyBoxes.Builder();
+            var cells8 = new Long2LongOpenHashMap();
+            var cells16 = new Long2LongOpenHashMap();
             var local = new HashMap<Phase, Stencil>();
             for (var entry : inputs.entrySet()) {
                 check.run();
@@ -496,9 +499,11 @@ final class PredictionFarProjection {
                     fineMaterial(fine, ox+x, y, oz+z, cell.firstState, cell.firstMask);
                     if (cell.otherMasks != null) for (var e2 : cell.otherMasks.int2LongEntrySet())
                         fineMaterial(fine, ox+x, y, oz+z, e2.getIntKey(), e2.getLongValue());
-                    sample(middle, cell, ox+x, y, oz+z, 8);
-                    sample(far, cell, ox+x, y, oz+z, 16);
+                    sample(cells8, cell, ox+x, y, oz+z, 8);
+                    sample(cells16, cell, ox+x, y, oz+z, 16);
                 }
+                emit(cells8, middle, 8);
+                emit(cells16, far, 16);
             }
             return new Views(fine.build(), new Levels(middle.build(), far.build(), bottomY, topY, surface));
         }
@@ -533,7 +538,7 @@ final class PredictionFarProjection {
 
         // Preserve the actual material and height of the selected fine
         // column, including the support immediately below a snow layer.
-        private void sample(PredictionVoxyBoxes.Builder output, FineCell cell, int x, int y, int z, int size) {
+        private void sample(Long2LongOpenHashMap cells, FineCell cell, int x, int y, int z, int size) {
             int q = PredictionFarDecoration.probe(Math.floorDiv(bx+x, size), Math.floorDiv(bz+z, size), size);
             int dx = (q & 65535) - x % size, dz = (q >>> 16) - z % size;
             if (dx < 0 || dx >= FINE || dz < 0 || dz >= FINE) return;
@@ -541,10 +546,23 @@ final class PredictionFarProjection {
             if (column == 0) return;
             long bit = Long.highestOneBit(column);
             int top = y + (Long.numberOfTrailingZeros(bit) & 3) + 1;
-            bottomY = Math.min(bottomY, top - 1);
-            topY = Math.max(topY, top);
-            output.add(x+dx, top-1, z+dz, x+dx+1, top, z+dz+1,
-                    net.minecraft.world.level.block.Block.stateById(cell.singleState(bit)));
+            int bottom = y & -size;
+            long key = BlockPos.asLong(x & -size, bottom, z & -size);
+            long value = ((long)(top - bottom) << 32) | (cell.singleState(bit) & 0xffffffffL);
+            if (value > cells.get(key)) cells.put(key, value);
+        }
+
+        // V13 stores only the aligned origin and material of each level cell.
+        private void emit(Long2LongOpenHashMap cells, PredictionVoxyBoxes.Builder output, int size) {
+            for (var e : cells.long2LongEntrySet()) {
+                long key = e.getLongKey();
+                int x = BlockPos.getX(key), y = BlockPos.getY(key), z = BlockPos.getZ(key);
+                bottomY = Math.min(bottomY, y);
+                topY = Math.max(topY, y + size);
+                output.add(x, y, z, x+size, y+size, z+size,
+                        net.minecraft.world.level.block.Block.stateById((int)e.getLongValue()));
+            }
+            cells.clear();
         }
 
         PredictionVoxyBoxes finish() {
