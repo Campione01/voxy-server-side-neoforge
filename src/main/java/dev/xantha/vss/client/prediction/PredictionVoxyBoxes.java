@@ -120,6 +120,19 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
         return true;
     }
     long bytes() {return heapBytes;}
+    // Sampled once per minute. Charge only materialized page indexes. Snow
+    // appends runs to the raw list, so identical prefix pages can share storage.
+    long residentBytesBeyond(PredictionVoxyBoxes raw) {
+        if (this==raw || size==0) return 0;
+        var tree=index;
+        long bytes=heapBytes+(tree==null?0:80L+tree.bytes()-reservedIndexBytes);
+        for (int i=0;i<pages.length;i++) {
+            var data=pages[i].data;
+            if (raw!=null && i<raw.pages.length && data==raw.pages[i].data) bytes-=data.bytes();
+            else if (data.index!=null) bytes+=data.index.bytes();
+        }
+        return bytes;
+    }
     // Count physical bounds. size() remains the V13 and mesh-facing expanded run count.
     int storedBoxes() {
         int n=0;

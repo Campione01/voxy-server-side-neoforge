@@ -420,12 +420,33 @@ final class PredictionVoxelCache {
         return new ReadStage(key,terrain);
     }
 
+    // The interval peak retains short-lived staging activity between two
+    // render-thread reports. The same worker releases its charge on every exit.
+    static final class StageMemory {
+        private int count,peakCount;
+        private long bytes,peak;
+        synchronized void add(long delta) {
+            count+=delta>0?1:-1;
+            bytes+=delta;
+            if (bytes>peak) { peak=bytes; peakCount=count; }
+        }
+        synchronized String report() {
+            String line=" staged="+count+"/"+bytes+" stagedPeak="+peakCount+"/"+peak;
+            peak=bytes;
+            peakCount=count;
+            return line;
+        }
+    }
+
     static final class ReadStage implements AutoCloseable {
         final PredictionTileKey key;
         final java.util.function.Consumer<Data> terrain;
         private final ReadStage previous;
         private PredictionMemoryBudget budget;
         private PredictionMemoryBudget.Reservation scratch;
+        private StageMemory memory;
+        private long charge;
+        ReadStage observe(StageMemory target) { memory=target; return this; }
 
         private ReadStage(PredictionTileKey key,java.util.function.Consumer<Data> terrain) {
             this.key=key;
@@ -444,12 +465,18 @@ final class PredictionVoxelCache {
                 scratch=budget.tryReserve(16L + 8L*count);
                 if (scratch==null) return null;
             }
-            return new long[count];
+            long[] runs=new long[count];
+            if (memory!=null) {
+                charge=16L+8L*count;
+                memory.add(charge);
+            }
+            return runs;
         }
 
         @Override public void close() {
             if (previous==null) READING.remove(); else READING.set(previous);
             if (scratch!=null) scratch.close();
+            if (charge!=0) { memory.add(-charge); charge=0; }
         }
     }
 

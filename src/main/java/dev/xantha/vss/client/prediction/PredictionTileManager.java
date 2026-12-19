@@ -716,6 +716,56 @@ public final class PredictionTileManager implements AutoCloseable {
         private final java.util.Iterator<PredictionTile> tiles;
         private final int[][] counts = new int[4][6];
         private long boxes, bytes, wide;
+        private long tileCount,tileBytes,exactCount,exactBytes,previewCount,previewBytes,physicalBoxes;
+        private long voxelBytes,displayCount,displayBytes;
+
+        private static long extraGeometry(PredictionVoxySource.Tile tile,PredictionVoxySource.Tile base) {
+            long retained=tile.boxes().residentBytesBeyond(base==null?null:base.boxes());
+            var levels=tile.levels();
+            var prior=base==null?null:base.levels();
+            if (levels==null || levels==prior) return retained;
+            retained+=32+levels.eight().residentBytesBeyond(prior==null?null:prior.eight())
+                    +levels.sixteen().residentBytesBeyond(prior==null?null:prior.sixteen());
+            if (levels.surface()!=null && (prior==null || levels.surface()!=prior.surface()))
+                retained+=levels.surface().bytes();
+            return retained;
+        }
+
+        // One pass alongside the normal ring census. Tile subsets overlap:
+        // exact is a subset of tiles, preview geometry a subset of raw voxels.
+        private void account(PredictionTile tile,PredictionVoxySource.Tile raw) {
+            var display=tile.data().snowPreview;
+            long geometry=extraGeometry(raw,null);
+            long voxel=Math.max(256L+4L*raw.columns().length,raw.terrainBytes())+geometry;
+            long extra=0;
+            if (display!=null && display!=raw) {
+                displayCount++;
+                extra=96L+extraGeometry(display,raw);
+                if (display.columns()!=raw.columns())
+                    extra+=Math.max(16L+4L*display.columns().length,display.terrainBytes()-raw.terrainBytes());
+                displayBytes+=extra;
+            }
+            long total=tile.retainedHeapBytes()-(display==null?raw:display).bytes()+voxel+extra;
+            tileBytes+=total;
+            tileCount++;
+            voxelBytes+=voxel;
+            if (raw.approximateDecorations()) {
+                previewCount++;
+                previewBytes+=geometry;
+                physicalBoxes+=raw.boxes().storedBoxes();
+                if (raw.levels()!=null)
+                    physicalBoxes+=raw.levels().eight().storedBoxes()+raw.levels().sixteen().storedBoxes();
+            } else if (raw.surfaceComplete()) {
+                exactCount++;
+                exactBytes+=total;
+            }
+        }
+
+        String resident() {
+            return "tiles="+tileCount+"/"+tileBytes+" exact="+exactCount+"/"+exactBytes
+                    +" previewGeo="+previewCount+"/"+previewBytes+" physicalBoxes="+physicalBoxes
+                    +" voxel="+tileCount+"/"+voxelBytes+" display="+displayCount+"/"+displayBytes;
+        }
 
         FarRings(VssLodLayout layout, double x, double z, Collection<PredictionTile> ready) {
             this.layout = layout;
@@ -744,6 +794,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (tile.key().lod() >= layout.levelCount()) continue;
                 var raw = tile.data().voxyTile;
                 if (raw == null) continue;
+                account(tile,raw);
                 var row = ring(tile.key());
                 row[0]++;
                 if (raw.surfaceComplete()) {
@@ -884,6 +935,62 @@ public final class PredictionTileManager implements AutoCloseable {
             timeline.finish(tile.key(),tile.revision(),raw.boxCount(),raw.boxBytes()+raw.indexBytes(),System.nanoTime());
     }
 
+    private final PredictionVoxelCache.StageMemory stageMemory=new PredictionVoxelCache.StageMemory();
+    private static long counter(Map<?,?> counters,String key) {
+        return counters.get(key) instanceof Number n?n.longValue():0;
+    }
+    private static Map<?,?> counters(Map<?,?> snapshot,String name) {
+        return snapshot.get(name) instanceof Map<?,?> values?values:Map.of();
+    }
+    private static void component(StringBuilder text,String name,long count,long bytes) {
+        text.append(' ').append(name).append('=').append(count).append('/').append(bytes);
+    }
+
+    private String residentSummary(FarRings scan) {
+        var line=new StringBuilder(", resident(n/B) ").append(scan.resident()).append(stageMemory.report());
+        var source=voxySource.diagnostics();
+        component(line,"columns",counter(source,"cachedColumns"),counter(source,"columnCacheBytes"));
+        component(line,"sections",counter(source,"cachedSections"),counter(source,"mappedBytes"));
+        component(line,"faces",counter(source,"cachedFaces"),counter(source,"faceCacheBytes"));
+        var grids=suspendedSamples.statistics();
+        component(line,"suspended",grids.get("entries"),grids.get("bytes"));
+        var surfaces=counters(sampler.samplingPerformance(),"surfaceChunks");
+        component(line,"surface",counter(surfaces,"residentChunks"),
+                counter(surfaces,"surfaceBytes")+counter(surfaces,"biomePageBytes"));
+        var far=farDecorations;
+        Map<?,?> stats=far==null?Map.of():far.performanceSnapshot();
+        var projection=counters(stats,"projectionCache");
+        long entries=0,bytes=0;
+        for (String name:List.of("selectionCache","rotationCache","templateGeometry","resolvedChunks","lodReductions","templateStencils")) {
+            var cache=counters(stats.containsKey(name)?stats:projection,name);
+            entries+=counter(cache,"entries"); bytes+=counter(cache,"bytes");
+        }
+        component(line,"farCache",entries,bytes);
+        // Sample objects (104 B) plus boxed keys and map nodes. Samples and
+        // payloads may also be referenced by resident tiles or pending writes.
+        int samples=sampleCache.size(),stored=persistentSampleCount();
+        component(line,"samples",samples,176L*samples);
+        component(line,"store",stored,184L*stored);
+        int tasks=executor.getQueue().size()+cacheExecutor.getQueue().size()+decorationUpdates.size();
+        long hints=(long)preparedWork.size()+preparedReclaim.size()+scopeCandidates.size()+cacheCandidates.size()
+                +horizonCandidates.size()+voxyDetailWork.size()+visibleSurfaceWork.size()+canopyWork.size()
+                +nearbyRendererWork.size()+nearbyRendererGridWork.size()+flightWork.size();
+        component(line,"queued",tasks+hints,256L*tasks+64L*hints);
+        component(line,"captureQueue",latestCaptures.size(),pendingCaptureBytes);
+        line.append(' ').append(capturedTerrain.diagnostics());
+        var plants=vegetation;
+        if (plants!=null) {
+            // Reuse the existing display-cache counters without logging placement failures.
+            String info=plants.diagnostics();
+            int start=info.indexOf("displayCache={");
+            int end=start<0?-1:info.indexOf('}',start);
+            if (end>=0) line.append(' ').append(info,start,end+1);
+        }
+        if (diskCache!=null) diskCache.appendReadAheadMemory(line);
+        PredictionDiskCache.appendWriteMemory(line);
+        return line.toString();
+    }
+
     private FarRings farRings;
     private long nextRingReport, coveredPreviewsRetired;
 
@@ -914,7 +1021,7 @@ public final class PredictionTileManager implements AutoCloseable {
         nextRingReport = now + TimeUnit.MINUTES.toNanos(1);
         dev.xantha.vss.common.VSSLogger.warn(scan.finish(dimension, pending, runningTileBuilds, coveredPreviewsRetired)
                 + ", " + memoryBudget.budgetSummary() + ", " + voxelWriteSummary()
-                + previewTimeline.drain(now,canopyWork,pending));
+                + residentSummary(scan) + previewTimeline.drain(now,canopyWork,pending));
     }
 
     // Counted only while farDiagnostics is on; each report starts a new interval.
@@ -4586,7 +4693,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         try (var stageRead = cacheOnly && voxelResident==null && horizonKey(key)
                                 && VSSClientConfig.CONFIG.predictionFarDecorations
                                 ? PredictionVoxelCache.staged(key,new TerrainHandoff(lease,revision,captureEpoch,scopePromoted))
-                                        .budget(memoryBudget) : null) {
+                                        .budget(memoryBudget).observe(VSSClientConfig.CONFIG.farDiagnostics?stageMemory:null) : null) {
                             saved = diskCache.readVoxels(lease,key,buildSurfaceSettings,voxelIdentity);
                         }
                         requireCaptureCurrent(key,captureEpoch,revision);

@@ -113,6 +113,9 @@ final class PredictionDiskCache implements AutoCloseable {
     private static final java.util.concurrent.atomic.AtomicLong TERRAIN_PENDING_BYTES = new java.util.concurrent.atomic.AtomicLong();
     private final LongAdder terrainWriteDeferrals = new LongAdder();
     private static final Object WRITE_BUDGET = new Object();
+    static void appendWriteMemory(StringBuilder line) {
+        line.append(" writesShared=").append(TERRAIN_PENDING.get()).append('/').append(TERRAIN_PENDING_BYTES.get());
+    }
     private final Object pendingLock = new Object();
     private final Map<Key, PendingWrite> pendingWrites = new HashMap<>();
     private PendingWrite activeWrite;
@@ -1452,6 +1455,14 @@ final class PredictionDiskCache implements AutoCloseable {
     Path file(Key key) {
         return shared.regions.legacy(key);
     }
+    void appendReadAheadMemory(StringBuilder line) {
+        synchronized (shared) {
+            long bytes=0;
+            for(var record:readAhead.values()) bytes+=record.bytes().length;
+            line.append(" readAhead=").append(readAhead.size()).append('/').append(bytes);
+        }
+    }
+
     String diagnostics() { return "disk={hits=" + hits.sum() + ",misses=" + misses.sum() + ",writes=" + writes.sum()
             + ",terrainPending=" + TERRAIN_PENDING.get() + ",terrainPendingBytes=" + TERRAIN_PENDING_BYTES.get()
             + ",terrainWriteDeferrals=" + terrainWriteDeferrals.sum()
