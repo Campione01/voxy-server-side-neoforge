@@ -57,8 +57,15 @@ final class PredictionSnowCover {
                 var state = plants.blocks().get(pos.set(bx, sample.surfaceY(), bz));
                 snow = state != null && state.is(Blocks.SNOW);
             } else {
-                var previous = retainedWeather(retained, bx, sample.surfaceY(), bz);
-                if (previous == null) continue;
+                // Only a missing source can inherit a proof for exactly the same point.
+                var previous = plants.climateWeather(bx, bz) ? null : retainedWeather(retained, bx, sample.surfaceY(), bz);
+                if (previous == null) {
+                    if (verified(sample)) {
+                        if (result == samples) result = samples.clone();
+                        result[i] = terrainSample(sample);
+                    }
+                    continue;
+                }
                 snow = verifiedSnow(previous);
             }
             int bits = WEATHER_VERIFIED | (snow != sample.snow() ? WEATHER_DIFFERS : 0);
@@ -101,13 +108,13 @@ final class PredictionSnowCover {
             if (sample == null || sample.captured() || sample.cityGround() || sample.hasFluid()
                     || !sample.hasSurface() || (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0) continue;
             boolean checked = verified(sample);
-            if (!checked && sample.snow()) continue;
             boolean wet = checked && verifiedSnow(sample);
             if (checked && !wet && !sample.snow()) continue;
             int cell = z * axis + x;
             var column = raw.columns()[cell];
             int y = sample.surfaceY();
             boolean boxed = false;
+            boolean bare = checked && !wet;
             if (wet) {
                 if (snowBoxes == null) snowBoxes = matchingSnow(raw, raw.boxes(),
                         raw.cityFeatures() + raw.templateFeatures(), samples);
@@ -118,10 +125,14 @@ final class PredictionSnowCover {
                     lastBiome = column.biome();
                     index = indices.getOrDefault(lastBiome, -1);
                 }
-                if (index < 0 || !sampler.snowAt(index, pos.set(raw.baseX() + x * raw.step(), y, raw.baseZ() + z * raw.step()))) continue;
+                // The terrain flag uses temperature alone. A cold, dry biome
+                // may still forbid precipitation at the sampled surface.
+                if (index < 0) continue;
+                boolean snow = sampler.snowAt(index, pos.set(raw.baseX() + x * raw.step(), y, raw.baseZ() + z * raw.step()));
+                if (snow == sample.snow()) continue;
+                bare = !snow;
             }
             // Only a positive result handed to a box may come back after clipping.
-            boolean bare = checked && !wet;
             var cache = bare ? dry : boxed ? delegated : covered;
             var replacement = cache == null ? null : cache.get(column);
             if (replacement == null) {
@@ -145,7 +156,7 @@ final class PredictionSnowCover {
                 cache.put(column, replacement);
                 extra += 184L + 8L * replacement.runs().size();
             }
-            if (checked || replacement.runs().getLast().bottom() == y) columns[cell] = replacement;
+            if (bare || checked || replacement.runs().getLast().bottom() == y) columns[cell] = replacement;
         }
         var display = columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
@@ -213,7 +224,8 @@ final class PredictionSnowCover {
                         int wx = tile.baseX() + x, wz = tile.baseZ() + z;
                         int ground = column.runs().isEmpty() ? Integer.MIN_VALUE : column.runs().getLast().top()
                                 + tile.previewOffset(column, wx, wz, 1);
-                        if (h > ground && (sample == null || !sample.captured() && !sample.cityGround()
+                        // An actual freeze owns the chunk, including a bare crown.
+                        if (h > ground && !verified(sample) && (sample == null || !sample.captured() && !sample.cityGround()
                                 && (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0)) {
                             int biome = indices.getOrDefault(column.biome(), -1);
                             if (spatial) {

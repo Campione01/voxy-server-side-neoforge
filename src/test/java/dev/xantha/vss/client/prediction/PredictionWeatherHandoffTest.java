@@ -146,6 +146,35 @@ class PredictionWeatherHandoffTest {
         }
     }
 
+    @Test void onlyExecutedFreezeOwnsGroundAndCrown() {
+        var sampler = sampler(.8F, false);
+        var dry = new PredictionVegetation(sampler, null, false);
+        dry.chunk(0, 0);
+        var exact = dry.cachedDisplayForRendering(0, 0, 32, 1, ignored -> false);
+        var base = terrain();
+        var leaf = new PredictionVoxySource.Box(0, 70, 0, 2, 74, 1, Blocks.OAK_LEAVES.defaultBlockState());
+        var raw = new Tile(base.key(), 0, 0, 32, 4, 8, base.columns(), List.of(leaf), 512, true, 0);
+        var verified = PredictionSnowCover.withWeather(samples(), raw, exact, null);
+        var bare = PredictionSnowCover.preview(raw, verified, sampler);
+        assertFalse(hasSnow(bare, 1));
+        assertEquals(List.of(leaf), bare.features(), "a completed dry freeze owns the crown too");
+
+        // A replacement without a freeze must forget the old sample's dry result.
+        var failed = new PredictionVegetation(sampler(-.5F, true), null, false);
+        failed.chunk(0, 0);
+        var unresolved = failed.cachedDisplayForRendering(0, 0, 32, 1, ignored -> false);
+        var next = PredictionSnowCover.withWeather(verified, raw, unresolved, null);
+        assertFalse(PredictionSnowCover.verified(next[0]));
+        var snowy = PredictionSnowCover.preview(raw, next, sampler);
+        assertTrue(hasSnow(snowy, 1));
+        assertTrue(snowy.features().stream().anyMatch(b -> b.minY() == 74 && b.state().is(Blocks.SNOW)));
+        var arid = org.mockito.Mockito.mock(ClientTerrainSampler.class);
+        org.mockito.Mockito.when(arid.cacheBiomeIndices()).thenReturn(java.util.Map.of("minecraft:snowy_plains", 0));
+        var dryClimate = PredictionSnowCover.preview(raw, next, arid);
+        assertFalse(hasSnow(dryClimate, 1), "temperature alone cannot make a dry biome snow");
+        assertEquals(List.of(leaf), dryClimate.features());
+    }
+
     private static boolean hasSnow(Tile tile, int cell) {
         return tile.columns()[cell].runs().stream().anyMatch(run -> run.state().is(Blocks.SNOW));
     }

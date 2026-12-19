@@ -731,10 +731,13 @@ final class PredictionVegetation {
         private final int baseX,baseZ,voxelSize,maxY,span,spacing;
         private final int[] order;
         private final it.unimi.dsi.fastutil.longs.LongSet weather;
+        // Present but unresolved or resolved without a freeze. Unlike a missing
+        // source these chunks supersede any weather proof from a previous tile.
+        private final it.unimi.dsi.fastutil.longs.LongSet climate;
         private volatile Map<Integer,List<Voxel>> cells;
         static final Tile EMPTY=of(Map.of(),0,0,1,1,1);
         private Tile(PredictionVegetationBlocks blocks,int baseX,int baseZ,int span,int spacing,int voxelSize) {
-            this.weather = it.unimi.dsi.fastutil.longs.LongSets.EMPTY_SET;
+            this.weather = this.climate = it.unimi.dsi.fastutil.longs.LongSets.EMPTY_SET;
             this.blocks=blocks;this.baseX=baseX;this.baseZ=baseZ;this.span=span;this.spacing=spacing;this.voxelSize=voxelSize;
             var selected=new it.unimi.dsi.fastutil.ints.IntArrayList();int top=Integer.MIN_VALUE;
             for(int i=0;i<blocks.size();i++) {
@@ -761,7 +764,13 @@ final class PredictionVegetation {
             });
         }
         private Tile(Tile source, it.unimi.dsi.fastutil.longs.LongSet weather) {
+            this(source, weather, it.unimi.dsi.fastutil.longs.LongSets.EMPTY_SET);
+        }
+
+        private Tile(Tile source, it.unimi.dsi.fastutil.longs.LongSet weather,
+                     it.unimi.dsi.fastutil.longs.LongSet climate) {
             this.weather = weather;
+            this.climate = climate;
             blocks = source.blocks;
             order = source.order;
             cells = source.cells;
@@ -774,13 +783,22 @@ final class PredictionVegetation {
         }
 
         private Tile withWeather(List<PredictionVegetationDisplayCache.Source> sources, java.util.function.LongPredicate captured) {
-            it.unimi.dsi.fastutil.longs.LongOpenHashSet checked = null;
+            if (sources.isEmpty()) return this;
+            var checked = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+            var climate = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+            var far = PredictionFarDecoration.current();
+            boolean suppressed = far != null && far.proxyEnvironment;
             for (var source : sources) {
-                if (!(source.blocks() instanceof VerifiedWeather) || captured.test(source.key())) continue;
-                if (checked == null) checked = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
-                checked.add(source.key());
+                if (captured.test(source.key())) continue;
+                // ResolvedWeather is sufficient for cache reuse, not evidence of dryness.
+                if (!suppressed && source.blocks() instanceof VerifiedWeather) checked.add(source.key());
+                else climate.add(source.key());
             }
-            return checked == null ? this : new Tile(this, checked);
+            return new Tile(this, checked, climate);
+        }
+
+        boolean climateWeather(int x, int z) {
+            return climate.contains(PredictionVegetationDisplayCache.chunkKey(x >> 4, z >> 4));
         }
 
         boolean weatherVerified(int x, int z) {
