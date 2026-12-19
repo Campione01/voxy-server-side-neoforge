@@ -68,6 +68,7 @@ final class ClientWorldgenRegistries {
     private final RegistryOps<JsonElement> ops;
     /** Verbatim decoded snapshot; the Rust document reads registry sections from it. */
     private JsonObject snapshotRoot = new JsonObject();
+    private volatile int seededNoiseConfigs = -1;
 
     private ClientWorldgenRegistries(RegistryAccess fallback) {
         // A connection exposes the network registry layer, not static block,
@@ -92,6 +93,21 @@ final class ClientWorldgenRegistries {
 
     static ClientWorldgenRegistries decode(JsonObject root, RegistryAccess fallback) {
         return decode(root, fallback, net.neoforged.neoforge.registries.DataPackRegistriesHooks.getDataPackRegistries());
+    }
+
+    /** The only production entry point: a snapshot that is sampled must carry the server world seed. */
+    static ClientWorldgenRegistries decodeForWorld(JsonObject root, RegistryAccess fallback, long worldSeed) {
+        return decodeForWorld(root, fallback, net.neoforged.neoforge.registries.DataPackRegistriesHooks.getDataPackRegistries(),
+                worldSeed);
+    }
+
+    static ClientWorldgenRegistries decodeForWorld(JsonObject root, RegistryAccess fallback,
+            List<net.minecraft.resources.RegistryDataLoader.RegistryData<?>> codecs, long worldSeed) {
+        ClientWorldgenRegistries registries = decode(root, fallback, codecs);
+        // Lithostitched binds shared configs to the server world seed, not
+        // individual dimension seeds. RandomState does not perform this step.
+        registries.bindWorldSeed(worldSeed);
+        return registries;
     }
 
     /** A missing marker is the unchanged vanilla/VSS prediction path. */
@@ -214,7 +230,12 @@ final class ClientWorldgenRegistries {
     JsonObject snapshotRoot() { return snapshotRoot; }
 
     void bindWorldSeed(long seed) {
-        LithostitchedWorldSeed.bind(extraRegistries, seed);
+        seededNoiseConfigs = LithostitchedWorldSeed.bind(extraRegistries, seed);
+    }
+
+    /** Lithostitched FastNoise configs bound to the world seed; -1 when this snapshot was never seeded. */
+    int seededNoiseConfigs() {
+        return seededNoiseConfigs;
     }
 
     /** Use the same holder instances for decoding, biome predicates and feature placement. */

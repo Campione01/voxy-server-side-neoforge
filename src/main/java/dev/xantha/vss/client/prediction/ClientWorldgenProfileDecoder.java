@@ -77,16 +77,14 @@ final class ClientWorldgenProfileDecoder {
         timing.mark("decompressAndParse");
         ClientWorldgenRegistries registries;
         try {
-            registries = ClientWorldgenRegistries.decode(registryRoot, clientRegistries);
-            // Lithostitched binds shared configs to the server world seed, not
-            // individual dimension seeds. RandomState does not perform this step.
-            registries.bindWorldSeed(payload.seed());
+            registries = ClientWorldgenRegistries.decodeForWorld(registryRoot, clientRegistries, payload.seed());
         } catch (RuntimeException exception) {
             VSSLogger.warn("VSS worldgen registry snapshot could not be reconstructed; "
                     + "prediction disabled; real Voxy LOD remains available", exception);
             throw new IOException("Worldgen registries unavailable", exception);
         }
         timing.mark("decodeAndBind");
+        ClientWorldgenBiomeDiagnostics.seeded("live", registries);
         timing.finish();
         checkActive(active);
         if (registries.templates().has("_vss_catalog")) {
@@ -316,6 +314,7 @@ final class ClientWorldgenProfileDecoder {
             VSSLogger.info("VSS terrain plan: dimension=" + profile.dimension() + ',' + sampler.predictionBackendDiagnostics());
             sampler.legacyCacheIdentity(legacyIdentity);
             ready.accept(profile.levelKey(), sampler);
+            ClientWorldgenBiomeDiagnostics.sampler("live", sampler, generatorRoot);
         } catch (RuntimeException failure) {
             PredictionResources.releaseSampler(sampler);
             throw failure;

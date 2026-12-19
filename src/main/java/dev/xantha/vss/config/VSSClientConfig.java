@@ -66,6 +66,8 @@ public class VSSClientConfig extends JsonConfig {
     public boolean farDiagnostics = false;
     /** Debug-only area for the reference capture command: "x0,z0,x1,z1" in blocks; blank is off. */
     public String referenceCaptureArea = "";
+    /** Debug-only block positions "x,y,z;x,y,z" whose predicted biome chain is logged; blank is off. */
+    public String biomeDiagnosticPoints = "";
 
     @Override
     protected String getFileName() {
@@ -112,6 +114,7 @@ public class VSSClientConfig extends JsonConfig {
         help.put("debugLogging", "是否输出客户端 VSS 调试日志；默认 false。");
         help.put("farDiagnostics", "是否每分钟输出远景分环（VSS far rings）和交界排程（VSS seam scheduling）两行诊断；默认 false，与 debugLogging 无关。");
         help.put("referenceCaptureArea", "调试用：/vssclient prediction capture 额外导出的方块区域，格式 \"x0,z0,x1,z1\"（含起点、不含终点，每边 1-1024 格），写出该区域逐列的取样器结果和植被盖印；默认空字符串表示关闭，不影响预测、缓存和显示。");
+        help.put("biomeDiagnosticPoints", "调试用：方块坐标列表，格式 \"x,y,z;x,y,z\"（最多 32 个点）；非空时每次建立预测取样器（进入世界、维度预测就绪和 /vssclient prediction capture）在日志写出这些点的预测生物群系、Lithostitched 区域和映射、TerraBlender 区域序号，以及世界种子是否已绑定；默认空字符串表示关闭，不影响预测、缓存和显示。");
         return help;
     }
 
@@ -166,6 +169,7 @@ public class VSSClientConfig extends JsonConfig {
             predictionWorkerThreads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
         predictionRefinementWorkers = clamp(predictionRefinementWorkers, 0, 32);
         if (referenceCaptureArea == null) referenceCaptureArea = "";
+        if (biomeDiagnosticPoints == null) biomeDiagnosticPoints = "";
         if (predictionDetail == null) predictionDetail = "normal";
         predictionDetail = switch (predictionDetail.toLowerCase(java.util.Locale.ROOT)) {
             case "low", "normal", "high", "extreme" -> predictionDetail.toLowerCase(java.util.Locale.ROOT);
