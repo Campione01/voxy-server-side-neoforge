@@ -85,7 +85,7 @@ final class PredictionSnowCover {
 
     static Tile preview(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler) {
         int axis = raw.axis(), stride = axis + 1;
-        if (samples == null || samples.length != stride * stride) return raw;
+        if (samples == null || samples.length != stride * stride) return crownSnow(raw, sampler, null);
         var pos = new BlockPos.MutableBlockPos();
         var indices = sampler.cacheBiomeIndices();
         Column[] columns = null;
@@ -147,9 +147,98 @@ final class PredictionSnowCover {
             }
             if (checked || replacement.runs().getLast().bottom() == y) columns[cell] = replacement;
         }
-        return columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
+        var display = columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
                 raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels(), raw.distantView());
+        return crownSnow(display, sampler, samples);
+    }
+
+    // FREEZE_TOP_LAYER normally runs before the template and fallback are
+    // composed. Emulate its snow pass on the display copy, never on cached
+    // placement or on the verified ground-weather bits.
+    static Tile crownSnow(Tile tile, ClientTerrainSampler sampler, ClientColumnSample[] samples) {
+        if (!tile.hasVegetation()) return tile;
+        int span = tile.span(), axis = tile.axis(), step = tile.step();
+        var boxes = tile.boxes();
+        // Highest motion-blocking box at each horizontal position. Zero means
+        // no raised support; ground weather is already handled by preview().
+        int[] support = new int[span * span];
+        var blocked = new java.util.BitSet();
+        for (int i = 0; i < boxes.size(); i++) {
+            var state = boxes.state(i);
+            if (!state.blocksMotion() && state.getFluidState().isEmpty()) continue;
+            int top = boxes.coordinate(i, 4);
+            for (int z = boxes.coordinate(i, 2); z < boxes.coordinate(i, 5); z++)
+                for (int x = boxes.coordinate(i, 0); x < boxes.coordinate(i, 3); x++) {
+                    int at = z * span + x;
+                    if (support[at] == 0 || top >= boxes.coordinate(support[at]-1, 4))
+                        support[at] = i + 1;
+                }
+        }
+        // Check the target air block separately: snow already present or a
+        // plant occupying that block prevents a second placement.
+        for (int i = 0; i < boxes.size(); i++) {
+            var state = boxes.state(i);
+            if (state.isAir() || state.blocksMotion() || !state.getFluidState().isEmpty()) continue;
+            for (int z = boxes.coordinate(i, 2); z < boxes.coordinate(i, 5); z++)
+                for (int x = boxes.coordinate(i, 0); x < boxes.coordinate(i, 3); x++) {
+                    int at = z * span + x;
+                    if (support[at] == 0) continue;
+                    int h = boxes.coordinate(support[at]-1, 4);
+                    if (boxes.coordinate(i, 1) <= h && h < boxes.coordinate(i, 4)) blocked.set(at);
+                }
+        }
+        var indices = sampler.cacheBiomeIndices();
+        var context = sampler.decorationContext();
+        boolean spatial = context != null && context.biomeSourceContext() != null;
+        var pos = new BlockPos.MutableBlockPos();
+        var valid = new IdentityHashMap<net.minecraft.world.level.block.state.BlockState, Boolean>();
+        PredictionVoxyBoxes.Builder output = null;
+        for (int z = 0; z < span; z++) {
+            int start = -1, rowY = Integer.MIN_VALUE;
+            for (int x = 0; x <= span; x++) {
+                int at = z * span + x;
+                int box = x == span ? -1 : support[at] - 1;
+                int y = Integer.MIN_VALUE;
+                if (box >= tile.cityFeatures()) {
+                    int h = boxes.coordinate(box, 4);
+                    var state = boxes.state(box);
+                    if (!blocked.get(at) && state.getFluidState().isEmpty() && !state.is(Blocks.SNOW)
+                            && valid.computeIfAbsent(state, s -> PredictionMaterialPalette.supportsSnow(
+                                    BuiltInRegistries.BLOCK.getId(s.getBlock())))) {
+                        int cx = x / step, cz = z / step;
+                        var column = tile.columns()[cz * axis + cx];
+                        var sample = samples == null ? null : samples[cz * (axis + 1) + cx];
+                        int wx = tile.baseX() + x, wz = tile.baseZ() + z;
+                        int ground = column.runs().isEmpty() ? Integer.MIN_VALUE : column.runs().getLast().top()
+                                + tile.previewOffset(column, wx, wz, 1);
+                        if (h > ground && (sample == null || !sample.captured() && !sample.cityGround()
+                                && (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0)) {
+                            int biome = indices.getOrDefault(column.biome(), -1);
+                            if (spatial) {
+                                var holder = context.noiseBiome(wx >> 2, h >> 2, wz >> 2);
+                                var key = holder == null ? null : holder.unwrapKey().orElse(null);
+                                if (key != null) biome = indices.getOrDefault(key.location().toString(), -1);
+                            }
+                            if (biome >= 0 && sampler.snowAt(biome, pos.set(wx,h,wz))) y = h;
+                        }
+                    }
+                }
+                if (y == rowY) continue;
+                if (start >= 0) {
+                    if (output == null) {
+                        output = new PredictionVoxyBoxes.Builder();
+                        output.addAll(boxes);
+                    }
+                    output.add(start, rowY, z, x, rowY + 1, z + 1, Blocks.SNOW.defaultBlockState());
+                }
+                start = y == Integer.MIN_VALUE ? -1 : x;
+                rowY = y;
+            }
+        }
+        return output == null ? tile : new Tile(tile.key(), tile.baseX(), tile.baseZ(), span, axis, step,
+                tile.columns(), output.build(), tile.terrainBytes(), tile.surfaceComplete(), tile.cityFeatures(),
+                null, tile.approximateDecorations(), tile.decorationStep(), tile.templateFeatures(), tile.levels());
     }
 
     // Match the sample point and height, not just any snow in the same
