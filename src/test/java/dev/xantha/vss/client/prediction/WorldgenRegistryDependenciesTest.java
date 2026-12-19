@@ -191,6 +191,29 @@ class WorldgenRegistryDependenciesTest {
             second.bindWorldSeed(seed + 1);
             assertEquals(expected.compute(point), actual.compute(point), 0.0, "another snapshot must not reseed existing samplers");
             assertNotEquals(actual.compute(point), densityCodec.parse(second.ops(), encoded).getOrThrow().compute(point));
+
+            // Production entry point, and what the reference capture sampled before it used it.
+            var world = ClientWorldgenRegistries.decodeForWorld(root, RegistryAccess.EMPTY, codecs, seed);
+            var unseeded = ClientWorldgenRegistries.decode(root, RegistryAccess.EMPTY, codecs);
+            assertEquals(registry.size(), world.seededNoiseConfigs());
+            assertEquals(-1, unseeded.seededNoiseConfigs());
+            var seededDensity = densityCodec.parse(world.ops(), encoded).getOrThrow();
+            var sample = configType.getMethod("sample", double.class, double.class, double.class);
+            var defaultSeed = codec.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    codec.encodeStart(com.mojang.serialization.JsonOps.INSTANCE, holder.value()).getOrThrow()).getOrThrow();
+            configType.getMethod("bind", long.class).invoke(defaultSeed, 1337L - (int) configType.getMethod("salt").invoke(defaultSeed));
+            Object stale = unseeded.access().registryOrThrow(key).get(holder.key());
+            var staleDensity = densityCodec.parse(unseeded.ops(), encoded).getOrThrow();
+            int differs = 0;
+            for (int i = 0; i < 256; i++) {
+                point = new net.minecraft.world.level.levelgen.DensityFunction.SinglePointContext(-22352 + i * 2063 % 4096, 64, 5821 - i * 1531 % 4096);
+                assertEquals(expected.compute(point), seededDensity.compute(point), 0.0);
+                double x = point.blockX(), z = point.blockZ();
+                assertEquals((double) sample.invoke(defaultSeed, x, 0.0, z), (double) sample.invoke(stale, x, 0.0, z), 0.0,
+                        "an unseeded snapshot keeps FastNoise Lite's default seed 1337");
+                if (expected.compute(point) != staleDensity.compute(point)) differs++;
+            }
+            assertTrue(differs > 200, "the unseeded region noise differs almost everywhere: " + differs);
         }
     }
 

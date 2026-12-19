@@ -57,9 +57,12 @@ public final class RustReferenceExport {
                         payload.registriesRawSize(), WorldgenProfileS2CPayload.MAX_REGISTRIES_RAW_BYTES);
                 byte[] generator = LodByteCompression.decompress(profile.generatorData(), profile.generatorCompression(),
                         profile.generatorRawSize(), WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
-                var decoded = ClientWorldgenRegistries.decode(JsonParser.parseString(new String(registries, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject(), access);
+                var snapshot = JsonParser.parseString(new String(registries, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+                var decoded = ClientWorldgenRegistries.decodeForWorld(snapshot, access, payload.seed());
                 var context = ClientWorldgenProfileDecoder.decodeJavaSampler(profile, generator, decoded, access);
+                ClientWorldgenBiomeDiagnostics.seeded("capture", decoded);
                 RustReferenceCapture.capture(output, profile, generator, registries, context, x, z, area);
+                ClientWorldgenBiomeDiagnostics.sampler("capture", context, generator);
                 return output;
             } catch (Exception failure) { throw new CompletionException(failure); }
             finally { RUNNING.set(false); }
