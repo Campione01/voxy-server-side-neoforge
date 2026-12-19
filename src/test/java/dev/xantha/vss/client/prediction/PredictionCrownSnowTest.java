@@ -11,6 +11,37 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PredictionCrownSnowTest {
+    @Test void crownUsesSeededBlockBiomeAtSnowHeight() {
+        PredictionCanopyTest.bootstrap();
+        var access = dev.xantha.vss.testutil.TerrainPredictionFixtures.access();
+        var registry = access.registryOrThrow(net.minecraft.core.registries.Registries.BIOME);
+        var cold = registry.getHolderOrThrow(net.minecraft.world.level.biome.Biomes.SNOWY_PLAINS);
+        var warm = registry.getHolderOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS);
+        var sampler = new ClientTerrainSampler(42, PredictionDecorationQueryTest.PROFILE) {
+            @Override List<String> cacheBiomes() { return List.of("minecraft:snowy_plains", "minecraft:plains"); }
+            @Override net.minecraft.world.level.biome.BiomeSource biomeSourceContext() {
+                return new net.minecraft.world.level.biome.FixedBiomeSource(cold);
+            }
+            @Override net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> noiseBiome(int x, int y, int z) {
+                return y >= 18 && (x & 1) == 0 ? warm : cold;
+            }
+            @Override boolean snowAt(int i, BlockPos pos) { return i == 0; }
+        };
+        var lookup = new net.minecraft.world.level.biome.BiomeManager(sampler::noiseBiome,
+                net.minecraft.world.level.biome.BiomeManager.obfuscateSeed(sampler.profile().seed()));
+        var columns = new Column[256];
+        Arrays.fill(columns, new Column(List.of(new Run(0,64,Blocks.DIRT.defaultBlockState())), "minecraft:snowy_plains"));
+        var box = new Box(0,70,0,16,74,16,Blocks.CHERRY_LEAVES.defaultBlockState());
+        var raw = new Tile(new PredictionTileKey(Level.OVERWORLD,0,0,0),0,0,16,16,1,columns,List.of(box),1024,false,0);
+        var result = PredictionSnowCover.crownSnow(raw, sampler, null);
+        var snowy = new BitSet();
+        for (var b : result.features()) if (b.state().is(Blocks.SNOW))
+            for (int z=b.minZ(); z<b.maxZ(); z++) snowy.set(z*16+b.minX(), z*16+b.maxX());
+        for (int z=0; z<16; z++) for (int x=0; x<16; x++)
+            assertEquals(lookup.getBiome(new BlockPos(x,74,z)) == cold, snowy.get(z*16+x), x+","+z);
+        assertTrue(snowy.cardinality() > 0 && snowy.cardinality() < 256);
+    }
+
     @Test void composedTopUsesClimateAndDoesNotStackSnow() {
         PredictionCanopyTest.bootstrap();
         var sampler = mock(ClientTerrainSampler.class);

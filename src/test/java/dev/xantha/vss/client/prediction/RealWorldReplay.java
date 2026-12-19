@@ -98,6 +98,13 @@ class RealWorldReplay {
         final int[] ground, top, under, fluidY, biome;
         final byte[] fluid;
         final boolean[] groundSnow;
+        // Anvil stores a 4x4x4 biome palette per section, including empty sky.
+        final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<int[]> biomeSections =
+                new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+        int quartBiome(int qx, int qy, int qz) {
+            var section = biomeSections.get(BlockPos.asLong(qx >> 2, qy >> 2, qz >> 2));
+            return section == null ? -1 : section[(qy & 3) << 4 | (qz & 3) << 2 | (qx & 3)];
+        }
         final Map<Long, int[]> vegetation = new HashMap<>();
         final Map<Long, int[]> apron = new HashMap<>();
         final LongOpenHashSet loaded = new LongOpenHashSet();
@@ -282,7 +289,10 @@ class RealWorldReplay {
             chunks++;
             long key = chunk(cx, cz);
             boolean main = cx * 16 + 15 >= x0 && cx * 16 < x0 + w && cz * 16 + 15 >= z0 && cz * 16 < z0 + l;
-            if (main) loaded.add(key);
+            if (main) {
+                loaded.add(key);
+                biomesBySection.forEach((sy, grid) -> biomeSections.put(BlockPos.asLong(cx, sy, cz), grid));
+            }
             var plants = main ? new IntArrayList() : null;
             for (int lz = 0; lz < 16; lz++) for (int lx = 0; lx < 16; lx++) {
                 int x = cx * 16 + lx, z = cz * 16 + lz;
@@ -448,21 +458,40 @@ class RealWorldReplay {
     }
 
     static ClientTerrainSampler sampler(World world, Biome[] climates) {
-        var sampler = mock(ClientTerrainSampler.class, withSettings().stubOnly());
-        when(sampler.profile()).thenReturn(new DimensionProfile(Level.OVERWORLD.location(), SEED, MIN_Y, TOP_Y - MIN_Y,
-                "noise", "overworld", 1));
-        when(sampler.decorationContext()).thenReturn(sampler);
-        when(sampler.supportsFarDecorations()).thenReturn(true);
-        when(sampler.seaLevel()).thenReturn(63);
+        var profile = new DimensionProfile(Level.OVERWORLD.location(), SEED, MIN_Y, TOP_Y - MIN_Y,
+                "noise", "overworld", 1);
         var names = List.copyOf(world.biomes);
-        var indices = new HashMap<String, Integer>();
-        for (int i = 0; i < names.size(); i++) indices.put(names.get(i), i);
-        when(sampler.cacheBiomes()).thenReturn(names);
-        when(sampler.cacheBiomeIndices()).thenReturn(Map.copyOf(indices));
-        when(sampler.snowAt(anyInt(), any())).thenAnswer(call -> snowAt(climates, call.getArgument(0), call.getArgument(1)));
-        when(sampler.sampleDisplay(anyInt(), anyInt())).thenAnswer(call ->
-                sample(world, climates, call.getArgument(0), call.getArgument(1)));
-        return sampler;
+        var registry = new net.minecraft.core.MappedRegistry<Biome>(net.minecraft.core.registries.Registries.BIOME,
+                com.mojang.serialization.Lifecycle.stable());
+        var holders = new ArrayList<net.minecraft.core.Holder<Biome>>();
+        for (int i = 0; i < names.size(); i++) {
+            var key = net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BIOME,
+                    ResourceLocation.parse(names.get(i)));
+            holders.add(registry.register(key, climates[i], net.minecraft.core.RegistrationInfo.BUILT_IN));
+        }
+        registry.freeze();
+        var source = new BiomeSource() {
+            @Override protected com.mojang.serialization.MapCodec<? extends BiomeSource> codec() {
+                throw new UnsupportedOperationException();
+            }
+            @Override protected java.util.stream.Stream<net.minecraft.core.Holder<Biome>> collectPossibleBiomes() {
+                return holders.stream();
+            }
+            @Override public net.minecraft.core.Holder<Biome> getNoiseBiome(int x, int y, int z, Climate.Sampler ignored) {
+                int i = world.quartBiome(x, y, z);
+                return i < 0 ? null : holders.get(i);
+            }
+        };
+        return new ClientTerrainSampler(SEED, profile) {
+            @Override BiomeSource biomeSourceContext() { return source; }
+            @Override net.minecraft.core.Holder<Biome> noiseBiome(int x, int y, int z) {
+                return source.getNoiseBiome(x, y, z, null);
+            }
+            @Override List<String> cacheBiomes() { return names; }
+            @Override net.minecraft.core.Holder<Biome> cacheBiomeHolder(int i) { return holders.get(i); }
+            @Override boolean supportsFarDecorations() { return true; }
+            @Override ClientColumnSample sampleDisplay(int x, int z) { return RealWorldReplay.sample(world, climates, x, z); }
+        };
     }
 
     // ------------------------------------------------------------------ templates
@@ -1030,6 +1059,7 @@ class RealWorldReplay {
                 for (int displayStep : STEPS) {
                     var lod = read(settled, displayStep);
                     stageShares(stageShares, "settled", lod, snowless);
+                    if (snowless != null && displayStep == 1) exposedColours(truth.get(1), lod);
                     for (var area : AREAS) metricLines.add(metrics(version, "settled", area, truth.get(displayStep), lod));
                     if (previous != null) for (var area : AREAS)
                         transitions.add(transition(version, previousStage, "settled", area, truth.get(displayStep),
@@ -1048,6 +1078,28 @@ class RealWorldReplay {
         Files.write(out.resolve("snowtrace-H-" + version + ".tsv"), trace);
         for (var line : metricLines) if (!line.contains("\tS\t")) System.out.println("METRIC " + line);
         System.out.printf(Locale.ROOT, "REPLAY done version=%s seconds=%.1f%n", version, (System.nanoTime() - started) / 1e9);
+    }
+
+    // Count exact top-class transitions, not just net changes in colour shares.
+    private void exposedColours(Lod truth, Lod settled) {
+        var area = AREAS.get(1);
+        for (int colour : new int[]{PINK, BLUE}) {
+            int original = 0, hidden = 0, gained = 0, stillLeaf = 0, columnCold = 0;
+            for (int z = area.z0(); z < area.z1(); z++) for (int x = area.x0(); x < area.x1(); x++) {
+                int i = truth.index(x,z);
+                if (truth.cls()[i] != colour) {
+                    if (settled.cls()[i] == colour) gained++;
+                    continue;
+                }
+                original++;
+                if (settled.cls()[i] != SNOW) continue;
+                hidden++;
+                if (settled.crown()[i] == colour) stillLeaf++;
+                if (snowAt(climates, world.biome[world.at(x,z)], new BlockPos(x,truth.top()[i]+1,z))) columnCold++;
+            }
+            System.out.printf("REPLAY exposed %s truth=%d toSnow=%d sameLeafBelow=%d columnCold=%d gained=%d%n",
+                    CLASS_NAMES[colour], original, hidden, stillLeaf, columnCold, gained);
+        }
     }
 
     private void stageShares(List<String> rows, String stage, Lod lod, boolean[] snowless) {

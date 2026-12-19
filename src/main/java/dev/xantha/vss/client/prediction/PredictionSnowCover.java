@@ -201,7 +201,11 @@ final class PredictionSnowCover {
         }
         var indices = sampler.cacheBiomeIndices();
         var context = sampler.decorationContext();
-        boolean spatial = context != null && context.biomeSourceContext() != null;
+        // Match PredictionDecorationLevel.getBiome at the snow position. The
+        // seeded block lookup may choose another quart on a 3D biome boundary.
+        var biomes = context == null || context.biomeSourceContext() == null ? null
+                : new net.minecraft.world.level.biome.BiomeManager(context::noiseBiome,
+                        net.minecraft.world.level.biome.BiomeManager.obfuscateSeed(context.profile().seed()));
         var pos = new BlockPos.MutableBlockPos();
         var valid = new IdentityHashMap<net.minecraft.world.level.block.state.BlockState, Boolean>();
         PredictionVoxyBoxes.Builder output = null;
@@ -228,12 +232,13 @@ final class PredictionSnowCover {
                         if (h > ground && !verified(sample) && (sample == null || !sample.captured() && !sample.cityGround()
                                 && (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0)) {
                             int biome = indices.getOrDefault(column.biome(), -1);
-                            if (spatial) {
-                                var holder = context.noiseBiome(wx >> 2, h >> 2, wz >> 2);
+                            pos.set(wx, h, wz);
+                            if (biomes != null) {
+                                var holder = biomes.getBiome(pos);
                                 var key = holder == null ? null : holder.unwrapKey().orElse(null);
                                 if (key != null) biome = indices.getOrDefault(key.location().toString(), -1);
                             }
-                            if (biome >= 0 && sampler.snowAt(biome, pos.set(wx,h,wz))) {
+                            if (biome >= 0 && sampler.snowAt(biome, pos)) {
                                 y = h;
                                 covered.set(at);
                             }
