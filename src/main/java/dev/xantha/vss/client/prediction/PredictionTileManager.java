@@ -659,7 +659,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     && !farTemplatePreview(key) && !useFarSurface(key);
             boolean preview = !plants && bareSeam(key, tile) && activeFarPreviews.get() == 0
                     && generationEnqueues >= nextCanopyTurn && !startupCacheActive()
-                    && (covered || diskCache != null && cacheCandidates.isEmpty() && cachePending.isEmpty()
+                    && (covered || diskCache != null && restoreQueueEmpty() && cachePending.isEmpty()
                     && !new SurfaceCacheAttempt(captureEpochs.getOrDefault(key, 0L), meshRevision.get(), surfaceSettings)
                     .equals(surfaceCacheAttempts.get(key)));
             if (!plants && !preview && !terrainBuildNeeded(key)) continue;
@@ -1324,6 +1324,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Set<PredictionTileKey> pending = tileStates.flag(4);
     private final Set<PredictionTileKey> cachePending = tileStates.flag(5);
     private final java.util.ArrayDeque<PredictionTileKey> cacheCandidates = new java.util.ArrayDeque<>();
+    private final ArrayDeque<PredictionTileKey> horizonCandidates = new ArrayDeque<>();
     private int nearCacheAdmissions;
     private static final long STARTUP_CACHE_NANOS = 5_000_000_000L;
     private PredictionTileKey startupGenerationPending;
@@ -1823,7 +1824,7 @@ public final class PredictionTileManager implements AutoCloseable {
         scheduledOccluded = Set.of(); visibilityFeedback = lastScheduledVisibility = PredictionVisibilityFeedback.Snapshot.EMPTY;
         displayGoals = Map.of();
         loadingDisplayProgress = PredictionLoadingProgress.INITIALIZING; loadingDisplayAt = 0; loadingDisplayCurrent = false;
-        preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); preparedReclaim.clear();
+        preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear(); preparedReclaim.clear();
         nearGenerationAdmissions=nearCacheAdmissions=fairGenerationLane=0;
         clearValidatedReclaim(); reclaimTarget = reclaimAdmissionTarget = null; scheduledHints = Map.of();
         queuedRefresh = new Runnable[0]; queuedRefreshIndex = 0;
@@ -2082,11 +2083,11 @@ public final class PredictionTileManager implements AutoCloseable {
                 PredictionPlanningValidity.schedule(candidate.input(), planningState(), scheduledPlan));
         if (result != null) {
             synchronized (this) {
-                preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear();
+                preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear();
                 preparedReclaim.clear(); preparedReclaim.addAll(result.reclaim());
                 clearValidatedReclaim(); reclaimTarget = null;
                 scheduledHints = result.hints(); queuedRefresh = executor.getQueue().toArray(Runnable[]::new); queuedRefreshIndex = 0;
-                cacheCandidates.addAll(result.cached());
+                queueRestores(result.cached());
                 for (var request : result.work()) {
                     if (PredictionWorkOrder.scoped(request.key(), layout, buildFocus))
                         scopeCandidates.add(new BuildRequest(request.key(), request.surface(), request.priority(), request.distance()));
@@ -2095,7 +2096,7 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         if (planning.schedule.discards() != discarded) scheduleAgain = true;
-        if ((!generationReady || startupCacheActive()) && diskCache != null && cacheCandidates.isEmpty()) {
+        if ((!generationReady || startupCacheActive()) && diskCache != null && restoreQueueEmpty()) {
             long revision = diskCache.readyProbeRevision();
             if (scheduledProbeRevision != revision) {
                 scheduledProbeRevision = revision;
@@ -4150,7 +4151,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private void updateStartupCache(long now) {
         if (!startupCacheState.equals("restoring")) return;
         boolean expired = now - startupCacheStarted >= STARTUP_CACHE_NANOS;
-        if (!expired && (!cachePending.isEmpty() || !cacheCandidates.isEmpty() || diskCache.terrainProbesPending()
+        if (!expired && (!cachePending.isEmpty() || !restoreQueueEmpty() || diskCache.terrainProbesPending()
                 || diskCache.readyProbeRevision() != scheduledProbeRevision || planning.schedule.pending())) return;
         startupCacheElapsed = now - startupCacheStarted;
         startupCacheState = expired ? "timeout" : "ready";
@@ -4165,10 +4166,31 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean canGenerateDuringStartup(PredictionTileKey key, boolean surface) {
         // A confirmed hole can make progress while metadata is being checked.
         // Once a restore can run, its read and Voxy handoff get the workers first.
-        return !surface && cachePending.isEmpty() && cacheCandidates.isEmpty()
+        return !surface && cachePending.isEmpty() && restoreQueueEmpty()
                 && (startupGenerationPending == null || !pending.contains(startupGenerationPending))
                 && mediumCoverage.paths().contains(key) && !ready.containsKey(key)
                 && diskCache.terrainKnownMissing(diskKey(key));
+    }
+
+    // Only the 512/1024 footprints can contain wide preview layers. Headers have
+    // no stage on a cold probe, so do not wait for a body read to classify them.
+    private static boolean horizonKey(PredictionTileKey key) {
+        return key.lod()==3 || key.lod()==4;
+    }
+
+    private boolean restoreQueueEmpty() {
+        return cacheCandidates.isEmpty() && horizonCandidates.isEmpty();
+    }
+
+    private void queueRestores(List<PredictionTileKey> sorted) {
+        for (var key:sorted) {
+            if (horizonKey(key) && visibleCacheHole(key)) horizonCandidates.addLast(key);
+            else cacheCandidates.addLast(key);
+        }
+    }
+
+    private boolean nearHoleWaiting() {
+        return !cacheCandidates.isEmpty() && visibleCacheHole(cacheCandidates.getFirst());
     }
 
     private synchronized void restoreCached(int centerChunkX, int centerChunkZ) {
@@ -4176,15 +4198,23 @@ public final class PredictionTileManager implements AutoCloseable {
         int inspected = 0;
         int maxInspected = 32;
         long until = System.nanoTime() + 250_000L;
-        while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT && !cacheCandidates.isEmpty()
+        while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT && !restoreQueueEmpty()
                 && inspected++ < maxInspected && System.nanoTime() < until) {
-            // Keep distant turns within the visible holes until coverage is in flight.
-            boolean fair = nearCacheAdmissions >= NEAR_WORK_BURST
-                    && (!visibleCacheHole(cacheCandidates.getFirst()) || visibleCacheHole(cacheCandidates.getLast()));
-            PredictionTileKey key = fair ? cacheCandidates.removeLast() : cacheCandidates.removeFirst();
+            // Preserve the three nearby admissions across schedule refreshes.
+            // Prefer the nearest visible wide hole over the arbitrary queue tail.
+            boolean horizon = !horizonCandidates.isEmpty()
+                    && (nearCacheAdmissions>=NEAR_WORK_BURST || !nearHoleWaiting());
+            boolean fair = !horizon && nearCacheAdmissions >= NEAR_WORK_BURST
+                    && (!nearHoleWaiting() || visibleCacheHole(cacheCandidates.getLast()));
+            PredictionTileKey key = horizon ? horizonCandidates.removeFirst()
+                    : fair ? cacheCandidates.removeLast() : cacheCandidates.removeFirst();
+            if (horizon && !visibleCacheHole(key)) {
+                cacheCandidates.addLast(key);
+                continue;
+            }
             if (effectivelyDesired(key) && !pending.contains(key)) {
                 enqueue(key, centerChunkX, centerChunkZ, false, true);
-                if (cachePending.contains(key)) nearCacheAdmissions = fair ? 0 : nearCacheAdmissions+1;
+                if (cachePending.contains(key)) nearCacheAdmissions = horizon || fair ? 0 : nearCacheAdmissions+1;
             }
         }
     }
@@ -4207,7 +4237,48 @@ public final class PredictionTileManager implements AutoCloseable {
         ordered.sort(Comparator.comparingInt(CacheProbe::band).thenComparingInt(CacheProbe::coverageRank)
                 .thenComparingDouble(CacheProbe::distance)
                 .thenComparingInt(probe -> -probe.key().lod()));
+        // Discovery must also reach wide keys before the near burst fills
+        // every probe slot. Reorder only the visible-hole prefix.
+        int holes=0;
+        var wide=new ArrayDeque<CacheProbe>();
+        var near=new ArrayDeque<CacheProbe>();
+        for (var probe:ordered) {
+            if (probe.band()!=PredictionWorkView.VISIBLE || probe.coverageRank()!=0) break;
+            (horizonKey(probe.key())?wide:near).addLast(probe);
+            holes++;
+        }
+        for (int i=0;i<holes;i++) {
+            ordered.set(i,near.isEmpty() || !wide.isEmpty() && i%(NEAR_WORK_BURST+1)==NEAR_WORK_BURST
+                    ? wide.removeFirst() : near.removeFirst());
+        }
         diskCache.probeTerrain(ordered.stream().map(probe -> diskKey(probe.key())).toList());
+    }
+
+    // The provisional tile has its own resident reservation. The restore
+    // worker keeps its original lease, pending key and workspace until the
+    // preview replaces it, so generation cannot race this handoff.
+    private final class TerrainHandoff implements java.util.function.Consumer<PredictionVoxelCache.Data> {
+        private final PredictionDiskCache.Lease lease;
+        private final long revision,epoch;
+        private final boolean scoped;
+        TerrainHandoff(PredictionDiskCache.Lease lease,long revision,long epoch,boolean scoped) {
+            this.lease=lease; this.revision=revision; this.epoch=epoch; this.scoped=scoped;
+        }
+        @Override public void accept(PredictionVoxelCache.Data data) {
+            var key=data.voxels().key();
+            if (!lease.valid() || !captureCurrent(key,epoch,revision) || ready.containsKey(key)
+                    || dirtyTiles.contains(key) || data.voxels().axis()>layout.cellAxis(key.lod())) return;
+            var tile=data.restore(meshIds.incrementAndGet(),scoped);
+            var resident=memoryBudget.tryReserve(tile.retainedHeapBytes());
+            if (resident==null) return;
+            boolean published=false;
+            try {
+                if (lease.valid() && captureCurrent(key,epoch,revision))
+                    published=publishTile(tile,resident,revision,epoch,false,false,false,PredictionRelief.of(tile));
+            } finally {
+                if (!published) resident.close();
+            }
+        }
     }
 
     private boolean cachedUpgrade(PredictionTileKey key) {
@@ -4268,7 +4339,7 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         if (!cacheOnly && deferBackground(key, surface)) { detailEvent(key,"view-deferred");viewDeferredAdmissions.increment(); return deferAdmission(key, stage, Wait.VIEW); }
         if (cacheOnly && (cachePending.size() >= CACHE_RESTORE_IN_FLIGHT
-                || !cacheCandidates.isEmpty() && visibleCacheHole(cacheCandidates.getFirst()) && !visibleCacheHole(key)
+                || (nearHoleWaiting() || !horizonCandidates.isEmpty()) && !visibleCacheHole(key)
                 || (surface ? !surfaceBuildReady(key) : !cachedUpgrade(key)))) return deferAdmission(key, stage, Wait.CACHE);
         boolean idle = !cacheOnly && !surface && idleWork(key);
         if (idle && (!idleAdmissionReady() || !idlePending.isEmpty())) return deferAdmission(key, stage, Wait.IDLE);
@@ -4511,7 +4582,13 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (diskCache != null && !dirtyTiles.contains(key) && lookupVoxels) {
                     long readStarted = System.nanoTime();
                     try (var lease = diskCache.lease(PredictionDiskCache.Key.voxels(key.tileX(),key.tileZ(),key.lod()))) {
-                        var saved = diskCache.readVoxels(lease,key,buildSurfaceSettings,voxelIdentity);
+                        PredictionVoxelCache.Data saved;
+                        try (var stageRead = cacheOnly && voxelResident==null && horizonKey(key)
+                                && VSSClientConfig.CONFIG.predictionFarDecorations
+                                ? PredictionVoxelCache.staged(key,new TerrainHandoff(lease,revision,captureEpoch,scopePromoted))
+                                        .budget(memoryBudget) : null) {
+                            saved = diskCache.readVoxels(lease,key,buildSurfaceSettings,voxelIdentity);
+                        }
                         requireCaptureCurrent(key,captureEpoch,revision);
                         if (saved != null && (!lease.valid() || saved.voxels().axis() > tileLayout.cellAxis(key.lod()))) saved = null;
                         if (saved != null && saved.voxels().approximateDecorations()
@@ -5590,7 +5667,7 @@ public final class PredictionTileManager implements AutoCloseable {
         residentMemory.clear();
         pending.clear();
         cachePending.clear();
-        cacheCandidates.clear();
+        cacheCandidates.clear(); horizonCandidates.clear();
         startupGenerationPending = null;
         scopePending.clear();
         scopeCandidates.clear(); preparedWork.clear(); preparedReclaim.clear(); clearValidatedReclaim(); reclaimTarget = reclaimAdmissionTarget = null; scheduledHints = Map.of();

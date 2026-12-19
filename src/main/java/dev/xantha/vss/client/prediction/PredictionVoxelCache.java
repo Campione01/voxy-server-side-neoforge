@@ -412,6 +412,59 @@ final class PredictionVoxelCache {
         return boxes.build();
     }
 
+    // The disk decoder is synchronous and shared by warmup, demand and upgrade
+    // reads. Only a worker filling an empty wide key opts into two publications.
+    private static final ThreadLocal<ReadStage> READING = new ThreadLocal<>();
+
+    static ReadStage staged(PredictionTileKey key, java.util.function.Consumer<Data> terrain) {
+        return new ReadStage(key,terrain);
+    }
+
+    static final class ReadStage implements AutoCloseable {
+        final PredictionTileKey key;
+        final java.util.function.Consumer<Data> terrain;
+        private final ReadStage previous;
+        private PredictionMemoryBudget budget;
+        private PredictionMemoryBudget.Reservation scratch;
+
+        private ReadStage(PredictionTileKey key,java.util.function.Consumer<Data> terrain) {
+            this.key=key;
+            this.terrain=terrain;
+            previous=READING.get();
+            READING.set(this);
+        }
+
+        ReadStage budget(PredictionMemoryBudget budget) {
+            this.budget=budget;
+            return this;
+        }
+
+        private long[] reserve(int count) {
+            if (budget!=null) {
+                scratch=budget.tryReserve(16L + 8L*count);
+                if (scratch==null) return null;
+            }
+            return new long[count];
+        }
+
+        @Override public void close() {
+            if (previous==null) READING.remove(); else READING.set(previous);
+            if (scratch!=null) scratch.close();
+        }
+    }
+
+    // V13 puts the primary runs before the samples. Hold the checked fields in
+    // one word per run until EOF verifies the entire record. No wire change.
+    // x,z: 10 bits each, signed y: 14, extents minus one: 3x4, state: 18.
+    private static void materialize(long[] runs,int count,BlockState[] states,PredictionVoxyBoxes.Builder boxes) {
+        for (int i=0;i<count;i++) {
+            long r=runs[i];
+            int x=(int)r&1023, z=(int)(r>>>10)&1023, y=(int)(r<<30>>50);
+            boxes.add(x,y,z,x+1+((int)(r>>>34)&15),y+1+((int)(r>>>38)&15),
+                    z+1+((int)(r>>>42)&15),states[(int)(r>>>46)]);
+        }
+    }
+
     static Data read(DataInputStream in, PredictionTileKey key, int settings, byte[] identity, byte[] catalog,
                      PredictionDiskCache disk, int version) throws IOException {
         int axis = count(in.readInt(), 64);
@@ -466,13 +519,27 @@ final class PredictionVoxelCache {
         int features = count(in.readInt(), version >= 11 ? MAX_FEATURES : 262_144);
         if (cities < 0 || cities > features) throw new IOException("voxel feature range invalid");
         var boxes = new PredictionVoxyBoxes.Builder();
+        var stage=approximate && span>256 && span<=1024 && features>cities ? READING.get() : null;
+        long[] deferred=stage!=null && stage.key.equals(key) ? stage.reserve(features-cities) : null;
         for (int start=0;start<features;) {
             int page=version >= 11 ? count(in.readInt(),FEATURE_PAGE_SIZE) : features;
             if (page == 0 || page > features-start) throw new IOException("voxel feature page invalid");
             for (int i=0;i<page;i++) {
                 int x=in.readInt(),y=in.readInt(),z=in.readInt(),ex=in.readInt(),ey=in.readInt(),ez=in.readInt();
                 if (ex<=x || ey<=y || ez<=z) throw new IOException("voxel box invalid");
-                boxes.add(x,y,z,ex,ey,ez,states[index(in.readInt(),states.length)]);
+                int state=index(in.readInt(),states.length);
+                if (deferred!=null && start+i>=cities) {
+                    int dx=ex-x-1,dy=ey-y-1,dz=ez-z-1;
+                    if ((x|z)>>>10==0 && y>=-8192 && y<8192 && (dx|dy|dz)>>>4==0) {
+                        deferred[start+i-cities]=x | (long)z<<10 | (long)(y&16383)<<20
+                                | (long)dx<<34 | (long)dy<<38 | (long)dz<<42 | (long)state<<46;
+                        continue;
+                    }
+                    // General V13 runs can be larger than a template cell.
+                    materialize(deferred,start+i-cities,states,boxes);
+                    deferred=null;
+                }
+                boxes.add(x,y,z,ex,ey,ez,states[state]);
             }
             start+=page;
         }
@@ -508,10 +575,22 @@ final class PredictionVoxelCache {
             levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
         }
+        if (in.read() != -1) throw new IOException("voxel record has trailing data");
+        if (deferred!=null) {
+            var structures=boxes.build();
+            var base=new PredictionVoxySource.Tile(key,key.tileX()*span,key.tileZ()*span,span,axis,step,
+                    columns,structures,palette.bytes(),false,cities);
+            // Compaction during restore mutates sample arrays. Do not share them
+            // with a published tile or give the intermediate tile the final digest.
+            stage.terrain.accept(new Data(base,heights,ground,samples.clone(),bounds,null,
+                    refinement==null?null:refinement.clone()));
+            boxes=new PredictionVoxyBoxes.Builder();
+            boxes.addAll(structures);
+            materialize(deferred,deferred.length,states,boxes);
+        }
         var tile = new PredictionVoxySource.Tile(key, key.tileX() * span, key.tileZ() * span, span, axis, step,
                 columns, boxes.build(), palette.bytes(), complete, cities, null, approximate, preview, templates, levels);
         var data = new Data(tile,heights,ground,samples,bounds,null,refinement);
-        if (in.read() != -1) throw new IOException("voxel record has trailing data");
         int canonicalSampleVersion = disk.mappings() != null ? 6
                 : Arrays.stream(samples).anyMatch(sample -> sample.volume() != null) ? 3 : 2;
         // Version 10 and legacy numeric palettes need normalization once. Modern
