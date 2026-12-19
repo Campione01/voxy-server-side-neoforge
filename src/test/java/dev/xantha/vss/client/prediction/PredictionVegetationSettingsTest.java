@@ -14,7 +14,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
-import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -31,12 +30,8 @@ class PredictionVegetationSettingsTest {
             if (Block.BLOCK_STATE_REGISTRY.getId(state) == -1) Block.BLOCK_STATE_REGISTRY.add(state);
             state.initCache();
         }
-        var tags = BuiltInRegistries.BLOCK.getTags().collect(java.util.stream.Collectors.toMap(
-                pair -> pair.getFirst(), pair -> pair.getSecond().stream().toList()));
-        tags.put(BlockTags.LOGS, List.of(BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.OAK_LOG)));
-        tags.put(BlockTags.LEAVES, List.of(BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.OAK_LEAVES)));
-        tags.put(BlockTags.PLANKS, List.of(BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.OAK_PLANKS)));
-        BuiltInRegistries.BLOCK.bindTags(tags);
+        // Share the vanilla tags so later fixtures still see every species.
+        FarVanillaTags.bootstrap();
         PredictionVegetationTraits.invalidate();
     }
 
