@@ -395,6 +395,8 @@ final class PredictionVegetation {
                         if (weather) {
                             result = legacy != null || !data.weatherChecked() ? restoreWeather(x, z, result, generationCurrent)
                                     : data.weatherVerified() ? new VerifiedWeather(result) : new ResolvedWeather(result);
+                            if (legacy == null && data.weatherChecked())
+                                PredictionSnowDiagnostics.restored(x, z, data.weatherVerified(), result);
                             if (legacy != null && !data.weatherChecked() && result instanceof VerifiedWeather)
                                 diskCache.writeSurfaceLater(legacy, result, true);
                         }
@@ -456,14 +458,19 @@ final class PredictionVegetation {
     private boolean placeWeather(PlacedFeature feature, PredictionDecorationLevel level, WorldgenRandom random, BlockPos origin) {
         var generator = context.generatorContext();
         if (!PredictionPlacementExecutor.available() && !PredictionConfiguredFeaturePlacement.requiresVirtualPlacement(level)) {
-            return feature.placeWithBiomeCheck(level, generator, random, origin)
+            var trace = PredictionSnowDiagnostics.beforeFreeze(level, origin);
+            boolean checked = feature.placeWithBiomeCheck(level, generator, random, origin)
                     && feature.placement().stream().allMatch(modifier -> modifier instanceof net.minecraft.world.level.levelgen.placement.BiomeFilter);
+            PredictionSnowDiagnostics.afterFreeze(level, trace, checked, "placed");
+            return checked;
         }
         var placement = new net.minecraft.world.level.levelgen.placement.PlacementContext(level, generator, java.util.Optional.of(feature));
         boolean[] checked = {false};
         java.util.function.Consumer<BlockPos> terminal = pos -> {
-            if (PredictionConfiguredFeaturePlacement.place(feature.feature().value(), level, generator, random, pos)
-                    && pos.getX() == origin.getX() && pos.getZ() == origin.getZ()) checked[0] = true;
+            var trace = PredictionSnowDiagnostics.beforeFreeze(level, pos);
+            boolean completed = PredictionConfiguredFeaturePlacement.place(feature.feature().value(), level, generator, random, pos);
+            PredictionSnowDiagnostics.afterFreeze(level, trace, completed, "terminal");
+            if (completed && pos.getX() == origin.getX() && pos.getZ() == origin.getZ()) checked[0] = true;
         };
         if (PredictionPlacementExecutor.available()) PredictionPlacementExecutor.visit(feature, placement, random, origin, terminal);
         else PredictionPlacementExecutor.stream(feature, placement, random, origin, terminal);
@@ -500,6 +507,7 @@ final class PredictionVegetation {
         }
         // Keep cached structures, cuts and exact leaf states. Only replay the
         // bounded weather feature; never rebuild trees, terrain or structures.
+        PredictionSnowDiagnostics.outcome(origin, checked, outside == freezeFeatures && freezeFeatures > 0, level.placed());
         var result = Map.copyOf(level.placed());
         return checked ? new VerifiedWeather(result) : outside == freezeFeatures ? new ResolvedWeather(result) : result;
     }
@@ -593,6 +601,7 @@ final class PredictionVegetation {
             }
         }
         requireCurrent(current);
+        PredictionSnowDiagnostics.outcome(origin, checked, outside == freezeFeatures && freezeFeatures > 0, level.placed());
         Map<BlockPos, BlockState> exterior = PredictionBamboo.normalize(surfaceBlocks(level));
         if (treeModels != null) exterior = PredictionLeafStates.settle(exterior);
         generatedChunks.increment();

@@ -175,6 +175,37 @@ class PredictionWeatherHandoffTest {
         assertEquals(List.of(leaf), dryClimate.features());
     }
 
+    @Test void snowEvidenceIsOptInAndRecordsTheActualFreezeAndCrown() {
+        var config = dev.xantha.vss.config.VSSClientConfig.CONFIG;
+        var old = config.snowDiagnosticPoints;
+        var cold = sampler(-.5F, false);
+        var base = terrain();
+        var leaf = new PredictionVoxySource.Box(0, 70, 0, 1, 74, 1, Blocks.OAK_LEAVES.defaultBlockState());
+        var raw = new Tile(base.key(), 0, 0, 32, 4, 8, base.columns(), List.of(leaf), 512, true, 0);
+        var messages = new java.util.ArrayList<String>();
+        try (var log = org.mockito.Mockito.mockStatic(dev.xantha.vss.common.VSSLogger.class, invocation -> {
+            if (invocation.getMethod().getName().equals("warn")) messages.add(invocation.getArgument(0));
+            return org.mockito.Answers.RETURNS_DEFAULTS.answer(invocation);
+        })) {
+            config.snowDiagnosticPoints = "";
+            var off = PredictionSnowCover.preview(raw, samples(), cold);
+            assertTrue(messages.isEmpty());
+            config.snowDiagnosticPoints = "0,0;-32,0";
+            var plants = new PredictionVegetation(cold, null, false);
+            assertTrue(plants.chunk(0,0).get(new BlockPos(0,64,0)).is(Blocks.SNOW));
+            var on = PredictionSnowCover.preview(raw, samples(), cold);
+            assertEquals(off.features(), on.features());
+            assertTrue(messages.stream().anyMatch(line -> line.contains("reached=completed-footprint")
+                    && line.contains("wroteSnow=true") && line.contains("groundY=64")), messages.toString());
+            assertTrue(messages.stream().anyMatch(line -> line.contains("crownY=74") && line.contains("snowY=74")
+                    && line.contains("minecraft:oak_leaves") && line.contains("precipitation=SNOW")
+                    && line.contains("temperature1211=") && line.contains("holder=true") && line.contains("seaLevel=")), messages.toString());
+            assertFalse(messages.stream().anyMatch(line -> line.contains("x=-32")));
+        } finally {
+            config.snowDiagnosticPoints = old;
+        }
+    }
+
     private static boolean hasSnow(Tile tile, int cell) {
         return tile.columns()[cell].runs().stream().anyMatch(run -> run.state().is(Blocks.SNOW));
     }
