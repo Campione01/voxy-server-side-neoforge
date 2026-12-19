@@ -1,6 +1,7 @@
 package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.client.prediction.feature.FeatureStampLevel;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import java.util.*;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -64,6 +65,8 @@ final class PredictionFarDecoration {
     final Map<Integer,List<Rule>> biomeRules;
     final Map<PlacedFeature,List<Choice>> parsed;
     final Map<PlacementModifier,Double> densities;
+    private PlacementContext slopeContext;
+    private Map<PlacementModifier, Long2IntOpenHashMap> slopeCounts;
     // A cropped edge page must never satisfy a larger footprint, even at another LOD.
     private record SelectionKey(long page, long mask) {}
     final PredictionSharedCache<SelectionKey,SelectionPage> selections;
@@ -83,10 +86,13 @@ final class PredictionFarDecoration {
     }
     record Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils) {}
     record Choice(ConfiguredFeature<?,?> feature,double weight,List<Template> models) {}
-    record Rule(long salt,double count,List<Choice> choices,boolean woody,boolean tinyOnly) {
+    record Rule(long salt,double count,List<Choice> choices,boolean woody,boolean tinyOnly,PlacementModifier slope) {
         Rule(long salt,double count,List<Choice> choices,boolean woody) {
+            this(salt,count,choices,woody,null);
+        }
+        Rule(long salt,double count,List<Choice> choices,boolean woody,PlacementModifier slope) {
             this(salt,count,choices,woody,choices.stream().allMatch(c -> c.models.stream()
-                    .allMatch(model -> model.height <= 2 && !model.woody)));
+                    .allMatch(model -> model.height <= 2 && !model.woody)),slope);
         }
     }
     record Anchor(int x,int y,int z,long id,Template model) {}
@@ -362,7 +368,7 @@ final class PredictionFarDecoration {
                 if(count<=0)continue;
                 boolean woody=choices.stream().anyMatch(c->c.models.stream().anyMatch(Template::woody));
                 String name=String.valueOf(registry.getKey(feature));
-                rules.add(new Rule(stringHash(name),count,choices,woody));
+                rules.add(new Rule(stringHash(name),count,choices,woody,chunkSlope(feature)));
                 replaced.add(feature);
             }
             if (!biomePending) biomeRules.put(index, List.copyOf(rules));
@@ -404,9 +410,40 @@ final class PredictionFarDecoration {
         return sample;
     }
 
+    // A leading noise_slope reads the decoration origin before in_square moves the sites.
+    // Nested selectors can have different origins and must keep their full placement.
+    private static PlacementModifier chunkSlope(PlacedFeature feature) {
+        var modifiers = feature.placement();
+        if (modifiers.isEmpty()) return null;
+        var first = modifiers.getFirst();
+        return first.getClass().getName().equals("dev.worldgen.lithostitched.worldgen.placementmodifier.NoiseSlopePlacement")
+                ? first : null;
+    }
+
+    private int slopeCount(PlacementModifier slope, int x, int z) {
+        if (slopeContext == null) {
+            var level = new PredictionTemplateStampLevel(context.profile().seed(), context, Blocks.GRASS_BLOCK.defaultBlockState(), false);
+            slopeContext = new PlacementContext(level, context.generatorContext(), Optional.empty());
+            slopeCounts = new IdentityHashMap<>();
+        }
+        // Only this build owns the placement context and the per-modifier chunk counts.
+        var counts = slopeCounts.computeIfAbsent(slope, ignored -> new Long2IntOpenHashMap());
+        long key = BlockPos.asLong(x & ~15, 0, z & ~15);
+        int count = counts.getOrDefault(key, -1);
+        if (count < 0) {
+            var origin = new BlockPos(x & ~15, sampler.profile().minY(), z & ~15);
+            // The prediction mixin supplies the generator's RandomState to Lithostitched itself.
+            try (var positions = slope.getPositions(slopeContext, slopeContext.getLevel().getRandom(), origin)) {
+                count = Math.toIntExact(positions.count());
+            }
+            counts.put(key, count);
+        }
+        return count;
+    }
+
     private List<Choice> parsePlaced(PlacedFeature feature,int depth) {
         checkCurrent();
-        if(depth>12)return List.of();
+        if(depth>12 || depth>0 && chunkSlope(feature)!=null)return List.of();
         var cached=parsed.get(feature);
         if(cached!=null)return cached;
         var result=parsePlacedNew(feature,depth);
@@ -415,7 +452,14 @@ final class PredictionFarDecoration {
     }
     private List<Choice> parsePlacedNew(PlacedFeature feature,int depth) {
         double count=1;
+        var slope = chunkSlope(feature);
         for(var modifier:feature.placement()) {
+            if (modifier == slope) {
+                if (context.randomStateContext() == null) return List.of();
+                // Resolve the noise and hook before replacing the feature. A zero here is local.
+                slopeCount(slope, 0, 0);
+                continue;
+            }
             Boolean dimensionAllowed = PredictionDimensionFilter.allows(modifier, context.profile().dimension());
             if (dimensionAllowed != null) {
                 if (!dimensionAllowed) return List.of();
@@ -617,7 +661,9 @@ final class PredictionFarDecoration {
             // Each rule owns its random stream. A discarded rule cannot shift another tree.
             if(omitTiny && rule.tinyOnly)continue;
             long cellHash=mix(root^rule.salt);
-            int candidates=densityPlacements(rule.count*25.0/256.0,cellHash);
+            // The slope multiplies the whole selector; relative choice weights stay unchanged.
+            double count = rule.slope == null ? rule.count : rule.count * slopeCount(rule.slope, anchorX, anchorZ);
+            int candidates=densityPlacements(count*25.0/256.0,cellHash);
             for(int candidate=0;candidate<candidates;candidate++) {
                 checkCurrent();long hash=candidate==0?cellHash:mix(cellHash^candidate*0x632be59bd9b4e019L);
                 int x=candidate==0?anchorX:cx*5+(int)Long.remainderUnsigned(mix(hash^11),5)-2;
