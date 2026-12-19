@@ -13,7 +13,10 @@ class PredictionVegetationHandoffTest {
     private static final long BLOCK_MASK=0xfffffL<<27;
     private static final VoxyPredictionBridge.Mapper MAPPER=(state,biome)->
             (state.is(Blocks.OAK_LOG)?2L:state.is(Blocks.OAK_LEAVES)?3L:1L)<<27;
-    @BeforeAll static void bootstrap() {ClientTerrainSamplerTest.bootstrapMinecraft();}
+    @BeforeAll static void bootstrap() {
+        ClientTerrainSamplerTest.bootstrapMinecraft();
+        FarVanillaTags.bootstrap();
+    }
     private static PredictionVoxySource.Box tree(int x) {
         return new PredictionVoxySource.Box(x,16,8,x+1,24,9,Blocks.OAK_LOG.defaultBlockState());
     }
@@ -63,14 +66,28 @@ class PredictionVegetationHandoffTest {
     void partialHandoffRemainsStableAcrossNativeLodsAndNegativeCoordinates(int lod) {
         int step=1<<lod;
         for(int offset:new int[]{0,-128})try(var source=new PredictionVoxySource()) {
-            var parent=shift(tile(2,false,tree(8),tree(24)),offset);source.put(parent);
+            // The one-column trunk can miss the world probe. A second trunk
+            // fills a 4x4 footprint so every tested LOD has visible fallback.
+            var wide = new PredictionVoxySource.Box(16,16,8,20,24,12,Blocks.OAK_LOG.defaultBlockState());
+            source.put(shift(tile(2,false,tree(8),wide,tree(24)),offset));
             long pos=VoxyPredictionBridge.position(lod,Math.floorDiv(offset,32*step),0,Math.floorDiv(offset,32*step));
+            int row=(20/step)<<10|(8/step)<<5;
+            int narrowIndex=row|24/step, wideIndex=row|16/step;
+            var parent=source.section(pos,MAPPER);
+            long before=parent[narrowIndex]&BLOCK_MASK;
+            assertEquals(2L<<27,parent[wideIndex]&BLOCK_MASK);
+            if(lod==0) assertEquals(2L<<27,before);
             for(int i=0;i<12;i++) {
                 var fine=shift(tile(i%2,false,tree(8)),offset);source.put(fine);
-                assertEquals(2L<<27,source.section(pos,MAPPER)[(20/step)<<10|(8/step)<<5|24/step]&BLOCK_MASK);
+                var inserted=source.section(pos,MAPPER);
+                assertEquals(before,inserted[narrowIndex]&BLOCK_MASK);
+                assertEquals(2L<<27,inserted[wideIndex]&BLOCK_MASK);
                 source.remove(fine.key());
-                assertEquals(2L<<27,source.section(pos,MAPPER)[(20/step)<<10|(8/step)<<5|24/step]&BLOCK_MASK);
+                var removed=source.section(pos,MAPPER);
+                assertEquals(before,removed[narrowIndex]&BLOCK_MASK);
+                assertEquals(2L<<27,removed[wideIndex]&BLOCK_MASK);
             }
+            System.out.printf("HANDOFF lod=%d offset=%d parent=%d stableCycles=12%n",lod,offset,before);
         }
     }
     private static PredictionVoxySource.Tile shift(PredictionVoxySource.Tile tile,int base) {
