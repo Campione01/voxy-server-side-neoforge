@@ -13,9 +13,14 @@ import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.function.BooleanSupplier;
 import java.util.zip.*;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.BlockTags;
@@ -23,6 +28,15 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.GenerationStep;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.configurations.NoneFeatureConfiguration;
+import net.minecraft.world.level.levelgen.placement.BiomeFilter;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
@@ -46,6 +60,8 @@ import static org.mockito.Mockito.*;
  * replay.capture (directory with capture-* folders), replay.renders, replay.render=false and
  * replay.stages (comma list). replay.liveWeather=true leaves suppressed freeze
  * and snow-free stamp inputs unverified. Default: legacy all-loaded-chunks control.
+ * replay.formalFreeze=true runs the actual weather pass on snow-free region placements
+ * for F and F0, measuring P1p/F/F0/settled in H and T at display steps 1, 2, 4 and 8.
  */
 @EnabledIfSystemProperty(named = "replay.out", matches = ".+")
 class RealWorldReplay {
@@ -373,6 +389,10 @@ class RealWorldReplay {
 
     /** Climate only; the snow decision then runs Minecraft's own Biome methods. */
     static Biome climate(JsonObject json) {
+        return climate(json, BiomeGenerationSettings.EMPTY);
+    }
+
+    static Biome climate(JsonObject json, BiomeGenerationSettings generation) {
         float temperature = json.has("temperature") ? json.get("temperature").getAsFloat() : .8F;
         float downfall = json.has("downfall") ? json.get("downfall").getAsFloat() : .4F;
         boolean precipitation = !json.has("has_precipitation") || json.get("has_precipitation").getAsBoolean();
@@ -381,10 +401,28 @@ class RealWorldReplay {
         return new Biome.BiomeBuilder().hasPrecipitation(precipitation).temperature(temperature).downfall(downfall)
                 .temperatureAdjustment(modifier)
                 .specialEffects(new BiomeSpecialEffects.Builder().fogColor(0).waterColor(0).waterFogColor(0).skyColor(0).build())
-                .mobSpawnSettings(MobSpawnSettings.EMPTY).generationSettings(BiomeGenerationSettings.EMPTY).build();
+                .mobSpawnSettings(MobSpawnSettings.EMPTY).generationSettings(generation).build();
     }
 
-    static Biome[] climates(List<String> names, Path registries, Path bwg) throws IOException {
+    // Keep the captured biome filter and share the same placed feature across all participating biomes.
+    static BiomeGenerationSettings freezeSettings() {
+        var freeze = new PlacedFeature(Holder.direct(new ConfiguredFeature<>(
+                Feature.FREEZE_TOP_LAYER, NoneFeatureConfiguration.INSTANCE)), List.of(BiomeFilter.biome()));
+        var generation = new BiomeGenerationSettings.PlainBuilder();
+        generation.addFeature(GenerationStep.Decoration.TOP_LAYER_MODIFICATION, Holder.direct(freeze));
+        return generation.build();
+    }
+
+    static boolean freezes(JsonObject biome) {
+        int step = GenerationStep.Decoration.TOP_LAYER_MODIFICATION.ordinal();
+        var features = biome.getAsJsonArray("features");
+        if (features == null || features.size() <= step) return false;
+        for (var feature : features.get(step).getAsJsonArray())
+            if (feature.isJsonPrimitive() && feature.getAsString().equals("minecraft:freeze_top_layer")) return true;
+        return false;
+    }
+
+    static Biome[] climates(List<String> names, Path registries, Path bwg, boolean formalFreeze) throws IOException {
         JsonObject captured = null;
         if (registries != null && Files.isRegularFile(registries)) {
             var root = JsonParser.parseString(Files.readString(registries)).getAsJsonObject();
@@ -392,6 +430,7 @@ class RealWorldReplay {
                 if (root.has(key) && root.get(key).isJsonObject()) captured = root.getAsJsonObject(key);
         }
         var result = new Biome[names.size()];
+        var freeze = formalFreeze ? freezeSettings() : null;
         try (var zip = bwg == null ? null : new ZipFile(bwg.toFile())) {
             for (int i = 0; i < names.size(); i++) {
                 var id = ResourceLocation.parse(names.get(i));
@@ -410,7 +449,7 @@ class RealWorldReplay {
                     }
                 }
                 if (json == null) { json = new JsonObject(); source = "missing"; }
-                result[i] = climate(json);
+                result[i] = freeze != null && freezes(json) ? climate(json, freeze) : climate(json);
                 System.out.printf(Locale.ROOT, "REPLAY climate %s source=%s temperature=%.3f precipitation=%s%n", names.get(i),
                         source, result[i].getBaseTemperature(), result[i].hasPrecipitation());
             }
@@ -458,6 +497,10 @@ class RealWorldReplay {
     }
 
     static ClientTerrainSampler sampler(World world, Biome[] climates) {
+        return sampler(world, climates, null);
+    }
+
+    static ClientTerrainSampler sampler(World world, Biome[] climates, JsonObject seasonTags) {
         var profile = new DimensionProfile(Level.OVERWORLD.location(), SEED, MIN_Y, TOP_Y - MIN_Y,
                 "noise", "overworld", 1);
         var names = List.copyOf(world.biomes);
@@ -470,6 +513,19 @@ class RealWorldReplay {
             holders.add(registry.register(key, climates[i], net.minecraft.core.RegistrationInfo.BUILT_IN));
         }
         registry.freeze();
+        if (seasonTags != null) {
+            var tags = new HashMap<net.minecraft.tags.TagKey<Biome>, List<Holder<Biome>>>();
+            for (var entry : seasonTags.entrySet()) {
+                if (!entry.getKey().startsWith("eclipticseasons:rain")) continue;
+                var members = new ArrayList<Holder<Biome>>();
+                for (var value : entry.getValue().getAsJsonArray()) {
+                    int idx = names.indexOf(value.getAsString());
+                    if (idx >= 0) members.add(holders.get(idx));
+                }
+                tags.put(net.minecraft.tags.TagKey.create(Registries.BIOME, ResourceLocation.parse(entry.getKey())), members);
+            }
+            registry.bindTags(tags);
+        }
         var source = new BiomeSource() {
             @Override protected com.mojang.serialization.MapCodec<? extends BiomeSource> codec() {
                 throw new UnsupportedOperationException();
@@ -598,6 +654,74 @@ class RealWorldReplay {
         var blocks = predicted(world, x, z, span, placementSnow && !suppressed);
         return suppressed ? PredictionVegetation.Tile.of(blocks, x, z, span, 1, 1)
                 : verified(world, blocks, x, z, span);
+    }
+
+    /** Restore each source once. Keep the returned maps intact so the production display cache
+     * alone decides which chunks completed freeze and which still need climate fallback. */
+    @SuppressWarnings("unchecked")
+    PredictionVegetation restoreFormalWeather() throws Exception {
+        var lookup = VanillaRegistries.createLookup();
+        var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(NoiseGeneratorSettings.OVERWORLD);
+        var source = sampler.biomeSourceContext();
+        if (Boolean.getBoolean("replay.detachedSeason")) {
+            // Only the formal pass sees the two mod return hooks. Keep the
+            // reference climate, snowless mask and display sampler independent.
+            var root = JsonParser.parseString(Files.readString(Path.of(System.getProperty("replay.registries")))).getAsJsonObject();
+            var tags = root.getAsJsonObject("registry_tags").getAsJsonObject("minecraft:worldgen/biome");
+            var detached = climates.clone();
+            for (int i = 0; i < detached.length; i++) {
+                var proxy = mock(Biome.class, withSettings().stubOnly().spiedInstance(climates[i]).defaultAnswer(CALLS_REAL_METHODS));
+                doReturn(false).when(proxy).hasPrecipitation();
+                doAnswer(call -> (boolean)call.callRealMethod() && proxy.hasPrecipitation())
+                        .when(proxy).shouldSnow(any(), any());
+                detached[i] = proxy;
+            }
+            source = sampler(world, detached, tags).biomeSourceContext();
+        }
+        var capturedSource = source;
+        var generator = new NoiseBasedChunkGenerator(source, settings);
+        var random = RandomState.create(settings.value(), lookup.lookupOrThrow(Registries.NOISE), SEED);
+        class MissingRegion extends RuntimeException { }
+        var terrain = new ClientTerrainSampler(SEED, sampler.profile()) {
+            @Override public ClientColumnSample sampleSurface(int x, int z) {
+                if (!world.known(x, z)) throw new MissingRegion();
+                return RealWorldReplay.sample(world, climates, x, z);
+            }
+            @Override Holder<Biome> noiseBiome(int x, int y, int z) {
+                // Chunk biome reads clamp the vertical quart, including at the bottom filter position.
+                var biome = capturedSource.getNoiseBiome(x, Math.clamp(y, MIN_Y >> 2, (TOP_Y - 1) >> 2), z, null);
+                if (biome == null) throw new MissingRegion();
+                return biome;
+            }
+            @Override NoiseBasedChunkGenerator generatorContext() { return generator; }
+            @Override RandomState randomStateContext() { return random; }
+            @Override BiomeSource biomeSourceContext() { return capturedSource; }
+            @Override RegistryAccess decorationAccess() { return RegistryAccess.EMPTY; }
+        };
+        var vegetation = new PredictionVegetation(terrain, null, false);
+        var restore = PredictionVegetation.class.getDeclaredMethod("restoreWeather",
+                int.class, int.class, Map.class, BooleanSupplier.class);
+        restore.setAccessible(true);
+        var cache = PredictionVegetation.class.getDeclaredField("chunks");
+        cache.setAccessible(true);
+        var chunks = (Map<Long, Map<BlockPos, BlockState>>) cache.get(vegetation);
+        for (int z = FZ0; z < FZ0 + FSPAN; z += 16) for (int x = FX0; x < FX0 + FSPAN; x += 16) {
+            int cx = x >> 4, cz = z >> 4;
+            if (!world.loaded.contains(World.chunk(cx, cz))) continue;
+            var blocks = predicted(world, x, z, 16, false);
+            try {
+                blocks = (Map<BlockPos, BlockState>) restore.invoke(vegetation, cx, cz, blocks,
+                        (BooleanSupplier) RealWorldReplay::yes);
+            } catch (java.lang.reflect.InvocationTargetException failure) {
+                // A missing biome at the eligibility check leaves the original stamp unverified.
+                if (!(failure.getCause() instanceof MissingRegion)) throw failure;
+            }
+            chunks.put(PredictionVegetationDisplayCache.chunkKey(cx, cz), blocks);
+        }
+        long placedSnow = 0;
+        for (var blocks : chunks.values()) for (var block : blocks.values()) if (block.is(Blocks.SNOW)) placedSnow++;
+        System.out.println("REPLAY formalFreeze sourceChunks=" + chunks.size() + " placedSnow=" + placedSnow);
+        return vegetation;
     }
 
     /** Exact placement with the freeze result marked as run for each loaded chunk of the tile. */
@@ -930,6 +1054,7 @@ class RealWorldReplay {
     Biome[] climates;
     ClientTerrainSampler sampler;
     PredictionFarDecorations service;
+    PredictionVegetation formalWeather;
     PredictionVegetation.Tile lastFallback;
     final boolean liveWeather = Boolean.getBoolean("replay.liveWeather");
     boolean placementSnow = !"false".equals(System.getProperty("replay.placementSnow"));
@@ -943,6 +1068,15 @@ class RealWorldReplay {
         String registries = System.getProperty("replay.registries", "");
         var only = new HashSet<>(Arrays.asList(System.getProperty("replay.stages", "").split(",")));
         only.remove("");
+        boolean formalFreeze = Boolean.getBoolean("replay.formalFreeze");
+        var areas = formalFreeze ? AREAS.subList(0, 2) : AREAS;
+        var steps = formalFreeze ? new int[]{1, 2, 4, 8} : STEPS;
+        if (formalFreeze) {
+            placementSnow = false;
+            if (only.isEmpty()) only.addAll(List.of("P1p", "F", "F0"));
+            else if (!Set.of("P1p", "F", "F0").containsAll(only))
+                throw new IllegalArgumentException("Formal freeze replay supports P1p,F,F0");
+        }
         Files.createDirectories(out);
         long started = System.nanoTime();
         // The lod-4 tile plus one 128-block halo cell on the negative side.
@@ -956,19 +1090,23 @@ class RealWorldReplay {
         System.out.println("REPLAY footprint unknownColumns=" + unknownColumns);
         String columnsOut = System.getProperty("replay.columns", "");
         if (!columnsOut.isEmpty()) exportColumns(Path.of(columnsOut), regions);
-        climates = climates(world.biomes, registries.isEmpty() ? null : Path.of(registries), bwg);
+        climates = climates(world.biomes, registries.isEmpty() ? null : Path.of(registries), bwg, formalFreeze);
         sampler = sampler(world, climates);
-        var density = trunkDensity(world);
-        System.out.println("REPLAY trunkDensity " + density);
-        service = service(sampler, world, bwg, density, palette);
-        var vegetation = mock(PredictionVegetation.class);
-        when(vegetation.tileForRendering(anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean(), any(), any())).thenAnswer(call -> {
-            int x = call.getArgument(0), z = call.getArgument(1), span = call.getArgument(2);
-            return lastFallback = placementForReplay(x, z, span, true);
-        });
-        var field = PredictionFarDecorations.class.getDeclaredField("vegetation");
-        field.setAccessible(true);
-        field.set(service, vegetation);
+        if (formalFreeze) {
+            formalWeather = restoreFormalWeather();
+        } else {
+            var density = trunkDensity(world);
+            System.out.println("REPLAY trunkDensity " + density);
+            service = service(sampler, world, bwg, density, palette);
+            var vegetation = mock(PredictionVegetation.class);
+            when(vegetation.tileForRendering(anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean(), any(), any())).thenAnswer(call -> {
+                int x = call.getArgument(0), z = call.getArgument(1), span = call.getArgument(2);
+                return lastFallback = placementForReplay(x, z, span, true);
+            });
+            var field = PredictionFarDecorations.class.getDeclaredField("vegetation");
+            field.setAccessible(true);
+            field.set(service, vegetation);
+        }
         System.out.println("REPLAY api withWeather=" + hasWeather() + " farCompletionWeather=" + farCompletionCarriesWeather()
                 + " liveWeather=" + liveWeather + " placementSnow=" + placementSnow + " truthSnow=" + (truthSnowFeature ? "feature" : "run"));
         String capture = System.getProperty("replay.capture", "");
@@ -995,19 +1133,19 @@ class RealWorldReplay {
                 source.put(truthTile(world, x, z, truthSnowFeature));
             var table = new ArrayList<String>();
             table.add(TRUTH_HEADER);
-            for (int step : STEPS) {
+            for (int step : steps) {
                 var lod = read(source, step);
                 truth.put(step, lod);
-                for (var area : AREAS) table.add(truthRow(version, truthSnowFeature ? "feature" : "run", area, lod));
+                for (var area : areas) table.add(truthRow(version, truthSnowFeature ? "feature" : "run", area, lod));
             }
             Files.write(out.resolve("truth-" + version + ".tsv"), table);
             if (Boolean.parseBoolean(System.getProperty("replay.truth", "true"))) render(source, "truth-" + version, "");
         }
         System.out.printf(Locale.ROOT, "REPLAY truth ready seconds=%.1f%n", (System.nanoTime() - started) / 1e9);
-        boolean[] snowless = Boolean.getBoolean("replay.acceptance") ? snowless(truth.get(1)) : null;
+        boolean[] snowless = formalFreeze || Boolean.getBoolean("replay.acceptance") ? snowless(truth.get(1)) : null;
         var stageShares = new ArrayList<String>();
         stageShares.add(SHARE_HEADER);
-        if (snowless != null && !Boolean.getBoolean("replay.stagesOnly")) {
+        if (!formalFreeze && snowless != null && !Boolean.getBoolean("replay.stagesOnly")) {
             acceptance(truth, snowless);
             System.out.printf(Locale.ROOT, "REPLAY acceptance ready seconds=%.1f%n", (System.nanoTime() - started) / 1e9);
         }
@@ -1033,18 +1171,18 @@ class RealWorldReplay {
                     int boxes = 0;
                     for (var p : published) boxes += p.display().features().size();
                     var lods = new LinkedHashMap<Integer, Lod>();
-                    for (int displayStep : STEPS) {
+                    for (int displayStep : steps) {
                         var lod = read(source, displayStep);
                         lods.put(displayStep, lod);
                         stageShares(stageShares, stage.name(), lod, snowless);
-                        for (var area : AREAS) metricLines.add(metrics(version, stage.name(), area, truth.get(displayStep), lod));
+                        for (var area : areas) metricLines.add(metrics(version, stage.name(), area, truth.get(displayStep), lod));
                         provenance.add(String.join("\t", version, stage.name(), stage.kind(), Integer.toString(first.key().lod()),
                                 Integer.toString(stage.span()), Integer.toString(stage.step()), Integer.toString(first.decorationStep()),
                                 Boolean.toString(first.approximateDecorations()), Boolean.toString(first.surfaceComplete()),
                                 Integer.toString(boxes), Integer.toString(displayStep), Integer.toString(lod.sections()),
                                 ready(source, displayStep, -22080, 6680), ready(source, displayStep, -22300, 6850)));
                     }
-                    if (previous != null) for (int displayStep : STEPS) for (var area : AREAS)
+                    if (previous != null) for (int displayStep : steps) for (var area : areas)
                         transitions.add(transition(version, previousStage, stage.name(), area, truth.get(displayStep),
                                 previous.get(displayStep), lods.get(displayStep)));
                     previous = lods;
@@ -1056,12 +1194,21 @@ class RealWorldReplay {
                         (System.nanoTime() - started) / 1e9);
             }
             if (only.isEmpty() || only.containsAll(List.of("P1p", "F", "F0"))) {
-                for (int displayStep : STEPS) {
+                for (int displayStep : steps) {
                     var lod = read(settled, displayStep);
                     stageShares(stageShares, "settled", lod, snowless);
-                    if (snowless != null && displayStep == 1) exposedColours(truth.get(1), lod);
-                    for (var area : AREAS) metricLines.add(metrics(version, "settled", area, truth.get(displayStep), lod));
-                    if (previous != null) for (var area : AREAS)
+                    if (snowless != null && displayStep == 1) {
+                        exposedColours(truth.get(1), lod);
+                        if (formalFreeze) {
+                            // Pair a saved footprint with the exact same denominators.
+                            var mask = new byte[snowless.length];
+                            for (int j=0; j<mask.length; j++) mask[j] = (byte)((snowless[j] ? 1 : 0)
+                                    | (truth.get(1).cls()[j] == SNOW ? 2 : 0) | (lod.cls()[j] == SNOW ? 4 : 0));
+                            Files.write(out.resolve("snow-mask-" + version + ".bin"), mask);
+                        }
+                    }
+                    for (var area : areas) metricLines.add(metrics(version, "settled", area, truth.get(displayStep), lod));
+                    if (previous != null) for (var area : areas)
                         transitions.add(transition(version, previousStage, "settled", area, truth.get(displayStep),
                                 previous.get(displayStep), lod));
                     provenance.add(String.join("\t", version, "settled", "P1p+F+F0", "-", "-", "-", "-", "-", "-", "-",
@@ -1138,7 +1285,8 @@ class RealWorldReplay {
                 lastFallback = null;
             }
             case "exact" -> {
-                var plants = placementForReplay(baseX, baseZ, stage.span(), false);
+                var plants = formalWeather == null ? placementForReplay(baseX, baseZ, stage.span(), false)
+                        : formalWeather.cachedDisplayForRendering(baseX, baseZ, stage.span(), step, RealWorldReplay::none);
                 raw = terrain.withVegetation(plants, null, true);
                 samples = withWeather(display, raw, plants);
             }
@@ -1221,7 +1369,7 @@ class RealWorldReplay {
                 else if (run.top() > groundY) { groundY = run.top(); finalSnow = false; }
             }
             var shown = new StringBuilder();
-            for (int displayStep : STEPS) {
+            for (int displayStep : lods.keySet()) {
                 var lod = lods.get(displayStep);
                 int k = lod.index(bx, bz);
                 shown.append(displayStep).append(':').append(CLASS_NAMES[lod.cls()[k]]).append('/')
@@ -1367,7 +1515,7 @@ class RealWorldReplay {
     static final CanopyViewRenderer.Camera SEAM_CAMERA = new CanopyViewRenderer.Camera(-22185.5, 300, 6619.2, 30, 70);
 
     void render(PredictionVoxySource source, String label, String stage) throws IOException {
-        if (System.getProperty("replay.render", "true").equals("false")) return;
+        if (formalWeather != null || System.getProperty("replay.render", "true").equals("false")) return;
         // Use the same reducer for the reference and prediction. A reference
         // saved by a different build can have very different crown coverage.
         if (Boolean.getBoolean("replay.settledOnly") && !stage.equals("settled")
