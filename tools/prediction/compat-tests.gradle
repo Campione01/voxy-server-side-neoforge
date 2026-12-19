@@ -30,6 +30,12 @@ allprojects {
         if (providers.gradleProperty('vssTerraBlenderJar').isPresent()) {
             systemProperty 'vss.terraBlenderJar', providers.gradleProperty('vssTerraBlenderJar').get()
         }
+        if (providers.gradleProperty('vssConfluenceJar').isPresent()) {
+            systemProperty 'vss.confluenceJar', providers.gradleProperty('vssConfluenceJar').get()
+        }
+        if (providers.gradleProperty('vssConfluenceLib').isPresent()) {
+            systemProperty 'vss.confluenceLib', providers.gradleProperty('vssConfluenceLib').get()
+        }
         if (providers.gradleProperty('vssLithostitchedJar').isPresent()) {
             systemProperty 'vss.lithostitchedJar', providers.gradleProperty('vssLithostitchedJar').get()
         }

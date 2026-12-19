@@ -97,15 +97,15 @@ tasks.register('columnFilterTest', Test) {
 }
 
 
-// Mixin keeps a process-wide transformer, so the two fixtures need separate JVMs.
+// Mixin keeps a process-wide transformer, so each fixture needs its own JVM.
 tasks.register('predictionStructureCompatTest', Test) {
     group = 'verification'
-    description = 'Tests the woven CappedProcessor and optional RoadWeaver structure and Lithostitched noise hooks.'
+    description = 'Tests woven CappedProcessor, RoadWeaver, Lithostitched and Confluence hooks.'
     testClassesDirs = sourceSets.test.output.classesDirs
     classpath = sourceSets.test.runtimeClasspath
     useJUnitPlatform()
     include '**/CappedProcessorPredictionSeedTest.class', '**/RoadWeaverPredictionRoadQueryTest.class'
-    include '**/LithostitchedPredictionNoiseTest.class'
+    include '**/LithostitchedPredictionNoiseTest.class', '**/ConfluencePineTest.class'
     forkEvery = 1
 }
 
@@ -148,5 +148,5 @@ tasks.register('verifyModules') {
     description = 'Required module dependency checks and CPU handoff regressions.'
     dependsOn tasks.named('architectureTest'), tasks.named('moduleRegressionTest'), tasks.named('columnFilterTest'), tasks.named('predictionStructureCompatTest')
 }
-tasks.named('test', Test).configure { exclude '**/architecture/*Test.class', '**/CappedProcessorPredictionSeedTest.class', '**/RoadWeaverPredictionRoadQueryTest.class', '**/LithostitchedPredictionNoiseTest.class' }
+tasks.named('test', Test).configure { exclude '**/architecture/*Test.class', '**/CappedProcessorPredictionSeedTest.class', '**/RoadWeaverPredictionRoadQueryTest.class', '**/LithostitchedPredictionNoiseTest.class', '**/ConfluencePineTest.class' }
 tasks.named('check').configure { dependsOn tasks.named('verifyModules') }
