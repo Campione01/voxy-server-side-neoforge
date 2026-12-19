@@ -110,6 +110,39 @@ tasks.register('predictionStructureCompatTest', Test) {
 }
 
 
+// Mixin's global service can already have failed initialization in another
+// fixture. Give the slope fixture its own worker without forking the whole suite.
+def plainTests = tasks.named('test', Test)
+def selectors = providers.provider { plainTests.get().filter.commandLineIncludePatterns }
+def slopeOnly = {
+    def requested = selectors.get()
+    requested && requested.every { it.contains('PredictionNoiseSlopeTest') }
+}
+def slopeTests = tasks.register('predictionNoiseSlopeTest', Test) {
+    group = 'verification'
+    description = 'Runs the Lithostitched slope fixture with a fresh Mixin service.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    include '**/PredictionNoiseSlopeTest.class'
+    maxHeapSize = '3G'
+    // A selection containing just this fixture already has an isolated JVM.
+    inputs.property('suiteSelectors', selectors)
+    onlyIf { !slopeOnly() }
+    doFirst {
+        def requested = selectors.get()
+        if (requested) {
+            filter.setIncludePatterns(requested as String[])
+            // An unrelated --tests selector belongs to the main task.
+            filter.failOnNoMatchingTests = false
+        }
+    }
+}
+plainTests.configure {
+    dependsOn slopeTests
+    exclude { it.name == 'PredictionNoiseSlopeTest.class' && !slopeOnly() }
+}
+
 tasks.register('verifyModules') {
     group = 'verification'
     description = 'Required module dependency checks and CPU handoff regressions.'
