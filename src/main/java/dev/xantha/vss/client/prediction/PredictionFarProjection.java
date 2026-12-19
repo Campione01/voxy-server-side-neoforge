@@ -379,22 +379,10 @@ final class PredictionFarProjection {
     // The fine view remains the ordinary feature list. Coarser views store
     // only one material per accepted cell and reuse the existing box index.
     record Levels(PredictionVoxyBoxes eight, PredictionVoxyBoxes sixteen, int bottom, int top,
-                  PredictionPreviewGround.Surface surface, long distantBoxes, long distantIndex) {
-        Levels(PredictionVoxyBoxes eight, PredictionVoxyBoxes sixteen, int bottom, int top,
-               PredictionPreviewGround.Surface surface) {
-            this(eight, sixteen, bottom, top, surface, 0, 0);
-        }
-
-        // Far-ring reporting reads these totals directly. Include only the
-        // preview share of the derived view, not city or exact geometry.
-        Levels withDistant(long boxes, long index) {
-            return boxes == distantBoxes && index == distantIndex ? this
-                    : new Levels(eight, sixteen, bottom, top, surface, boxes, index);
-        }
-
+                  PredictionPreviewGround.Surface surface) {
         PredictionVoxyBoxes forStep(int step) { return step == 16 ? sixteen : eight; }
-        long boxBytes() { return 48L + distantBoxes + eight.bytes() + sixteen.bytes() + (surface == null ? 0 : surface.bytes()); }
-        long indexBytes() { return distantIndex + PredictionVoxyFeatures.of(eight).bytes() + PredictionVoxyFeatures.of(sixteen).bytes(); }
+        long boxBytes() { return 32L + eight.bytes() + sixteen.bytes() + (surface == null ? 0 : surface.bytes()); }
+        long indexBytes() { return PredictionVoxyFeatures.of(eight).bytes() + PredictionVoxyFeatures.of(sixteen).bytes(); }
         int count() { return eight.size() + sixteen.size(); }
     }
     record Views(PredictionVoxyBoxes fine, Levels levels) { }

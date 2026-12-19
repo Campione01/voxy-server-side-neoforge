@@ -4,7 +4,6 @@ import dev.xantha.vss.compat.VoxyPredictionBridge;
 import dev.xantha.vss.compat.XaeroPredictionBridge;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import java.util.*;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -24,13 +23,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     record Tile(PredictionTileKey key, int baseX, int baseZ, int span, int axis, int step,
                 Column[] columns, List<Box> features, long terrainBytes, boolean surfaceComplete, int cityFeatures,
                 PredictionVoxyFeatures featureIndex,boolean approximateDecorations,int decorationStep,int templateFeatures,
-                PredictionFarProjection.Levels levels, DistantView distantView) {
-        Tile(PredictionTileKey key,int baseX,int baseZ,int span,int axis,int step,Column[] columns,
-             List<Box> features,long terrainBytes,boolean surfaceComplete,int cityFeatures,PredictionVoxyFeatures featureIndex,
-             boolean approximateDecorations,int decorationStep,int templateFeatures,PredictionFarProjection.Levels levels) {
-            this(key,baseX,baseZ,span,axis,step,columns,features,terrainBytes,surfaceComplete,cityFeatures,
-                    featureIndex,approximateDecorations,decorationStep,templateFeatures,levels,null);
-        }
+                PredictionFarProjection.Levels levels) {
         Tile(PredictionTileKey key,int baseX,int baseZ,int span,int axis,int step,Column[] columns,
              List<Box> features,long terrainBytes,boolean surfaceComplete,int cityFeatures,PredictionVoxyFeatures featureIndex,
              boolean approximateDecorations,int decorationStep,int templateFeatures) {
@@ -49,25 +42,14 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         Tile {
             features=PredictionVoxyBoxes.of(features);
             if(featureIndex==null)featureIndex=PredictionVoxyFeatures.of(features);
-            if (distantView == null && (features.size() > cityFeatures || levels != null))
-                distantView = DistantView.reduce((PredictionVoxyBoxes)features, cityFeatures, templateFeatures,
-                        levels, baseX, baseZ, step, axis);
-            if (levels != null)
-                levels = levels.withDistant(distantView.previewBytes(), distantView.previewIndex());
         }
         PredictionVoxyBoxes boxes() {return (PredictionVoxyBoxes)features;}
         Tile(PredictionTileKey key,int baseX,int baseZ,int span,int axis,int step,Column[] columns,
              List<Box> features,long terrainBytes,boolean surfaceComplete,int cityFeatures) {
             this(key,baseX,baseZ,span,axis,step,columns,features,terrainBytes,surfaceComplete,cityFeatures,null);
         }
-        long boxBytes() {
-            return boxes().bytes() + (distantView == null ? 0 : distantView.bytes())
-                    + (levels == null ? 0 : levels.boxBytes() - levels.distantBoxes());
-        }
-        long indexBytes() {
-            return featureIndex.bytes() + (distantView == null ? 0 : distantView.index.bytes())
-                    + (levels == null ? 0 : levels.indexBytes() - levels.distantIndex());
-        }
+        long boxBytes() { return boxes().bytes() + (levels == null ? 0 : levels.boxBytes()); }
+        long indexBytes() { return featureIndex.bytes() + (levels == null ? 0 : levels.indexBytes()); }
         int boxCount() { return features.size() + (levels == null ? 0 : levels.count()); }
         public long bytes() {return Math.max(256L+columns.length*4L,terrainBytes)+boxBytes()+indexBytes();}
         Tile(PredictionTileKey key, int baseX, int baseZ, int span, int axis, int step,
@@ -147,7 +129,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (ground && plants) return previous;
             return new Tile(key,baseX,baseZ,span,axis,step,ground ? previous.columns : columns,
                     plants ? previous.features : features,ground ? previous.terrainBytes : terrainBytes,
-                    surfaceComplete,cityFeatures,plants ? previous.featureIndex : featureIndex,approximateDecorations,decorationStep,templateFeatures,levels,distantView);
+                    surfaceComplete,cityFeatures,plants ? previous.featureIndex : featureIndex,approximateDecorations,decorationStep,templateFeatures,levels);
         }
 
         Tile withVegetation(PredictionVegetation.Tile plants, dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities) {
@@ -317,21 +299,6 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         final PredictionVoxyColumnRuns.Coverage coverage=new PredictionVoxyColumnRuns.Coverage();
     }
     private static final ThreadLocal<ColumnScratch> COLUMN_SCRATCH=ThreadLocal.withInitial(ColumnScratch::new);
-    // Section and face reads share the same world-space cells. Keep the mapper's
-    // biome alongside the votes, never a mapped value in the shared tile.
-    private static final class CanopyCell extends PredictionFarDecoration.Votes {
-        final long world;
-        final String biome;
-        BlockState projected;
-        int tint;
-
-        CanopyCell(int step, int x, int y, int z, String biome) {
-            super(step);
-            world = BlockPos.asLong(x, y, z);
-            this.biome = biome;
-        }
-    }
-
     private static Column probeColumn(Tile tile, int localX, int localZ) {
         int x = Math.clamp(Math.floorDiv(localX, tile.step()), 0, tile.axis() - 1);
         int z = Math.clamp(Math.floorDiv(localZ, tile.step()), 0, tile.axis() - 1);
@@ -345,181 +312,6 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         String biome;
     }
 
-    // Fold tree geometry once per immutable feature set. The mesh thread
-    // sees only ordinary boxes and a sparse column summary per 32x32 patch.
-    // Separate the two owners so partial formal placement can coexist with templates.
-    record DistantView(PredictionVoxyBoxes other, PredictionVoxyFeatures index,
-                       int templates, int templatePatches, CrownPatch[] patches) {
-        long bytes() { return 56L + other.bytes() + 60L * patches.length; }
-        long previewBytes() {
-            long share = other.isEmpty() ? other.bytes() : other.bytes() * templates / other.size();
-            return 56L + share + 60L * templatePatches;
-        }
-        long previewIndex() {
-            return other.isEmpty() ? 0 : index.bytes() * templates / other.size();
-        }
-
-        static DistantView reduce(PredictionVoxyBoxes main, int cities, int templates,
-                                  PredictionFarProjection.Levels levels, int bx, int bz, int step, int axis) {
-            if (levels == null) {
-                int i = cities;
-                while (i < main.size() && !main.state(i).is(BlockTags.LEAVES) && !main.state(i).is(BlockTags.LOGS)) i++;
-                if (i == main.size()) return null;
-            }
-            var other = new PredictionVoxyBoxes.Builder();
-            other.addRange(main, 0, cities);
-            var patches = new ArrayList<CrownPatch>();
-            var groups = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<CrownPatch>();
-            var votes = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<CanopyCell>();
-            int retained = 0, templatePatches = 0;
-            for (int pass = 0; pass < 2; pass++) {
-                boolean template = pass == 0, projected = template && levels != null;
-                var boxes = projected ? levels.eight() : main;
-                int start = projected ? 0 : template ? cities : cities + templates;
-                int end = template && !projected ? cities + templates : boxes.size();
-                for (int i = start; i < end; i++) {
-                    var state = boxes.state(i);
-                    if (!state.is(BlockTags.LEAVES) && !state.is(BlockTags.LOGS)) {
-                        other.addRange(boxes, i, i + 1);
-                        continue;
-                    }
-                    int x = boxes.coordinate(i, 0), y = boxes.coordinate(i, 1), z = boxes.coordinate(i, 2);
-                    int tint = Math.clamp(z / step, 0, axis - 1) * axis + Math.clamp(x / step, 0, axis - 1);
-                    if (projected) {
-                        if (state.is(BlockTags.LEAVES)) collect(groups, template, bx + x, y, bz + z, state, tint);
-                        continue;
-                    }
-                    int ex = bx + boxes.coordinate(i, 3), ey = boxes.coordinate(i, 4), ez = bz + boxes.coordinate(i, 5);
-                    for (int wz = bz + z; wz < ez; wz++) for (int wx = bx + x; wx < ex; wx++)
-                        for (int wy = y & -8; wy < ey; wy += 8) {
-                            long key = BlockPos.asLong(wx & -8, wy, wz & -8);
-                            var cell = votes.get(key);
-                            if (cell == null) {
-                                cell = new CanopyCell(8, wx & -8, wy, wz & -8, null);
-                                cell.tint = tint;
-                                votes.put(key, cell);
-                            }
-                            cell.add(state, wx & 7, wz & 7, Math.max(0, y - wy), Math.min(8, ey - wy));
-                        }
-                }
-                for (var cell : votes.values()) {
-                    long p = cell.world;
-                    var state = cell.meshWinner(p);
-                    if (state.is(BlockTags.LEAVES))
-                        collect(groups, template, BlockPos.getX(p), BlockPos.getY(p), BlockPos.getZ(p), state, cell.tint);
-                }
-                patches.addAll(groups.values());
-                if (template) {
-                    retained = other.size() - cities;
-                    templatePatches = patches.size();
-                }
-                groups.clear();
-                votes.clear();
-            }
-            var remaining = other.build();
-            return new DistantView(remaining, PredictionVoxyFeatures.of(remaining), retained, templatePatches,
-                    patches.toArray(CrownPatch[]::new));
-        }
-
-        private static void collect(it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<CrownPatch> groups,
-                                    boolean template, int x, int y, int z, BlockState state, int tint) {
-            // All supported distant sections are multiples of 1024 high.
-            long key = BlockPos.asLong(x & -32, y & -1024, z & -32);
-            var patch = groups.get(key);
-            if (patch == null) {
-                patch = new CrownPatch(x & -32, z & -32, template);
-                groups.put(key, patch);
-            }
-            patch.mask |= 1 << (((z & 31) >> 3) * 4 + ((x & 31) >> 3));
-            patch.top = Math.max(patch.top, y);
-            long rank = PredictionFarDecoration.mix(BlockPos.asLong(x, y, z));
-            if (patch.state == null || Long.compareUnsigned(rank, patch.rank) < 0
-                    || rank == patch.rank && Block.getId(state) < Block.getId(patch.state)) {
-                patch.rank = rank;
-                patch.state = state;
-                patch.tint = tint;
-            }
-        }
-    }
-
-    private static final class CrownPatch {
-        final int x, z;
-        final boolean template;
-        int mask, tint, top = Integer.MIN_VALUE;
-        long rank;
-        BlockState state;
-
-        CrownPatch(int x, int z, boolean template) {
-            this.x = x;
-            this.z = z;
-            this.template = template;
-        }
-    }
-
-    private static final class DistantCrown {
-        private int x, z, step;
-        private long mask;
-        private BitSet wide;
-        private int top = Integer.MIN_VALUE;
-        private long representative;
-        private BlockState state;
-        private String biome;
-
-        void reset(int x, int z, int step) {
-            this.x = x;
-            this.z = z;
-            this.step = step;
-            top = Integer.MIN_VALUE;
-            mask = 0;
-            if (step > 64) {
-                if (wide == null) wide = new BitSet();
-                else wide.clear();
-            }
-        }
-
-        void add(CrownPatch patch, Tile tile) {
-            int offset = (patch.z - z) / 8 * (step / 8) + (patch.x - x) / 8;
-            if (step == 32) mask |= patch.mask;
-            else if (step == 64) mask |= Long.expand(patch.mask, 0x0f0f0f0fL) << offset;
-            else for (int bits = patch.mask; bits != 0; bits &= bits - 1) {
-                int bit = Integer.numberOfTrailingZeros(bits);
-                wide.set(offset + bit / 4 * (step / 8) + bit % 4);
-            }
-            top = Math.max(top, patch.top);
-            if (state == null || Long.compareUnsigned(patch.rank, representative) < 0
-                    || patch.rank == representative && Block.getId(patch.state) < Block.getId(state)) {
-                representative = patch.rank;
-                state = patch.state;
-                biome = tile.columns()[patch.tint].biome();
-            }
-        }
-
-        // Ordered coverage keeps openings stable as adjoining sections arrive.
-        // A tree shorter than the voxel colours the exposed cap instead of
-        // extruding a second, 32- or 64-block high side above the slope.
-        int surface(Tile ground) {
-            if (state == null || ground == null) return Integer.MIN_VALUE;
-            int gx = Math.floorDiv(x, step), gz = Math.floorDiv(z, step);
-            // Scramble each 4x4 ordered-dither block independently in world space.
-            int rank = (((gx ^ gz) & 1) << 3) | ((gz & 1) << 2) | ((gx ^ gz) & 2) | ((gz >> 1) & 1);
-            rank ^= (int)PredictionFarDecoration.mix(BlockPos.asLong(gx >> 2, 0, gz >> 2)) & 15;
-            int area = (step / 8) * (step / 8);
-            if ((step <= 64 ? Long.bitCount(mask) : wide.cardinality()) * 32 < (2 * rank + 1) * area) return Integer.MIN_VALUE;
-            int cap = groundCap(ground, x, z, step);
-            return cap <= top + 6 ? cap : Integer.MIN_VALUE;
-        }
-
-        static int groundCap(Tile ground, int x, int z, int step) {
-            int cx = (x + step / 2 - ground.baseX()) / ground.step();
-            int cz = (z + step / 2 - ground.baseZ()) / ground.step();
-            var column = ground.columns()[cz * ground.axis() + cx];
-            int surface = PredictionFarDecoration.solidTop(column);
-            if (surface == Integer.MIN_VALUE) return Integer.MIN_VALUE;
-            surface += ground.previewOffset(column, x, z, step);
-            return surface - 1;
-        }
-    }
-
     private static final class VolumeScratch {
         boolean busy;
         Tile[] owners=new Tile[1024],featureOwners=new Tile[1024],templateOwners=new Tile[1024];
@@ -529,8 +321,6 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         BlockState[] probeState=new BlockState[1024];
         String[] probeBiome=new String[1024];
         final BitSet authored=new BitSet();
-        DistantCrown[] distant;
-        final BitSet faceCaps = new BitSet();
         final ArrayList<Tile> featureTiles=new ArrayList<>(),templateTiles=new ArrayList<>();
         final PredictionVoxyMaterials materials=new PredictionVoxyMaterials();
         final it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<Column> mappedColumns=
@@ -554,10 +344,6 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int columns=mappedColumns.size();
             Arrays.fill(owners,null);Arrays.fill(featureOwners,null);Arrays.fill(templateOwners,null);featureTiles.clear();templateTiles.clear();mappedColumns.clear();featureContributors.clear();columnPages.clear();
             canopy.clear();authored.clear();Arrays.fill(probeState,null);Arrays.fill(probeBiome,null);
-            if (distant != null) for (var crown : distant) if (crown != null) {
-                crown.state = null;
-                crown.biome = null;
-            }
             materials.clear();mappedRunCount=0;
             if(mappedRuns.length>65536)mappedRuns=new long[4096];
             if(columns>4096)mappedColumns.trim(4096);
@@ -1224,9 +1010,9 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
         // Preserve reduced-column identities when only decoration/completion changed.
         if(sameColumns && observed.columns()!=tile.columns())tile=new Tile(tile.key(),tile.baseX(),tile.baseZ(),tile.span(),
-                tile.axis(),tile.step(),observed.columns(),tile.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),tile.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels(),tile.distantView());
+                tile.axis(),tile.step(),observed.columns(),tile.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),tile.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels());
         if(sameFeatures && observed.features()!=tile.features())tile=new Tile(tile.key(),tile.baseX(),tile.baseZ(),tile.span(),
-                tile.axis(),tile.step(),tile.columns(),observed.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),observed.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels(),tile.distantView());
+                tile.axis(),tile.step(),tile.columns(),observed.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),observed.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels());
         Extent prepared = sameContent ? before : extent(tile, observed, before);
         int[] height;ChangeInput input;boolean rangeReduced;
         synchronized(this) {
@@ -2055,22 +1841,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if(vegetationVisible(tile,featureOwners[(z-z0)*(x1-x0)+x-x0],bx+x*step+step/2,bz+z*step+step/2)) {contributes=true;break;}
             if(contributes)contributors.merge(tile,2,(a,b)->a|b);
         }
-        if (step > 16 && (scratch.distant == null || scratch.distant.length < area))
-            scratch.distant = new DistantCrown[area];
-        DistantCrown[] distant = step > 16 ? scratch.distant : null;
         int queryBottom = by + y0 * step, queryTop = by + y1 * step;
-        // A crown above the slab can still colour its ground cap. Read only
-        // summaries for columns whose cap is actually on the requested face.
-        boolean capFace = distant != null && face >> 1 == 1;
-        if (capFace) {
-            scratch.faceCaps.clear();
-            for (int i = 0; i < area; i++) if (owners[i] != null) {
-                int cap = DistantCrown.groundCap(owners[i], bx + (i % width) * step, bz + (i / width) * step, step);
-                if (cap >= queryBottom && cap < queryTop) scratch.faceCaps.set(i);
-            }
-        }
-        // Keep structures and other placed features authoritative over surface tint.
-        BitSet placed = distant == null ? null : new BitSet();
         // Clip vegetation to the actual footprint before reducing it to a material.
         // Finer partial blocks override overlapping coarse blocks, never their unknown air.
         for (int tileIndex=snapshot.size()-1;tileIndex>=0;tileIndex--) {
@@ -2078,28 +1849,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int contribution=contributors.getOrDefault(tile,0);
             if(contribution==0) {if(!tile.features().isEmpty())skippedFeatureTiles.increment();continue;}
             featureQueries.increment();
-            var reduced = distant == null ? null : tile.distantView();
-            if (reduced != null && (contribution & 2) != 0 && (!capFace || !scratch.faceCaps.isEmpty())) {
-                for (var patch : reduced.patches) {
-                    int x = Math.floorDiv(patch.x - bx, step), z = Math.floorDiv(patch.z - bz, step);
-                    if (x < x0 || x >= x1 || z < z0 || z >= z1 || patch.top < by || patch.top >= by + width * step) continue;
-                    int i = (z-z0)*(x1-x0)+x-x0;
-                    if (capFace && !scratch.faceCaps.get(i)) continue;
-                    if (patch.template ? templateOwners[i] != tile : !vegetationVisible(tile, featureOwners[i],
-                            bx+x*step+step/2, bz+z*step+step/2)) continue;
-                    var crown = distant[i];
-                    if (crown == null) distant[i] = crown = new DistantCrown();
-                    if (crown.state == null) crown.reset(bx + x * step, bz + z * step, step);
-                    crown.add(patch, tile);
-                }
-            }
-            if (reduced != null && reduced.other.isEmpty()) continue;
-            var view = distant == null && step >= 8 && tile.levels() != null ? tile.levels().forStep(step) : null;
+            var view = (step == 8 || step == 16) && tile.levels() != null ? tile.levels().forStep(step) : null;
             for (int pass = 0; pass < (view == null ? 1 : 2); pass++) {
             boolean projected = view != null && pass == 0;
-            var features = reduced != null ? reduced.other : projected ? view : tile.boxes();
+            var features = projected ? view : tile.boxes();
             if (!projected && view != null && tile.templateFeatures() == features.size()) continue;
-            var indexTree = reduced != null ? reduced.index : projected ? PredictionVoxyFeatures.of(view) : tile.featureIndex();
+            var indexTree = projected ? PredictionVoxyFeatures.of(view) : tile.featureIndex();
             indexTree.intersect(
                 bx+x0*step-tile.baseX(),queryBottom,bz+z0*step-tile.baseZ(),
                 bx+x1*step-tile.baseX(),queryTop+(step>1 ? 1 : 0),bz+z1*step-tile.baseZ(),scratch.hits);
@@ -2111,8 +1866,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int fx=features.coordinate(featureIndex,0),fy=features.coordinate(featureIndex,1),fz=features.coordinate(featureIndex,2);
             int ex=features.coordinate(featureIndex,3),ey=features.coordinate(featureIndex,4),ez=features.coordinate(featureIndex,5);
             BlockState state=features.state(featureIndex);
-            boolean template = reduced == null ? projected || tile.template(featureIndex)
-                    : !city && featureIndex < tile.cityFeatures() + reduced.templates;
+            boolean template = projected || tile.template(featureIndex);
             boolean compactPreview = template && !tile.templateFits(step);
             if (compactPreview) {
                 // Only the reduced woody patches fit a finer mesh. A full
@@ -2126,7 +1880,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int maxZ=Math.min(z1,-Math.floorDiv(bz-tile.baseZ()-ez,step));
             int minY=Math.max(y0,Math.floorDiv(fy-by,step)), maxY=Math.min(y1,-Math.floorDiv(by-ey,step));
             boolean woody=step>1 && !city && (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS));
-            // Below the distant summaries every other placed block is sampled at the probe as well, so a
+            // Sample other non-solid placements at the same point, so a
             // flower or a layer anywhere in the footprint cannot own the whole voxel. Liquids keep their surface.
             boolean probed = woody || step > 1 && step <= 16 && !city && state.getFluidState().isEmpty()
                     && (!state.blocksMotion() || state.is(Blocks.SNOW));
@@ -2158,9 +1912,17 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 }
                 for(int y=minY;y<maxY;y++) {
                     int index=outputIndex(width,face,x,y,z);
-                    if (placed != null) placed.set(index);
                     if (compactPreview && step == 1 && result[index] != (mapper.hasSkyLight() ? 15L << 56 : 0)) continue;
                     if (probed) {
+                        // Non-native oversized reads need only the sampled cap.
+                        if (step > 16) {
+                            if (ey > scratch.probeTop[columnIndex]) {
+                                scratch.probeTop[columnIndex] = ey;
+                                scratch.probeState[columnIndex] = state;
+                                scratch.probeBiome[columnIndex] = biome;
+                            }
+                            continue;
+                        }
                         var hit = scratch.canopy.get(index);
                         if (hit == null) scratch.canopy.put(index, hit = new ProbeHit());
                         int top = layer ? fy + 1 : Math.min(ey, by + (y + 1) * step);
@@ -2198,21 +1960,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
         }
         long air = mapper.hasSkyLight() ? 15L << 56 : 0;
-        if (distant != null) for (int i = 0; i < area; i++) {
-            var crown = distant[i];
-            if (crown == null || crown.state == null) continue;
-            int cap = crown.surface(owners[i]);
-            if (cap == Integer.MIN_VALUE) continue;
-            int y = Math.floorDiv(cap - by, step);
-            if (y < y0 || y >= y1) continue;
-            int x = x0 + i % (x1 - x0), z = z0 + i / (x1 - x0);
-            int index = outputIndex(width, face, x, y, z);
-            if (placed.get(index) || result[index] == air) continue;
-            result[index] = cachedMapper.map(crown.state, crown.biome);
-            if (lighting != null) lighting.opacity[index] = lighting.opacity(crown.state);
-        }
         // Terrain, structures and other placed blocks own their cells.
-        for (var entry : scratch.canopy.int2ObjectEntrySet()) {
+        if (step <= 16) for (var entry : scratch.canopy.int2ObjectEntrySet()) {
             int index = entry.getIntKey();
             if (result[index] != air) continue;
             var hit = entry.getValue();
@@ -2223,7 +1972,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
         // The exposed terrain voxel shows what its probe column shows on top: a crown or a layer at or
         // below the voxel, otherwise the probe's own ground. Expected top areas then follow the fine columns.
-        if (step > 1 && step <= 16) for (int i = 0; i < area; i++) {
+        if (step > 1) for (int i = 0; i < area; i++) {
             Tile ground = owners[i];
             if (ground == null || scratch.capTop[i] == Integer.MIN_VALUE) continue;
             int x = x0 + i % (x1 - x0), z = z0 + i / (x1 - x0), y = scratch.capTop[i] - 1 - Math.floorDiv(by, step);
@@ -2232,7 +1981,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             // Liquid cells keep their surface encoding.
             if (result[index] == air || (result[index] & 16) != 0 || scratch.authored.get(index)) continue;
             int top = scratch.probeTop[i];
-            if (top != Integer.MIN_VALUE && scratch.probeVoxel[i] > scratch.capTop[i] - 1) continue;
+            if (step <= 16 && top != Integer.MIN_VALUE && scratch.probeVoxel[i] > scratch.capTop[i] - 1) continue;
             int probe = scratch.probes[i];
             int wx = bx + x * step + (probe & 0xffff), wz = bz + z * step + (probe >>> 16);
             var column = probeColumn(ground, wx - ground.baseX(), wz - ground.baseZ());

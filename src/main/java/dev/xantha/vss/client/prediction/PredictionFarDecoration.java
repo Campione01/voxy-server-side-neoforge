@@ -279,6 +279,9 @@ final class PredictionFarDecoration {
      * jitter inside each rank gives every fine column the same probability, so expected top areas are kept.
      */
     static int probe(int gx, int gz, int step) {
+        // The native tree stops at step 16. A synthetic larger read uses
+        // the cell centre, without building any per-tile summary.
+        if (step > 16) return (step / 2) | ((step / 2) << 16);
         int area = step * step;
         int rank = (((gx ^ gz) & 1) << 3) | ((gz & 1) << 2) | ((gx ^ gz) & 2) | ((gz >> 1) & 1);
         rank ^= (int)mix(BlockPos.asLong(gx >> 2, step, gz >> 2) ^ 0x70726f6265L) & 15;
