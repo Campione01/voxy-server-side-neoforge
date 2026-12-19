@@ -16,9 +16,25 @@ final class PredictionFarPolicy {
         // Admit their resident-column pass, not a full parent-wide world
         // sampler pass once the terrain reaches completion resolution.
         boolean residentPreview = tile.step() > 16;
-        return !scoped && distance>DIRECT_BLOCKS*DIRECT_BLOCKS
+        // The nearest centre of the initial 8x8 parent grid may already be
+        // outside the direct band. Keep that half-cell allowance when the
+        // resident grid refines before admission. Exact work still uses the edge.
+        double direct = DIRECT_BLOCKS;
+        if (tile.span() == 1024 && residentPreview)
+            direct -= tile.span() * .5 / PredictionWorkOrder.initialCellAxis(tile.key().lod());
+        return !scoped && distance>direct*direct
                 && (tile.span() <= PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS || residentPreview)
                 && !tile.surfaceComplete() && !tile.approximateDecorations() && !tile.hasVegetation();
+    }
+
+    // Zero keeps ordinary near-first ordering, including refinements and buffered demand.
+    static int firstRing(PredictionVoxySource.Tile tile, int band, double distance) {
+        if (band != PredictionWorkView.VISIBLE || tile == null || tile.surfaceComplete()
+                || tile.approximateDecorations() || tile.hasVegetation()) return 0;
+        if (distance >= 2048*2048) return 3;
+        if (distance >= 1024*1024) return 2;
+        // The wide parent is also the first cover for its far-side children.
+        return distance >= 512*512 || tile.span() == 1024 ? 1 : 0;
     }
 
     static double surfaceDistance(double distanceSquared,PredictionVoxySource.Tile tile,int exactRadius) {

@@ -13,7 +13,20 @@ final class PredictionVoxyWorkPreparation {
                  Set<PredictionTileKey> surfaceReady, Set<PredictionTileKey> dirty,
                  RenderSnapshot residents, Map<PredictionTileKey,Integer> bands, int farRadius, boolean coverageEstablished,
                  Map<PredictionVoxySource.Detail, Long> rendererDemand, Map<PredictionTileKey, Long> parentSince,
+                 Set<PredictionTileKey> refinable, PredictionDecorationRange range, Set<PredictionTileKey> pending,
+                 Set<PredictionTileKey> ordinary) {
+        Input(VssLodLayout layout, VssLodFocus focus, PredictionWorkView view,
+                 double x, double y, double z, double pixels, double minY, double maxY,
+                 int surfaceRadius, long revision, long navigation,
+                 Set<PredictionTileKey> targets, Set<PredictionTileKey> surfaces,
+                 Set<PredictionTileKey> surfaceReady, Set<PredictionTileKey> dirty,
+                 RenderSnapshot residents, Map<PredictionTileKey,Integer> bands, int farRadius, boolean coverageEstablished,
+                 Map<PredictionVoxySource.Detail, Long> rendererDemand, Map<PredictionTileKey, Long> parentSince,
                  Set<PredictionTileKey> refinable, PredictionDecorationRange range, Set<PredictionTileKey> pending) {
+            this(layout,focus,view,x,y,z,pixels,minY,maxY,surfaceRadius,revision,navigation,targets,surfaces,
+                    surfaceReady,dirty,residents,bands,farRadius,coverageEstablished,rendererDemand,parentSince,
+                    refinable,range,pending,Set.of());
+        }
         Input(VssLodLayout layout, VssLodFocus focus, PredictionWorkView view,
                  double x, double y, double z, double pixels, double minY, double maxY,
                  int surfaceRadius, long revision, long navigation,
@@ -58,8 +71,71 @@ final class PredictionVoxyWorkPreparation {
     }
     private record Ranked(PredictionTileKey key, int band, int priority, double distance) { }
     record RendererTurn(PredictionTileKey key, long since) { }
+
+    /** Partition the existing hints. A key belongs to exactly one queue, so a
+     * reserved turn can find its ring without walking past every nearer tile. */
+    static final class Previews {
+        private final List<PredictionSurfaceQueue<PredictionTileKey>> queues = List.of(
+                PredictionSurfaceQueue.preparing(), PredictionSurfaceQueue.preparing(),
+                PredictionSurfaceQueue.preparing(), PredictionSurfaceQueue.preparing());
+        private java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank;
+
+        Previews(java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank) {
+            this.rank = rank;
+        }
+        Previews replaceWith(Previews prepared) {
+            prepared.rank = rank;
+            return prepared;
+        }
+        void add(PredictionTileKey key, PredictionVoxySource.Tile tile, boolean blocked) {
+            if (contains(key)) return;
+            var p = rank.apply(key);
+            int ring = PredictionFarPolicy.firstRing(tile, p.band(), p.distance());
+            // Move local refusals behind the scan window. CPU refusals retain their rank.
+            if (blocked && ring != 0) p = new PredictionSurfaceQueue.Priority(p.band(), Double.MAX_VALUE);
+            queues.get(ring).insert(key, p);
+        }
+        boolean contains(PredictionTileKey key) {
+            for (var queue : queues) if (queue.contains(key)) return true;
+            return false;
+        }
+        void remove(PredictionTileKey key) {
+            for (var queue : queues) if (queue.remove(key)) return;
+        }
+        int size() {
+            int size = 0;
+            for (var queue : queues) size += queue.size();
+            return size;
+        }
+        boolean isEmpty() { return size() == 0; }
+        void clear() { for (var queue : queues) queue.clear(); }
+        void candidates(java.util.function.Consumer<PredictionTileKey> sink) {
+            for (var queue : queues) queue.forEach(sink);
+        }
+        void removeIf(java.util.function.Predicate<PredictionTileKey> filter) {
+            for (var queue : queues) queue.removeIf(filter);
+        }
+        PredictionTileKey firstInRing(int start) {
+            for (int i = 0; i < 3; i++) {
+                var key = queues.get(1 + (start - 1 + i) % 3).peekFirst();
+                if (key != null) return key;
+            }
+            return null;
+        }
+        PredictionTileKey peekFirst() {
+            var ordinary = queues.get(0).peekFirst();
+            var far = firstInRing(1);
+            if (ordinary == null) return far;
+            if (far == null || rank == null) return ordinary;
+            var nearRank = rank.apply(ordinary);
+            var farRank = rank.apply(far);
+            return nearRank.band() < farRank.band() || nearRank.band() == farRank.band()
+                    && nearRank.distance() <= farRank.distance() ? ordinary : far;
+        }
+    }
+
     record Result(Input input, ArrayDeque<PredictionTileKey> terrainQueue, PredictionSurfaceQueue<PredictionTileKey> plants,
-                  PredictionSurfaceQueue<PredictionTileKey> previews, List<PredictionTileKey> promotions,
+                  Previews previews, List<PredictionTileKey> promotions,
                   ArrayDeque<PredictionTileKey> nearbyQueue, ArrayDeque<PredictionTileKey> gridQueue,
                   List<RendererTurn> rendererTurns) {
         List<PredictionTileKey> terrain() { return List.copyOf(terrainQueue); }
@@ -70,18 +146,33 @@ final class PredictionVoxyWorkPreparation {
     static Result build(Input input) {
         var terrain = new ArrayList<Ranked>();
         var plants = PredictionSurfaceQueue.<PredictionTileKey>preparing();
-        var previews = PredictionSurfaceQueue.<PredictionTileKey>preparing();
+        var previews = new Previews(null);
         var promotions = new ArrayList<PredictionTileKey>();
         // Walk the shared snapshots directly. Older resident previews can enter the exact band
         // even after the native renderer stopped requesting their LOD.
-        var groups = List.of(input.targets(), input.surfaces(), input.refinable());
+        var groups = List.of(input.targets(), input.surfaces(), input.refinable(), input.ordinary());
         for (int group=0; group<groups.size(); group++) for (var key : groups.get(group)) {
-            if (group>0 && input.targets().contains(key) || group>1 && input.surfaces().contains(key)) continue;
+            if (group>0 && input.targets().contains(key) || group>1 && input.surfaces().contains(key)
+                    || group>2 && input.refinable().contains(key)) continue;
             if (key.lod()<0 || key.lod()>=input.layout().levelCount()) continue;
             var tile=input.residents().tiles().get(key);
             boolean dirty=input.dirty().contains(key), detail=group==0;
             var raw=tile==null ? null : tile.data().voxyTile;
             boolean allowed=raw!=null && (input.range()==null || input.range().allows(raw.baseX(),raw.baseZ(),raw.span()));
+            // Coverage-only leaves can lend one first preview, never extra
+            // promotion, completion or refinement work to the ordinary lanes.
+            if (group==3) {
+                if (allowed && !dirty && !tile.scopeOnly() && !input.pending().contains(key)
+                        && input.coverageEstablished() && input.view()!=null && input.layout().trees()
+                        && !PredictionWorkOrder.scoped(key,input.layout(),input.focus())
+                        && PredictionFarPolicy.preview(raw,input.x(),input.z(),input.farRadius(),false)) {
+                    int band=input.band(key);
+                    double distance=PredictionWorkOrder.distanceSquared(key,input.layout(),input.x(),input.z());
+                    int ring=PredictionFarPolicy.firstRing(raw,band,distance);
+                    if(ring!=0)previews.queues.get(ring).insert(key,new PredictionSurfaceQueue.Priority(band,distance));
+                }
+                continue;
+            }
             boolean outside=allowed && input.farRadius()>0 && input.layout().maxDistanceBlocks()>input.farRadius()
                     && PredictionFarPolicy.outside(input.x(),input.z(),raw.baseX(),raw.baseZ(),raw.span(),input.farRadius());
             boolean promote=allowed && !outside && raw.approximateDecorations()
@@ -111,7 +202,12 @@ final class PredictionVoxyWorkPreparation {
                 boolean completion=farDemand && raw.approximateDecorations() && !raw.surfaceComplete() && !raw.needsDecorationRefinement();
                 plants.insert(key,new PredictionSurfaceQueue.Priority(band*2+(completion?1:0),scoped ? distance
                         : PredictionFarPolicy.surfaceDistance(distance,raw,input.farRadius())));
-                if(farPreview && detail) previews.insert(key,new PredictionSurfaceQueue.Priority(band,distance));
+                if (farPreview) {
+                    int ring = PredictionFarPolicy.firstRing(raw, band, distance);
+                    if (detail || ring != 0 && input.coverageEstablished() && input.view() != null
+                            && (input.ordinary().contains(key) || input.surfaces().contains(key)))
+                        previews.queues.get(ring).insert(key, new PredictionSurfaceQueue.Priority(band, distance));
+                }
             }
         }
         var comparator=Comparator.comparingInt(Ranked::band).thenComparingInt(Ranked::priority).thenComparingDouble(Ranked::distance)
