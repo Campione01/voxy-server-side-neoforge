@@ -87,6 +87,53 @@ class PredictionDiskCacheTest {
         }
     }
 
+    @Test void warmupKeepsNearbyTilesAndOneLargeContainingAncestor() throws Exception {
+        try (var cache = new PredictionDiskCache(directory, 77)) {
+            // A full near ring used to occupy every slot before any ancestor was tried.
+            for (int z = -2; z <= 0; z++) for (int x = -2; x <= 0; x++)
+                warmupRecord(cache, PredictionDiskCache.Key.voxels(x, z, 0), 1024);
+            var cover = PredictionDiskCache.Key.voxels(-1, -1, 4);
+            var second = PredictionDiskCache.Key.voxels(-1, -1, 3);
+            warmupRecord(cache, cover, 9_044_284);
+            warmupRecord(cache, second, 9_044_284);
+
+            cache.prime(-1, -1);
+            cache.flush();
+            assertFalse(cache.terrainProbesPending());
+            PredictionCacheTestFiles.awaitBackgroundClose();
+            cache.sealReadAhead();
+            var field = PredictionDiskCache.class.getDeclaredField("readAhead");
+            field.setAccessible(true);
+            var held = (Map<?, ?>) field.get(cache);
+            assertEquals(8, held.size());
+            assertTrue(held.containsKey(PredictionDiskCache.Key.voxels(-1, -1, 0)));
+            assertTrue(held.containsKey(cover));
+            assertFalse(held.containsKey(second));
+            cache.endReadAhead();
+            assertTrue(held.isEmpty());
+        }
+    }
+
+    // Only header validity and compressed file length participate in read-ahead.
+    private static void warmupRecord(PredictionDiskCache cache, PredictionDiskCache.Key key,
+                                     int length) throws Exception {
+        var file = cache.file(key);
+        Files.createDirectories(file.getParent());
+        try (var out = new java.io.DataOutputStream(new java.util.zip.DeflaterOutputStream(Files.newOutputStream(file)))) {
+            out.writeInt(0x56535044);
+            out.writeInt(PredictionVoxelCache.VERSION);
+            out.writeLong(77);
+            out.writeInt(key.kind());
+            out.writeInt(key.x());
+            out.writeInt(key.z());
+            out.writeInt(key.detail());
+            out.writeInt(64);
+        }
+        try (var record = new java.io.RandomAccessFile(file.toFile(), "rw")) {
+            record.setLength(length);
+        }
+    }
+
     @Test void batchedHeadersSurviveReopenAndRespectInvalidationAndCorruption() throws Exception {
         var key = PredictionDiskCache.Key.terrain(-1, 2, 0);
         ClientColumnSample[] grid = new ClientColumnSample[66 * 66];

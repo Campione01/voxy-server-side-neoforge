@@ -977,33 +977,79 @@ final class PredictionDiskCache implements AutoCloseable {
     private final Map<Key, PredictionRegionStorage.Record> readAhead = new HashMap<>();
     private boolean priming;
 
+    private static final int READ_AHEAD_BYTES = 8 * 1024 * 1024;
+    private static final int WIDE_RECORD_BYTES = 9 * 1024 * 1024;
+    private static final int READ_AHEAD_IO_THRESHOLD = 32 * 1024 * 1024;
+
+    private static boolean wideTile(Key tile) {
+        return (VssLodLayout.BASE_TILE_BLOCKS << tile.detail) > PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS;
+    }
+
+    // Warmup has the join block but no camera planes. Rank footprints from its centre
+    // so containing ancestors precede neighbours even at negative tile boundaries.
+    private List<Key> readAheadOrder(List<Key> candidates, int x, int z) {
+        List<Key> near = new ArrayList<>(), wide = new ArrayList<>();
+        for (Key tile : candidates) {
+            if (cachedTerrainAxis(tile) != 0) (wideTile(tile) ? wide : near).add(tile);
+        }
+        Comparator<Key> distance = Comparator.comparingDouble(tile -> {
+            double span = VssLodLayout.BASE_TILE_BLOCKS << tile.detail;
+            double dx = Math.max(0, Math.abs((tile.x + .5) * span - (x + .5)) - span / 2);
+            double dz = Math.max(0, Math.abs((tile.z + .5) * span - (z + .5)) - span / 2);
+            return dx * dx + dz * dz;
+        });
+        near.sort(distance);
+        // Prefer the 1024-block bootstrap cover, then its closest levels.
+        wide.sort(distance.thenComparingInt(tile -> Math.abs(tile.detail - 4)));
+        List<Key> order = new ArrayList<>(near.size() + wide.size());
+        for (int i = 0; i < near.size() || i < wide.size(); i++) {
+            if (i < near.size()) order.add(near.get(i));
+            if (i < wide.size()) order.add(wide.get(i));
+        }
+        return order;
+    }
+
     void prime(int x, int z) {
         List<Key> nearby = new ArrayList<>();
-        for (int lod = 0; lod <= 5; lod++) {
+        int horizon = Math.clamp(VSSClientConfig.CONFIG.predictionDistanceBlocks,
+                VSSClientConfig.MIN_PREDICTION_DISTANCE_BLOCKS, VSSClientConfig.MAX_PREDICTION_DISTANCE_BLOCKS);
+        for (int lod = 0; ; lod++) {
             int span = VssLodLayout.BASE_TILE_BLOCKS << lod;
-            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++)
+            // Above the existing six neighbourhoods, probe only the containing path.
+            int radius = lod <= 5 ? 1 : 0;
+            for (int dz = -radius; dz <= radius; dz++) for (int dx = -radius; dx <= radius; dx++)
                 nearby.add(Key.terrain(Math.floorDiv(x, span) + dx, Math.floorDiv(z, span) + dz, lod));
+            if (span >= horizon) break;
         }
         synchronized (shared) {
+            if (closed || shared.owner != this || priming || !readAhead.isEmpty()) return;
             priming = true;
             probeTerrain(nearby);
             probesFinished.thenRunAsync(() -> {
-                int bytes = 0;
-                for (Key tile : nearby) {
+                int bytes = 0, largestWide = 0, fetched = 0;
+                for (Key tile : readAheadOrder(nearby, x, z)) {
+                    // Payload length is unavailable until readRecord returns. Count rejected reads too.
+                    if (fetched >= READ_AHEAD_IO_THRESHOLD) return;
                     synchronized (shared) {
                         if (!priming || closed || shared.owner != this || readAhead.size() >= 8) return;
                     }
-                    if (cachedTerrainAxis(tile) == 0) continue;
                     var key = Key.voxels(tile.x, tile.z, tile.detail);
                     try (var token = lease(key)) {
                         if (!token.readable || !token.valid()) continue;
                         var record = readRecord(key);
                         if (record == null) continue;
-                        bytes += record.bytes().length;
-                        if (bytes > 8 * 1024 * 1024) return;
+                        int size = record.bytes().length;
+                        fetched += size;
+                        // Reserve space for exactly one wide record. All other compressed
+                        // records share the original budget, regardless of arrival order.
+                        int reserve = wideTile(tile) ? Math.max(largestWide, size) : largestWide;
+                        if (reserve > WIDE_RECORD_BYTES || bytes + size - reserve > READ_AHEAD_BYTES) continue;
                         synchronized (shared) {
                             if (!priming) return;
-                            if (token.valid()) readAhead.put(key, record);
+                            if (!token.valid()) continue;
+                            readAhead.put(key, record);
+                            bytes += size;
+                            largestWide = reserve;
                         }
                     } catch (IOException | RuntimeException ignored) {
                         // Demand reads handle unavailable records and report failures.
