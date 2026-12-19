@@ -447,7 +447,7 @@ class RealWorldReplay {
     }
 
     static ClientTerrainSampler sampler(World world, Biome[] climates) {
-        var sampler = mock(ClientTerrainSampler.class);
+        var sampler = mock(ClientTerrainSampler.class, withSettings().stubOnly());
         when(sampler.profile()).thenReturn(new DimensionProfile(Level.OVERWORLD.location(), SEED, MIN_Y, TOP_Y - MIN_Y,
                 "noise", "overworld", 1));
         when(sampler.decorationContext()).thenReturn(sampler);
@@ -1293,6 +1293,7 @@ class RealWorldReplay {
 
     void render(PredictionVoxySource source, String label, String stage) throws IOException {
         if (System.getProperty("replay.render", "true").equals("false")) return;
+        if (Boolean.getBoolean("replay.settledOnly") && !stage.equals("settled")) return;
         Path dir = Path.of(System.getProperty("replay.renders", out.resolve("renders").toString()));
         Files.createDirectories(dir);
         for (var entry : List.of(Map.entry("far", FAR_CAMERA), Map.entry("seam", SEAM_CAMERA))) {

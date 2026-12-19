@@ -3,7 +3,6 @@ package dev.xantha.vss.client.prediction;
 import static dev.xantha.vss.client.prediction.PredictionPlanningTestSupport.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.*;
 
 import dev.xantha.vss.client.prediction.PredictionTileManager.*;
@@ -105,18 +104,19 @@ class PredictionV13RestoreTest {
         }
     }
 
-    @Test void layeredRestoreReducesTheDistantViewOnce() throws Exception {
+    @Test void layeredRestoreBuildsTheMainFeatureIndexOnce() throws Exception {
         var live = preview(8, true);
         var dir = directory.resolve("once");
         write(dir, live);
         try (var disk = new PredictionDiskCache(dir, 77); var lease = disk.lease(record());
-             var view = mockStatic(DistantView.class, CALLS_REAL_METHODS)) {
+             var indexes = mockStatic(PredictionVoxyFeatures.class, CALLS_REAL_METHODS)) {
             var saved = disk.readVoxels(lease, KEY, 3, ID);
             assertNotNull(saved);
             assertEquals(live.data().voxyTile.levels(), saved.voxels().levels());
-            assertEquals(live.data().voxyTile.distantView().bytes(), saved.voxels().distantView().bytes());
-            view.verify(() -> DistantView.reduce(any(), anyInt(), anyInt(), any(), anyInt(), anyInt(), anyInt(), anyInt()),
-                    times(1));
+            assertEquals(live.data().voxyTile.features(), saved.voxels().features());
+            assertEquals(live.data().voxyTile.boxCount(), saved.voxels().boxCount());
+            // Every decoded Tile with a null index asks the factory for its main index.
+            indexes.verify(() -> PredictionVoxyFeatures.of(any()), times(1));
         }
     }
 

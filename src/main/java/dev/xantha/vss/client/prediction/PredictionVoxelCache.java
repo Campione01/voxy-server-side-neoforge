@@ -493,25 +493,23 @@ final class PredictionVoxelCache {
         // Only an unfinished staged surface can contain the old four-block height preview.
         if (legacyPreview && PredictionSurfaceRefinement.pending(refinement == null ? samples : refinement))
             throw new IOException("staged surface preview changed");
-        // Read the whole suffix first: each Tile construction reduces the distant view.
-        int step = span / axis;
-        PredictionVoxySource.Tile tile;
+        // Decode all optional layers before constructing the tile and its feature index.
+        int step = span / axis, preview = 1, templates = 0;
+        PredictionFarProjection.Levels levels = null;
         if (approximate) {
-            int preview = in.readInt(), templates = count(in.readInt(), features - cities);
+            preview = in.readInt();
+            templates = count(in.readInt(), features - cities);
             boolean slope = in.readBoolean();
             if (span > 1024 || preview < 4 || preview > 128 || (preview & (preview - 1)) != 0
                     || preview < step || slope && preview != step) throw new IOException("Invalid preview grid");
             int[] range = {Integer.MAX_VALUE, Integer.MIN_VALUE};
             var eight = readLayer(in, states, span, 8, MAX_FEATURES - features, range);
             var sixteen = readLayer(in, states, span, 16, MAX_FEATURES - features - eight.size(), range);
-            var levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
+            levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
-            tile = new PredictionVoxySource.Tile(key, key.tileX() * span, key.tileZ() * span, span, axis, step,
-                    columns, boxes.build(), palette.bytes(), complete, cities, null, true, preview, templates, levels);
-        } else {
-            tile = new PredictionVoxySource.Tile(key, key.tileX() * span, key.tileZ() * span, span, axis, step,
-                    columns, boxes.build(), palette.bytes(), complete, cities);
         }
+        var tile = new PredictionVoxySource.Tile(key, key.tileX() * span, key.tileZ() * span, span, axis, step,
+                columns, boxes.build(), palette.bytes(), complete, cities, null, approximate, preview, templates, levels);
         var data = new Data(tile,heights,ground,samples,bounds,null,refinement);
         if (in.read() != -1) throw new IOException("voxel record has trailing data");
         int canonicalSampleVersion = disk.mappings() != null ? 6
