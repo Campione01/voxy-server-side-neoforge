@@ -92,7 +92,8 @@ final class PredictionSnowCover {
 
     static Tile preview(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler) {
         int axis = raw.axis(), stride = axis + 1;
-        if (samples == null || samples.length != stride * stride) return crownSnow(raw, sampler, null);
+        if (samples == null || samples.length != stride * stride)
+            return PredictionSnowDiagnostics.display(raw, crownSnow(raw, sampler, null), sampler, null);
         var pos = new BlockPos.MutableBlockPos();
         var indices = sampler.cacheBiomeIndices();
         Column[] columns = null;
@@ -161,7 +162,7 @@ final class PredictionSnowCover {
         var display = columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
                 raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels());
-        return crownSnow(display, sampler, samples);
+        return PredictionSnowDiagnostics.display(raw, crownSnow(display, sampler, samples), sampler, samples);
     }
 
     // FREEZE_TOP_LAYER normally runs before the template and fallback are
