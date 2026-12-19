@@ -1144,7 +1144,7 @@ class RealWorldReplay {
         only.remove("");
         boolean formalFreeze = Boolean.getBoolean("replay.formalFreeze");
         var areas = formalFreeze ? AREAS.subList(0, 2) : AREAS;
-        var steps = formalFreeze ? new int[]{1, 2, 4, 8} : STEPS;
+        var steps = formalFreeze || compareDisplay ? new int[]{1, 2, 4, 8} : STEPS;
         if (formalFreeze) {
             placementSnow = false;
             if (only.isEmpty()) only.addAll(List.of("P1p", "F", "F0"));
@@ -1202,7 +1202,6 @@ class RealWorldReplay {
 
         var truth = new LinkedHashMap<Integer, Lod>();
         var display = new ArrayList<String>();
-        int[] steps = compareDisplay ? new int[]{1, 2, 4, 8} : STEPS;
         try (var source = new PredictionVoxySource()) {
             source.window(FAR_CAMERA.x(), FAR_CAMERA.z(), 32768);
             for (int z = FZ0; z < FZ0 + FSPAN; z += 256) for (int x = FX0; x < FX0 + FSPAN; x += 256)
