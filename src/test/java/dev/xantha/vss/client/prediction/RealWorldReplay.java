@@ -656,6 +656,33 @@ class RealWorldReplay {
         int index(int x, int z) { return Math.floorDiv(z - FZ0, step) * nx + Math.floorDiv(x - FX0, step); }
     }
     static Lod read(PredictionVoxySource source, int step) {
+        return read(source, step, null);
+    }
+
+    // Scan downward through the displayed voxels. Record only gaps bounded by leaves
+    // in this column, across section boundaries, excluding wood and snow from air.
+    private static final class Canopy {
+        final int[] first, occupied, depth, air;
+        Canopy(int size) {
+            first = new int[size];
+            occupied = new int[size];
+            depth = new int[size];
+            air = new int[size];
+        }
+        void visit(int i, int y, int value) {
+            if (occupied[i] == 0) {
+                if (!isLeaf(value)) return;
+                first[i] = y;
+            }
+            occupied[i]++;
+            if (isLeaf(value)) {
+                depth[i] = first[i] - y + 1;
+                air[i] = depth[i] - occupied[i];
+            }
+        }
+    }
+
+    private static Lod read(PredictionVoxySource source, int step, Canopy canopy) {
         int lod = Integer.numberOfTrailingZeros(step), side = 32 * step, nx = FSPAN / step, nz = FSPAN / step, sections = 0;
         int[] cls = new int[nx * nz], top = new int[nx * nz], crown = new int[nx * nz];
         Arrays.fill(top, Integer.MIN_VALUE);
@@ -672,17 +699,18 @@ class RealWorldReplay {
                         for (int x = 0; x < 32; x++) {
                             int ix = sx * 32 + x - FX0 / step;
                             int i = iz * nx + ix;
-                            if (ix < 0 || ix >= nx || crown[i] != -1) continue;
+                            if (ix < 0 || ix >= nx || (canopy == null && crown[i] != -1)) continue;
                             for (int y = 31; y >= 0; y--) {
                                 int value = (int) (data[y << 10 | z << 5 | x] >>> 27 & 255);
                                 if (value == 0) continue;
+                                if (canopy != null) canopy.visit(i, sy * 32 + y, value);
                                 if (top[i] == Integer.MIN_VALUE) {
                                     cls[i] = value;
                                     top[i] = (sy * 32 + y) * step;
                                 }
-                                if (value != SNOW) {
+                                if (value != SNOW && crown[i] == -1) {
                                     crown[i] = value;
-                                    break;
+                                    if (canopy == null) break;
                                 }
                             }
                         }
@@ -696,6 +724,37 @@ class RealWorldReplay {
 
     static final int[] LEAF_CLASSES = {PINK, BLUE, RED, LEAF};
     static boolean isLeaf(int c) { return c == PINK || c == BLUE || c == RED || c == LEAF; }
+    private static char surface(int c) { return c == SNOW ? 'S' : isLeaf(c) ? 'L' : 'O'; }
+
+    // Keep a three-class row-major profile for direct column comparison across builds.
+    private void displayRows(List<String> rows, String stage, PredictionVoxySource source, Lod truth) {
+        int step = truth.step();
+        var canopy = new Canopy(truth.cls().length);
+        var lod = read(source, step, canopy);
+        for (var area : AREAS) {
+            if (area.name().equals("S")) continue;
+            int matches = 0, pink = 0, blue = 0, pinkCrown = 0, blueCrown = 0, air = 0, depth = 0;
+            var profile = new StringBuilder();
+            for (int iz = 0; iz < lod.nz(); iz++) for (int ix = 0; ix < lod.nx(); ix++) {
+                int x = FX0 + ix * step, z = FZ0 + iz * step;
+                if (!area.contains(x, z)) continue;
+                int i = iz * lod.nx() + ix;
+                if (truth.top()[i] == Integer.MIN_VALUE || lod.top()[i] == Integer.MIN_VALUE)
+                    throw new IllegalStateException("Uncovered " + stage + " step=" + step + " x=" + x + " z=" + z);
+                char top = surface(lod.cls()[i]);
+                profile.append(top);
+                if (top == surface(truth.cls()[i])) matches++;
+                if (lod.cls()[i] == PINK) pink++;
+                if (lod.cls()[i] == BLUE) blue++;
+                if (lod.crown()[i] == PINK) pinkCrown++;
+                if (lod.crown()[i] == BLUE) blueCrown++;
+                air += canopy.air[i];
+                depth += canopy.depth[i];
+            }
+            rows.add(stage + "\t" + area.name() + "\t" + step + "\t" + matches + "\t" + air + "\t" + depth
+                    + "\t" + pink + "\t" + blue + "\t" + pinkCrown + "\t" + blueCrown + "\t" + profile);
+        }
+    }
     static String pct(int a, int b) { return b == 0 ? "-" : String.format(Locale.ROOT, "%.1f", 100.0 * a / b); }
     static final String METRIC_HEADER = "version\tstage\tarea\tstep\tcolumns\ttruthSnow\tpredSnow\tbothSnow\tsnowAgree%\tsnowRecall%"
             + "\tsnowPrecision%\ttruthLeaf\tpredLeaf\tbothLeaf\tleafRecall%\ttruthPink\tpredPink\tbothPink\tpinkRecall%"
@@ -935,6 +994,21 @@ class RealWorldReplay {
     boolean placementSnow = !"false".equals(System.getProperty("replay.placementSnow"));
     final boolean truthSnowFeature = "feature".equals(System.getProperty("replay.truthSnow"));
 
+    // Standalone paired-build replay. Leave the normal JUnit replay and its output unchanged.
+    private boolean compareDisplay;
+    public static void main(String[] args) throws Exception {
+        var loaded = Path.of(PredictionVoxyBoxes.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        if (!Files.isSameFile(loaded, Path.of(System.getProperty("replay.classes"))))
+            throw new IllegalStateException("Unexpected box implementation from " + loaded);
+        System.out.println("REPLAY classes=" + loaded);
+        System.setProperty("replay.liveWeather", "true");
+        System.setProperty("replay.placementSnow", "false");
+        System.setProperty("replay.render", "false");
+        var run = new RealWorldReplay();
+        run.compareDisplay = true;
+        run.replay();
+    }
+
     @Test void replay() throws Exception {
         dev.xantha.vss.testutil.TerrainPredictionFixtures.bootstrap();
         FarVanillaTags.bootstrap();
@@ -989,13 +1063,15 @@ class RealWorldReplay {
                 + "\tdisplayedGroundY\tdisplayColumnSnowRun\tshown(step:pred/truth@topVoxelBaseY)");
 
         var truth = new LinkedHashMap<Integer, Lod>();
+        var display = new ArrayList<String>();
+        int[] steps = compareDisplay ? new int[]{1, 2, 4, 8} : STEPS;
         try (var source = new PredictionVoxySource()) {
             source.window(FAR_CAMERA.x(), FAR_CAMERA.z(), 32768);
             for (int z = FZ0; z < FZ0 + FSPAN; z += 256) for (int x = FX0; x < FX0 + FSPAN; x += 256)
                 source.put(truthTile(world, x, z, truthSnowFeature));
             var table = new ArrayList<String>();
             table.add(TRUTH_HEADER);
-            for (int step : STEPS) {
+            for (int step : steps) {
                 var lod = read(source, step);
                 truth.put(step, lod);
                 for (var area : AREAS) table.add(truthRow(version, truthSnowFeature ? "feature" : "run", area, lod));
@@ -1029,6 +1105,15 @@ class RealWorldReplay {
                         source.put(p.display());
                         if (stage.name().equals("P1p") || stage.name().equals("F") || stage.name().equals("F0")) settled.put(p.display());
                     }
+                    if (compareDisplay) {
+                        // The terrain-only parent contributes to settled, but has no canopy of its own.
+                        if (!stage.name().equals("P1p")) {
+                            for (int step : steps) displayRows(display, stage.name(), source, truth.get(step));
+                            System.out.printf(Locale.ROOT, "REPLAY display %s tiles=%d seconds=%.1f%n", stage.name(),
+                                    published.size(), (System.nanoTime() - started) / 1e9);
+                        }
+                        continue;
+                    }
                     var first = published.getFirst().display();
                     int boxes = 0;
                     for (var p : published) boxes += p.display().features().size();
@@ -1054,6 +1139,12 @@ class RealWorldReplay {
                 }
                 System.out.printf(Locale.ROOT, "REPLAY stage %s tiles=%d seconds=%.1f%n", stage.name(), published.size(),
                         (System.nanoTime() - started) / 1e9);
+            }
+            if (compareDisplay) {
+                for (int step : steps) displayRows(display, "settled", settled, truth.get(step));
+                Files.write(out.resolve("display.tsv"), display);
+                System.out.println("REPLAY display rows=" + display.size());
+                return;
             }
             if (only.isEmpty() || only.containsAll(List.of("P1p", "F", "F0"))) {
                 for (int displayStep : STEPS) {

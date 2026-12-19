@@ -6,6 +6,7 @@ import net.minecraft.world.level.block.state.BlockState;
 
 /** Lossless immutable feature pages. Lists are compatibility views; mesh workers read primitives. */
 final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> implements RandomAccess,PredictionVoxyFeatures.Coordinates {
+    static final int CLUSTER = 64;
     private static final int PAGE_SHIFT=8, PAGE_SIZE=1<<PAGE_SHIFT;
     private static final PredictionVoxyBoxes EMPTY=new PredictionVoxyBoxes(new Page[0],0);
     // Weak values share repeated publications/LOD pages without pinning retired terrain.
@@ -15,6 +16,8 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
     private static final int MAX_CONTENTS=1024;
     private record Page(int x,int y,int z,Data data) { }
     private static final class Data implements PredictionVoxyFeatures.Coordinates {
+        // Plain pages have either small or wide coordinates. Cluster pages have both:
+        // six bounds per spatial leaf, and ordered instances of the shared 4x4x4 shape alphabet.
         final char[] small;
         final int[] wide;
         final BlockState[] palette;
@@ -33,15 +36,40 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
                 limits[axis+3]=Math.max(limits[axis+3],coordinate(i,axis+3));
             }
         }
-        int coordinate(int i) {return small==null?wide[i]:small[i];}
-        @Override public int coordinate(int i,int axis) {return coordinate(i*6+axis);}
+        Data(char[] envelopes,int[] instances,BlockState[] palette,byte[] high,int[] limits) {
+            this.small=envelopes;this.wide=instances;this.palette=palette;this.states=high;
+            this.limits=limits;
+            hash=31*(31*(31*Arrays.hashCode(envelopes)+Arrays.hashCode(instances))
+                    +Arrays.hashCode(palette))+Arrays.hashCode(high);
+        }
+        boolean clustered() {return small!=null && wide!=null;}
+        int size() {return clustered()?wide.length:states.length;}
+        @Override public int coordinate(int i,int axis) {
+            if(!clustered())return small==null?wide[i*6+axis]:small[i*6+axis];
+            int a=axis<3?axis:axis-3;
+            int word=wide[i],base=i/CLUSTER*6+a;
+            int d=switch(a) {
+                case 0 -> word&127;
+                case 1 -> word>>>7&63;
+                default -> word>>>13&127;
+            };
+            if(states!=null) {
+                int h=states[i]&255;
+                d+=switch(a) {case 0 -> (h&7)<<7;case 1 -> (h&24)<<3;default -> (h&224)<<2;};
+            }
+            return small[base]+d+(axis<3?0:1+(word>>>(20+2*a)&3));
+        }
         PredictionVoxyFeatures index() {
             var ready=index;if(ready!=null)return ready;
-            synchronized(this) {if(index==null)index=new PredictionVoxyFeatures(this,states.length);return index;}
+            synchronized(this) {
+                if(index==null)index=clustered()?new PredictionVoxyFeatures(this,wide.length,small)
+                        :new PredictionVoxyFeatures(this,states.length);
+                return index;
+            }
         }
-        BlockState state(int i) {return palette[Byte.toUnsignedInt(states[i])];}
-        long bytes() {return 192L+(small==null?wide.length*4L:small.length*2L)+palette.length*4L
-                +states.length;}
+        BlockState state(int i) {return palette[clustered()?wide[i]>>>26:Byte.toUnsignedInt(states[i])];}
+        long bytes() {return 192L+(wide==null?0:wide.length*4L)+(small==null?0:small.length*2L)
+                +palette.length*4L+(states==null?0:states.length+(clustered()?16L:0L));}
         @Override public boolean equals(Object other) {return other instanceof Data d && hash==d.hash
                 && Arrays.equals(small,d.small) && Arrays.equals(wide,d.wide) && Arrays.equals(palette,d.palette)
                 && Arrays.equals(states,d.states);}
@@ -58,7 +86,8 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
         long bytes=64L+pages.length*4L,indexBytes=size==0?0:80;int hash=size;
         for(var page:pages) {
             bytes+=32L+page.data.bytes();hash=31*hash+page.hashCode();
-            if(page.data.small!=null)indexBytes+=PredictionVoxyFeatures.treeBytes(page.data.states.length);
+            if(page.data.clustered())indexBytes+=48L;
+            else if(page.data.small!=null)indexBytes+=PredictionVoxyFeatures.treeBytes(page.data.states.length);
         }
         heapBytes=bytes;contentHash=hash;reservedIndexBytes=indexBytes;
     }
@@ -70,7 +99,7 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
     @Override public int coordinate(int i,int axis) {
         Objects.checkIndex(i,size);var p=pages[i>>>PAGE_SHIFT];
         int origin=switch(axis%3) {case 0->p.x;case 1->p.y;default->p.z;};
-        return origin+p.data.coordinate((i&(PAGE_SIZE-1))*6+axis);
+        return origin+p.data.coordinate(i&(PAGE_SIZE-1),axis);
     }
     BlockState state(int i) {Objects.checkIndex(i,size);return pages[i>>>PAGE_SHIFT].data.state(i&(PAGE_SIZE-1));}
     @Override public PredictionVoxySource.Box get(int i) {return new PredictionVoxySource.Box(coordinate(i,0),coordinate(i,1),
@@ -91,6 +120,12 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
         return true;
     }
     long bytes() {return heapBytes;}
+    // Count physical bounds. size() remains the V13 and mesh-facing expanded run count.
+    int storedBoxes() {
+        int n=0;
+        for(var page:pages)n+=page.data.clustered()?page.data.small.length/6:page.data.size();
+        return n;
+    }
     /** Exact changed-box bounds; unchanged shared pages require no per-box objects or scans. */
     int[] changedBounds(PredictionVoxyBoxes previous) {
         int[] bounds={Integer.MAX_VALUE,Integer.MAX_VALUE,Integer.MAX_VALUE,Integer.MIN_VALUE,Integer.MIN_VALUE,Integer.MIN_VALUE};
@@ -148,7 +183,7 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
             return origin+data.limits[axis];
         }
         int limit=axis<3?Integer.MAX_VALUE:Integer.MIN_VALUE;
-        for(int i=0;i<data.states.length;i++) {
+        for(int i=0;i<data.size();i++) {
             int value=coordinate(p*PAGE_SIZE+i,axis);
             limit=axis<3?Math.min(limit,value):Math.max(limit,value);
         }
@@ -165,7 +200,7 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
             int p=selectedPages==null?n:selectedPages.getInt(n);
             var page=pages[p];var data=page.data;int base=p*PAGE_SIZE;
             if(data.small==null) { // Wide deltas may wrap signed int; reconstruct absolute coordinates first.
-                for(int i=0;i<data.states.length;i++) {int id=base+i;
+                for(int i=0;i<data.size();i++) {int id=base+i;
                     if(coordinate(id,0)<maxX && coordinate(id,3)>minX && coordinate(id,1)<maxY
                             && coordinate(id,4)>minY && coordinate(id,2)<maxZ && coordinate(id,5)>minZ)result.add(id);
                 }
@@ -176,7 +211,7 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
             var b=data.limits;
             if(lx>=b[3] || hx<=b[0] || ly>=b[4] || hy<=b[1] || lz>=b[5] || hz<=b[2])continue;
             if(lx<=b[0] && ly<=b[1] && lz<=b[2] && hx>=b[3] && hy>=b[4] && hz>=b[5]) {
-                for(int i=0;i<data.states.length;i++)result.add(base+i);
+                for(int i=0;i<data.size();i++)result.add(base+i);
                 continue;
             }
             data.index().append(clamp(lx),clamp(ly),clamp(lz),clamp(hx),clamp(hy),clamp(hz),result,base);
@@ -222,7 +257,67 @@ final class PredictionVoxyBoxes extends AbstractList<PredictionVoxySource.Box> i
             else for(int i=from;i<to;i++) {var b=boxes.get(i);add(b.minX(),b.minY(),b.minZ(),b.maxX(),b.maxY(),b.maxZ(),b.state());}
         }
         int size() {return size;}
+        // A cluster is one bounding box containing translated instances of 64 possible
+        // solid cuboids. Neither a cross-product of heights and columns nor a lossy
+        // material vote is needed. Order and constant-time random access are preserved.
+        private final BlockState[] keys=new BlockState[128];
+        private final int[] slots=new int[128];
+        private final BlockState[] palette=new BlockState[64];
+        private boolean cluster() {
+            if(count<CLUSTER)return false;
+            int[] words=new int[count];
+            int[] limits={0,0,0,0,0,0};
+            int x0=Integer.MAX_VALUE,y0=x0,z0=x0;
+            int colors=0;
+            char[] bounds=new char[((count+CLUSTER-1)/CLUSTER)*6];
+            byte[] high=null;
+            Arrays.fill(keys,null);
+            for(int start=0;start<count;start+=CLUSTER) {
+                int end=Math.min(start+CLUSTER,count);
+                int x=Integer.MAX_VALUE,y=x,z=x,X=Integer.MIN_VALUE,Y=X,Z=X;
+                for(int i=start*6;i<end*6;i+=6) {
+                    x=Math.min(x,coordinates[i]);y=Math.min(y,coordinates[i+1]);z=Math.min(z,coordinates[i+2]);
+                    X=Math.max(X,coordinates[i+3]);Y=Math.max(Y,coordinates[i+4]);Z=Math.max(Z,coordinates[i+5]);
+                }
+                x0=Math.min(x0,x);y0=Math.min(y0,y);z0=Math.min(z0,z);
+                int b=start/CLUSTER*6;
+                // Store low bits until the final page origin is known.
+                bounds[b]=(char)x; bounds[b+1]=(char)y; bounds[b+2]=(char)z;
+                bounds[b+3]=(char)X; bounds[b+4]=(char)Y; bounds[b+5]=(char)Z;
+                if(start==0) {limits[3]=X;limits[4]=Y;limits[5]=Z;}
+                else {limits[3]=Math.max(limits[3],X);limits[4]=Math.max(limits[4],Y);limits[5]=Math.max(limits[5],Z);}
+                if((long)X-x>1027 || (long)Y-y>259 || (long)Z-z>1027)return false;
+                for(int i=start;i<end;i++) {
+                    int j=i*6;
+                    int dx=coordinates[j]-x,dy=coordinates[j+1]-y,dz=coordinates[j+2]-z;
+                    int sx=coordinates[j+3]-coordinates[j]-1,sy=coordinates[j+4]-coordinates[j+1]-1,
+                            sz=coordinates[j+5]-coordinates[j+2]-1;
+                    if((sx|sy|sz)>>>2!=0)return false;
+                    var state=states[i];
+                    int k=System.identityHashCode(state)&127;
+                    while(keys[k]!=null && keys[k]!=state)k=(k+1)&127;
+                    if(keys[k]==null) {
+                        if(colors==64)return false;
+                        keys[k]=state;slots[k]=colors;palette[colors++]=state;
+                    }
+                    if(dx>=128 || dy>=64 || dz>=128) {
+                        if(dx>=1024 || dy>=256 || dz>=1024)return false;
+                        if(high==null)high=new byte[count];
+                        high[i]=(byte)((dx>>>7)|((dy>>>6)<<3)|((dz>>>7)<<5));
+                    }
+                    words[i]=(dx&127)|((dy&63)<<7)|((dz&127)<<13)|(sx<<20)|(sy<<22)|(sz<<24)|(slots[k]<<26);
+                }
+            }
+            if((long)limits[3]-x0>65535 || (long)limits[4]-y0>65535 || (long)limits[5]-z0>65535)return false;
+            limits[3]-=x0;limits[4]-=y0;limits[5]-=z0;
+            for(int i=0;i<bounds.length;i+=3) {
+                bounds[i]-=x0;bounds[i+1]-=y0;bounds[i+2]-=z0;
+            }
+            pages.add(new Page(x0,y0,z0,share(new Data(bounds,words,Arrays.copyOf(palette,colors),high,limits))));
+            return true;
+        }
         private void flush() {
+            if(cluster()) {Arrays.fill(states,0,count,null);count=0;return;}
             if(count==0)return;
             int[] origins={Integer.MAX_VALUE,Integer.MAX_VALUE,Integer.MAX_VALUE};
             for(int i=0;i<count*6;i++)origins[i%3]=Math.min(origins[i%3],coordinates[i]);

@@ -13,6 +13,8 @@ final class PredictionVoxyFeatures {
     private final PredictionVoxyBoxes pages;
     private final PredictionVoxyFeatures pageTree;
     private final int[] order,bounds;
+    private final char[] clusters;
+    private final int instances;
     private int nodes;
     private static final class PageQuery {
         boolean busy;
@@ -23,19 +25,25 @@ final class PredictionVoxyFeatures {
         return boxes.isEmpty()?EMPTY:PredictionVoxyBoxes.of(boxes).index();
     }
     PredictionVoxyFeatures(List<PredictionVoxySource.Box> boxes) {
+        clusters=null;instances=0;
         pages=PredictionVoxyBoxes.of(boxes);this.boxes=pages;
         order=new int[0];bounds=new int[0];
         pageTree=pages.pageCount()>1?new PredictionVoxyFeatures(pages::pageCoordinate,pages.pageCount()):null;
     }
     PredictionVoxyFeatures(Coordinates boxes,int size) {
+        clusters=null;instances=0;
         this.boxes=boxes;pages=null;pageTree=null;order=new int[size];
         bounds=new int[nodeCount(order.length)*STRIDE];
         for(int i=0;i<order.length;i++)order[i]=i;
         if(order.length!=0)build(0,order.length);
     }
+    PredictionVoxyFeatures(Coordinates boxes,int size,char[] clusters) {
+        this.boxes=boxes;this.clusters=clusters;instances=size;
+        pages=null;pageTree=null;order=null;bounds=null;
+    }
     private static int nodeCount(int n) {return n==0?0:n<=LEAF_SIZE?1:1+nodeCount(n/2)+nodeCount(n-n/2);}
     // Reserve the lazy indexes up front so first mesh use cannot bypass residency accounting.
-    long bytes() {return pages!=null ? pages.indexBytes()+(pageTree==null?0:pageTree.bytes()) : treeBytes(order.length);}
+    long bytes() {return clusters!=null?48L:pages!=null ? pages.indexBytes()+(pageTree==null?0:pageTree.bytes()) : treeBytes(order.length);}
     static long treeBytes(int size) {return size==0?0:80L+size*4L+nodeCount(size)*STRIDE*4L;}
     private int build(int start,int end) {
         int at=nodes++*STRIDE;
@@ -93,6 +101,19 @@ final class PredictionVoxyFeatures {
         result.clear();append(minX,minY,minZ,maxX,maxY,maxZ,result,0);
     }
     void append(int minX,int minY,int minZ,int maxX,int maxY,int maxZ,IntArrayList result,int base) {
+        if(clusters!=null) {
+            for(int b=0,start=0;b<clusters.length;b+=6,start+=PredictionVoxyBoxes.CLUSTER) {
+                if(clusters[b]>=maxX || clusters[b+3]<=minX || clusters[b+1]>=maxY
+                        || clusters[b+4]<=minY || clusters[b+2]>=maxZ || clusters[b+5]<=minZ)continue;
+                int end=Math.min(instances,start+PredictionVoxyBoxes.CLUSTER);
+                boolean all=clusters[b]>=minX && clusters[b+3]<=maxX && clusters[b+1]>=minY
+                        && clusters[b+4]<=maxY && clusters[b+2]>=minZ && clusters[b+5]<=maxZ;
+                for(int i=start;i<end;i++)if(all || boxes.coordinate(i,0)<maxX && boxes.coordinate(i,3)>minX
+                        && boxes.coordinate(i,1)<maxY && boxes.coordinate(i,4)>minY
+                        && boxes.coordinate(i,2)<maxZ && boxes.coordinate(i,5)>minZ)result.add(base+i);
+            }
+            return;
+        }
         if(order.length==0)return;
         if(minX<=bounds[0] && minY<=bounds[1] && minZ<=bounds[2]
                 && maxX>=bounds[3] && maxY>=bounds[4] && maxZ>=bounds[5]) {
