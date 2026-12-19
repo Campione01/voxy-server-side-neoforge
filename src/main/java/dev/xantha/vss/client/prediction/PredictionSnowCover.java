@@ -228,9 +228,11 @@ final class PredictionSnowCover {
                         int wx = tile.baseX() + x, wz = tile.baseZ() + z;
                         int ground = column.runs().isEmpty() ? Integer.MIN_VALUE : column.runs().getLast().top()
                                 + tile.previewOffset(column, wx, wz, 1);
-                        // An actual freeze owns the chunk, including a bare crown.
-                        if (h > ground && !verified(sample) && (sample == null || !sample.captured() && !sample.cityGround()
-                                && (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0)) {
+                        // Captured terrain records the ground, not the predicted tree above it.
+                        // A real freeze result or an existing layer still owns the top.
+                        boolean tree = state.is(net.minecraft.tags.BlockTags.LEAVES) || state.is(net.minecraft.tags.BlockTags.LOGS);
+                        if (h > ground && !verified(sample) && (sample == null || (!sample.captured() || tree)
+                                && !sample.cityGround() && (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0)) {
                             int biome = indices.getOrDefault(column.biome(), -1);
                             pos.set(wx, h, wz);
                             if (biomes != null) {
