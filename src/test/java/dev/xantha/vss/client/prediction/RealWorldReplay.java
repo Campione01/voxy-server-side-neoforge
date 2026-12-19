@@ -44,7 +44,8 @@ import static org.mockito.Mockito.*;
  * <p>Properties: replay.out, replay.region (directory of r.X.Z.mca), replay.version (label),
  * replay.bwg (BWG jar: templates, biome climate, leaf colours), optional replay.registries,
  * replay.capture (directory with capture-* folders), replay.renders, replay.render=false and
- * replay.stages (comma list).
+ * replay.stages (comma list). replay.liveWeather=true leaves suppressed freeze
+ * and snow-free stamp inputs unverified. Default: legacy all-loaded-chunks control.
  */
 @EnabledIfSystemProperty(named = "replay.out", matches = ".+")
 class RealWorldReplay {
@@ -561,6 +562,15 @@ class RealWorldReplay {
         return blocks;
     }
 
+    PredictionVegetation.Tile placementForReplay(int x, int z, int span, boolean far) throws Exception {
+        // The replay has no freeze receipt for a stripped stamp. A far fallback
+        // never executes freeze, even when replaying an otherwise complete world.
+        boolean suppressed = liveWeather && (far || !placementSnow);
+        var blocks = predicted(world, x, z, span, placementSnow && !suppressed);
+        return suppressed ? PredictionVegetation.Tile.of(blocks, x, z, span, 1, 1)
+                : verified(world, blocks, x, z, span);
+    }
+
     /** Exact placement with the freeze result marked as run for each loaded chunk of the tile. */
     static PredictionVegetation.Tile verified(World world, Map<BlockPos, BlockState> blocks, int baseX, int baseZ, int span)
             throws Exception {
@@ -892,6 +902,7 @@ class RealWorldReplay {
     ClientTerrainSampler sampler;
     PredictionFarDecorations service;
     PredictionVegetation.Tile lastFallback;
+    final boolean liveWeather = Boolean.getBoolean("replay.liveWeather");
     boolean placementSnow = !"false".equals(System.getProperty("replay.placementSnow"));
     final boolean truthSnowFeature = "feature".equals(System.getProperty("replay.truthSnow"));
 
@@ -924,13 +935,13 @@ class RealWorldReplay {
         var vegetation = mock(PredictionVegetation.class);
         when(vegetation.tileForRendering(anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean(), any(), any())).thenAnswer(call -> {
             int x = call.getArgument(0), z = call.getArgument(1), span = call.getArgument(2);
-            return lastFallback = verified(world, predicted(world, x, z, span, placementSnow), x, z, span);
+            return lastFallback = placementForReplay(x, z, span, true);
         });
         var field = PredictionFarDecorations.class.getDeclaredField("vegetation");
         field.setAccessible(true);
         field.set(service, vegetation);
         System.out.println("REPLAY api withWeather=" + hasWeather() + " farCompletionWeather=" + farCompletionCarriesWeather()
-                + " placementSnow=" + placementSnow + " truthSnow=" + (truthSnowFeature ? "feature" : "run"));
+                + " liveWeather=" + liveWeather + " placementSnow=" + placementSnow + " truthSnow=" + (truthSnowFeature ? "feature" : "run"));
         String capture = System.getProperty("replay.capture", "");
         if (!capture.isEmpty()) captureCheck(Path.of(capture));
 
@@ -1063,7 +1074,7 @@ class RealWorldReplay {
                 lastFallback = null;
             }
             case "exact" -> {
-                var plants = verified(world, predicted(world, baseX, baseZ, stage.span(), placementSnow), baseX, baseZ, stage.span());
+                var plants = placementForReplay(baseX, baseZ, stage.span(), false);
                 raw = terrain.withVegetation(plants, null, true);
                 samples = withWeather(display, raw, plants);
             }

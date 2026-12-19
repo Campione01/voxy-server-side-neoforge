@@ -185,6 +185,25 @@ class RealWorldReplayTest {
         assertTrue(RealWorldReplay.falseSnow("v", "truth", area, 1, count).endsWith("0.0000	-	0.0	0	0.01	PASS"));
     }
 
+    @Test void liveStampDoesNotCertifyDryWeather(@TempDir Path dir) throws Exception {
+        String previous = System.setProperty("replay.liveWeather", "true");
+        try {
+            var replay = replay(dir);
+            replay.placementSnow = false;
+            var stage = new RealWorldReplay.Stage("F0", 64, 64, "exact");
+            var p = replay.compose(stage, RealWorldReplay.FX0, RealWorldReplay.FZ0);
+            assertFalse(PredictionSnowCover.verified(p.samples()[0]));
+            assertTrue(p.display().columns()[0].runs().getLast().state().is(Blocks.SNOW));
+            assertTrue(p.display().features().stream().anyMatch(b -> b.minY() == 70 && b.state().is(Blocks.SNOW)));
+            replay.placementSnow = true;
+            var fallback = replay.placementForReplay(RealWorldReplay.FX0, RealWorldReplay.FZ0, 64, true);
+            assertFalse(fallback.weatherVerified(RealWorldReplay.FX0, RealWorldReplay.FZ0));
+        } finally {
+            if (previous == null) System.clearProperty("replay.liveWeather");
+            else System.setProperty("replay.liveWeather", previous);
+        }
+    }
+
     @Test void metricSeparatesVerifiedWeatherFromSamplerSnow(@TempDir Path dir) throws Exception {
         var replay = replay(dir);
         var area = new RealWorldReplay.Area("Q", RealWorldReplay.FX0, RealWorldReplay.FZ0,
