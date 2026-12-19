@@ -50,6 +50,8 @@ final class PredictionVegetation {
     // Earlier canonical surface records also included skipped or failed weather.
     // Keep the shared voxel/terrain settings unchanged.
     private static final int WEATHER_SETTINGS_VERSION = 1 << 22;
+    // Old Overworld placements can predate the captured soil used by their tree predicates.
+    private static final int CAPTURED_GROUND_SETTINGS_VERSION = 1 << 23;
     private static final int DIMENSION_FILTER_SETTINGS = ModList.get() != null
             && (ModList.get().isLoaded("freeterraforged") || ModList.get().isLoaded("reterraforged"))
             ? DIMENSION_FILTER_SETTINGS_VERSION : 0;
@@ -120,7 +122,7 @@ final class PredictionVegetation {
     static int predicateSettings() { return PREDICATE_SETTINGS; }
 
     static int runtimeSettings() {
-        return STRUCTURE_RUNTIME_SETTINGS_VERSION | REGISTRY_CONTEXT_SETTINGS_VERSION
+        return CAPTURED_GROUND_SETTINGS_VERSION | STRUCTURE_RUNTIME_SETTINGS_VERSION | REGISTRY_CONTEXT_SETTINGS_VERSION
                 | STABLE_GROUND_SETTINGS_VERSION | PREDICATE_SETTINGS | DIMENSION_FILTER_SETTINGS
                 | TEMPLATE_FOOTPRINT_SETTINGS_VERSION | TREE_HEIGHT_SETTINGS_VERSION | WWOO_SURFACE_SETTINGS_VERSION
                 | (PredictionConfiguredFeaturePlacement.streamsPresent()
