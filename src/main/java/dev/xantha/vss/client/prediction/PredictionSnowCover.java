@@ -194,6 +194,7 @@ final class PredictionSnowCover {
         var pos = new BlockPos.MutableBlockPos();
         var valid = new IdentityHashMap<net.minecraft.world.level.block.state.BlockState, Boolean>();
         PredictionVoxyBoxes.Builder output = null;
+        var covered = new java.util.BitSet();
         for (int z = 0; z < span; z++) {
             int start = -1, rowY = Integer.MIN_VALUE;
             for (int x = 0; x <= span; x++) {
@@ -220,7 +221,10 @@ final class PredictionSnowCover {
                                 var key = holder == null ? null : holder.unwrapKey().orElse(null);
                                 if (key != null) biome = indices.getOrDefault(key.location().toString(), -1);
                             }
-                            if (biome >= 0 && sampler.snowAt(biome, pos.set(wx,h,wz))) y = h;
+                            if (biome >= 0 && sampler.snowAt(biome, pos.set(wx,h,wz))) {
+                                y = h;
+                                covered.set(at);
+                            }
                         }
                     }
                 }
@@ -236,9 +240,41 @@ final class PredictionSnowCover {
                 rowY = y;
             }
         }
-        return output == null ? tile : new Tile(tile.key(), tile.baseX(), tile.baseZ(), span, axis, step,
+        if (output == null) return tile;
+        var levels = tile.levels();
+        if (levels != null) {
+            levels = new PredictionFarProjection.Levels(
+                    snowLayer(tile, levels.eight(), 8, support, covered),
+                    snowLayer(tile, levels.sixteen(), 16, support, covered),
+                    levels.bottom(), levels.top(), levels.surface());
+        }
+        return new Tile(tile.key(), tile.baseX(), tile.baseZ(), span, axis, step,
                 tile.columns(), output.build(), tile.terrainBytes(), tile.surfaceComplete(), tile.cityFeatures(),
-                null, tile.approximateDecorations(), tile.decorationStep(), tile.templateFeatures(), tile.levels());
+                null, tile.approximateDecorations(), tile.decorationStep(), tile.templateFeatures(), levels);
+    }
+
+    // Project the weather onto the same exposed representative as the
+    // template. A packed cell has an aligned top, not the fine support Y.
+    private static PredictionVoxyBoxes snowLayer(Tile tile, PredictionVoxyBoxes layer, int step,
+                                                 int[] support, java.util.BitSet covered) {
+        PredictionVoxyBoxes.Builder result = null;
+        int start = 0;
+        for (int i = 0; i < layer.size(); i++) {
+            int x = layer.coordinate(i, 0), y = layer.coordinate(i, 1), z = layer.coordinate(i, 2);
+            int probe = PredictionFarDecoration.probe(Math.floorDiv(tile.baseX() + x, step),
+                    Math.floorDiv(tile.baseZ() + z, step), step);
+            int at = (z + (probe >>> 16)) * tile.span() + x + (probe & 65535);
+            if (!covered.get(at)) continue;
+            int h = tile.boxes().coordinate(support[at]-1, 4);
+            if (h <= y || h > y + step) continue;
+            if (result == null) result = new PredictionVoxyBoxes.Builder();
+            result.addRange(layer, start, i);
+            result.add(x, y, z, x+step, y+step, z+step, Blocks.SNOW.defaultBlockState());
+            start = i + 1;
+        }
+        if (result == null) return layer;
+        result.addRange(layer, start, layer.size());
+        return result.build();
     }
 
     // Match the sample point and height, not just any snow in the same
