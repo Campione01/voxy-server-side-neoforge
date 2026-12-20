@@ -49,9 +49,9 @@ final class PredictionSurfacePlan {
             case "minecraft:sequence" -> {
                 JsonArray children = rule.getAsJsonArray("sequence");
                 for (var child : children) plan(child.getAsJsonObject());
-                if (children.size() < 4) return;
                 JsonArray planned = new JsonArray();
-                for (int start = 0; start < children.size();) {
+                int start = 0;
+                while (children.size() - start >= 4) {
                     var names = new LinkedHashSet<String>();
                     int end = start;
                     while (end < children.size()) {
@@ -61,13 +61,13 @@ final class PredictionSurfacePlan {
                         end++;
                     }
                     if (end - start < 4) {
-                        while (start < end) planned.add(children.get(start++));
-                        if (start < children.size()) planned.add(children.get(start++));
+                        while (start < end) append(planned, children.get(start++));
+                        if (start < children.size()) append(planned, children.get(start++));
                         continue;
                     }
                     // A miss skips this run only. A hit still executes every original guard in order.
                     JsonArray run = new JsonArray();
-                    while (start < end) run.add(children.get(start++));
+                    while (start < end) append(run, children.get(start++));
                     var sequence = new JsonObject();
                     sequence.addProperty("type", "minecraft:sequence");
                     sequence.add("sequence", run);
@@ -78,9 +78,18 @@ final class PredictionSurfacePlan {
                     biome.add("biome_is", ids);
                     planned.add(conditional(biome, sequence));
                 }
+                while (start < children.size()) append(planned, children.get(start++));
                 rule.add("sequence", planned);
             }
         }
+    }
+
+    // Both sequences return the first non-null result. Splice only direct children, after
+    // planning their biome guards, so no branch moves across a test or namespace boundary.
+    private static void append(JsonArray sequence, JsonElement child) {
+        JsonObject node = child.getAsJsonObject();
+        if (type(node).equals("minecraft:sequence")) sequence.addAll(node.getAsJsonArray("sequence"));
+        else sequence.add(child);
     }
 
     // Every path to a result must pass a positive biome test at this exact (x,y,z).
