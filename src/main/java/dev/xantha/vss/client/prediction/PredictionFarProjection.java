@@ -4,8 +4,14 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
+import static java.lang.invoke.MethodType.methodType;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import net.minecraft.world.level.block.state.BlockState;
 import java.util.ArrayList;
 import java.util.Arrays;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.shorts.ShortArrayList;
+import net.minecraft.world.level.block.Blocks;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.HashMap;
@@ -470,7 +476,7 @@ final class PredictionFarProjection {
         private void closeChunks(Build build) {
             var local = new HashMap<Phase, Stencil>();
             var placements = new ArrayList<Placement>();
-            var masks = new it.unimi.dsi.fastutil.longs.LongArrayList();
+            var masks = new LongArrayList();
             for (var part : parts) {
                 if (part == null || part.last != cursor) continue;
                 build.check.run();
@@ -496,7 +502,7 @@ final class PredictionFarProjection {
             cursor++;
         }
 
-        private static void material(it.unimi.dsi.fastutil.longs.LongArrayList masks, int pos, int state, long mask) {
+        private static void material(LongArrayList masks, int pos, int state, long mask) {
             masks.add((long)pos << 32 | (state & 0xffffffffL));
             masks.add(mask);
         }
@@ -756,5 +762,231 @@ final class PredictionFarProjection {
         return Map.of("templateGeometry", templates.statistics(), "resolvedChunks", resolved.statistics(),
                 "lodReductions", reductions.statistics(), "templateStencils", stencils.statistics(),
                 "firstVisitBypasses", bypasses.sum());
+    }
+
+    /**
+     * The mapper belongs to the render engine, not to the prediction worker or the disk cache.
+     * Link only public Voxy methods. The source scopes paired results to one mapper.
+     */
+    static final class NativeMip {
+        private static final java.lang.invoke.MethodHandle CREATE, DATA, POSITION, COUNT, REDUCE, GET, ID, STATE;
+        static {
+            try {
+                var lookup = java.lang.invoke.MethodHandles.publicLookup();
+                var section = Class.forName("me.cortex.voxy.common.voxelization.VoxelizedSection");
+                var mipper = Class.forName("me.cortex.voxy.common.voxelization.WorldVoxilizedSectionMipper");
+                var mapper = Class.forName("me.cortex.voxy.common.world.other.Mapper");
+                CREATE = lookup.unreflect(section.getMethod("createEmpty")).asType(methodType(Object.class));
+                DATA = lookup.unreflectGetter(section.getField("section")).asType(methodType(long[].class, Object.class));
+                POSITION = lookup.unreflect(section.getMethod("setPosition", int.class, int.class, int.class))
+                        .asType(methodType(void.class, Object.class, int.class, int.class, int.class));
+                COUNT = lookup.unreflectSetter(section.getField("lvl0NonAirCount"))
+                        .asType(methodType(void.class, Object.class, int.class));
+                REDUCE = lookup.unreflect(mipper.getMethod("mipSection", section, mapper))
+                        .asType(methodType(void.class, Object.class, Object.class));
+                GET = lookup.unreflect(section.getMethod("get", int.class, int.class, int.class, int.class))
+                        .asType(methodType(long.class, Object.class, int.class, int.class, int.class, int.class));
+                ID = lookup.unreflect(mapper.getMethod("getBlockId", long.class));
+                STATE = lookup.unreflect(mapper.getMethod("getBlockStateFromBlockId", int.class))
+                        .asType(methodType(BlockState.class, Object.class, int.class));
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("Cannot bind Voxy section reduction", e);
+            }
+        }
+
+        private final Object mapper, section;
+        private final long air;
+        private final long[] words;
+        private final IntArrayList hits = new IntArrayList();
+        private final PredictionVoxyMaterials palette;
+
+        NativeMip(Object mapper, PredictionVoxyMaterials palette, long air) {
+            this.air = air;
+            this.mapper = mapper;
+            this.palette = palette;
+            try {
+                section = CREATE.invokeExact();
+                words = (long[]) DATA.invokeExact(section);
+            } catch (Throwable t) { throw failure(t); }
+        }
+
+        private static RuntimeException failure(Throwable t) {
+            if (t instanceof Error error) throw error;
+            if (t instanceof RuntimeException runtime) return runtime;
+            return new IllegalStateException("Voxy section reduction failed", t);
+        }
+
+        static final int PAGE = 128;
+        private static final int CUBES = PAGE / CHUNK;
+        private final LongArrayList[] bins =
+                new LongArrayList[CUBES*CUBES*CUBES];
+        private final java.util.BitSet active = new java.util.BitSet(bins.length);
+        private final IntArrayList touched = new IntArrayList();
+
+        // A short packs three local 8-cell indices and one level bit. Keep
+        // the native long intact, including light, fill, species and biome.
+        record Page(short[] positions, long[] values) {
+            long bytes() { return 10L*values.length+320; }
+        }
+        private final ShortArrayList positions =
+                new ShortArrayList();
+        private final LongArrayList values =
+                new LongArrayList();
+
+        // Query the page tree once for up to 512 native cubes. Preserve the
+        // publication order inside each bin, including crossing boxes.
+        Page page(PredictionVoxySource.Tile tile, int x, int y, int z,
+                  int xMin,int yMin,int zMin,int xMax,int yMax,int zMax) {
+            tile.featureIndex().intersect(x+xMin,y+yMin,z+zMin,x+xMax,y+yMax,z+zMax,hits);
+            if (hits.isEmpty()) return null;
+            positions.clear();
+            values.clear();
+            var boxes=tile.boxes();
+            for (int i=0;i<hits.size();i++) {
+                int id=hits.getInt(i);
+                int x0=Math.max(xMin,boxes.coordinate(id,0)-x), y0=Math.max(yMin,boxes.coordinate(id,1)-y);
+                int z0=Math.max(zMin,boxes.coordinate(id,2)-z);
+                int x1=Math.min(xMax,boxes.coordinate(id,3)-x)-1, y1=Math.min(yMax,boxes.coordinate(id,4)-y)-1;
+                int z1=Math.min(zMax,boxes.coordinate(id,5)-z)-1;
+                for (int dy=y0&-16;dy<=y1;dy+=16) for (int dz=z0&-16;dz<=z1;dz+=16)
+                    for (int dx=x0&-16;dx<=x1;dx+=16) {
+                        int slot=(dy<<2)|(dz>>1)|(dx>>4);
+                        var bin=bins[slot];
+                        if(bin==null) bins[slot]=bin=new LongArrayList();
+                        if(bin.isEmpty())touched.add(slot);
+                        if(!active.get(slot)) {
+                            var state=boxes.state(id);
+                            if(state.is(BlockTags.LEAVES)||state.is(BlockTags.LOGS)
+                                    ||state.is(Blocks.SNOW))active.set(slot);
+                        }
+                        int bounds=Math.max(0,x0-dx) | Math.max(0,y0-dy)<<4 | Math.max(0,z0-dz)<<8
+                                | Math.min(15,x1-dx)<<12 | Math.min(15,y1-dy)<<16 | Math.min(15,z1-dz)<<20;
+                        bin.add((long)id<<32 | bounds);
+                    }
+            }
+            for(int i=0;i<touched.size();i++) {
+                int slot=touched.getInt(i);
+                var bin=bins[slot];
+                if (active.get(slot)) {
+                    int dx=(slot&7)<<4, dz=((slot>>3)&7)<<4, dy=(slot>>6)<<4;
+                    reduce(tile,x+dx,y+dy,z+dz,bin);
+                    for (int level=3;level<=4;level++) {
+                        int edge=16>>level;
+                        for (int j=0;j<edge;j++) for (int k=0;k<edge;k++) for (int u=0;u<edge;u++) {
+                            long word=cell(level,u,j,k);
+                            BlockState material=state(word);
+                            if (material==null) continue;
+                            int px=dx+(u<<level), py=dy+(j<<level), pz=dz+(k<<level);
+                            if (!material.is(BlockTags.LEAVES) && !material.is(BlockTags.LOGS)
+                                    && !(material.is(Blocks.SNOW)
+                                    && crownSnow(tile,x+px,y+py,z+pz,1<<level))) continue;
+                            positions.add((short)((level-3)<<12 | py<<5 | pz<<1 | px>>3));
+                            values.add(word);
+                        }
+                    }
+                }
+                bin.clear();
+            }
+            active.clear();
+            touched.clear();
+            return new Page(positions.toShortArray(),values.toLongArray());
+        }
+
+        private void reduce(PredictionVoxySource.Tile tile, int x, int y, int z,
+                            LongArrayList indices) {
+            Arrays.fill(words,0,4096,air);
+            int stride=tile.step(), axis=tile.axis();
+            // Include the supporting terrain in the native decision, even
+            // though the caller owns the final terrain and liquid encoding.
+            int side = tile.slope()==null ? Math.min(16,stride) : 1;
+            for (int dz=0;dz<16;dz+=side) for (int dx=0;dx<16;dx+=side) {
+                var column=tile.columns()[((z+dz)/stride)*axis+(x+dx)/stride];
+                int offset=tile.previewOffset(column,tile.baseX()+x+dx,tile.baseZ()+z+dz,1);
+                int shift=0;
+                for (var run:column.runs()) {
+                    int low=Math.max(0,run.bottom()+shift-y), high=Math.min(16,run.top()+offset-y);
+                    shift=offset;
+                    if (low<high) fill(dx,low,dz,dx+side,high,dz+side,palette.map(run.state(),column.biome()));
+                }
+            }
+            var boxes=tile.boxes();
+            for (int i=0;i<indices.size();i++) {
+                long entry=indices.getLong(i);
+                int id=(int)(entry>>>32), bounds=(int)entry;
+                int x0=bounds&15, low=bounds>>4&15, z0=bounds>>8&15;
+                int x1=1+(bounds>>12&15), high=1+(bounds>>16&15), z1=1+(bounds>>20&15);
+                var state=boxes.state(id);
+                if ((x+x0)/stride==(x+x1-1)/stride && (z+z0)/stride==(z+z1-1)/stride) {
+                    var biome=tile.columns()[((z+z0)/stride)*axis+(x+x0)/stride].biome();
+                    fill(x0,low,z0,x1,high,z1,palette.map(state,biome));
+                    continue;
+                }
+                for(int v=z0;v<z1;) {
+                    int vz=Math.min(z1,((z+v)/stride+1)*stride-z);
+                    for(int u=x0;u<x1;) {
+                        int ux=Math.min(x1,((x+u)/stride+1)*stride-x);
+                        var biome=tile.columns()[((z+v)/stride)*axis+(x+u)/stride].biome();
+                        fill(u,low,v,ux,high,vz,palette.map(state,biome));
+                        u=ux;
+                    }
+                    v=vz;
+                }
+            }
+            try {
+                int count=0;
+                for(int i=0;i<4096;i++) if ((int)ID.invokeExact(words[i])!=0) count++;
+                POSITION.invokeExact(section,(tile.baseX()+x)>>4,y>>4,(tile.baseZ()+z)>>4);
+                COUNT.invokeExact(section,count);
+                REDUCE.invokeExact(section,mapper);
+            } catch(Throwable t) { throw failure(t); }
+        }
+
+        private void fill(int x,int y,int z,int right,int top,int back,long value) {
+            if (right==16 && x==0 && back==16 && z==0) {
+                Arrays.fill(words,y<<8,top<<8,value);
+                return;
+            }
+            for(int h=y;h<top;h++) for(int row=z;row<back;row++) {
+                int base=(h<<8)|(row<<4);
+                for(int i=base+x;i<base+right;i++)words[i]=value;
+            }
+        }
+
+        // Ground snow is owned by the terrain pass. Check the actual fine
+        // support, including snow exactly on a section boundary.
+        boolean crownSnow(PredictionVoxySource.Tile tile, int x, int y, int z, int side) {
+            int baseX=x&15, baseZ=z&15, baseY=y&15;
+            for (int h=baseY;h<baseY+side;h++) for(int v=baseZ;v<baseZ+side;v++)
+                for(int u=baseX;u<baseX+side;u++) {
+                    int at=h*256+v*16+u;
+                    if (words[at]==air) continue;
+                    var layer=state(words[at]);
+                    if (layer==null || !layer.is(Blocks.SNOW)) continue;
+                    if (h>0) {
+                        var below=state(words[at-256]);
+                        if (below!=null && (below.is(BlockTags.LEAVES)||below.is(BlockTags.LOGS))) return true;
+                    } else {
+                        int px=x+u-baseX, pz=z+v-baseZ;
+                        tile.featureIndex().intersect(px,y-1,pz,px+1,y,pz+1,hits);
+                        if (!hits.isEmpty()) {
+                            var below=tile.boxes().state(hits.getInt(hits.size()-1));
+                            if (below.is(BlockTags.LEAVES)||below.is(BlockTags.LOGS)) return true;
+                        }
+                    }
+                }
+            return false;
+        }
+
+        long cell(int level,int x,int y,int z) {
+            try { return (long) GET.invokeExact(section,level,x,y,z); }
+            catch(Throwable t) { throw failure(t); }
+        }
+
+        BlockState state(long value) {
+            try {
+                int id=(int)ID.invokeExact(value);
+                return id==0 ? null : (BlockState)STATE.invokeExact(mapper,id);
+            } catch(Throwable t) { throw failure(t); }
+        }
     }
 }

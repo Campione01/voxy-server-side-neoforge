@@ -436,7 +436,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         int[] capTop=new int[1024],probes=new int[1024],probeTop=new int[1024],probeVoxel=new int[1024];
         BlockState[] probeState=new BlockState[1024];
         String[] probeBiome=new String[1024];
-        final BitSet authored=new BitSet();
+        final BitSet authored=new BitSet(), woodCaps=new BitSet();
         final ArrayList<Tile> featureTiles=new ArrayList<>(),templateTiles=new ArrayList<>();
         final PredictionVoxyMaterials materials=new PredictionVoxyMaterials();
         final it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<Column> mappedColumns=
@@ -459,7 +459,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         void clear() {
             int columns=mappedColumns.size();
             Arrays.fill(owners,null);Arrays.fill(featureOwners,null);Arrays.fill(templateOwners,null);featureTiles.clear();templateTiles.clear();mappedColumns.clear();featureContributors.clear();columnPages.clear();
-            canopy.clear();authored.clear();Arrays.fill(probeState,null);Arrays.fill(probeBiome,null);
+            canopy.clear();authored.clear();woodCaps.clear();Arrays.fill(probeState,null);Arrays.fill(probeBiome,null);
             materials.clear();mappedRunCount=0;
             if(mappedRuns.length>65536)mappedRuns=new long[4096];
             if(columns>4096)mappedColumns.trim(4096);
@@ -551,6 +551,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     private void cacheMapped(long pos, SectionBuild build, dev.xantha.vss.compat.VoxySectionData data) {
         long bytes = data.bytes();
         if (bytes > sectionLimit) return;
+        while (!mipPages.isEmpty() && mappedBytes + mipBytes + bytes > sectionLimit)
+            releaseMip(mipPages.pollFirstEntry().getValue());
         while (mapped.size() >= mappedLimit || mappedBytes + bytes > sectionLimit) evictMapped();
         var retention = retainSection(bytes);
         if (retention == null) return;
@@ -1249,7 +1251,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 area.minX() - 16, height[0] - 16, area.minZ() - 16,
                 area.maxX() + 16, height[1] + 16, area.maxZ() + 16,change);
     }
-    synchronized long bytes() { return tileBytes + mappedBytes + columnBytes + faceBytes; }
+    synchronized long bytes() { return tileBytes + mappedBytes + columnBytes + faceBytes + mipBytes; }
     synchronized Map<String, Object> diagnostics() {
         return Map.ofEntries(Map.entry("voxelTiles",tiles.size()),Map.entry("terrainBytes",tileBytes-featureBytes-featureIndexBytes),
                 Map.entry("pendingRetirements",retirements.size()),
@@ -1258,7 +1260,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 Map.entry("cachedSections", mapped.size()), Map.entry("cacheHits", cacheHits.sum()), Map.entry("sectionBuilds", sectionBuilds.sum()), Map.entry("lightingBuilds", lightingBuilds.sum()),
                 Map.entry("coalescedReads", coalesced.sum()), Map.entry("emptyReads", emptyReads.sum()),
                 Map.entry("inFlightSections", activeSectionBuilds),
-                Map.entry("mappedBytes", mappedBytes),Map.entry("sectionCacheLimit",sectionLimit),
+                Map.entry("mappedBytes", mappedBytes),Map.entry("mipBytes",mipBytes),Map.entry("mipHits",mipHits),Map.entry("sectionCacheLimit",sectionLimit),
                 Map.entry("cachedColumns",columnCachedCount),Map.entry("columnCacheLimit",columnLimit),Map.entry("faceCacheLimit",faceLimit), Map.entry("cacheEvictions", mappedEvictions), Map.entry("cacheInvalidations", mappedInvalidations),
                 Map.entry("columnSecondChances",columnSecondChances),Map.entry("columnCacheBytes",columnBytes),Map.entry("columnBuilds",columnBuilds.sum()),
                 Map.entry("invalidationCandidates",cachedPositions.candidates()),Map.entry("indexedCachedPositions",cachedPositions.size()),
@@ -1332,6 +1334,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         section.retention().close();
     }
     private void clearMapped() { mapped.values().forEach(this::releaseMapped); mapped.clear(); probation.clear(); protectedMapped.clear();
+        while (!mipPages.isEmpty()) releaseMip(mipPages.pollFirstEntry().getValue());
         buildingSections.clear();
         notifyAll();
         protectedBytes=0;
@@ -1819,6 +1822,105 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if(result[(z-z0)*stride+x-x0]==null)result[(z-z0)*stride+x-x0]=tile;
         }
     }
+    // A page holds only sparse canopy outputs, never the source tile, its
+    // mapper or the fine scratch grid. Share the mapped-section byte budget.
+    private record MipKey(PredictionTileKey tile,int x,int y,int z) {}
+    private record CachedMip(long revision,PredictionFarProjection.NativeMip.Page page,
+                             VoxyPredictionBridge.Retention retention) {}
+    private final LinkedHashMap<MipKey,CachedMip> mipPages=new LinkedHashMap<>(16,.75f,true);
+    private long mipBytes, mipHits;
+
+    private void releaseMip(CachedMip entry) {
+        mipBytes-=entry.page.bytes();
+        entry.retention.close();
+    }
+
+    private synchronized PredictionFarProjection.NativeMip.Page lookupMip(
+            VoxyPredictionBridge.Mapper mapper,Tile tile,MipKey key) {
+        if (mapper!=lastMapper || tiles.get(key.tile)!=tile) return null;
+        var entry=mipPages.get(key);
+        if (entry==null || entry.revision!=mapVersions.get(key.tile)) return null;
+        mipHits++;
+        return entry.page;
+    }
+
+    private synchronized void rememberMip(VoxyPredictionBridge.Mapper mapper,Tile tile,MipKey key,
+                                          PredictionFarProjection.NativeMip.Page page) {
+        if (closed || mapper!=lastMapper || tiles.get(key.tile)!=tile) return;
+        // Paired levels are opportunistic: never evict a rendered section to admit one.
+        long limit=Math.min(64L<<10,sectionLimit-mappedBytes);
+        if (page.bytes()>limit) return;
+        var old=mipPages.remove(key);
+        if (old!=null) releaseMip(old);
+        while (mipBytes+page.bytes()>limit) releaseMip(mipPages.pollFirstEntry().getValue());
+        var lease=retainSection(page.bytes());
+        if (lease!=null) {
+            mipPages.put(key,new CachedMip(mapVersions.get(key.tile),page,lease));
+            mipBytes+=page.bytes();
+        }
+    }
+
+    private void reduceCanopy(VoxyPredictionBridge.Mapper mapper,Object nativeMapper, VolumeScratch scratch,
+                              int bx,int by,int bz,int step,int width,int face,int x0,int x1,int y0,int y1,int z0,int z1,
+                              long[] result,long air,PredictionVoxyLighting lighting,PredictionSnowDiagnostics.Draw trace) {
+        final int side=PredictionFarProjection.NativeMip.PAGE;
+        int stride=x1-x0, level=Integer.numberOfTrailingZeros(step);
+        PredictionFarProjection.NativeMip mip=null;
+        for (Tile tile:scratch.templateTiles) {
+            if (tile.levels()==null || tile.features().isEmpty()) continue;
+            int left=Math.max(tile.baseX(),bx+x0*step), right=Math.min(tile.baseX()+tile.span(),bx+x1*step);
+            int near=Math.max(tile.baseZ(),bz+z0*step), far=Math.min(tile.baseZ()+tile.span(),bz+z1*step);
+            if (left>=right || near>=far) continue;
+            for(int pz=near&-side;pz<far;pz+=side) for(int px=left&-side;px<right;px+=side) {
+                int minX=(Math.max(px,left)-bx)/step, maxX=(Math.min(px+side,right)-bx)/step;
+                int minZ=(Math.max(pz,near)-bz)/step, maxZ=(Math.min(pz+side,far)-bz)/step;
+                boolean owned=false;
+                for(int z=minZ;z<maxZ && !owned;z++) for(int x=minX;x<maxX;x++)
+                    if (scratch.templateOwners[(z-z0)*stride+x-x0]==tile) { owned=true; break; }
+                if(!owned)continue;
+                for (int py=(by+y0*step)&-side;py<by+y1*step;py+=side) {
+                    var key=new MipKey(tile.key(),px,py,pz);
+                    var page=lookupMip(mapper,tile,key);
+                    if(mip==null)mip=new PredictionFarProjection.NativeMip(nativeMapper,scratch.materials,air);
+                    if(page==null) {
+                        // On a face or a lighting halo only visit complete 16-cubes
+                        // intersecting this read. A partial page is never published.
+                        int u0=Math.max(0,left-px)&-16, u1=Math.min(side,right-px+15)&-16;
+                        int v0=Math.max(0,by+y0*step-py)&-16, v1=Math.min(side,by+y1*step-py+15)&-16;
+                        int w0=Math.max(0,near-pz)&-16, w1=Math.min(side,far-pz+15)&-16;
+                        page=mip.page(tile,px-tile.baseX(),py,pz-tile.baseZ(),u0,v0,w0,u1,v1,w1);
+                        if(page==null) continue;
+                        if(u1-u0==side && v1-v0==side && w1-w0==side)
+                            rememberMip(mapper,tile,key,page);
+                    }
+                    for (int n=0;n<page.positions().length;n++) {
+                        int at=page.positions()[n];
+                        if ((at>>12)!=level-3) continue;
+                        int x=(px+((at&15)<<3)-bx)>>level;
+                        int z=(pz+((at>>4&15)<<3)-bz)>>level;
+                        int y=(py+((at>>8&15)<<3)-by)>>level;
+                        if (x<x0 || x>=x1 || z<z0 || z>=z1 || y<y0 || y>=y1) continue;
+                        int i=(z-z0)*stride+x-x0;
+                        if (scratch.templateOwners[i]!=tile) continue;
+                        int index=outputIndex(width,face,x,y,z);
+                        if (result[index]!=air && !scratch.woodCaps.get(index)) continue;
+                        long word=page.values()[n];
+                        result[index]=word;
+                        if (lighting!=null) lighting.opacity[index]=lighting.opacity(mip.state(word));
+                        if (trace!=null) {
+                            trace.winner(i,y,tile);
+                            trace.write(i,y,mip.state(word),word);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean woody(BlockState state) {
+        return state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS);
+    }
+
     private final PredictionSnowDiagnostics.CanopyLog canopyLog = new PredictionSnowDiagnostics.CanopyLog();
     private void buildVolume(int bx, int by, int bz, int step, int width, VoxyPredictionBridge.Mapper mapper,
                              List<Tile> snapshot, long[] result, PredictionVoxyLighting lighting) {
@@ -1959,6 +2061,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if(vegetationVisible(tile,featureOwners[(z-z0)*(x1-x0)+x-x0],bx+x*step+step/2,bz+z*step+step/2)) {contributes=true;break;}
             if(contributes)contributors.merge(tile,2,(a,b)->a|b);
         }
+        Object nativeMapper = step == 8 || step == 16 ? mapper.nativeMapper() : null;
+        int level = Integer.numberOfTrailingZeros(step);
         int queryBottom = by + y0 * step, queryTop = by + y1 * step;
         // Clip vegetation to the actual footprint before reducing it to a material.
         // Finer partial blocks override overlapping coarse blocks, never their unknown air.
@@ -1981,9 +2085,20 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (!projected && view != null && tile.template(featureIndex)) continue;
             boolean city = !projected && featureIndex < tile.cityFeatures();
             if ((contribution & (city ? 1 : 2)) == 0) continue;
-            int fx=features.coordinate(featureIndex,0),fy=features.coordinate(featureIndex,1),fz=features.coordinate(featureIndex,2);
-            int ex=features.coordinate(featureIndex,3),ey=features.coordinate(featureIndex,4),ez=features.coordinate(featureIndex,5);
+            int fx=features.coordinate(featureIndex,0), fz=features.coordinate(featureIndex,2);
+            int ex=features.coordinate(featureIndex,3), ez=features.coordinate(featureIndex,5);
             BlockState state=features.state(featureIndex);
+            // The legacy pass still owns snow and terrain tint. A single-column
+            // placement that misses its probe cannot affect either. Reject it
+            // before vertical clipping, biome lookup or material mapping.
+            if(nativeMapper!=null && !city && !projected && ex==fx+1 && ez==fz+1) {
+                int dx=tile.baseX()+fx-bx, dz=tile.baseZ()+fz-bz;
+                int col=((dz>>level)-z0)*(x1-x0)+(dx>>level)-x0;
+                int local=(dx&(step-1))|((dz&(step-1))<<16);
+                if(scratch.probes[col]!=local && (woody(state) || state.getFluidState().isEmpty()
+                        && (!state.blocksMotion() || state.is(Blocks.SNOW)))) continue;
+            }
+            int fy=features.coordinate(featureIndex,1),ey=features.coordinate(featureIndex,4);
             boolean template = projected || tile.template(featureIndex);
             boolean compactPreview = template && !tile.templateFits(step);
             if (compactPreview) {
@@ -2087,6 +2202,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             var hit = entry.getValue();
             var state = hit.snowState != null && hit.snow >= hit.top ? hit.snowState : hit.state;
             if (state == null) continue;
+            if (nativeMapper!=null && woody(state)) {
+                Tile owner=templateOwners[index%area];
+                if (owner!=null && owner.levels()!=null) continue;
+            }
             result[index] = cachedMapper.map(state, hit.biome);
             if(trace!=null)trace.write(index%area,index/area,state,result[index]);
             if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
@@ -2123,6 +2242,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 biome = column.biome();
             }
             if (state.isAir() || !state.getFluidState().isEmpty()) continue;
+            // The terrain cap is a surface colour, not an extra canopy voxel.
+            // Preserve it if the native reduction returns no wood above it.
+            if(nativeMapper!=null && templateOwners[i]!=null && templateOwners[i].levels()!=null && woody(state))
+                scratch.woodCaps.set(index);
             long cell = cachedMapper.map(state, biome);
             if (lighting == null && (result[index] & SKY_MASK) < (cell & SKY_MASK))
                 cell = (cell & ~SKY_MASK) | (result[index] & SKY_MASK);
@@ -2130,6 +2253,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if(trace!=null)trace.write(i,y,state,cell);
             if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
         }
+        if(nativeMapper!=null && !scratch.templateTiles.isEmpty())
+            reduceCanopy(mapper,nativeMapper,scratch,bx,by,bz,step,width,face,x0,x1,y0,y1,z0,z1,result,air,lighting,trace);
         // Ancestors cover much larger squares than the requested circle. Clip
         // their terrain and features together, including border-only reads.
         if(window!=null)for(int z=z0;z<z1;z++)for(int x=x0;x<x1;x++)
