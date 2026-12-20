@@ -14,6 +14,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.configurations.*;
+import net.minecraft.world.level.levelgen.feature.trunkplacers.TrunkPlacer;
 import net.minecraft.world.level.levelgen.placement.*;
 
 /** Distant appearance. Immutable captured rules are shared; every build owns its scope and scratch. */
@@ -584,7 +585,15 @@ final class PredictionFarDecoration {
                 @Override public net.minecraft.resources.ResourceLocation predictionDimension() { return context.profile().dimension(); }
                 @Override public boolean isStateAtPosition(BlockPos p,java.util.function.Predicate<BlockState> predicate) {
                     boolean result=super.isStateAtPosition(p,predicate);
-                    if(p.getY()==GROUND_Y-1 && !placed().containsKey(p))soils.add(new GroundCondition(predicate,result));
+                    if (p.getY()==GROUND_Y-1 && !placed().containsKey(p)) {
+                        // TrunkPlacer.setDirtAt asks whether it can leave dirt in
+                        // place. A different answer changes only the subsurface
+                        // write, never whether the tree grows. Keep the actual
+                        // survival predicates, including modded ground filters.
+                        boolean replaceDirt = !result && predicate.getClass().getNestHost()==TrunkPlacer.class
+                                && predicate.test(Blocks.DIRT.defaultBlockState());
+                        if (!replaceDirt) soils.add(new GroundCondition(predicate,result));
+                    }
                     return result;
                 }
                 int writes;

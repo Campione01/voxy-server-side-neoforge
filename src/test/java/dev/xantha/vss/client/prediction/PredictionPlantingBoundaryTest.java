@@ -27,7 +27,10 @@ import net.minecraft.world.level.levelgen.placement.*;
 import org.junit.jupiter.api.Test;
 
 class PredictionPlantingBoundaryTest {
-    @Test void rootsUseSeededClimateInsideAPlainsCellAndLeavesCanCross() {
+    private record Fixture(PredictionFarDecoration catalog, Holder<ConfiguredFeature<?,?>> spruce,
+                           BiomeManager climate, Holder<Biome> forest, Holder<Biome> plains) {}
+
+    private static Fixture fixture() {
         TerrainPredictionFixtures.bootstrap();
         FarVanillaTags.bootstrap();
         long seed = 20261216;
@@ -65,22 +68,36 @@ class PredictionPlantingBoundaryTest {
             @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("wide terrain read"); }
         };
         var climate = new BiomeManager(sampler::noiseBiome, BiomeManager.obfuscateSeed(seed));
+        var model = new PredictionFarDecoration(sampler,true,8);
+        model.initialize(() -> true);
+        return new Fixture(model,spruce,climate,forest,plains);
+    }
+
+    @Test void changingTheDirtWriteDoesNotRejectPodzol() {
+        var data = fixture();
+        var soil = Blocks.PODZOL.defaultBlockState();
+        for (var template : data.catalog.templates.get(data.spruce.value()))
+            assertTrue(PredictionFarDecoration.supportsSoil(template,soil));
+        assertFalse(new PredictionFarDecoration.GroundCondition(b -> b.is(Blocks.GRASS_BLOCK),true).matches(soil));
+    }
+
+    @Test void rootsUseSeededClimateInsideAPlainsCellAndLeavesCanCross() {
+        var data = fixture();
+        var catalog = data.catalog;
         var columns = new PredictionVoxySource.Column[64];
         Arrays.fill(columns,new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64,64,
                 Blocks.GRASS_BLOCK.defaultBlockState())), "minecraft:plains"));
         var base = PredictionFirstPreviewTest.terrain(2, columns);
-        var catalog = new PredictionFarDecoration(sampler,true,8);
-        catalog.initialize(() -> true);
         var session = catalog.session();
         try (var scope = session.enter(() -> true, k -> false, base)) {
             session.usePreviewGround();
             var result = session.generate(base.baseX(),base.baseZ(),base.span(),1,false);
             assertFalse(result.anchors().isEmpty(), "forest strip missing from step 32");
             for (var root : result.anchors())
-                assertSame(forest,climate.getBiome(new BlockPos(root.x(),root.y(),root.z())));
+                assertSame(data.forest,data.climate.getBiome(new BlockPos(root.x(),root.y(),root.z())));
             assertTrue(result.boxes().stream().anyMatch(box -> box.state().is(BlockTags.LEAVES)
-                    && climate.getBiome(new BlockPos(base.baseX()+box.minX(),64,base.baseZ()+box.minZ())) == plains));
-            assertTrue(catalog.templates.get(spruce.value()).stream().flatMap(model -> model.spans().stream())
+                    && data.climate.getBiome(new BlockPos(base.baseX()+box.minX(),64,base.baseZ()+box.minZ())) == data.plains));
+            assertTrue(catalog.templates.get(data.spruce.value()).stream().flatMap(model -> model.spans().stream())
                     .anyMatch(span -> Math.abs(span.x()) == 3 && span.state().is(BlockTags.LEAVES)));
         }
     }
