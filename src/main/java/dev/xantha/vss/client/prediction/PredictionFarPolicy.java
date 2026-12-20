@@ -104,6 +104,7 @@ final class PredictionFarPolicy {
         void admitted(int lod, int ring) {
             int span = VssLodLayout.BASE_TILE_BLOCKS << lod;
             charge(lod, ring, span * span);
+            published(ring);
         }
 
         void charge(int lod, int ring, int area) {
@@ -114,7 +115,10 @@ final class PredictionFarPolicy {
             long floor = charged[size] - 1024L * 1024;
             for (int i = 0; i < SIZES; i++) charged[i] = Math.max(floor, charged[i]);
             cursor[size] = ring % 3 + 1;
-            servedRings |= 1 << ring;
+        }
+
+        void published(int ring) {
+            if (ring != 0) servedRings |= 1 << ring;
         }
     }
 

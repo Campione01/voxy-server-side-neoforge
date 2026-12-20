@@ -28,6 +28,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
@@ -429,14 +430,14 @@ public final class PredictionTileManager implements AutoCloseable {
     private static final long REGION_CACHE_BYTES = 64L * PredictionMemoryBudget.MIB;
     private record ParkedPreview(PredictionFarDecorations owner,
                                  PredictionFarDecorations.PreviewVersion version,
-                                 PredictionFarDecorations.PreviewState state,
+                                 PredictionFarDecorations.PreviewState state, PredictionDecorationRange range,
                                  PredictionMemoryBudget.Reservation charge,long bytes) { }
     private final java.util.LinkedHashMap<PredictionTileKey,ParkedPreview> parkedPreviews =
             new java.util.LinkedHashMap<>();
     private final Map<PredictionTileKey,PreviewTurn> runningPreviews = new java.util.HashMap<>();
     private long parkedPreviewBytes;
     private volatile long previewGeneration;
-    private volatile PredictionWorkView previewView;
+    private final AtomicInteger activeWidePreviews = new AtomicInteger();
 
     private PredictionFarDecorations.PreviewState takePreview(PredictionTileKey key,
             PredictionFarDecorations owner, PredictionFarDecorations.PreviewVersion version) {
@@ -460,17 +461,15 @@ public final class PredictionTileManager implements AutoCloseable {
         while (!parkedPreviews.isEmpty()) discardPreview(parkedPreviews.firstEntry().getKey());
     }
 
-    // Anchor the generation at a material camera change, not at every new
-    // render matrix. Small movements accumulate relative to that anchor.
-    private void previewViewChanged(PredictionWorkView view) {
-        var old=previewView;
-        if (view==old || view!=null && !view.changedFrom(old)) return;
-        synchronized (this) {
-            if (view!=previewView && (view==null || view.changedFrom(previewView))) {
-                previewView=view;
-                resetPreviews();
-            }
-        }
+    // Moving an interior tile within the placement window leaves every
+    // possible anchor unchanged. Boundary tiles still need a fresh mask.
+    private static boolean samePreviewMask(PredictionDecorationRange a, PredictionDecorationRange b,
+                                           PredictionTileKey key) {
+        if (Objects.equals(a,b)) return true;
+        if (a==null || b==null || !a.enabled() || !b.enabled() || a.radius()!=b.radius()) return false;
+        int span=VssLodLayout.BASE_TILE_BLOCKS << key.lod();
+        int x=key.tileX()*span-64, z=key.tileZ()*span-64;
+        return a.contains(x,z,span+128) && b.contains(x,z,span+128);
     }
 
     private synchronized void invalidatePreviewMask(long column) {
@@ -485,21 +484,33 @@ public final class PredictionTileManager implements AutoCloseable {
         final PredictionFarDecorations.PreviewVersion version;
         final java.util.function.BooleanSupplier current;
         final PredictionDecorationRange range;
+        final long revision;
+        final int ring;
         volatile boolean cancelled;
 
         PreviewTurn(PredictionTile base,PredictionFarDecorations owner,BuildSlots slots,
-                    long epoch,int settings,java.util.function.BooleanSupplier current) {
+                    long epoch,int settings,long revision,java.util.function.BooleanSupplier current) {
             this.base=base;
             this.owner=owner;
             this.current=current;
-            range=PredictionDecorationRange.current();
+            this.revision=revision;
+            ring=slots.previewRing;
+            synchronized (PredictionTileManager.this) {
+                var parked=parkedPreviews.get(base.key());
+                range=parked==null ? PredictionDecorationRange.current() : parked.range();
+            }
             version=new PredictionFarDecorations.PreviewVersion(slots.viewGeneration,base.revision(),epoch,settings);
         }
 
         @Override public boolean getAsBoolean() {
             if (cancelled || previewGeneration!=version.viewGeneration() || farDecorations!=owner
-                    || ready.get(base.key())!=base || decorationRange!=range)
+                    || ready.get(base.key())!=base || !samePreviewMask(range,decorationRange,base.key()))
                 throw new PredictionDemandChanged("preview-changed");
+            // Once a wide segment owns the state, finish it even if the camera
+            // turns. Demand is checked again before taking the next segment.
+            if (horizonKey(base.key()))
+                return captureContentCurrent(base.key(),version.captureGeneration(),revision)
+                        && !voxyOwnedTiles.contains(base.key());
             return current.getAsBoolean();
         }
 
@@ -528,12 +539,11 @@ public final class PredictionTileManager implements AutoCloseable {
                     check();
                     if (result.next()==null) return result.tile();
                     long bytes=result.retainedBytes();
-                    while (!parkedPreviews.isEmpty() && (parkedPreviews.size()>=32
-                            || bytes>REGION_CACHE_BYTES-parkedPreviewBytes))
-                        discardPreview(parkedPreviews.firstEntry().getKey());
+                    // Preserve paid work. Limit new starts at admission; an
+                    // existing continuation still pays its actual memory cost.
                     if (!workspace.retain(bytes)) throw new PredictionWorkDeferred();
                     workspace.completeBuild(bytes,0,false);
-                    parkedPreviews.put(base.key(),new ParkedPreview(owner,version,result.next(),workspace,bytes));
+                    parkedPreviews.put(base.key(),new ParkedPreview(owner,version,result.next(),range,workspace,bytes));
                     parkedPreviewBytes+=bytes;
                     parked=true;
                     return null;
@@ -726,10 +736,17 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean seamPreviewDue = true;
     private int seamProbe;
 
+    // A single edge preview may use an otherwise free surface slot during a
+    // wide region (including its final merge). No extra worker or CPU lease.
+    private boolean seamPreviewPermit() {
+        int active = activeFarPreviews.get();
+        return active == 0 || active == 1 && activeWidePreviews.get() == 1;
+    }
+
     private boolean preferFirstSeamPreview() {
         return seamPreviewDue && seamProbe < seamCandidates.size() && generationReady
                 && coverageEstablished() && generationEnqueues >= nextSeamTurn
-                && generationEnqueues >= nextCanopyTurn && activeFarPreviews.get() == 0
+                && generationEnqueues >= nextCanopyTurn && seamPreviewPermit()
                 && !startupCacheActive();
     }
     private final Set<PredictionTileKey> runningTileBuilds = ConcurrentHashMap.newKeySet();
@@ -799,7 +816,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     || !effectivelyDesired(key) || !seamTarget(key) || !retryReady(key) || idleWork(key)) continue;
             boolean plants = tile != null && !PredictionSurfaceRefinement.pending(tile) && surfaceBuildReady(key)
                     && !farTemplatePreview(key) && !useFarSurface(key);
-            boolean preview = !plants && bareSeam(key, tile) && activeFarPreviews.get() == 0
+            boolean preview = !plants && bareSeam(key, tile) && seamPreviewPermit()
                     && generationEnqueues >= nextCanopyTurn && !startupCacheActive()
                     && (covered || diskCache != null && restoreQueueEmpty() && cachePending.isEmpty()
                     && !new SurfaceCacheAttempt(captureEpochs.getOrDefault(key, 0L), meshRevision.get(), surfaceSettings)
@@ -1022,7 +1039,8 @@ public final class PredictionTileManager implements AutoCloseable {
         synchronized void admit(PredictionTileKey key,long now) {
             var r=active.get(key);
             if (r==null) return;
-            r.admission=now; r.built=r.snow=r.end=0; admitted++;
+            if (r.admission==0) r.admission=now;
+            admitted++;
         }
         synchronized void built(PredictionTileKey key,long revision,long now) {
             var r=active.get(key);
@@ -1045,10 +1063,14 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         synchronized String drain(long now,PredictionVoxyWorkPreparation.Previews queue,Set<PredictionTileKey> pending) {
+            return drain(now,queue,pending,Set.of());
+        }
+        synchronized String drain(long now,PredictionVoxyWorkPreparation.Previews queue,
+                                  Set<PredictionTileKey> pending,Set<PredictionTileKey> parked) {
             var top=slow.clone();
             for (var it=active.values().iterator();it.hasNext();) {
                 Trace r=it.next();
-                if (!queue.contains(r.key) && !pending.contains(r.key)) { it.remove(); continue; }
+                if (!queue.contains(r.key) && !pending.contains(r.key) && !parked.contains(r.key)) { it.remove(); continue; }
                 insert(top,r,now);
             }
             var out=new StringBuilder(", firstPreview(candidate/admitted/published/pending/dropped)=")
@@ -1167,7 +1189,7 @@ public final class PredictionTileManager implements AutoCloseable {
         nextRingReport = now + TimeUnit.MINUTES.toNanos(1);
         dev.xantha.vss.common.VSSLogger.warn(scan.finish(dimension, pending, runningTileBuilds, coveredPreviewsRetired)
                 + ", " + memoryBudget.budgetSummary() + ", " + voxelWriteSummary()
-                + residentSummary(scan) + previewTimeline.drain(now,canopyWork,pending));
+                + residentSummary(scan) + previewTimeline.drain(now,canopyWork,pending,parkedPreviews.keySet()));
     }
 
     // Counted only while farDiagnostics is on; each report starts a new interval.
@@ -1234,7 +1256,7 @@ public final class PredictionTileManager implements AutoCloseable {
             var ahead=admitFlight(cx,cz,until);
             if (ahead!=Admission.DEFERRED) return ahead==Admission.QUEUED;
         }
-        // Borrow a preview opportunity, never a terrain turn or a second slot.
+        // Check the edge before spending a reserved wide turn.
         // A successful edge preview leaves the outstanding ring reservation due.
         if (preferFirstSeamPreview()) {
             var first = admitSeam(cx, cz, until, true);
@@ -1247,7 +1269,7 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         var seam = admitSeam(cx, cz, until);
         if (seam != Admission.DEFERRED) return seam == Admission.QUEUED;
-        if (!reserved && !canopyWork.isEmpty() && activeFarPreviews.get()==0 && generationEnqueues>=nextCanopyTurn) {
+        if (!reserved && (!canopyWork.isEmpty() || !parkedPreviews.isEmpty()) && activeFarPreviews.get()==0 && generationEnqueues>=nextCanopyTurn) {
             var preview = admitCanopy(cx,cz,until);
             if (preview != Admission.DEFERRED) return preview == Admission.QUEUED;
         }
@@ -1443,9 +1465,22 @@ public final class PredictionTileManager implements AutoCloseable {
     private int nextFarRing = 1;
     private boolean canopyTurn;
 
+    // A yielded key stays in the manager, independent of asynchronous hint
+    // replacement. Each successful slice rejoins the tail of this bounded FIFO.
+    private PredictionTileKey wideContinuation() {
+        for (var key : parkedPreviews.keySet()) {
+            if (!pending.contains(key) && effectivelyDesired(key) && viewWork(key,true)
+                    && !scheduledOccluded.contains(key) && retryReady(key) && !captureHandoff.blocked(key)
+                    && farTemplatePreview(key) && surfaceBuildReady(key)
+                    && (voxyDetail(key) || coverageEstablished()
+                        && (ordinaryTargets.containsKey(key) || surfaceDesired.contains(key)))) return key;
+        }
+        return null;
+    }
+
     private boolean farTurnDue() {
         return generationEnqueues >= nextFarTurn && coverageEstablished() && workView != null
-                && canopyWork.firstInRing(nextFarRing) != null;
+                && (wideContinuation()!=null || canopyWork.firstInRing(nextFarRing)!=null);
     }
 
     private Admission admitCanopy(int cx,int cz,long until) {
@@ -1454,6 +1489,12 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean reserved = farTurnDue();
         int start = nextFarRing;
         try {
+            var resume = wideContinuation();
+            var head = reserved ? null : canopyWork.peekFirst();
+            if (resume!=null && (reserved || head==null || horizonKey(head)) && System.nanoTime()<until) {
+                var admission=enqueue(resume,cx,cz,true);
+                if (admission!=Admission.DEFERRED) return admission;
+            }
             for (int i=0; i<16 && !canopyWork.isEmpty() && System.nanoTime()<until; i++) {
                 var key = reserved ? canopyWork.firstInRing(start) : canopyWork.peekFirst();
                 if (key == null) break;
@@ -1784,14 +1825,12 @@ public final class PredictionTileManager implements AutoCloseable {
     void setWorkView(PredictionWorkView view) {
         // Render projection includes zoom/bob/tilt; the tick camera is a startup fallback.
         if (workView == null || !workView.freshRender(System.nanoTime())) {
-            previewViewChanged(view);
             workView = view;
         }
     }
 
     void setRenderWorkView(PredictionWorkView view) {
         if (!closed) {
-            previewViewChanged(view);
             if (view != null && view.changedFrom(workView)) loadingDisplayCurrent = false;
             workView = view;
             if (dispatch.pending() || refillGeneration || refillCache) serviceCompletions();
@@ -1997,7 +2036,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 || !java.util.Objects.equals(buildFocus, focus);
         boolean distanceReduced = nextLayout.maxDistanceBlocks() < layout.maxDistanceBlocks();
         int settings = surfaceSettings();
-        if (changed) resetPreviews();
+        if (settings!=surfaceSettings || nextLayout.trees()!=layout.trees()) resetPreviews();
         if (settings != surfaceSettings) {
             surfaceSettings = settings; meshRevision.incrementAndGet();
             synchronized (surfaceContextLock) {
@@ -2030,20 +2069,6 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean ownershipChanged = refreshUploadedOwnership();
         boolean planChanged = publishPlan(now);
         boolean demandChanged = publishViewWork();
-        if (!parkedPreviews.isEmpty()) {
-            // Drop lost demand even when no new preview is ever admitted.
-            var it=parkedPreviews.entrySet().iterator();
-            while (it.hasNext()) {
-                var entry=it.next();
-                var key=entry.getKey();
-                if (effectivelyDesired(key) && farTemplatePreview(key) && viewWork(key,true)) continue;
-                var saved=entry.getValue();
-                it.remove();
-                parkedPreviewBytes-=saved.bytes();
-                saved.state().discard();
-                saved.charge().close();
-            }
-        }
         boolean priorityChanged = visibilityFeedback != lastScheduledVisibility;
         publishLoadingWork();
         int tick=selectionTicks++;
@@ -2073,7 +2098,6 @@ public final class PredictionTileManager implements AutoCloseable {
     private synchronized void abandonOldViewWork() {
         flight.reset(); flightWork=List.of(); nextFlightTurn=generationEnqueues;
         voxyDemandNeedsSync = true;
-        resetPreviews();
         voxySource.navigate(++navigationGeneration);
         waits.clear();
         refillGeneration = refillCache = false;
@@ -2438,7 +2462,8 @@ public final class PredictionTileManager implements AutoCloseable {
         // A memory handoff bypasses normal lane selection. Preserve the first-display turn here too.
         if (target==null && generationEnqueues>=nextCanopyTurn && activeFarPreviews.get()==0) {
             boolean reserved = farTurnDue();
-            var first = reserved ? canopyWork.firstInRing(nextFarRing) : canopyWork.peekFirst();
+            var first = wideContinuation();
+            if (first==null) first = reserved ? canopyWork.firstInRing(nextFarRing) : canopyWork.peekFirst();
             if (first!=null && !pending.contains(first) && effectivelyDesired(first) && viewWork(first,true)
                     && (voxyDetail(first) || previewDemand(first)) && (!reserved || firstPreviewRing(first) != 0)
                     && retryReady(first) && farTemplatePreview(first) && surfaceBuildReady(first)
@@ -2830,6 +2855,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (timeline!=null) timeline.snow(tile.key(),tile.revision(),System.nanoTime());
                 boolean invalidated = dirtyTiles.contains(tile.key());
                 if (!publishTileLocked(tile,reservation,revision,captureEpoch,surface,refreshAncestors,stored,error)) return false;
+                if (turn!=null) canopyWork.published(turn.ring);
                 if (!sameDisplay) {
                     if (restoring) restoredSnow.add(tile.key());
                     else restoredSnow.remove(tile.key());
@@ -2870,10 +2896,11 @@ public final class PredictionTileManager implements AutoCloseable {
             return false;
         }
         if (captureEpoch != captureEpochs.getOrDefault(tile.key(), 0L)) captureCancelledBuilds.incrementAndGet();
+        boolean finishingWide = surface && horizonKey(tile.key()) && runningPreviews.containsKey(tile.key());
         if (closed || captureHandoff.blocked(tile.key()) || revision != meshRevision.get()
                 || surface && !decorationAllowed(tile.key())
                 || captureEpoch != captureEpochs.getOrDefault(tile.key(), 0L)
-                || !effectivelyDesired(tile.key())
+                || !finishingWide && !effectivelyDesired(tile.key())
                 || !reservation.retain(tile.retainedHeapBytes())) {
             return false;
         }
@@ -2882,7 +2909,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (surface && placementRange != null && !placementRange.covers(decorationRange)
                 && !placementRange.contains(tile.baseBlockX(), tile.baseBlockZ(), tile.spanBlocks())) return false;
         // Allow only a first, incomplete preview in the exact band. Recheck against live camera and resident.
-        if(surface && tile.data().voxyTile.approximateDecorations() && !farRegion(tile.key())
+        if(surface && !finishingWide && tile.data().voxyTile.approximateDecorations() && !farRegion(tile.key())
                 && (tile.data().voxyTile.surfaceComplete() || !farTemplatePreview(tile.key())))return false;
         PredictionTile current = ready.get(tile.key());
         if(tile.data().voxyTile.approximateDecorations() && current!=null
@@ -3208,7 +3235,8 @@ public final class PredictionTileManager implements AutoCloseable {
         var next = PredictionDecorationRange.at(x, z);
         var previous = decorationRange;
         if (next.equals(previous)) return;
-        resetPreviews();
+        for (var key : List.copyOf(parkedPreviews.keySet()))
+            if (!samePreviewMask(parkedPreviews.get(key).range(),next,key)) discardPreview(key);
         decorationRange = next;
         boolean settingsChanged = next.enabled() != previous.enabled() || next.radius() != previous.radius();
         if (settingsChanged) { planning.invalidate(); selectionTicks = 0; scheduleAgain = true; }
@@ -4259,6 +4287,7 @@ public final class PredictionTileManager implements AutoCloseable {
         final boolean farCompletion;
         final boolean farPreview;
         final int previewRing;
+        boolean wide;
         final long viewGeneration = previewGeneration;
         final AtomicBoolean held = new AtomicBoolean(true);
         BuildSlots(boolean surface, boolean farCompletion, boolean farPreview, int previewRing) {
@@ -4271,6 +4300,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (!held.compareAndSet(true, false)) return;
             if (surface) activeSurfaceBuilds.decrementAndGet();
             if (farCompletion) activeFarCompletions.decrementAndGet();
+            if (wide) activeWidePreviews.decrementAndGet();
             if (farPreview) activeFarPreviews.decrementAndGet();
             activeDetailBuilds.decrementAndGet();
         }
@@ -4300,7 +4330,15 @@ public final class PredictionTileManager implements AutoCloseable {
         // while nearby terrain waits, then allow the normal surface concurrency.
         // Other surface and renderer lanes can also submit templates. Do not
         // let a second wide parent take the slot where a smaller one can run.
-        if (farPreview && activeFarPreviews.get() != 0 && (nearWaiting
+        boolean wide = farPreview && horizonKey(key);
+        if (wide && (activeFarPreviews.get()!=0 || generationEnqueues<nextCanopyTurn
+                || !parkedPreviews.containsKey(key) && (wideContinuation()!=null
+                    || parkedPreviews.size()>=32 || parkedPreviewBytes>=REGION_CACHE_BYTES))) {
+            admissionReasons[ADMIT_NO_SURFACE_SLOT].increment();
+            return null;
+        }
+        boolean edge = seamTurn && key.equals(seamPreviewKey) && seamPreviewPermit();
+        if (farPreview && !edge && activeFarPreviews.get() != 0 && (activeWidePreviews.get()!=0 || nearWaiting
                 || farTurnDue() || canopyWork.hasSmallerVisible(key.lod()))) {
             admissionReasons[ADMIT_NO_SURFACE_SLOT].increment();
             return null;
@@ -4316,7 +4354,10 @@ public final class PredictionTileManager implements AutoCloseable {
         if (surface) activeSurfaceBuilds.incrementAndGet();
         if (farCompletion) activeFarCompletions.incrementAndGet();
         if (farPreview) activeFarPreviews.incrementAndGet();
-        return new BuildSlots(surface, farCompletion, farPreview, farPreview ? firstPreviewRing(key) : 0);
+        var slots = new BuildSlots(surface, farCompletion, farPreview, farPreview ? firstPreviewRing(key) : 0);
+        slots.wide = wide;
+        if (wide) activeWidePreviews.incrementAndGet();
+        return slots;
     }
 
     private void refreshMediumCoverage(List<PredictionTileKey> leaves) {
@@ -5258,10 +5299,12 @@ public final class PredictionTileManager implements AutoCloseable {
                     PredictionVoxySource.Tile surfaceVoxels;
                     if (previewSurface) {
                         var turn=new PreviewTurn(previousTerrain,farDecorations(),buildSlots,captureEpoch,
-                                buildSurfaceSettings,()->currentSurface.getAsBoolean() && farTemplatePreview(key));
-                        var part=turn.owner.previewRegion(base,previousTerrain.samples(),cities,tileLayout.trees(),
-                                editedCells::contains,turn,turn.version,turn.begin(),REGION_AREA,Long.MAX_VALUE);
-                        surfaceVoxels=turn.finish(part,buildSlots,reservation);
+                                buildSurfaceSettings,revision,()->currentSurface.getAsBoolean() && farTemplatePreview(key));
+                        try (var scope=turn.range.enter()) {
+                            var part=turn.owner.previewRegion(base,previousTerrain.samples(),cities,tileLayout.trees(),
+                                    editedCells::contains,turn,turn.version,turn.begin(),REGION_AREA,Long.MAX_VALUE);
+                            surfaceVoxels=turn.finish(part,buildSlots,reservation);
+                        }
                     } else if (approximateSurface) {
                         var completion = farDecorations().build(base,cities,tileLayout.trees(),
                                 editedCells::contains,()->currentSurface.getAsBoolean() && farRegion(key),true,null);
@@ -5665,7 +5708,8 @@ public final class PredictionTileManager implements AutoCloseable {
             if (buildSlots!=null && buildSlots.farPreview) {
                 canopyAdmissions++;
                 nextCanopyTurn=generationEnqueues+3;
-                // Reserve a turn here. Charge the actual region only upon its return.
+                // Move the admission cursor for fairness after a refusal. The
+                // served mask changes only when a preview actually publishes.
                 int ring = buildSlots.previewRing;
                 seamPreviewDue = !seamTurn;
                 seamProbe = 0;

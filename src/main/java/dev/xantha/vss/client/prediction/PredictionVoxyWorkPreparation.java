@@ -104,6 +104,7 @@ final class PredictionVoxyWorkPreparation {
         void charge(PredictionTileKey key, int ring, int area) {
             rotation.charge(key.lod(), ring, area);
         }
+        void published(int ring) { rotation.published(ring); }
         boolean hasSmallerVisible(int lod) {
             int size = PreviewRotation.size(lod);
             if (size == 0) return false;

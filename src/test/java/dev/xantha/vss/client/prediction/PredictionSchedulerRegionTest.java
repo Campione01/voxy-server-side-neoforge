@@ -26,6 +26,9 @@ class PredictionSchedulerRegionTest {
     private final AtomicInteger weather=new AtomicInteger();
     private PredictionTileManager manager;
     private PredictionTile base;
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory;
+    private PredictionDiskCache disk;
+    private ClientTerrainSampler sampler;
     private ThreadPoolExecutor executor;
     private VSSClientConfig saved;
 
@@ -41,8 +44,10 @@ class PredictionSchedulerRegionTest {
         VSSClientConfig.CONFIG.predictionDecorations=true;
         VSSClientConfig.CONFIG.predictionFarDecorations=true;
         VSSClientConfig.CONFIG.predictionExactDistanceBlocks=1024;
+        VSSClientConfig.CONFIG.predictionDistanceBlocks=8192;
+        VSSClientConfig.CONFIG.predictionDecorationDistanceChunks=0;
         var profile=new DimensionProfile(Level.OVERWORLD.location(),42,-64,384,"noise","minecraft:overworld",1);
-        var sampler=new ClientTerrainSampler(42,profile) {
+        sampler=new ClientTerrainSampler(42,profile) {
             @Override boolean stagedSurface() {return true;}
             @Override boolean supportsFarDecorations() {return true;}
             @Override List<String> cacheBiomes() {return List.of(FOREST);}
@@ -51,7 +56,8 @@ class PredictionSchedulerRegionTest {
                 return false;
             }
         };
-        manager=new PredictionTileManager(Level.OVERWORLD,sampler,memory,null,cpu);
+        disk=new PredictionDiskCache(directory,1);
+        manager=new PredictionTileManager(Level.OVERWORLD,sampler,memory,disk,cpu);
         var tree=new PredictionFarDecoration.Template(List.of(
                 new PredictionFarDecoration.Span(0,0,7,11,Blocks.CHERRY_LEAVES.defaultBlockState())),11,true,Set.of());
         set(manager,"farDecorations",PredictionFirstPreviewTest.service(sampler,tree,1.5));
@@ -86,21 +92,27 @@ class PredictionSchedulerRegionTest {
         assertTrue(started.await(5,TimeUnit.SECONDS));
     }
 
-    @AfterEach void cleanup() {
+    @AfterEach void cleanup() throws Exception {
         try { if(manager!=null)manager.close(); }
-        finally { release.countDown(); VSSClientConfig.CONFIG=saved; }
+        finally { release.countDown(); VSSClientConfig.CONFIG=saved; PredictionCacheTestFiles.awaitBackgroundClose(); }
     }
 
     private void turn() throws Exception {
+        // As in production, a preview turn follows the intervening admissions.
+        set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+        turn(KEY,true);
+    }
+
+    private void turn(PredictionTileKey key,boolean supplyHint) throws Exception {
         var hint=PredictionTileManager.class.getDeclaredMethod("queueSurfaceCompletion",PredictionTileKey.class);
         var admit=PredictionTileManager.class.getDeclaredMethod("admitCanopy",int.class,int.class,long.class);
         hint.setAccessible(true); admit.setAccessible(true);
         synchronized(manager) {
-            hint.invoke(manager,KEY);
+            if (supplyHint) hint.invoke(manager,key);
             assertEquals("QUEUED",admit.invoke(manager,0,0,Long.MAX_VALUE).toString());
         }
         var task=(PredictionTask)executor.getQueue().remove();
-        assertEquals(KEY,get(task,"key"));
+        assertEquals(key,get(task,"key"));
         task.run();
         assertEquals(0,manager.pendingCount());
         assertEquals(0,memory.activeBuildCount());
@@ -136,21 +148,94 @@ class PredictionSchedulerRegionTest {
         assertEquals(1,((LongAdder)get(manager,"publishedTileCount")).sum());
     }
 
-    @Test void viewAndCaptureDiscardOnlyOwnedProgressAndReleaseItsCharge() throws Exception {
+    @Test void viewKeepsProgressButCaptureReleasesIt() throws Exception {
         turn();
         var first=get(parked().get(KEY),"state");
-        manager.setWorkView(view(8.25));
-        assertSame(first,get(parked().get(KEY),"state"));
         manager.setWorkView(view(32));
-        assertNull(get(first,"work"));
-        assertTrue(parked().isEmpty());
-        assertEquals(0,memory.usedBytes());
+        assertTrue(parked().containsKey(KEY),"view motion must not discard a valid region");
+        assertSame(first,get(parked().get(KEY),"state"));
+        var move=PredictionTileManager.class.getDeclaredMethod("refreshDecorations",double.class,double.class);
+        move.setAccessible(true);
+        move.invoke(manager,40.,8.);
+        assertSame(first,get(parked().get(KEY),"state"));
         turn();
+        assertNull(get(first,"work"));
         var second=get(parked().get(KEY),"state");
         manager.capturedTerrainChanged(0,64);
         assertNull(get(second,"work"));
         assertTrue(parked().isEmpty());
         assertEquals(0,memory.usedBytes());
         assertSame(base,manager.readyTiles().iterator().next());
+    }
+
+    @Test void onlyPublicationServesTheRing() throws Exception {
+        var rotation=get(get(manager,"canopyWork"),"rotation");
+        turn();
+        assertEquals(0,get(rotation,"servedRings"),"a yield is not coverage");
+        for(int i=0;i<3;i++)turn();
+        assertEquals(2,get(rotation,"servedRings"));
+    }
+
+    @Test void aRequeueKeepsTheOriginalTimeline() throws Exception {
+        var timeline=new PredictionTileManager.PreviewTimeline();
+        timeline.candidate(KEY,1,1);
+        timeline.admit(KEY,10);
+        timeline.built(KEY,5,20);
+        timeline.admit(KEY,30);
+        var trace=((Map<?,?>)get(timeline,"active")).get(KEY);
+        assertEquals(10L,get(trace,"admission"));
+        assertEquals(20L,get(trace,"built"));
+    }
+
+    @Test void aWideTurnDoesNotBlockAnEligibleSeamPermit() throws Exception {
+        var reserve=PredictionTileManager.class.getDeclaredMethod("tryReserveBuildSlots",PredictionTileKey.class,
+                boolean.class,boolean.class);
+        reserve.setAccessible(true);
+        var prefer=PredictionTileManager.class.getDeclaredMethod("preferFirstSeamPreview");
+        prefer.setAccessible(true);
+        set(manager,"seamCandidates",List.of(new PredictionTileKey(Level.OVERWORLD,0,2,0)));
+        try(var held=(AutoCloseable)reserve.invoke(manager,KEY,true,false)) {
+            assertNotNull(held);
+            assertTrue((boolean)prefer.invoke(manager),"seam may compete for free CPU and surface capacity");
+        }
+    }
+
+    @Test void wideResumeSurvivesHintReplacementAndReopensFromV13() throws Exception {
+        var key=new PredictionTileKey(Level.OVERWORLD,0,2,4);
+        var raw=new PredictionVoxySource.Tile(key,0,2048,1024,8,128,base.data().voxyTile.columns(),List.of(),1024);
+        var initial=new PredictionTile(key,base.heights(),base.groundHeights(),base.samples(),
+                PredictionVoxelData.forVoxy(raw),base.depthBound(),0,12,8,128);
+        var ready=(Map<PredictionTileKey,PredictionTile>)get(manager,"ready");
+        ready.put(key,initial);
+        ((Set<PredictionTileKey>)get(manager,"desiredKeys")).add(key);
+        ((Set<PredictionTileKey>)get(manager,"voxyDetailTargets")).add(key);
+        var hint=PredictionTileManager.class.getDeclaredMethod("queueSurfaceCompletion",PredictionTileKey.class);
+        hint.setAccessible(true);
+        for (int n=0;n<16;n++) {
+            set(manager,"generationEnqueues",16L*(n+1));
+            if(n>0) hint.invoke(manager,KEY); // A new closer wide tile is always available.
+            turn(key,n==0);
+            if(n<15) assertSame(initial,ready.get(key));
+        }
+        var published=ready.get(key).data().voxyTile;
+        assertEquals(1,PredictionVoxelCache.stage(published));
+        assertTrue(published.hasVegetation());
+        assertNotNull(published.levels());
+        assertEquals(1L,((LongAdder)get(manager,"publishedTileCount")).sum());
+        int settings=(int)get(manager,"surfaceSettings");
+        byte[] identity=PredictionVoxelCache.identity(sampler);
+        disk.flush();
+        manager.close();
+        manager=null;
+        try(var reopened=new PredictionDiskCache(directory,1);
+            var lease=reopened.lease(PredictionDiskCache.Key.voxels(0,2,4))) {
+            var saved=reopened.readVoxels(lease,key,settings,identity);
+            assertNotNull(saved);
+            var stored=saved.voxels();
+            assertEquals(1,PredictionVoxelCache.stage(stored));
+            assertEquals(published.boxes(),stored.boxes());
+            assertEquals(published.levels(),stored.levels());
+            System.out.println("WIDE V13 stage=1 boxes="+stored.boxCount()+" features="+stored.templateFeatures());
+        }
     }
 }
