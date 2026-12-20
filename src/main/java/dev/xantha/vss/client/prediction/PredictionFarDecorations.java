@@ -86,35 +86,152 @@ final class PredictionFarDecorations {
                     session.useAnchorGrid(rust, ground);
             }
             var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
-            var retained=base.withVegetation(fallback,cities,complete);
-            if(scattered!=null) {
-                woodyAnchors.add(session.woodyCount);
-                scatteredBoxes.add(scattered.boxes().size());
-            }
-            var boxes=new PredictionVoxyBoxes.Builder();
-            // City box offsets retain their documented prefix; actual fallback edits win over scattered templates.
-            boxes.addRange(retained.features(),0,retained.cityFeatures());
-            if(scattered!=null) {
-                boxes.addAll(scattered.boxes());
-            } else if(!regenerate) boxes.addRange(base.features(),base.cityFeatures(),base.cityFeatures()+base.templateFeatures());
-            int templateFeatures=boxes.size()-retained.cityFeatures();
-            // A geometric upgrade replaces templates; completed fallback placement stays immutable.
-            if(base.approximateDecorations() && (base.surfaceComplete() || !complete))
-                boxes.addRange(base.features(),base.cityFeatures()+base.templateFeatures(),base.features().size());
-            else if(!complete)boxes.addRange(base.features(),base.cityFeatures(),base.features().size());
-            else boxes.addRange(retained.features(),retained.cityFeatures(),retained.features().size());
-            if(!current.getAsBoolean())throw new java.util.concurrent.CancellationException("far decoration changed");
-            if(complete)builds.increment();else previews.increment();
-            var tile = new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),base.step(),
-                    base.columns(),boxes.build(),base.terrainBytes(),complete || base.surfaceComplete(),retained.cityFeatures(),null,true,
-                    regenerate?base.step():base.decorationStep(),templateFeatures,
-                    regenerate ? session.levels : base.levels());
-            return new Completion(tile, fallback);
+            return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,session.levels);
         } finally {
             long elapsed=System.nanoTime()-start;
             if(complete)nanos.add(elapsed);else previewNanos.add(elapsed);
         }
     }
+    private Completion assemble(PredictionVoxySource.Tile base,
+            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, BooleanSupplier current,
+            boolean complete, boolean regenerate, PredictionVegetation.Tile fallback,
+            PredictionFarDecoration.Result scattered, long woody, PredictionFarProjection.Levels levels) {
+        var retained=base.withVegetation(fallback,cities,complete);
+        if(scattered!=null) {
+            woodyAnchors.add(woody);
+            scatteredBoxes.add(scattered.boxes().size());
+        }
+        var boxes=new PredictionVoxyBoxes.Builder();
+        // City box offsets retain their documented prefix; actual fallback edits win over scattered templates.
+        boxes.addRange(retained.features(),0,retained.cityFeatures());
+        if(scattered!=null) {
+            boxes.addAll(scattered.boxes());
+        } else if(!regenerate) boxes.addRange(base.features(),base.cityFeatures(),base.cityFeatures()+base.templateFeatures());
+        int templateFeatures=boxes.size()-retained.cityFeatures();
+        // A geometric upgrade replaces templates; completed fallback placement stays immutable.
+        if(base.approximateDecorations() && (base.surfaceComplete() || !complete))
+            boxes.addRange(base.features(),base.cityFeatures()+base.templateFeatures(),base.features().size());
+        else if(!complete)boxes.addRange(base.features(),base.cityFeatures(),base.features().size());
+        else boxes.addRange(retained.features(),retained.cityFeatures(),retained.features().size());
+        if(!current.getAsBoolean())throw new java.util.concurrent.CancellationException("far decoration changed");
+        if(complete)builds.increment();else previews.increment();
+        var tile = new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),base.step(),
+                base.columns(),boxes.build(),base.terrainBytes(),complete || base.surfaceComplete(),retained.cityFeatures(),null,true,
+                regenerate?base.step():base.decorationStep(),templateFeatures,
+                regenerate ? levels : base.levels());
+        return new Completion(tile, fallback);
+    }
+
+    /** Caller epochs cover the view, terrain (including halo/cities), edited chunks and settings. */
+    record PreviewVersion(long viewGeneration, long baseVersion, long captureGeneration, int settings) { }
+    record PreviewSegment(int area, long elapsedNanos, long retainedBytes, PreviewState next,
+                          PredictionVoxySource.Tile tile) { }
+
+    private final Object previewOwner = new Object();
+
+    /** Single-owner handoff. No callback, sampler, session, base or ground array is retained. */
+    static final class PreviewState {
+        private final Object owner;
+        private final PredictionTileManager.PredictionTileKey key;
+        private final int x, z, span, step;
+        private final boolean trees;
+        private final PreviewVersion version;
+        private final PredictionDecorationRange range;
+        private PredictionFarProjection.Regions work;
+
+        private PreviewState(Object owner, PredictionVoxySource.Tile base, boolean trees, PreviewVersion version,
+                             PredictionFarProjection.Regions work) {
+            this.owner = owner;
+            this.key = base.key();
+            this.x = base.baseX();
+            this.z = base.baseZ();
+            this.span = base.span();
+            this.step = base.step();
+            this.trees = trees;
+            this.version = version;
+            this.range = PredictionDecorationRange.current();
+            this.work = work;
+        }
+
+        void discard() { work = null; }
+
+        private PredictionFarProjection.Regions take(Object owner, PredictionVoxySource.Tile base,
+                                                     boolean trees, PreviewVersion version) {
+            var pending = work;
+            discard();
+            if (pending == null || this.owner != owner || !key.equals(base.key())
+                    || x != base.baseX() || z != base.baseZ() || span != base.span() || step != base.step()
+                    || this.trees != trees || !this.version.equals(version)
+                    || !java.util.Objects.equals(range, PredictionDecorationRange.current()))
+                throw new java.util.concurrent.CancellationException("stale preview region");
+            return pending;
+        }
+    }
+
+    private static void checkPreview(BooleanSupplier current) {
+        if (Thread.currentThread().isInterrupted() || !current.getAsBoolean())
+            throw new java.util.concurrent.CancellationException("far preview changed");
+    }
+
+    /**
+     * Charge actual square blocks. An expired deadline or insufficient credit leaves
+     * the next region untouched. Snow and publication belong to the caller, once.
+     */
+    PreviewSegment previewRegion(PredictionVoxySource.Tile base, ClientColumnSample[] ground,
+            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, boolean trees,
+            LongPredicate captured, BooleanSupplier current, PreviewVersion version,
+            PreviewState resume, int areaAllowance, long deadlineNanos) {
+        long start = System.nanoTime();
+        var work = resume == null ? new PredictionFarProjection.Regions(base.span())
+                : resume.take(previewOwner, base, trees, version);
+        checkPreview(current);
+        int area = 0, side = PredictionFarProjection.Regions.SIDE;
+        boolean regenerate = !base.approximateDecorations() || base.needsDecorationRefinement()
+                || PredictionDecorationRange.partial(base);
+        PredictionFarDecoration session = null;
+        PredictionFarDecoration.Result scattered = null;
+        while (work.cursor < work.across * work.across) {
+            int dx = work.cursor % work.across * side, dz = work.cursor / work.across * side;
+            int cost = Math.min(side, base.span()-dx) * Math.min(side, base.span()-dz);
+            if (areaAllowance - area < cost || deadlineNanos != Long.MAX_VALUE && System.nanoTime()-deadlineNanos >= 0) {
+                checkPreview(current);
+                var next = new PreviewState(previewOwner, base, trees, version, work);
+                long elapsed = System.nanoTime()-start;
+                previewNanos.add(elapsed);
+                return new PreviewSegment(area, elapsed, 160L + work.retainedBytes(), next, null);
+            }
+            if (trees && regenerate) {
+                if (session == null) session = models(current).session();
+                try (var scope = session.enter(current, captured, base)) {
+                    if (base.step() > 16) session.usePreviewGround(ground);
+                    else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
+                        session.useAnchorGrid(rust, ground);
+                    scattered = session.generateRegion(work);
+                }
+            } else work.cursor++;
+            area += cost;
+            checkPreview(current);
+        }
+        PredictionVoxySource.Tile tile;
+        if (scattered != null && base.features().isEmpty()) {
+            // There is no city prefix or exact suffix to splice. Keep the
+            // just-packed pages instead of copying every fine box again.
+            tile = new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),
+                    base.step(),base.columns(),scattered.boxes(),base.terrainBytes(),base.surfaceComplete(),0,
+                    null,true,base.step(),scattered.boxes().size(),session.levels);
+            checkPreview(current);
+            woodyAnchors.add(work.woody);
+            scatteredBoxes.add(scattered.boxes().size());
+            previews.increment();
+        } else {
+            tile = assemble(base,cities,current,false,regenerate,PredictionVegetation.Tile.EMPTY,
+                    scattered,work.woody,session == null ? null : session.levels).tile();
+        }
+        long elapsed = System.nanoTime()-start;
+        previewNanos.add(elapsed);
+        return new PreviewSegment(area, elapsed, tile.bytes(), null, tile);
+    }
+
     void invalidate(int x,int z) { var value=vegetation;if(value!=null)value.invalidate(x,z); }
     java.util.Map<String,Object> catalog() {
         var active = models;
