@@ -12,10 +12,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
@@ -123,7 +127,10 @@ final class PredictionTreeModels {
             if (!ground.is(BlockTags.DIRT) || !ground.getFluidState().isEmpty()
                     || !level.getFluidState(pos).isEmpty()) return;
             int variant = variant(level.getSeed(), pos);
-            List<Cell> model = model(feature, ground, variant);
+            var decoration = level instanceof PredictionDecorationLevel d ? d : null;
+            List<Cell> model = model(new Key(feature, ground, variant,
+                    decoration == null ? null : decoration.getBiome(pos),
+                    decoration == null ? null : decoration.predictionDimension()));
             if (model.isEmpty()) {
                 fallbacks.increment();
                 placeExact(feature,level,random,pos);
@@ -145,8 +152,7 @@ final class PredictionTreeModels {
         } else PredictionConfiguredFeaturePlacement.place(feature,level,generator,random,pos);
     }
 
-    private List<Cell> model(ConfiguredFeature<?, ?> feature, BlockState ground, int variant) {
-        Key key = new Key(feature, ground, variant);
+    private List<Cell> model(Key key) {
         synchronized (models) {
             var result = models.get(key);
             if (result != null) { hits.increment(); return result; }
@@ -158,7 +164,7 @@ final class PredictionTreeModels {
             }
             long start = System.nanoTime();
             List<Cell> result;
-            try { result = build(feature, ground, variant); }
+            try { result = build(key); }
             finally { builds.increment(); buildNanos.add(System.nanoTime() - start); }
             synchronized (models) {
                 models.put(key, result);
@@ -172,10 +178,23 @@ final class PredictionTreeModels {
         }
     }
 
-    private List<Cell> build(ConfiguredFeature<?, ?> feature, BlockState ground, int variant) {
-        long seed = mix(0x565353545245454CL ^ variant);
-        var level = new FeatureStampLevel(seed, access, ground) {
+    private List<Cell> build(Key key) {
+        ConfiguredFeature<?, ?> feature = key.feature;
+        long seed = mix(0x565353545245454CL ^ key.variant);
+        var level = new FeatureStampLevel(seed, access, key.ground) {
+            // A reusable model has one biome: the predicted planting site, never the stamp's synthetic origin.
+            private final BiomeManager biomes = key.biome == null ? null : new BiomeManager(this, getSeed());
             private int writes;
+            @Override public ResourceLocation predictionDimension() { return key.dimension; }
+            @Override public BiomeManager getBiomeManager() {
+                return biomes == null ? super.getBiomeManager() : biomes;
+            }
+            @Override public Holder<Biome> getNoiseBiome(int x, int y, int z) {
+                return key.biome == null ? super.getNoiseBiome(x, y, z) : key.biome;
+            }
+            @Override public Holder<Biome> getUncachedNoiseBiome(int x, int y, int z) {
+                return getNoiseBiome(x, y, z);
+            }
             @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursion) {
                 if (++writes > 32_768 || Math.abs(pos.getX()) > 15 || Math.abs(pos.getZ()) > 15
                         || pos.getY() < GROUND_Y - 1 || pos.getY() > GROUND_Y + 63)
@@ -270,6 +289,7 @@ final class PredictionTreeModels {
         return x ^ (x >>> 31);
     }
 
-    private record Key(ConfiguredFeature<?, ?> feature, BlockState ground, int variant) { }
+    private record Key(ConfiguredFeature<?, ?> feature, BlockState ground, int variant,
+                       Holder<Biome> biome, ResourceLocation dimension) { }
     private record Cell(BlockPos offset, BlockState state) { }
 }
