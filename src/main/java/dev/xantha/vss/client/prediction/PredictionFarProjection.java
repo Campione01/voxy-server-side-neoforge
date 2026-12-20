@@ -387,6 +387,107 @@ final class PredictionFarProjection {
     }
     record Views(PredictionVoxyBoxes fine, Levels levels) { }
 
+    // A continuation owns only data. In particular Build has a worker callback,
+    // a capture predicate and a terrain reference and must never escape a segment.
+    static final class Regions {
+        static final int SIDE = 256;
+        // capture() permits offsets up to 24 blocks in either direction, including rotations.
+        private static final int REACH = 24;
+        final int across;
+        private final Part[] parts;
+        private final HashMap<TemplateKey, Geometry> geometry = new HashMap<>();
+        private long bytes;
+        int cursor;
+        long woody;
+
+        Regions(int span) {
+            across = Math.ceilDiv(span, SIDE);
+            parts = new Part[(span / CHUNK) * (span / CHUNK)];
+            bytes = 192L + 4L * parts.length;
+        }
+
+        // Roots in the outer halo belong to the nearest edge region. Clip
+        // their output at the original tile boundary, never at a region edge.
+        int owner(int dx, int dz) {
+            return Math.clamp(dz / SIDE, 0, across-1) * across + Math.clamp(dx / SIDE, 0, across-1);
+        }
+
+        private record Input(long order, Placement placement) implements Comparable<Input> {
+            @Override public int compareTo(Input other) { return Long.compare(order, other.order); }
+        }
+
+        private static final class Part implements Comparable<Part> {
+            final int index;
+            final int last;
+            long first = Long.MAX_VALUE;
+            ArrayList<Input> inputs = new ArrayList<>();
+            long inputBytes = 64;
+            long[] masks;
+
+            Part(int index, int last) { this.index = index; this.last = last; }
+
+            // The old LinkedHashMap first encounters chunks in grid, candidate,
+            // then chunk Z/X order. That order also controls packed page boundaries.
+            @Override public int compareTo(Part other) {
+                int order = Long.compare(first, other.first);
+                return order == 0 ? Integer.compare(index, other.index) : order;
+            }
+        }
+
+        private void add(int index, int chunks, long order, Placement placement, Geometry value) {
+            var part = parts[index];
+            if (part == null) {
+                int last = owner((index % chunks + 1)*CHUNK-1 + REACH, (index / chunks + 1)*CHUNK-1 + REACH);
+                parts[index] = part = new Part(index, last);
+                bytes += 64 + part.inputBytes;
+            }
+            if (geometry.putIfAbsent(placement.template, value) == null) bytes += 96 + value.bytes();
+            part.first = Math.min(part.first, order);
+            part.inputs.add(new Input(order, placement));
+            long additional = 32 + placement.bytes();
+            bytes += additional;
+            part.inputBytes += additional;
+        }
+
+        // Includes the storage pinned by the continuation, even if some
+        // template geometry is also still resident in the world cache.
+        long retainedBytes() { return bytes; }
+
+        private void closeChunks(Build build) {
+            var local = new HashMap<Phase, Stencil>();
+            var placements = new ArrayList<Placement>();
+            var masks = new it.unimi.dsi.fastutil.longs.LongArrayList();
+            for (var part : parts) {
+                if (part == null || part.last != cursor) continue;
+                build.check.run();
+                part.inputs.sort(null);
+                placements.clear();
+                for (var input : part.inputs) placements.add(input.placement);
+                // Only the two frontier strips can still receive roots from
+                // later regions. Release resolved placements before yielding.
+                var occupancy = build.resolvePart(placements, geometry, local);
+                part.inputs = null;
+                masks.clear();
+                for (var e : occupancy.cells.long2ObjectEntrySet()) {
+                    long p = e.getLongKey();
+                    int pos = BlockPos.getY(p) << 8 | BlockPos.getZ(p) << 4 | BlockPos.getX(p);
+                    var cell = e.getValue();
+                    material(masks, pos, cell.firstState, cell.firstMask);
+                    if (cell.otherMasks != null) for (var m : cell.otherMasks.int2LongEntrySet())
+                        material(masks, pos, m.getIntKey(), m.getLongValue());
+                }
+                part.masks = masks.toLongArray();
+                bytes += 16 + part.masks.length * 8L - part.inputBytes;
+            }
+            cursor++;
+        }
+
+        private static void material(it.unimi.dsi.fastutil.longs.LongArrayList masks, int pos, int state, long mask) {
+            masks.add((long)pos << 32 | (state & 0xffffffffL));
+            masks.add(mask);
+        }
+    }
+
     final class Build {
         private final int bx, bz, chunks, step;
         private final PredictionVoxySource.Tile ground;
@@ -398,6 +499,8 @@ final class PredictionFarProjection {
         private final int[] supports;
         private final boolean[] supportKnown;
         long emitted;
+        Regions regions;
+        long order;
 
         Build(int bx, int bz, int span, int step, PredictionVoxySource.Tile ground,
               LongPredicate captured, Runnable check) {
@@ -457,9 +560,34 @@ final class PredictionFarProjection {
                         extensions[i] = top;
                     }
                 }
-                inputs.computeIfAbsent(index, ignored -> new ArrayList<>()).add(
-                        new Placement(key, px, anchor.y(), pz, extensions));
+                var placement = new Placement(key, px, anchor.y(), pz, extensions);
+                if (regions != null) regions.add(index, chunks, order, placement, geometry);
+                else inputs.computeIfAbsent(index, ignored -> new ArrayList<>()).add(placement);
             }
+        }
+
+        private Occupancy resolvePart(List<Placement> placements, Map<TemplateKey, Geometry> geometry,
+                                      Map<Phase, Stencil> local) {
+            return resolve(placements, geometry, local, check, false);
+        }
+
+        boolean closeRegion() {
+            // Fine terrain tiles normally fit in a single region. Keep the
+            // subdivision path and its global packed-position sort intact.
+            if (step < FINE) {
+                if (++regions.cursor < regions.across * regions.across) return false;
+                localGeometry.putAll(regions.geometry);
+                for (var part : regions.parts) {
+                    if (part == null) continue;
+                    part.inputs.sort(null);
+                    var list = new ArrayList<Placement>(part.inputs.size());
+                    for (var input : part.inputs) list.add(input.placement);
+                    inputs.put(part.index, list);
+                }
+                return true;
+            }
+            regions.closeChunks(this);
+            return regions.cursor == regions.across * regions.across;
         }
 
         // One clipped union and one anchor selection for all display steps.
@@ -472,6 +600,33 @@ final class PredictionFarProjection {
             var far = new PredictionVoxyBoxes.Builder();
             var cells8 = new Long2LongOpenHashMap();
             var cells16 = new Long2LongOpenHashMap();
+            if (regions != null) {
+                // Keep the same map growth and iteration history as a whole-tile
+                // pass. Material masks in each fine cell are disjoint: the max
+                // of their sampled heights is the sample of their union.
+                int n = 0;
+                for (var part : regions.parts) if (part != null) regions.parts[n++] = part;
+                Arrays.sort(regions.parts, 0, n);
+                var cell = new FineCell();
+                for (int i = 0; i < n; i++) {
+                    check.run();
+                    var part = regions.parts[i];
+                    int ox = part.index % chunks * CHUNK, oz = part.index / chunks * CHUNK;
+                    for (int j = 0; j < part.masks.length; j += 2) {
+                        int p = (int)(part.masks[j] >> 32);
+                        int x = ox + (p & 15), y = p >> 8, z = oz + (p >> 4 & 15);
+                        cell.firstState = (int)part.masks[j];
+                        cell.firstMask = cell.occupied = part.masks[j+1];
+                        fineMaterial(fine, x, y, z, cell.firstState, cell.firstMask);
+                        sample(cells8, cell, x, y, z, 8);
+                        sample(cells16, cell, x, y, z, 16);
+                    }
+                    part.masks = null;
+                    emit(cells8, middle, 8);
+                    emit(cells16, far, 16);
+                }
+                return new Views(fine.build(), new Levels(middle.build(), far.build(), bottomY, topY, surface));
+            }
             var local = new HashMap<Phase, Stencil>();
             for (var entry : inputs.entrySet()) {
                 check.run();

@@ -721,6 +721,15 @@ final class PredictionFarDecoration {
     }
 
     PredictionFarProjection.Levels levels;
+    private PredictionFarProjection.Regions regions;
+
+    Result generateRegion(PredictionFarProjection.Regions work) {
+        regions = work;
+        var result = generateForMesh(displayGround.baseX(), displayGround.baseZ(),
+                displayGround.span(), Math.min(16, displayGround.step()));
+        work.woody += woodyCount;
+        return result;
+    }
 
     Result generateForMesh(int bx, int bz, int span, int step) {
         return generate(bx, bz, span, step, true, true, false, step >= 4);
@@ -750,7 +759,19 @@ final class PredictionFarDecoration {
         int firstPageX = Math.floorDiv(minX,8);
         var strip = new SelectionPage[Math.floorDiv(maxX,8)-firstPageX+1];
         int stripZ = Integer.MIN_VALUE;
-        for(int gz=minZ;gz<=maxZ;gz++)for(int gx=minX;gx<=maxX;gx++) {
+        int left = minX, right = maxX, near = minZ, far = maxZ;
+        if (regions != null) {
+            projection.regions = regions;
+            int rx = regions.cursor % regions.across, rz = regions.cursor / regions.across;
+            // Each 5-block cell may choose several roots at centre +/- 2.
+            // Keep the full page mask, but inspect only cells touching this region.
+            int size = PredictionFarProjection.Regions.SIDE;
+            if (rx > 0) left = Math.floorDiv(bx + rx*size + 2, 5);
+            if (rz > 0) near = Math.floorDiv(bz + rz*size + 2, 5);
+            if (rx+1 < regions.across) right = Math.floorDiv(bx + (rx+1)*size + 1, 5);
+            if (rz+1 < regions.across) far = Math.floorDiv(bz + (rz+1)*size + 1, 5);
+        }
+        for(int gz=near;gz<=far;gz++)for(int gx=left;gx<=right;gx++) {
             checkCurrent(); anchors++;
             long root=anchorGround.root(gx,gz);
             int anchorX=anchorGround.x(gx,root),anchorZ=anchorGround.z(gz,root);
@@ -788,6 +809,11 @@ final class PredictionFarDecoration {
             for(int i=0;i<candidates.size();i++) {
                 var site=candidates.get(i);
                 int x=site.x,z=site.z;
+                if (regions != null) {
+                    if (regions.owner(x-bx, z-bz) != regions.cursor) continue;
+                    int cell = (gz-minZ)*(maxX-minX+1) + gx-minX;
+                    projection.order = (long)cell << 32 | i;
+                }
                 if(!PredictionDecorationRange.placementPoint(x,z) || isCaptured(x,z))continue;
                 var model=site.model;
                 if(coarse && step>=4 && model.height<=2 && !model.woody){tinyOmitted++;continue;}
@@ -832,6 +858,7 @@ final class PredictionFarDecoration {
                 }
             }
         }
+        if (regions != null && !projection.closeRegion()) return null;
         if (projection != null && meshLevels) {
             var views = projection.finishLevels(previewGround == null ? null : previewGround.surface());
             levels = views.levels();
