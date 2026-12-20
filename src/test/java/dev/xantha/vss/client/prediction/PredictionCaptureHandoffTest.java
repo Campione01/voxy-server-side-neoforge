@@ -426,6 +426,111 @@ class PredictionCaptureHandoffTest {
         }
     }
 
+    @Test void coveredEditCannotRestoreARevokedDependentResident() throws Exception {
+        VSSClientConfig.CONFIG.predictionDistanceBlocks = 1024;
+        var terrain = ridgeTerrain(64);
+        var identity = PredictionVoxelCache.identity(terrain);
+        try (var disk = new PredictionDiskCache(directory,77); var manager = manager(terrain,disk)) {
+            // Keep one resident beyond the active layout to model a covered key
+            // filtered out of captureDependencies while the disk halo still includes it.
+            var key = key(0,0,manager.layout().levelCount());
+            var tile = PredictionVoxelCache.persistable(PredictionVoxelCacheTest.tile(key,64,false),
+                    new PredictionDecorationRange(false,0,0,0));
+            installPreview(manager,tile);
+            int settings = field(manager,"surfaceSettings");
+            var record = PredictionDiskCache.Key.voxels(0,0,key.lod());
+            try (var lease = disk.lease(record)) {
+                assertTrue(disk.writeVoxelsLater(lease,tile,settings,identity).get(10,TimeUnit.SECONDS));
+            }
+            Set<PredictionTileManager.PredictionTileKey> stored = field(manager,"storedTiles");
+            stored.add(key);
+            // Only the second column touches the 64-block edit halo, beyond the 32-block grid.
+            manager.invalidate(new long[]{pack(2,-5),pack(2,-4)});
+            disk.flush();
+            assertFalse(((Set<?>)field(manager,"dirtyTiles")).contains(key));
+            try (var lease = disk.lease(record)) {
+                assertNull(disk.readVoxels(lease,key,settings,identity),
+                        "a filtered resident must not put the pre-edit record back on disk");
+            }
+            assertFalse(stored.contains(key));
+        }
+    }
+
+    @Test void netherFirstCaptureClearsRevokedStorageWithoutDirtyingVolumes() throws Exception {
+        var profile = new dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile(
+                Level.NETHER.location(),42,0,256,"noise","minecraft:nether",77);
+        var terrain = new ClientTerrainSampler(42,profile) {
+            @Override public ClientColumnSample samplePreview(int x,int z,int step) {
+                return PredictionVoxelFixtures.sample(64);
+            }
+        };
+        var budget = new PredictionMemoryBudget(256L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1);
+        try (var disk = new PredictionDiskCache(directory,77);
+             var manager = new PredictionTileManager(Level.NETHER,terrain,budget,disk);
+             var lease = disk.lease(PredictionDiskCache.Key.terrain(0,0,0))) {
+            var key = new PredictionTileManager.PredictionTileKey(Level.NETHER,0,0,0);
+            var tile = PredictionVoxelCacheTest.tile(key,8,true);
+            installPreview(manager,tile);
+            assertTrue(disk.writeTerrainLater(lease,PredictionDeferredCacheWriteTest.terrain(8,64)).get(10,TimeUnit.SECONDS));
+            Set<PredictionTileManager.PredictionTileKey> stored = field(manager,"storedTiles");
+            stored.add(key);
+            assertTrue(manager.captureExactColumn(1,1,data(1)));
+            awaitIdle(manager);
+            disk.flush();
+            assertFalse(lease.valid(),"the first capture revoked the cached grid");
+            assertFalse(((Set<?>)field(manager,"dirtyTiles")).contains(key));
+            assertFalse(stored.contains(key),"an unchanged generated volume no longer has a backing record");
+        }
+    }
+
+    @Test void aTagChangeCannotResignAnOldResidentBeforeTheManagerReset() throws Exception {
+        var terrain = ridgeTerrain(64);
+        try (var disk = new PredictionDiskCache(directory,77); var manager = manager(terrain,disk)) {
+            var key = key(0,0,4);
+            installPreview(manager,purePreview(key));
+            Set<PredictionTileManager.PredictionTileKey> stored = field(manager,"storedTiles");
+            stored.add(key);
+            // Only the client thread observes the changed tags; do not replace the suite's global tag cache.
+            long next = PredictionVegetationTraits.generation()+1;
+            try (var tags = org.mockito.Mockito.mockStatic(PredictionVegetationTraits.class,org.mockito.Mockito.CALLS_REAL_METHODS)) {
+                tags.when(PredictionVegetationTraits::generation).thenReturn(next);
+                manager.invalidate(2,-5);
+                disk.flush();
+                assertFalse(((Set<?>)field(manager,"dirtyTiles")).contains(key));
+                assertFalse(stored.contains(key),"the old resident must not be rewritten under the next tags");
+                assertEquals(0L,((java.util.concurrent.atomic.LongAdder)field(disk,"writes")).sum());
+            }
+        }
+    }
+
+    @Test void oversizeTerrainCallbackRequiresAStillCommittedGrid() throws Exception {
+        // Invoke the actual fallback callback after IO, without allocating millions of features.
+        // Identify it by its captured arguments, independent of the compiler's lambda numbering.
+        var parameters = new Class<?>[]{PredictionTileManager.PredictionTileKey.class,
+                PredictionTileManager.PredictionTile.class,long.class,long.class,Boolean.class};
+        var callback = Arrays.stream(PredictionTileManager.class.getDeclaredMethods())
+                .filter(method -> method.isSynthetic() && Arrays.equals(parameters,method.getParameterTypes()))
+                .findFirst().orElseThrow();
+        callback.setAccessible(true);
+        try (var disk = new PredictionDiskCache(directory,77); var manager = manager(source(),disk)) {
+            var key = key(0,0,0);
+            var tile = PredictionVoxelCacheTest.tile(key,8,true);
+            installPreview(manager,tile);
+            Set<PredictionTileManager.PredictionTileKey> stored = field(manager,"storedTiles");
+            for (boolean revoke : new boolean[]{false,true}) {
+                boolean written;
+                try (var lease = disk.lease(PredictionDiskCache.Key.terrain(0,0,0))) {
+                    written = disk.writeTerrainLater(lease,PredictionDeferredCacheWriteTest.terrain(8,64))
+                            .get(10,TimeUnit.SECONDS);
+                }
+                assertTrue(written);
+                if (revoke) disk.invalidateCapture(1,1);
+                callback.invoke(manager,key,tile,0L,0L,written);
+                assertEquals(!revoke,stored.remove(key),"the fallback must still exist when its callback takes the lock");
+            }
+        }
+    }
+
     @Test void revokedArrivalPendingNeighbourStillInvalidatesWhileOnlyIdlePreviewIsRewritten() throws Exception {
         var terrain = ridgeTerrain(8);
         var identity = PredictionVoxelCache.identity(terrain);

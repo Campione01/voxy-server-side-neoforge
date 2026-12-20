@@ -79,6 +79,8 @@ final class PredictionVoxyWorkPreparation {
         private final List<PredictionSurfaceQueue<PredictionTileKey>> queues = new ArrayList<>(1 + 3 * PreviewRotation.SIZES);
         private PreviewRotation rotation = new PreviewRotation();
         private boolean mediumDue;
+        private List<PredictionTileKey> parents = List.of();
+        List<PredictionTileKey> parents() { return parents; }
         private java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank;
 
         Previews(java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank) {
@@ -94,7 +96,7 @@ final class PredictionVoxyWorkPreparation {
         void add(PredictionTileKey key, PredictionVoxySource.Tile tile, boolean blocked) {
             if (contains(key)) return;
             var p = rank.apply(key);
-            int ring = PredictionFarPolicy.firstRing(tile, p.band(), p.distance());
+            int ring = PredictionFarPolicy.firstRing(tile, p.band(), p.distance(), parents.contains(key));
             // Move local refusals behind the scan window. CPU refusals retain their rank.
             if (blocked && ring != 0) p = new PredictionSurfaceQueue.Priority(p.band(), Double.MAX_VALUE);
             insert(key, ring, p);
@@ -180,10 +182,77 @@ final class PredictionVoxyWorkPreparation {
         List<PredictionTileKey> nearbyRendererGrids() { return List.copyOf(gridQueue); }
         List<PredictionTileKey> surfaces() { return List.copyOf(plants); }
     }
+    // Rank off-thread using only current demand and immutable publications.
+    // A formal empty result is evidence too; never seed over it.
+    private static boolean covered(Input in, PredictionTileKey k) {
+        if (in.residents().voxyOwned().contains(k)) return true;
+        var resident = in.residents().tiles().get(k);
+        if (resident != null && !resident.scopeOnly() && !in.dirty().contains(k)) {
+            var raw = resident.data().voxyTile;
+            if (raw != null && (raw.surfaceComplete() || raw.approximateDecorations() || raw.hasVegetation())) return true;
+        }
+        if (k.lod() == 0) return false;
+        for (int i=0; i<4; i++)
+            if (!covered(in, child(k,i))) return false;
+        return true;
+    }
+
+    private static PredictionTileKey child(PredictionTileKey k, int i) {
+        return new PredictionTileKey(k.dimension(), k.tileX()*2+(i&1), k.tileZ()*2+(i>>1), k.lod()-1);
+    }
+
+    private record Gap(PredictionTileKey key, double score) {
+        int x() { return key.tileX(); }
+        int z() { return key.tileZ(); }
+    }
+
+    private static List<PredictionTileKey> visibleParents(Input in) {
+        if (!in.coverageEstablished() || in.view()==null || in.farRadius()<=0
+                || !in.layout().trees() || in.layout().levelCount()<=3) return List.of();
+        long now=System.nanoTime();
+        var oldest=new HashMap<PredictionTileKey,Long>();
+        for (var demand : List.of(in.targets(),in.surfaces(),in.ordinary())) for (var k : demand) {
+            if (k.lod()<0 || k.lod()>3 || in.band(k)!=PredictionWorkView.VISIBLE) continue;
+            int shift=3-k.lod();
+            var parent = shift==0 ? k : new PredictionTileKey(k.dimension(),k.tileX()>>shift,k.tileZ()>>shift,3);
+            long since=in.rendererDemand().getOrDefault(detail(k),in.parentSince().getOrDefault(k,now));
+            oldest.merge(parent,since,Math::min);
+        }
+        var gaps=new ArrayList<Gap>();
+        for (var entry : oldest.entrySet()) {
+            var k=entry.getKey();
+            double distance=PredictionWorkOrder.distanceSquared(k,in.layout(),in.x(),in.z());
+            int extent = Math.min(2048,in.layout().maxDistanceBlocks());
+            if (distance<=PredictionFarPolicy.DIRECT_BLOCKS*PredictionFarPolicy.DIRECT_BLOCKS || distance>extent*extent
+                    || in.dirty().contains(k) || in.residents().voxyOwned().contains(k)
+                    || PredictionWorkOrder.scoped(k,in.layout(),in.focus())
+                    || in.range()!=null && !in.range().allows(k.tileX()*512,k.tileZ()*512,512)) continue;
+            var tile=in.residents().tiles().get(k);
+            if (tile!=null && (tile.scopeOnly() || !PredictionFarPolicy.preview(tile.data().voxyTile,
+                    in.x(),in.z(),in.farRadius(),false) || tile.data().voxyTile.approximateDecorations()
+                    || tile.data().voxyTile.hasVegetation())) continue;
+            int missing=0;
+            for (int i=0;i<4;i++) {
+                var part=child(k,i);
+                double dx=part.tileX()*256D+128-in.x(), dz=part.tileZ()*256D+128-in.z();
+                if (dx*dx+dz*dz>=512*512 && in.band(part)==PredictionWorkView.VISIBLE && !covered(in,part)) missing++;
+            }
+            if (missing==0 || distance<512*512 && missing<2) continue;
+            double size=PredictionScreenDetail.projected(in.view(),k,in.layout(),in.x(),in.y(),in.z(),
+                    in.pixels(),in.minY(),in.maxY());
+            double age=Math.clamp((now-entry.getValue())/60e9,0.,2.);
+            gaps.add(new Gap(k,size*size*(missing/4.)*(1+age)));
+        }
+        gaps.sort(Comparator.comparingDouble(Gap::score).reversed()
+                .thenComparingInt(Gap::x).thenComparingInt(Gap::z));
+        return gaps.stream().limit(3).map(Gap::key).toList();
+    }
+
     static Result build(Input input) {
         var terrain = new ArrayList<Ranked>();
         var plants = PredictionSurfaceQueue.<PredictionTileKey>preparing();
         var previews = new Previews(null);
+        previews.parents=visibleParents(input);
         var promotions = new ArrayList<PredictionTileKey>();
         // Walk the shared snapshots directly. Older resident previews can enter the exact band
         // even after the native renderer stopped requesting their LOD.
@@ -205,7 +274,7 @@ final class PredictionVoxyWorkPreparation {
                         && PredictionFarPolicy.preview(raw,input.x(),input.z(),input.farRadius(),false)) {
                     int band=input.band(key);
                     double distance=PredictionWorkOrder.distanceSquared(key,input.layout(),input.x(),input.z());
-                    int ring=PredictionFarPolicy.firstRing(raw,band,distance);
+                    int ring=PredictionFarPolicy.firstRing(raw,band,distance,previews.parents.contains(key));
                     if(ring!=0)previews.insert(key,ring,new PredictionSurfaceQueue.Priority(band,distance));
                 }
                 continue;
@@ -240,7 +309,7 @@ final class PredictionVoxyWorkPreparation {
                 plants.insert(key,new PredictionSurfaceQueue.Priority(band*2+(completion?1:0),scoped ? distance
                         : PredictionFarPolicy.surfaceDistance(distance,raw,input.farRadius())));
                 if (farPreview) {
-                    int ring = PredictionFarPolicy.firstRing(raw, band, distance);
+                    int ring = PredictionFarPolicy.firstRing(raw, band, distance, previews.parents.contains(key));
                     if (detail || ring != 0 && input.coverageEstablished() && input.view() != null
                             && (input.ordinary().contains(key) || input.surfaces().contains(key)))
                         previews.insert(key, ring, new PredictionSurfaceQueue.Priority(band, distance));

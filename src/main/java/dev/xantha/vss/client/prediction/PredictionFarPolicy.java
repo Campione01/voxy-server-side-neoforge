@@ -34,11 +34,16 @@ final class PredictionFarPolicy {
 
     // Zero keeps ordinary near-first ordering, including refinements and buffered demand.
     static int firstRing(PredictionVoxySource.Tile tile, int band, double distance) {
+        return firstRing(tile, band, distance, false);
+    }
+
+    static int firstRing(PredictionVoxySource.Tile tile, int band, double distance, boolean visibleFarGap) {
         if (band != PredictionWorkView.VISIBLE || tile == null || tile.surfaceComplete()
                 || tile.approximateDecorations() || tile.hasVegetation()) return 0;
         if (distance >= 2048*2048) return 3;
         if (distance >= 1024*1024) return 2;
         // The wide parent is also the first cover for its far-side children.
+        if (visibleFarGap && tile.span() == 512 && distance > DIRECT_BLOCKS * DIRECT_BLOCKS) return 1;
         return distance >= 512*512 || tile.span() == 1024 ? 1 : 0;
     }
 

@@ -1456,6 +1456,13 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
+    boolean terrainCommitted(Key key) {
+        synchronized (shared) {
+            // Only a successful read or commit records grid quality. Invalidation clears it.
+            return !closed && shared.owner == this && terrainWriteColumns.containsKey(key);
+        }
+    }
+
     private Set<Key> invalidate(Collection<Key> keys, Set<Long> surfaces, Long arrival) {
         synchronized (shared) {
             if (closed || shared.owner != this) return Set.of();
@@ -1699,12 +1706,12 @@ final class PredictionDiskCache implements AutoCloseable {
         invalidateCaptures(it.unimi.dsi.fastutil.longs.LongSets.singleton((long) x << 32 | z & 0xFFFFFFFFL));
     }
 
-    void invalidateCaptures(it.unimi.dsi.fastutil.longs.LongSet columns) {
+    Set<Key> invalidateCaptures(it.unimi.dsi.fastutil.longs.LongSet columns) {
         Set<Key> keys = new HashSet<>();
         // Area mips include captures between grid points. Persisted ancestors follow the same dependency.
         for (long column : columns)
             addAffectedTerrain(keys, (int) (column >> 32), (int) column, false);
-        invalidate(keys);
+        return invalidate(keys, Set.of(), null);
     }
 
     private static boolean captureIntersects(Key key, int x, int z) {
@@ -1721,6 +1728,11 @@ final class PredictionDiskCache implements AutoCloseable {
             for(var record:readAhead.values()) bytes+=record.bytes().length;
             line.append(" readAhead=").append(readAhead.size()).append('/').append(bytes);
         }
+    }
+
+    String writeTotals() {
+        return ", coalescedWrites=" + coalescedWrites.sum() + ", terrainWriteDeferrals=" + terrainWriteDeferrals.sum()
+                + ", deferredEncodes=" + deferredEncodes.sum();
     }
 
     String diagnostics() { return "disk={hits=" + hits.sum() + ",misses=" + misses.sum() + ",writes=" + writes.sum()
