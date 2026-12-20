@@ -136,6 +136,9 @@ final class PredictionDiskCache implements AutoCloseable {
             this.tile=new java.lang.ref.WeakReference<>(tile);
             this.payload=new java.lang.ref.WeakReference<>(tile==null?null:tile.data()); this.result=result;
         }
+        boolean committed() {
+            return result.isDone() && !result.isCompletedExceptionally() && result.getNow(false);
+        }
         byte[] content() {
             var value=payload.get(); return value != null && value.cacheContentIdentity != null
                     ? value.cacheContentIdentity : savedContent;
@@ -1446,9 +1449,17 @@ final class PredictionDiskCache implements AutoCloseable {
         invalidate(keys, surfaces, null);
     }
 
-    private void invalidate(Collection<Key> keys, Set<Long> surfaces, Long arrival) {
+    boolean voxelCommitted(Key key) {
         synchronized (shared) {
-            if (closed || shared.owner != this) return;
+            var stamp = voxelWrites.get(key);
+            return !closed && shared.owner == this && stamp != null && stamp.committed();
+        }
+    }
+
+    private Set<Key> invalidate(Collection<Key> keys, Set<Long> surfaces, Long arrival) {
+        synchronized (shared) {
+            if (closed || shared.owner != this) return Set.of();
+            var revoked = new HashSet<Key>();
             var expanded = new HashSet<>(keys);
             for (Key key : keys) if (key.kind == 0) expanded.add(Key.voxels(key.x,key.z,key.detail));
             for (Key key : expanded) {
@@ -1456,14 +1467,14 @@ final class PredictionDiskCache implements AutoCloseable {
                 // Revoke unverified, pending and raw terrain records as before.
                 if (arrival != null && key.kind == 4 && !shared.active.containsKey(key)) {
                     var stamp = voxelWrites.get(key);
-                    if (stamp != null && stamp.result.isDone() && !stamp.result.isCompletedExceptionally()
-                            && stamp.result.getNow(false) && !PredictionTileManager.arrivalTouches(
+                    if (stamp != null && stamp.committed() && !PredictionTileManager.arrivalTouches(
                                     key.x, key.z, VssLodLayout.BASE_TILE_BLOCKS << key.detail,
                                     stamp.arrivalMargin, arrival)) continue;
                 }
                 readAhead.remove(key);
                 terrainHints.remove(key);
                 if (key.kind == 4) {
+                    revoked.add(key);
                     Key terrain = Key.terrain(key.x,key.z,key.detail);
                     terrainHints.remove(terrain);
                     Entry probingEntry = shared.active.get(terrain);
@@ -1486,6 +1497,7 @@ final class PredictionDiskCache implements AutoCloseable {
                 shared.deleting = true;
                 COMMITS.execute(this::drainInvalidations);
             }
+            return revoked;
         }
     }
 
@@ -1663,15 +1675,15 @@ final class PredictionDiskCache implements AutoCloseable {
         invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton((long)x << 32 | z & 0xffffffffL));
     }
 
-    void invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns) {
-        invalidateChunks(columns, null);
+    Set<Key> invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns) {
+        return invalidateChunks(columns, null);
     }
 
-    void invalidateArrival(long column) {
-        invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(column), column);
+    Set<Key> invalidateArrival(long column) {
+        return invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(column), column);
     }
 
-    private void invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns, Long arrival) {
+    private Set<Key> invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns, Long arrival) {
         var terrain = new HashSet<Key>();
         var surfaces = new HashSet<Long>();
         for (long column : columns) {
@@ -1680,7 +1692,7 @@ final class PredictionDiskCache implements AutoCloseable {
             for (int dz=-2;dz<=2;dz++) for (int dx=-2;dx<=2;dx++)
                 surfaces.add((long)(x+dx) << 32 | (z+dz) & 0xffffffffL);
         }
-        invalidate(terrain,surfaces,arrival);
+        return invalidate(terrain,surfaces,arrival);
     }
 
     void invalidateCapture(int x, int z) {

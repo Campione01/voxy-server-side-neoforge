@@ -3153,7 +3153,13 @@ public final class PredictionTileManager implements AutoCloseable {
                     && captureEpoch==captureEpochs.getOrDefault(tile.key(),0L)
                     && ready.get(tile.key())==tile && !dirtyTiles.contains(tile.key())).thenAccept(written -> {
                 if (written) {
-                    terrainStored(tile.key(),tile.revision(),revision,captureEpoch);
+                    // A capture can revoke a completed lease before this callback
+                    // gets the manager lock, without changing the resident epoch.
+                    synchronized (this) {
+                        var key = tile.key();
+                        if (diskCache.voxelCommitted(PredictionDiskCache.Key.voxels(key.tileX(),key.tileZ(),key.lod())))
+                            terrainStored(key,tile.revision(),revision,captureEpoch);
+                    }
                     if (VSSClientConfig.CONFIG.farDiagnostics) voxelWritesStored.increment();
                 }
             });
@@ -3969,9 +3975,10 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private void capturedTerrainChanged(it.unimi.dsi.fastutil.longs.LongSet columns, boolean worldEdit) {
         boolean arrival = columns instanceof FirstTerrainArrival;
+        Set<PredictionDiskCache.Key> revoked = Set.of();
         if (diskCache != null) {
-            if (arrival) diskCache.invalidateArrival(columns.iterator().nextLong());
-            else if (worldEdit) diskCache.invalidateChunks(columns);
+            if (arrival) revoked = diskCache.invalidateArrival(columns.iterator().nextLong());
+            else if (worldEdit) revoked = diskCache.invalidateChunks(columns);
             else diskCache.invalidateCaptures(columns);
         }
         if (worldEdit) for (long column : columns) {
@@ -4003,6 +4010,17 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             failedAt.remove(key);
             deferredUntil.remove(key);
+        }
+        // The disk halo can include keys outside the filtered dependency
+        // set. Only dirty residents will get a replacement from the planner.
+        for (var record : revoked) {
+            var key = new PredictionTileKey(dimension, record.x(), record.z(), record.detail());
+            var resident = ready.get(key);
+            if (resident == null || dirtyTiles.contains(key)) continue;
+            storedTiles.remove(key);
+            if (pending.contains(key) || captureHandoff.blocked(key) || resident.data().voxyTile == null) continue;
+            persistVoxels(resident, meshRevision.get(), captureEpochs.getOrDefault(key,0L),
+                    surfaceSettings, voxelContentIdentity());
         }
         if (!affected.isEmpty()) invalidateLoadingWork();
     }

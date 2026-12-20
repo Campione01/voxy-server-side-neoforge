@@ -326,4 +326,138 @@ class PredictionCaptureHandoffTest {
             assertTrue(dirty.contains(preview),"explicit notices still revoke placement across the halo");
         }
     }
+
+    // Enter the same locked handoff as drainCaptures after its synchronous
+    // terrain IO. Holding COMMITS before that IO would block the capture itself.
+    private static void firstArrival(PredictionTileManager manager, int x, int z) throws Exception {
+        var ctor = Class.forName(PredictionTileManager.class.getName() + "$FirstTerrainArrival")
+                .getDeclaredConstructor(long.class);
+        ctor.setAccessible(true);
+        var change = PredictionTileManager.class.getDeclaredMethod("capturedTerrainChanged",
+                it.unimi.dsi.fastutil.longs.LongSet.class, boolean.class);
+        change.setAccessible(true);
+        synchronized (manager) { change.invoke(manager, ctor.newInstance(pack(x,z)), true); }
+    }
+
+    private static ClientTerrainSampler ridgeTerrain(int initialAxis) {
+        return new ClientTerrainSampler(42,PredictionDecorationQueryTest.PROFILE) {
+            @Override int initialTerrainCellAxis(int lod) { return initialAxis; }
+        };
+    }
+
+    private static void installPreview(PredictionTileManager manager, PredictionTileManager.PredictionTile tile)
+            throws Exception {
+        var range = PredictionTileManager.class.getDeclaredField("decorationRange");
+        range.setAccessible(true);
+        range.set(manager, new PredictionDecorationRange(true,8192,0,0));
+        Map<PredictionTileManager.PredictionTileKey,PredictionTileManager.PredictionTile> ready=field(manager,"ready");
+        ready.put(tile.key(),tile);
+    }
+
+    @Test void revokedArrivalWriteSurvivesImmediateExitAndReopen() throws Exception {
+        var terrain = ridgeTerrain(8);
+        var identity = PredictionVoxelCache.identity(terrain);
+        var tile = purePreview(key(0,0,4));
+        var record = PredictionDiskCache.Key.voxels(0,0,4);
+        var disk = new PredictionDiskCache(directory,77);
+        int settings;
+        CompletableFuture<Boolean> original;
+        try (var gate = new PredictionDeferredCacheWriteTest.DiskGate();
+             var manager = manager(terrain,disk)) {
+            installPreview(manager,tile);
+            settings = field(manager,"surfaceSettings");
+            try (var lease = disk.lease(record)) {
+                original = disk.writeVoxelsLater(lease,tile,settings,identity);
+            }
+            assertFalse(original.isDone());
+            firstArrival(manager,2,-5);
+            assertFalse(((Set<?>)field(manager,"dirtyTiles")).contains(tile.key()));
+            // close() precedes gate release: no planner tick or synchronous flush can rescue the record.
+        }
+        assertFalse(original.get(10,TimeUnit.SECONDS));
+        ((CompletableFuture<?>)field(disk,"finished")).get(10,TimeUnit.SECONDS);
+        try (var reopened = new PredictionDiskCache(directory,77); var lease = reopened.lease(record)) {
+            var saved = reopened.readVoxels(lease,tile.key(),settings,identity);
+            assertNotNull(saved,"a revoked write must be replaced before the next session");
+            assertTrue(saved.voxels().approximateDecorations());
+            assertEquals(16,saved.voxels().step());
+            assertNotNull(saved.voxels().levels());
+        }
+    }
+
+    @Test void revokedArrivalReadStampProtectsIdleThenRewritesWhenOutsideDependencySet() throws Exception {
+        var terrain = ridgeTerrain(64);
+        var identity = PredictionVoxelCache.identity(terrain);
+        var tile = purePreview(key(0,0,4));
+        var record = PredictionDiskCache.Key.voxels(0,0,4);
+        try (var disk = new PredictionDiskCache(directory,77); var lease = disk.lease(record)) {
+            int settings = 3 | PredictionVoxelCache.SURFACE_PREVIEW_VERSION
+                    | PredictionVegetation.runtimeSettings(Level.OVERWORLD.location());
+            assertTrue(disk.writeVoxelsLater(lease,tile,settings,identity).get(10,TimeUnit.SECONDS));
+        }
+        var disk = new PredictionDiskCache(directory,77);
+        try (var manager = manager(terrain,disk)) {
+            int settings = field(manager,"surfaceSettings");
+            try (var lease = disk.lease(record)) {
+                var saved = disk.readVoxels(lease,tile.key(),settings,identity);
+                assertNotNull(saved);
+                installPreview(manager,saved.restore(2,false,null));
+            }
+            Set<PredictionTileManager.PredictionTileKey> stored = field(manager,"storedTiles");
+            stored.add(tile.key());
+            var writes = (java.util.concurrent.atomic.LongAdder)field(disk,"writes");
+            long count = writes.sum();
+            firstArrival(manager,2,-5);
+            disk.flush();
+            assertEquals(count,writes.sum(),"a successful read protects an idle stamp without a write");
+            try (var lease = disk.lease(record)) {
+                assertNotNull(disk.readVoxels(lease,tile.key(),settings,identity));
+            }
+            // The 128-block disk halo includes this chunk, but the dependency
+            // set does not. This also exercises the filtered replay path.
+            manager.invalidate(2,-5);
+            disk.flush();
+            assertFalse(((Set<?>)field(manager,"dirtyTiles")).contains(tile.key()));
+            try (var lease = disk.lease(record)) {
+                assertNotNull(disk.readVoxels(lease,tile.key(),settings,identity),
+                        "invalidateChunks must restore omitted residents");
+            }
+            assertTrue(stored.contains(tile.key()));
+        }
+    }
+
+    @Test void revokedArrivalPendingNeighbourStillInvalidatesWhileOnlyIdlePreviewIsRewritten() throws Exception {
+        var terrain = ridgeTerrain(8);
+        var identity = PredictionVoxelCache.identity(terrain);
+        var busy = purePreview(key(-1,0,4));
+        var idle = purePreview(key(0,0,4));
+        var disk = new PredictionDiskCache(directory,77);
+        try (var manager = manager(terrain,disk)) {
+            int settings = field(manager,"surfaceSettings");
+            Set<PredictionTileManager.PredictionTileKey> pending = field(manager,"pending");
+            Set<PredictionTileManager.PredictionTileKey> stored = field(manager,"storedTiles");
+            Set<PredictionTileManager.PredictionTileKey> dirty = field(manager,"dirtyTiles");
+            for (var tile : List.of(busy,idle)) {
+                installPreview(manager,tile);
+                stored.add(tile.key());
+            }
+            pending.add(busy.key());
+            try (var gate = new PredictionDeferredCacheWriteTest.DiskGate()) {
+                firstArrival(manager,0,-5);
+                assertTrue(dirty.contains(busy.key()),"pending work still has the larger dependency halo");
+                assertFalse(stored.contains(busy.key()));
+                assertFalse(dirty.contains(idle.key()));
+                assertFalse(stored.contains(idle.key()),"do not retire a skipped resident before its replacement commits");
+            } finally { pending.remove(busy.key()); }
+            disk.flush();
+            assertTrue(stored.contains(idle.key()));
+            assertFalse(stored.contains(busy.key()));
+            try (var lease = disk.lease(PredictionDiskCache.Key.voxels(0,0,4))) {
+                assertNotNull(disk.readVoxels(lease,idle.key(),settings,identity));
+            }
+            try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-1,0,4))) {
+                assertNull(disk.readVoxels(lease,busy.key(),settings,identity));
+            }
+        }
+    }
 }
