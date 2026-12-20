@@ -55,6 +55,8 @@ final class PredictionVegetation {
     // Retire old dry placements and the completed voxel views built from them.
     // This bit must survive the legacy lookup that clears WEATHER_SETTINGS_VERSION.
     private static final int FORMAL_FREEZE_SETTINGS_VERSION = 1 << 24;
+    // Pre-bridge surface records and voxel tiles can lack the entire taiga selector.
+    private static final int CANOPY_SETTINGS_VERSION = 1 << 25;
     private static final int DIMENSION_FILTER_SETTINGS = ModList.get() != null
             && (ModList.get().isLoaded("freeterraforged") || ModList.get().isLoaded("reterraforged"))
             ? DIMENSION_FILTER_SETTINGS_VERSION : 0;
@@ -125,7 +127,7 @@ final class PredictionVegetation {
     static int predicateSettings() { return PREDICATE_SETTINGS; }
 
     static int runtimeSettings() {
-        return FORMAL_FREEZE_SETTINGS_VERSION | CAPTURED_GROUND_SETTINGS_VERSION
+        return CANOPY_SETTINGS_VERSION | FORMAL_FREEZE_SETTINGS_VERSION | CAPTURED_GROUND_SETTINGS_VERSION
                 | STRUCTURE_RUNTIME_SETTINGS_VERSION | REGISTRY_CONTEXT_SETTINGS_VERSION
                 | STABLE_GROUND_SETTINGS_VERSION | PREDICATE_SETTINGS | DIMENSION_FILTER_SETTINGS
                 | TEMPLATE_FOOTPRINT_SETTINGS_VERSION | TREE_HEIGHT_SETTINGS_VERSION | WWOO_SURFACE_SETTINGS_VERSION

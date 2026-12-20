@@ -26,6 +26,7 @@ import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.*;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.feature.*;
@@ -63,6 +64,10 @@ class ConfluencePineTest {
     }
 
     @BeforeAll static void setup() throws Exception {
+        loadPine(true);
+    }
+
+    static void loadPine(boolean weave) throws Exception {
         PredictionCanopyTest.bootstrap();
         var jar = System.getProperty("vss.confluenceJar");
         var harness = new VoxyMixinHarness(jar, """
@@ -73,17 +78,20 @@ class ConfluencePineTest {
         try (var in = harness.getResourceAsStream(PINE.replace('.','/') + ".class")) {
             original = in.readAllBytes();
         }
-        var woven = harness.apply(PINE);
+        var woven = weave ? harness.apply(PINE) : null;
         var urls = new URL[]{Path.of(jar).toUri().toURL(), Path.of(System.getProperty("vss.confluenceLib")).toUri().toURL()};
         var common = new Loader(urls, ConfluencePineTest.class.getClassLoader());
         try (var in = harness.getResourceAsStream(UTIL.replace('.','/') + ".class")) {
             common.define(UTIL,in.readAllBytes());
         }
         var part = (Property<?>)common.loadClass(VINE).getField("PART").get(null);
-        var vine = new StateDefinition.Builder<Block,BlockState>(Blocks.VINE).add(part)
-                .create(Block::defaultBlockState,BlockState::new).any();
+        // Use a hanging vine with its native age and the mod's part property.
+        // A wall vine would need attachment faces and would query unrelated neighbours.
+        var vine = new StateDefinition.Builder<Block,BlockState>(Blocks.WEEPING_VINES)
+                .add(BlockStateProperties.AGE_25, part)
+                .create(Block::defaultBlockState,BlockState::new).any().setValue(BlockStateProperties.AGE_25, 0);
         raw = create(common,original,vine);
-        patched = create(common,woven,vine);
+        patched = weave ? create(common,woven,vine) : null;
     }
 
     @SuppressWarnings({"unchecked","rawtypes"})

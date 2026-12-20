@@ -12,6 +12,8 @@ import dev.xantha.vss.testutil.TerrainPredictionFixtures;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,37 +45,52 @@ import org.junit.jupiter.api.Test;
 class ConfluenceTaigaReplay {
     private static final String TREES = "minecraft:trees_taiga";
     private static final long SEED = 20261216;
-    private static final int X0 = -22190, Z0 = 6600, X1 = -21970, Z1 = 6770;
+    static final int X0 = -22190, Z0 = 6600, X1 = -21970, Z1 = 6770;
     private static final int N = (X1 - X0) * (Z1 - Z0);
-    private static final int CX0 = (X0 >> 4) - 1, CZ0 = (Z0 >> 4) - 1;
-    private static final int CX1 = ((X1 - 1) >> 4) + 1, CZ1 = ((Z1 - 1) >> 4) + 1;
+    static final int CX0 = (X0 >> 4) - 1, CZ0 = (Z0 >> 4) - 1;
+    static final int CX1 = ((X1 - 1) >> 4) + 1, CZ1 = ((Z1 - 1) >> 4) + 1;
 
     @Test void replayHill() throws Exception {
-        ConfluencePineTest.setup();
         var capture = Path.of(System.getProperty("vss.s28Capture"));
         boolean before = Boolean.getBoolean("vss.hillBaseline");
-        var mask = Path.of(System.getProperty("vss.hillTruth"));
-        if (before) reduceTruth(capture.getParent().getParent().getParent().resolve("inputs/region"), mask);
-        byte[] truth = Files.readAllBytes(mask);
+        ConfluencePineTest.loadPine(!before);
         var manifest = JsonParser.parseString(Files.readString(capture.resolve("manifest.json"))).getAsJsonObject();
         assertEquals(SEED, manifest.get("seed").getAsLong());
         var order = JsonParser.parseString(Files.readString(capture.resolve("vegetation-feature-order.json"))).getAsJsonArray();
         int index = order.asList().indexOf(new JsonPrimitive(TREES));
-        assertEquals(187, index);
         var ground = new Ground(capture);
-        System.out.printf("H seed=%d columns=%d truthLeafTops=%d trees_taigaIndex=%d sourceChunks=%d/%d "
-                        + "snowFlags=%d proxies=larch/fir:spruce-foliage%n",
-                SEED, N, BitSet.valueOf(truth).get(0,N).cardinality(), index, ground.chunks, (CX1-CX0+1)*(CZ1-CZ0+1), ground.snow);
-        if (before) capturedTops(capture,ground).report("S28-raw",BitSet.valueOf(truth).get(0,N));
         JsonObject registries;
         try (var reader = Files.newBufferedReader(capture.resolve("registries.json"))) {
             registries = JsonParser.parseReader(reader).getAsJsonObject();
         }
+        if (index == 191 || System.getProperty("vss.natureJar") != null) {
+            assertEquals(191, index);
+            assertEquals(-22082, manifest.get("originX").getAsInt());
+            assertEquals(6688, manifest.get("originZ").getAsInt());
+            assertEquals(145, ground.at(-22085, 6703).surfaceY());
+            System.out.printf("S29 H seed=%d columns=%d trees_taigaIndex=%d sourceChunks=%d/%d snowFlags=%d%n",
+                    SEED, N, index, ground.chunks, (CX1-CX0+1)*(CZ1-CZ0+1), ground.snow);
+            var jar = Path.of(System.getProperty("vss.natureJar")).toUri().toURL();
+            try (var loader = new URLClassLoader(new URL[]{jar}, getClass().getClassLoader())) {
+                var trees = selector(registries, !before, loader);
+                ConfluenceTaigaS29.run(before, trees, sampler(trees, index, ground), ground);
+            }
+            return;
+        }
+        // Preserve the S28 truth-comparison fixture, which predates the external placers.
+        assertEquals(187, index);
+        var mask = Path.of(System.getProperty("vss.hillTruth"));
+        if (before) reduceTruth(capture.getParent().getParent().getParent().resolve("inputs/region"), mask);
+        byte[] truth = Files.readAllBytes(mask);
+        System.out.printf("H seed=%d columns=%d truthLeafTops=%d trees_taigaIndex=%d sourceChunks=%d/%d "
+                        + "snowFlags=%d proxies=larch/fir:spruce-foliage%n",
+                SEED, N, BitSet.valueOf(truth).get(0,N).cardinality(), index, ground.chunks, (CX1-CX0+1)*(CZ1-CZ0+1), ground.snow);
+        if (before) capturedTops(capture,ground).report("S28-raw",BitSet.valueOf(truth).get(0,N));
         // The baseline worker uses the pre-change plugin and tree models.
-        replay(before, selector(registries), index, ground, BitSet.valueOf(truth));
+        replay(before, selector(registries, !before, null), index, ground, BitSet.valueOf(truth));
     }
 
-    private static PlacedFeature selector(JsonObject registries) {
+    private static PlacedFeature selector(JsonObject registries, boolean woven, ClassLoader nature) throws Exception {
         var placed = registries.getAsJsonObject("placed_features");
         var configured = registries.getAsJsonObject("configured_features");
         var outer = placed.getAsJsonObject(TREES);
@@ -92,7 +109,12 @@ class ConfluenceTaigaReplay {
             ConfiguredFeature<?, ?> tree;
             if (weighted.isEmpty()) {
                 assertEquals("confluence:pine_tree", id);
-                tree = ConfluencePineTest.pine(true);
+                var pine = configured.getAsJsonObject(id).getAsJsonObject("config");
+                assertEquals(14, pine.get("height").getAsInt());
+                assertEquals(10, pine.get("height_more").getAsInt());
+                tree = ConfluencePineTest.pine(woven);
+            } else if (nature != null) {
+                tree = ConfluenceTaigaS29.natureTree(nature, id, configured.getAsJsonObject(id), checked);
             } else {
                 // The two external foliage placers and their blocks are unavailable here. Keep their
                 // captured trunk, size and foliage parameters, substituting spruce geometry and states.
@@ -145,7 +167,8 @@ class ConfluenceTaigaReplay {
         var profile = new DimensionProfile(Level.OVERWORLD.location(), SEED, -80, 1104, "noise", "minecraft:overworld", 1);
         return new ClientTerrainSampler(SEED, profile) {
             @Override List<String> cacheBiomes() { return List.of("minecraft:taiga","minecraft:plains"); }
-            @Override Holder<Biome> cacheBiomeHolder(int i) { return i == 0 ? taiga : outside; }
+            // Outside H, do not import unrelated vanilla plains decoration rules into the catalog.
+            @Override Holder<Biome> cacheBiomeHolder(int i) { return i == 0 ? taiga : null; }
             @Override public ClientColumnSample sample(int x, int z) { return ground.at(x, z); }
             @Override public ClientColumnSample sampleSurface(int x, int z) { return ground.at(x, z); }
             @Override NoiseBasedChunkGenerator generatorContext() { return generator; }
@@ -236,7 +259,7 @@ class ConfluenceTaigaReplay {
         Files.write(mask,truth.toByteArray());
     }
 
-    private static final class Ground {
+    static final class Ground {
         private static final int WIDTH = (CX1 - CX0 + 1) * 16;
         private final ClientColumnSample[] cells = new ClientColumnSample[WIDTH * (CZ1 - CZ0 + 1) * 16];
         private final ClientColumnSample missing = new ClientColumnSample(-80, -80, 1, 0, 0, 0, 0, 0, 0,
@@ -268,7 +291,7 @@ class ConfluenceTaigaReplay {
             return BuiltInRegistries.BLOCK.getId(BuiltInRegistries.BLOCK.getOptional(ResourceLocation.parse(id)).orElseThrow());
         }
 
-        // S28 ends at x=-21968 and starts at z=6592. Never synthesize source trees outside it.
+        // Both captures end at x=-21968 and start at z=6592. Never synthesize source trees outside them.
         boolean captured(int cx, int cz) { return source(cx, cz) && at(cx << 4, cz << 4) != missing; }
         private static boolean source(int cx, int cz) { return cx >= CX0 && cx <= CX1 && cz >= CZ0 && cz <= CZ1; }
         private static int offset(int x, int z) { return (z - CZ0 * 16) * WIDTH + x - CX0 * 16; }
@@ -278,7 +301,7 @@ class ConfluenceTaigaReplay {
         }
     }
 
-    private static boolean hill(int x, int z) { return x >= X0 && x < X1 && z >= Z0 && z < Z1; }
+    static boolean hill(int x, int z) { return x >= X0 && x < X1 && z >= Z0 && z < Z1; }
     private static int cell(int x, int z) { return (z - Z0) * (X1 - X0) + x - X0; }
 
     private static final class Tops {
