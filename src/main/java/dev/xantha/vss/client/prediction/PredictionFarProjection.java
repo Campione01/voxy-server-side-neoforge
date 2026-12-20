@@ -379,9 +379,23 @@ final class PredictionFarProjection {
     // The fine view remains the ordinary feature list. Coarser views store
     // only one material per accepted cell and reuse the existing box index.
     record Levels(PredictionVoxyBoxes eight, PredictionVoxyBoxes sixteen, int bottom, int top,
-                  PredictionPreviewGround.Surface surface) {
+                  PredictionPreviewGround.Surface surface, PredictionFarDecorations.Refresh refresh) {
+        // Disk and display views contain only the finished geometry.
+        Levels(PredictionVoxyBoxes eight, PredictionVoxyBoxes sixteen, int bottom, int top,
+               PredictionPreviewGround.Surface surface) {
+            this(eight, sixteen, bottom, top, surface, null);
+        }
+        // The process-local replay information is not part of a mesh or V13 content identity.
+        @Override public boolean equals(Object value) {
+            return value instanceof Levels that && bottom == that.bottom && top == that.top
+                    && java.util.Objects.equals(surface, that.surface)
+                    && eight.equals(that.eight) && sixteen.equals(that.sixteen);
+        }
+        @Override public int hashCode() {
+            return java.util.Objects.hash(eight, sixteen, bottom, top, surface);
+        }
         PredictionVoxyBoxes forStep(int step) { return step == 16 ? sixteen : eight; }
-        long boxBytes() { return 32L + eight.bytes() + sixteen.bytes() + (surface == null ? 0 : surface.bytes()); }
+        long boxBytes() { return 40L + (refresh == null ? 0 : refresh.bytes()) + eight.bytes() + sixteen.bytes() + (surface == null ? 0 : surface.bytes()); }
         long indexBytes() { return PredictionVoxyFeatures.of(eight).bytes() + PredictionVoxyFeatures.of(sixteen).bytes(); }
         int count() { return eight.size() + sixteen.size(); }
     }

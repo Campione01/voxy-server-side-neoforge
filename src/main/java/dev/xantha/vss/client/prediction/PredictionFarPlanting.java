@@ -122,6 +122,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     }
 
     static final class Catalog {
+        final PredictionSnowDiagnostics.CanopyLog observations = new PredictionSnowDiagnostics.CanopyLog();
         final Set<ConfiguredFeature<?,?>> sharedSpruce = Collections.newSetFromMap(new IdentityHashMap<>());
         final IdentityHashMap<Template,Roots> roots = new IdentityHashMap<>();
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
@@ -197,6 +198,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     private final ClientColumnSample[] terrain = new ClientColumnSample[256];
     private int bx, bz, attempt;
     private Plan plan;
+    private PredictionSnowDiagnostics.PlantingTrace trace;
 
     PredictionFarPlanting(PredictionFarDecoration session, Catalog catalog, PredictionPreviewGround preview) {
         super(session.sampler.profile().seed(), session.context, Blocks.GRASS_BLOCK.defaultBlockState(), false);
@@ -256,7 +258,11 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         plan=rule;
         attempt=0;
         random.setFeatureSeed(seed,rule.index,9);
-        visit(rule.feature,origin);
+        trace=PredictionSnowDiagnostics.planting(catalog.observations,session,session.plantingTile(),rule,bx,bz);
+        try {
+            visit(rule.feature,origin);
+            if (trace!=null) trace.finish();
+        } finally { trace=null; }
     }
 
     private void gather(int x, int z, ClientColumnSample ground) {
@@ -309,6 +315,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             for (var child : branches) total+=child.weight;
             int pick=branches.size()==1 ? 0 : random.nextInt(total);
             for (var child : branches) if ((pick-=child.weight)<0) {
+                if (trace!=null) trace.species(child.feature);
                 visit(child.feature,pos);
                 return;
             }
@@ -316,15 +323,21 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         var variants = session.templates.get(configured);
         int x=pos.getX(), z=pos.getZ(), y=pos.getY();
         var ground = sample(x,z);
-        if (!ground.hasSurface() || ground.hasFluid()) return;
+        if (!ground.hasSurface() || ground.hasFluid()) {
+            if (trace!=null) trace.observed(null,"no-dry-surface");
+            return;
+        }
         var soil = getBlockState(pos.below());
+        if (trace!=null) trace.observed(soil,"occupied");
         if (soil.is(BlockTags.LEAVES) || soil.is(BlockTags.LOGS)) return;
         long id=mix(plan.salt ^ BlockPos.asLong(x,0,z) ^ getSeed() ^ (long)attempt++ * 0x632be59bd9b4e019L);
         int variant = catalog.sharedSpruce.contains(configured)
                 ? PredictionTreeModels.variant(getSeed(),pos)
                 : (int)Long.remainderUnsigned(mix(id^31),variants.size());
         var model=variants.get(variant);
+        if (trace!=null) trace.observed(null,"template-soil");
         if (!supportsSoil(model,soil)) return;
+        if (trace!=null) trace.observed(null,"trunk-clearance");
         // A wide trunk cannot start through a higher adjacent bank.
         if (configured.config() instanceof TreeConfiguration tree) {
             int radius=tree.minimumSize.getSizeAtHeight(model.height(),0);
@@ -333,7 +346,9 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         }
         int rotation=(int)mix(id^41)&3;
         var supports = catalog.roots.get(model);
+        if (trace!=null) trace.observed(null,"root-support");
         if (supports!=null && !supports.supported(this,pos,rotation)) return;
+        if (trace!=null) trace.observed(null,"placed");
         var root=new Anchor(x,y,z,id,model);
         long key=BlockPos.asLong(Math.floorDiv(x+2,5),0,Math.floorDiv(z+2,5));
         buckets.computeIfAbsent(key,ignored -> new ArrayList<>()).add(root);
@@ -409,6 +424,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
 
     @Override public Holder<Biome> getBiome(BlockPos pos) {
         // Same seeded quart selection and placement Y as PredictionDecorationLevel.
+        if (trace!=null) trace.observed(null,"biome-filter");
         var local = climate.getBiome(pos);
         if (local != null) return local;
         int x=pos.getX(),z=pos.getZ();
@@ -433,6 +449,10 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         if (s.hasFluid() && type.isOpaque().test(Blocks.WATER.defaultBlockState())) y=Math.max(y,s.fluidY());
         int at=slot(x,z);
         if (at>=0 && cover[at]!=null && type.isOpaque().test(cover[at])) y=Math.max(y,tops[at]);
+        if (trace!=null && type==Heightmap.Types.OCEAN_FLOOR) {
+            trace.candidate(x,y,z);
+            trace.observed(getBlockState(new BlockPos(x,y-1,z)),"survival-filter");
+        }
         return y;
     }
 

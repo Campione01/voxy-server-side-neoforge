@@ -25,6 +25,10 @@ final class PredictionFarDecoration {
     boolean structures;
     private java.util.function.BooleanSupplier currentBuild = () -> true;
     private PredictionVoxySource.Tile displayGround;
+    List<PredictionFarPlanting.Branch> branchChoices(PlacedFeature root) {
+        return plantingCatalog.branches.get(root.feature().value());
+    }
+    PredictionVoxySource.Tile plantingTile() { return displayGround; }
     private java.util.function.LongPredicate captured = ignored -> false;
     private boolean isCaptured(int x,int z) { return captured.test((long)Math.floorDiv(x,16)<<32 | Math.floorDiv(z,16)&0xffffffffL); }
     private PredictionPreviewGround previewGround;
@@ -46,6 +50,7 @@ final class PredictionFarDecoration {
     Scope enter(java.util.function.BooleanSupplier current, java.util.function.LongPredicate captured,
                 PredictionVoxySource.Tile ground) {
         this.currentBuild=current; this.captured=captured; this.displayGround=ground;
+        PredictionSnowDiagnostics.unavailable(plantingCatalog.observations, this, ground);
         var previous=ACTIVE.get(); ACTIVE.set(this); return new Scope(previous);
     }
     final class Scope implements AutoCloseable {
