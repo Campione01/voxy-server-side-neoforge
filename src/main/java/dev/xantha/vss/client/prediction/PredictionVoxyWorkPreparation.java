@@ -3,6 +3,7 @@ package dev.xantha.vss.client.prediction;
 import java.util.*;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import dev.xantha.vss.client.prediction.PredictionTileManager.RenderSnapshot;
+import dev.xantha.vss.client.prediction.PredictionFarPolicy.PreviewRotation;
 
 /** Pure candidate ranking. Completed resident demand stays pinned, but never enters the sort. */
 final class PredictionVoxyWorkPreparation {
@@ -75,16 +76,17 @@ final class PredictionVoxyWorkPreparation {
     /** Partition the existing hints. A key belongs to exactly one queue, so a
      * reserved turn can find its ring without walking past every nearer tile. */
     static final class Previews {
-        private final List<PredictionSurfaceQueue<PredictionTileKey>> queues = List.of(
-                PredictionSurfaceQueue.preparing(), PredictionSurfaceQueue.preparing(),
-                PredictionSurfaceQueue.preparing(), PredictionSurfaceQueue.preparing());
+        private final List<PredictionSurfaceQueue<PredictionTileKey>> queues = new ArrayList<>(1 + 3 * PreviewRotation.SIZES);
+        private PreviewRotation rotation = new PreviewRotation();
         private java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank;
 
         Previews(java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank) {
             this.rank = rank;
+            for (int i = 0; i <= 3 * PreviewRotation.SIZES; i++) queues.add(PredictionSurfaceQueue.preparing());
         }
         Previews replaceWith(Previews prepared) {
             prepared.rank = rank;
+            prepared.rotation = rotation;
             return prepared;
         }
         void add(PredictionTileKey key, PredictionVoxySource.Tile tile, boolean blocked) {
@@ -93,7 +95,25 @@ final class PredictionVoxyWorkPreparation {
             int ring = PredictionFarPolicy.firstRing(tile, p.band(), p.distance());
             // Move local refusals behind the scan window. CPU refusals retain their rank.
             if (blocked && ring != 0) p = new PredictionSurfaceQueue.Priority(p.band(), Double.MAX_VALUE);
-            queues.get(ring).insert(key, p);
+            insert(key, ring, p);
+        }
+        private void insert(PredictionTileKey key, int ring, PredictionSurfaceQueue.Priority priority) {
+            int bucket = ring == 0 ? 0 : PreviewRotation.bucket(ring, PreviewRotation.size(key.lod()));
+            queues.get(bucket).insert(key, priority);
+        }
+        void admitted(PredictionTileKey key, int ring) {
+            rotation.admitted(key.lod(), ring);
+        }
+        boolean hasSmallerVisible(int lod) {
+            int size = PreviewRotation.size(lod);
+            if (size == 0) return false;
+            var ordinary = queues.get(0).peekFirst();
+            if (ordinary != null && PreviewRotation.size(ordinary.lod()) < size && rank != null
+                    && rank.apply(ordinary).band() == PredictionWorkView.VISIBLE) return true;
+            for (int ring = 1; ring <= 3; ring++)
+                for (int s = 0; s < size; s++)
+                    if (!queues.get(PreviewRotation.bucket(ring, s)).isEmpty()) return true;
+            return false;
         }
         boolean contains(PredictionTileKey key) {
             for (var queue : queues) if (queue.contains(key)) return true;
@@ -108,7 +128,10 @@ final class PredictionVoxyWorkPreparation {
             return size;
         }
         boolean isEmpty() { return size() == 0; }
-        void clear() { for (var queue : queues) queue.clear(); }
+        void clear() {
+            for (var queue : queues) queue.clear();
+            rotation = new PreviewRotation();
+        }
         void candidates(java.util.function.Consumer<PredictionTileKey> sink) {
             for (var queue : queues) queue.forEach(sink);
         }
@@ -116,11 +139,10 @@ final class PredictionVoxyWorkPreparation {
             for (var queue : queues) queue.removeIf(filter);
         }
         PredictionTileKey firstInRing(int start) {
-            for (int i = 0; i < 3; i++) {
-                var key = queues.get(1 + (start - 1 + i) % 3).peekFirst();
-                if (key != null) return key;
-            }
-            return null;
+            int available = 0;
+            for (int b = 1; b < queues.size(); b++) if (!queues.get(b).isEmpty()) available |= 1 << b;
+            int selected = rotation.choose(available, start);
+            return selected == 0 ? null : queues.get(selected).peekFirst();
         }
         PredictionTileKey peekFirst() {
             var ordinary = queues.get(0).peekFirst();
@@ -169,7 +191,7 @@ final class PredictionVoxyWorkPreparation {
                     int band=input.band(key);
                     double distance=PredictionWorkOrder.distanceSquared(key,input.layout(),input.x(),input.z());
                     int ring=PredictionFarPolicy.firstRing(raw,band,distance);
-                    if(ring!=0)previews.queues.get(ring).insert(key,new PredictionSurfaceQueue.Priority(band,distance));
+                    if(ring!=0)previews.insert(key,ring,new PredictionSurfaceQueue.Priority(band,distance));
                 }
                 continue;
             }
@@ -206,7 +228,7 @@ final class PredictionVoxyWorkPreparation {
                     int ring = PredictionFarPolicy.firstRing(raw, band, distance);
                     if (detail || ring != 0 && input.coverageEstablished() && input.view() != null
                             && (input.ordinary().contains(key) || input.surfaces().contains(key)))
-                        previews.queues.get(ring).insert(key, new PredictionSurfaceQueue.Priority(band, distance));
+                        previews.insert(key, ring, new PredictionSurfaceQueue.Priority(band, distance));
                 }
             }
         }

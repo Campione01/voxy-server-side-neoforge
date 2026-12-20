@@ -162,10 +162,17 @@ final class PredictionDiskCache implements AutoCloseable {
     }
     private final java.util.concurrent.atomic.AtomicBoolean loggedError = new java.util.concurrent.atomic.AtomicBoolean();
     // Only a voxel record at the best axis can improve a resident at that axis.
-    // Headers carry no surface progress. Learn it on the first validated read.
-    record TerrainHint(int axis, int voxelQuality) {
+    // A read-ahead prefix can rank previews, but only the validated read knows
+    // grid progress and can decide whether a same-axis upgrade is useful.
+    record TerrainHint(int axis, int voxelQuality, int stage, int compressedBytes) {
         static final TerrainHint NONE = new TerrainHint(0, 0);
         static final int UNCHECKED = -1;
+
+        TerrainHint(int axis, int voxelQuality) {
+            this(axis, voxelQuality, voxelQuality > 0 ? voxelQuality % PredictionVoxelCache.STAGES : -1, 0);
+        }
+
+        boolean preview() { return stage == 1 || stage == 2; }
 
         boolean sameAxisUpgrade(PredictionTileManager.PredictionTile resident) {
             if (voxelQuality == 0 || resident == null || axis != resident.cellAxis() || resident.data() == null) return false;
@@ -189,16 +196,25 @@ final class PredictionDiskCache implements AutoCloseable {
 
     /** Header-only batch lookup; hints never replace the validated read or its lease. */
     void probeTerrain(Collection<Key> candidates) {
+        probeTerrain(candidates, 0);
+    }
+
+    void probeTerrain(Collection<Key> candidates, int visibleHolePrefix) {
         synchronized (shared) {
             if (closed || shared.owner != this) return;
             int count = 0;
             for (Key key : candidates) {
+                if (startupOrigin != null && !visibleQueued && count < visibleHolePrefix
+                        && count < PredictionVoxelStorage.HEADER_BATCH_SIZE && visibleWide.size() < PredictionVoxelStorage.HEADER_BATCH_SIZE
+                        && key.kind == 0
+                        && (key.detail == 3 || key.detail == 4)) visibleWide.add(key);
                 if (key.kind == 0 && !terrainHints.containsKey(key) && pendingProbes.size() < 32768
                         && pendingProbes.putIfAbsent(key, System.nanoTime()) == null) probeQueue.add(key);
                 if (++count >= 32768) break;
             }
             if (!probeQueue.isEmpty() && probesFinished.isDone()) probesFinished = new CompletableFuture<>();
             probeNextBatch();
+            queueVisibleReadAhead();
         }
     }
 
@@ -219,7 +235,13 @@ final class PredictionDiskCache implements AutoCloseable {
                 batch.add(new TerrainProbe(lease, lease.entry.hintRevision));
                 if (batch.size() == PredictionVoxelStorage.HEADER_BATCH_SIZE) break;
             }
-            if (batch.isEmpty()) { probesFinished.complete(null); return; }
+            if (batch.isEmpty()) {
+                // Schedule the visible handoff before waking flush/close observers.
+                // Otherwise a queue barrier can run ahead of this last probe's child.
+                queueVisibleReadAhead();
+                probesFinished.complete(null);
+                return;
+            }
             probing = true;
         }
         PROBES.execute(() -> {
@@ -276,6 +298,7 @@ final class PredictionDiskCache implements AutoCloseable {
                     probing = false;
                     // Yield between caches, without waiting for a planner tick.
                     probeNextBatch();
+                    queueVisibleReadAhead();
                 }
             }
         });
@@ -328,6 +351,7 @@ final class PredictionDiskCache implements AutoCloseable {
         synchronized (shared) {
             for (Key key : probeQueue) pendingProbes.remove(key);
             probeQueue.clear();
+            visibleWide.clear();
         }
     }
 
@@ -363,7 +387,8 @@ final class PredictionDiskCache implements AutoCloseable {
             if(!lease.valid())return null;
             // Commits and invalidations discard the hint. Never apply this read to a newer record.
             if (hint != null && hint.voxelQuality() != 0 && terrainHints.get(terrain) == hint)
-                rememberTerrain(terrain, new TerrainHint(hint.axis(), quality));
+                rememberTerrain(terrain, quality == 0 ? new TerrainHint(hint.axis(), 0)
+                        : new TerrainHint(hint.axis(), quality, quality % PredictionVoxelCache.STAGES, hint.compressedBytes()));
             if (data != null) {
                 rememberVoxelIdentity(lease.key,settings,identity);
                 rememberWriteColumns(lease.key,quality);
@@ -972,25 +997,50 @@ final class PredictionDiskCache implements AutoCloseable {
                 + ", absentByRing[voxel4/terrain4/other]=" + absentByRing;
     }
 
-    // One bounded batch overlaps generator setup. Hold compressed records only; the normal
-    // leased read still checks the full identity, codec and checksum before publication.
+    // Login has a position but no frustum. The first visible holes get a second
+    // turn after handoff. Both passes share one IO lane, byte counter and reserve.
     private final Map<Key, PredictionRegionStorage.Record> readAhead = new HashMap<>();
+    private final Set<Key> visibleWide = new LinkedHashSet<>();
+    private boolean visibleQueued;
     private boolean priming;
+    private Key heldWide;
+    private int fetchedBytes;
 
     private static final int READ_AHEAD_BYTES = 8 * 1024 * 1024;
-    private static final int WIDE_RECORD_BYTES = 9 * 1024 * 1024;
+    private static final int WIDE_RECORD_BYTES = 16 * 1024 * 1024;
     private static final int READ_AHEAD_IO_THRESHOLD = 32 * 1024 * 1024;
+    private static final int WIDE_ATTEMPTS = 4;
 
     private static boolean wideTile(Key tile) {
         return (VssLodLayout.BASE_TILE_BLOCKS << tile.detail) > PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS;
     }
 
-    // Warmup has the join block but no camera planes. Rank footprints from its centre
-    // so containing ancestors precede neighbours even at negative tile boundaries.
+    // Only 512/1024 footprints can carry wide layers. Look past the
+    // containing neighbourhood before spending the reserve on bare ancestors.
+    private record WideOrder(int x, int z, Map<Key, Integer> axes) implements Comparator<Key> {
+        private int band(Key key) {
+            if (key.detail > 4) return 2;
+            int span = VssLodLayout.BASE_TILE_BLOCKS << key.detail;
+            return Math.abs(key.x - Math.floorDiv(x, span)) > 1
+                    || Math.abs(key.z - Math.floorDiv(z, span)) > 1 ? 0 : 1;
+        }
+
+        @Override public int compare(Key a, Key b) {
+            int result = Integer.compare(band(a), band(b));
+            return result != 0 ? result : Integer.compare(axes.get(b), axes.get(a));
+        }
+    }
+
     private List<Key> readAheadOrder(List<Key> candidates, int x, int z) {
         List<Key> near = new ArrayList<>(), wide = new ArrayList<>();
+        var axes = new HashMap<Key, Integer>();
         for (Key tile : candidates) {
-            if (cachedTerrainAxis(tile) != 0) (wideTile(tile) ? wide : near).add(tile);
+            TerrainHint hint = cachedTerrainHint(tile);
+            if (hint.voxelQuality() == 0) continue;
+            if (wideTile(tile)) {
+                wide.add(tile);
+                axes.put(tile, hint.axis());
+            } else near.add(tile);
         }
         Comparator<Key> distance = Comparator.comparingDouble(tile -> {
             double span = VssLodLayout.BASE_TILE_BLOCKS << tile.detail;
@@ -999,14 +1049,9 @@ final class PredictionDiskCache implements AutoCloseable {
             return dx * dx + dz * dz;
         });
         near.sort(distance);
-        // Prefer the 1024-block bootstrap cover, then its closest levels.
-        wide.sort(distance.thenComparingInt(tile -> Math.abs(tile.detail - 4)));
-        List<Key> order = new ArrayList<>(near.size() + wide.size());
-        for (int i = 0; i < near.size() || i < wide.size(); i++) {
-            if (i < near.size()) order.add(near.get(i));
-            if (i < wide.size()) order.add(wide.get(i));
-        }
-        return order;
+        wide.sort(new WideOrder(x, z, axes).thenComparing(distance).thenComparingInt(tile -> Math.abs(tile.detail - 4)));
+        near.addAll(wide);
+        return near;
     }
 
     void prime(int x, int z) {
@@ -1015,8 +1060,7 @@ final class PredictionDiskCache implements AutoCloseable {
                 VSSClientConfig.MIN_PREDICTION_DISTANCE_BLOCKS, VSSClientConfig.MAX_PREDICTION_DISTANCE_BLOCKS);
         for (int lod = 0; ; lod++) {
             int span = VssLodLayout.BASE_TILE_BLOCKS << lod;
-            // Above the existing six neighbourhoods, probe only the containing path.
-            int radius = lod <= 5 ? 1 : 0;
+            int radius = lod == 3 || lod == 4 ? Math.min(4, Math.ceilDiv(horizon, span)) : lod <= 5 ? 1 : 0;
             for (int dz = -radius; dz <= radius; dz++) for (int dx = -radius; dx <= radius; dx++)
                 nearby.add(Key.terrain(Math.floorDiv(x, span) + dx, Math.floorDiv(z, span) + dz, lod));
             if (span >= horizon) break;
@@ -1025,38 +1069,105 @@ final class PredictionDiskCache implements AutoCloseable {
             if (closed || shared.owner != this || priming || !readAhead.isEmpty()) return;
             priming = true;
             probeTerrain(nearby);
-            probesFinished.thenRunAsync(() -> {
-                int bytes = 0, largestWide = 0, fetched = 0;
-                for (Key tile : readAheadOrder(nearby, x, z)) {
-                    // Payload length is unavailable until readRecord returns. Count rejected reads too.
-                    if (fetched >= READ_AHEAD_IO_THRESHOLD) return;
-                    synchronized (shared) {
-                        if (!priming || closed || shared.owner != this || readAhead.size() >= 8) return;
-                    }
-                    var key = Key.voxels(tile.x, tile.z, tile.detail);
-                    try (var token = lease(key)) {
-                        if (!token.readable || !token.valid()) continue;
-                        var record = readRecord(key);
-                        if (record == null) continue;
-                        int size = record.bytes().length;
-                        fetched += size;
-                        // Reserve space for exactly one wide record. All other compressed
-                        // records share the original budget, regardless of arrival order.
-                        int reserve = wideTile(tile) ? Math.max(largestWide, size) : largestWide;
-                        if (reserve > WIDE_RECORD_BYTES || bytes + size - reserve > READ_AHEAD_BYTES) continue;
-                        synchronized (shared) {
-                            if (!priming) return;
-                            if (!token.valid()) continue;
-                            readAhead.put(key, record);
-                            bytes += size;
-                            largestWide = reserve;
-                        }
-                    } catch (IOException | RuntimeException ignored) {
-                        // Demand reads handle unavailable records and report failures.
-                    }
-                }
-            }, PROBES);
+            probesFinished.thenRunAsync(() -> prefetch(readAheadOrder(nearby, x, z), false), PROBES);
         }
+    }
+
+    // Called under shared. Do not wait for unrelated batches in a large plan.
+    private void queueVisibleReadAhead() {
+        if (visibleQueued || visibleWide.isEmpty() || closed || shared.owner != this) return;
+        for (Key tile : visibleWide) if (pendingProbes.containsKey(tile)) return;
+        visibleQueued = true;
+        PROBES.execute(this::prefetchVisible);
+    }
+
+    private void prefetchVisible() {
+        List<Key> holes;
+        synchronized (shared) { holes = List.copyOf(visibleWide); }
+        prefetch(holes, true);
+    }
+
+    private boolean activeReadAhead(Key tile, boolean visible) {
+        return !closed && shared.owner == this && (visible ? visibleWide.contains(tile) : priming);
+    }
+
+    private static Key voxelKey(Key tile) { return Key.voxels(tile.x, tile.z, tile.detail); }
+
+    private boolean preferWide(Key tile, TerrainHint hint) {
+        if (heldWide == null || !readAhead.containsKey(voxelKey(heldWide))) return true;
+        TerrainHint previous = terrainHints.get(heldWide);
+        if (previous == null) return true;
+        if (visibleWide.contains(tile) != visibleWide.contains(heldWide)) return visibleWide.contains(tile);
+        if (hint.preview() != previous.preview()) return hint.preview();
+        // Prefer more covered area per compressed byte, preserving earlier keys on ties.
+        return ((long) hint.compressedBytes() << (2 * heldWide.detail))
+                < ((long) previous.compressedBytes() << (2 * tile.detail));
+    }
+
+    private void prefetch(List<Key> candidates, boolean visible) {
+        int nearAttempts = 0, nearCount = 0, nearBytes = 0, wideAttempts = 0;
+        int threshold = visible ? READ_AHEAD_IO_THRESHOLD : READ_AHEAD_IO_THRESHOLD / 2;
+        for (Key tile : candidates) {
+            // V13 indexes end at the axis. Charge every fetched body, including
+            // rejected records. Only the last unknown length can cross the threshold.
+            if (fetchedBytes >= threshold) return;
+            boolean wide = wideTile(tile);
+            if (wide ? wideAttempts >= WIDE_ATTEMPTS : nearAttempts >= 8 || nearCount >= 7) continue;
+            Key key = voxelKey(tile);
+            TerrainHint hint;
+            synchronized (shared) {
+                if (!activeReadAhead(tile, visible)) return;
+                hint = terrainHints.get(tile);
+                if (hint == null || hint.voxelQuality() != TerrainHint.UNCHECKED
+                        || readAhead.containsKey(key) || shared.active.containsKey(key)) continue;
+                if (wide && hint.compressedBytes() > 0
+                        && (hint.compressedBytes() > WIDE_RECORD_BYTES || !preferWide(tile, hint))) continue;
+            }
+            if (wide) wideAttempts++; else nearAttempts++;
+            try (var token = lease(key)) {
+                if (!token.readable || !token.valid()) continue;
+                var record = readRecord(key);
+                if (record == null) continue;
+                int size = record.bytes().length;
+                fetchedBytes += size;
+                var observed = new TerrainHint(hint.axis(), hint.voxelQuality(),
+                        prefixStage(key, hint.axis(), record.bytes()), size);
+                synchronized (shared) {
+                    if (!activeReadAhead(tile, visible)) return;
+                    if (!token.valid() || terrainHints.get(tile) != hint) continue;
+                    rememberTerrain(tile, observed);
+                    if (visible) readyProbeRevision++;
+                    if (wide) {
+                        if (size > WIDE_RECORD_BYTES || !preferWide(tile, observed)) continue;
+                        if (heldWide != null) readAhead.remove(voxelKey(heldWide));
+                        heldWide = tile;
+                    } else {
+                        if (nearBytes + size > READ_AHEAD_BYTES) continue;
+                        nearBytes += size;
+                        nearCount++;
+                    }
+                    readAhead.put(key, record);
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Demand reads report failures and validate identity, content and checksum.
+            }
+        }
+    }
+
+    // A V13 body starts with span, completion and a signed city count. Read
+    // at most 114 inflated bytes (including the optional catalog), never the mesh.
+    private int prefixStage(Key key, int axis, byte[] bytes) {
+        try (var in = new DataInputStream(new InflaterInputStream(
+                new ByteArrayInputStream(bytes, 0, Math.min(2048, bytes.length))))) {
+            if (in.readInt() != MAGIC || in.readInt() != 13 || in.readLong() != fingerprint
+                    || in.readInt() != key.kind || in.readInt() != key.x || in.readInt() != key.z
+                    || in.readInt() != key.detail || in.readInt() != axis) return -1;
+            in.skipNBytes(4 + 32);
+            if (in.readBoolean()) in.skipNBytes(32);
+            if (in.readInt() != VssLodLayout.BASE_TILE_BLOCKS << key.detail) return -1;
+            boolean complete = in.readBoolean();
+            return in.readInt() < 0 ? (complete ? 2 : 1) : (complete ? 3 : 0);
+        } catch (IOException ignored) { return -1; }
     }
 
     void sealReadAhead() {
@@ -1067,6 +1178,8 @@ final class PredictionDiskCache implements AutoCloseable {
         startupOrigin = null;
         synchronized (shared) {
             priming = false;
+            visibleWide.clear();
+            heldWide = null;
             readAhead.clear();
         }
     }

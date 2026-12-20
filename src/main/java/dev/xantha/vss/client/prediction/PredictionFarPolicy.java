@@ -56,5 +56,63 @@ final class PredictionFarPolicy {
         double dz=Math.max(Math.max(z-cameraZ,cameraZ-((double)z+span)),0);
         return dx*dx+dz*dz;
     }
+    /**
+     * Rotate visible first displays by footprint. One 1024 parent costs the
+     * area of four 512 or sixteen 256 tiles. Keep distinct ring cursors so
+     * a stream of small jobs cannot reset the destination of the next parent.
+     * All state belongs to the admitting manager, never the planning worker.
+     */
+    static final class PreviewRotation {
+        static final int SIZES = 3;
+        private final long[] charged = new long[SIZES];
+        private final int[] cursor = new int[SIZES];
+        private int servedRings;
+
+        static int size(int lod) { return lod <= 2 ? 0 : lod == 3 ? 1 : 2; }
+
+        // Bucket zero is reserved for ordinary (non-ring) hints.
+        static int bucket(int ring, int size) { return 1 + (ring - 1) * SIZES + size; }
+
+        int choose(int available, int start) {
+            if (available == 0) return 0;
+            // Give each new ring a first cover before comparing accumulated costs.
+            for (int i = 0; i < 3; i++) {
+                int ring = 1 + (start - 1 + i) % 3;
+                if ((servedRings & (1 << ring)) != 0) continue;
+                for (int s = SIZES - 1; s >= 0; s--) {
+                    int b = bucket(ring, s);
+                    if ((available & (1 << b)) != 0) return b;
+                }
+            }
+            int best = 0;
+            long least = Long.MAX_VALUE;
+            for (int s = 0; s < SIZES; s++) {
+                if (charged[s] >= least) continue;
+                int first = cursor[s] == 0 ? start : cursor[s];
+                for (int i = 0; i < 3; i++) {
+                    int b = bucket(1 + (first - 1 + i) % 3, s);
+                    if ((available & (1 << b)) != 0) {
+                        best = b;
+                        least = charged[s];
+                        break;
+                    }
+                }
+            }
+            return best;
+        }
+
+        void admitted(int lod, int ring) {
+            if (ring == 0) return;
+            int size = size(lod);
+            long span = (long) VssLodLayout.BASE_TILE_BLOCKS << lod;
+            charged[size] += span * span;
+            // No class can bank more than one wide tile while absent.
+            long floor = charged[size] - 1024L * 1024;
+            for (int i = 0; i < SIZES; i++) charged[i] = Math.max(floor, charged[i]);
+            cursor[size] = ring % 3 + 1;
+            servedRings |= 1 << ring;
+        }
+    }
+
     private PredictionFarPolicy() { }
 }

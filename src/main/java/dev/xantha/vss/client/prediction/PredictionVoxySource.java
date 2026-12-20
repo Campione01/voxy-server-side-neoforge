@@ -77,10 +77,11 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
 
         // The terrain dependency halo is much wider than a single edited chunk.
-        // Keep unaffected exact blocks as partial evidence until placement finishes.
+        // Keep unaffected blocks as partial evidence until placement finishes.
         Tile afterLocalEdit(Tile old, java.util.function.LongPredicate edited) {
-            if (surfaceComplete || old == null || old.approximateDecorations || !old.hasVegetation()
+            if (surfaceComplete || approximateDecorations || old == null || !old.hasVegetation()
                     || !key.equals(old.key) || baseX != old.baseX || baseZ != old.baseZ || span != old.span) return this;
+            if (old.approximateDecorations) return retainPreview(old, edited);
             var previous = old.boxes();
             var keep = new PredictionVoxyBoxes.Builder();
             long last = Long.MIN_VALUE;
@@ -97,6 +98,95 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (keep.size()==0) return this;
             var retained = boxes().retainVegetation(cityFeatures, keep.build(), 0);
             return new Tile(key,baseX,baseZ,span,axis,step,columns,retained,terrainBytes,false,cityFeatures);
+        }
+
+        // A changed capture invalidates placement across the dependency halo. Only edited
+        // chunks are authoritative. Keep the template prefix and both independent mesh views
+        // as a preview, never as evidence that the new placement pass has finished.
+        private Tile retainPreview(Tile old, java.util.function.LongPredicate edited) {
+            int stride = (span + 15) >> 4;
+            int[] before = new int[stride * stride], after = new int[before.length];
+            boolean changed = false;
+            for (int z = 0; z < span; z += 16) for (int x = 0; x < span; x += 16) {
+                int i = (z >> 4) * stride + (x >> 4);
+                if (edited.test(pack((baseX+x) >> 4, (baseZ+z) >> 4))) {
+                    before[i] = Integer.MIN_VALUE;
+                    changed = true;
+                    continue;
+                }
+                // Use a single dry support per chunk so logs, leaves and their snow move
+                // together. A slope survives only on a compatible terrain grid.
+                var a = probeColumn(old, x+8, z+8);
+                var b = probeColumn(this, x+8, z+8);
+                if (a.runs().isEmpty() || b.runs().isEmpty()) continue;
+                var from = a.runs().getLast();
+                var to = b.runs().getLast();
+                if (!from.state().getFluidState().isEmpty() || !to.state().getFluidState().isEmpty()) continue;
+                before[i] = from.top() - 1;
+                after[i] = to.top() - 1;
+                if (step != old.step && old.slope() != null)
+                    before[i] += old.previewOffset(a, baseX+x+8, baseZ+z+8, 1);
+                changed |= before[i] != after[i];
+            }
+            if (!changed && old.cityFeatures == 0 && features.isEmpty())
+                return new Tile(key,baseX,baseZ,span,axis,step,columns,old.features,terrainBytes,false,0,
+                        old.featureIndex,true,old.decorationStep,old.templateFeatures,old.levels);
+
+            var layers = old.levels;
+            if (layers != null && changed) {
+                int[] bounds = {Integer.MAX_VALUE, Integer.MIN_VALUE};
+                var eight = carry(layers.eight(), 0, layers.eight().size(), 8, before, after, stride, bounds);
+                var sixteen = carry(layers.sixteen(), 0, layers.sixteen().size(), 16, before, after, stride, bounds);
+                layers = new PredictionFarProjection.Levels(eight, sixteen, bounds[0], bounds[1], layers.surface());
+            }
+            int end = old.cityFeatures + old.templateFeatures;
+            var templates = carry(old.boxes(), old.cityFeatures, end, 1, before, after, stride, null);
+            var exact = carry(old.boxes(), end, old.features.size(), 0, before, after, stride, null);
+            var placements = exact.isEmpty() ? boxes() : boxes().retainVegetation(cityFeatures, exact, 0);
+            if (templates.isEmpty() && (layers == null || layers.count() == 0))
+                return placements == features ? this : new Tile(key,baseX,baseZ,span,axis,step,columns,
+                        placements,terrainBytes,false,cityFeatures);
+            var retained = templates;
+            if (!placements.isEmpty()) {
+                var builder = new PredictionVoxyBoxes.Builder();
+                builder.addRange(placements, 0, cityFeatures);
+                builder.addAll(templates);
+                builder.addRange(placements, cityFeatures, placements.size());
+                retained = builder.build();
+            }
+            return new Tile(key,baseX,baseZ,span,axis,step,columns,retained,terrainBytes,false,cityFeatures,
+                    null,true,old.decorationStep,templates.size(),layers);
+        }
+
+        private static PredictionVoxyBoxes carry(PredictionVoxyBoxes boxes, int start, int end, int size,
+                                                 int[] before, int[] after, int stride, int[] bounds) {
+            // An edited chunk may have been empty or clipped by an earlier refresh.
+            // Keep shared pages until a run actually changes.
+            var kept = new PredictionVoxyBoxes.Builder();
+            int copy = start;
+            for (int i = start; i < end; i++) {
+                int x = boxes.coordinate(i,0), z = boxes.coordinate(i,2);
+                int ex = boxes.coordinate(i,3), ez = boxes.coordinate(i,5);
+                int index = (z >> 4) * stride + (x >> 4);
+                boolean cut = x < 0 || z < 0 || ex > stride*16 || ez > stride*16
+                        || (x >> 4) != ((ex-1) >> 4) || (z >> 4) != ((ez-1) >> 4)
+                        || before[index] == Integer.MIN_VALUE;
+                // Exact fallback stays in world space. V13 cells stay aligned to their mesh grid.
+                int dy = cut || size == 0 ? 0 : (after[index] & -size) - (before[index] & -size);
+                if (cut || dy != 0) {
+                    if (i > copy) kept.addRange(boxes, copy, i);
+                    copy = i+1;
+                    if (cut) continue;
+                    kept.add(x,boxes.coordinate(i,1)+dy,z,ex,boxes.coordinate(i,4)+dy,ez,boxes.state(i));
+                }
+                if (bounds != null) {
+                    bounds[0] = Math.min(bounds[0], boxes.coordinate(i,1)+dy);
+                    bounds[1] = Math.max(bounds[1], boxes.coordinate(i,4)+dy);
+                }
+            }
+            if (copy == 0 && end == boxes.size()) return boxes;
+            kept.addRange(boxes, copy, end);
+            return kept.build();
         }
 
         PredictionPreviewGround.Surface slope() {

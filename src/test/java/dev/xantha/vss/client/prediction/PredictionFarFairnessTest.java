@@ -141,6 +141,25 @@ class PredictionFarFairnessTest {
         assertEquals(12L, get(manager, "canopyAdmissions"));
     }
 
+    @Test void firstBareSeamBorrowsTheNextFreePreviewBeforeAnOverdueFarTurn() throws Exception {
+        start(8);
+        var seam = resident(raw(0, 2, 16), true);
+        var wide = resident(raw(4, 3, 8), true);
+        set(manager, "seamPosition", new SeamPosition(0, 0, 128));
+        set(manager, "seamCandidates", List.of(seam));
+        // A slow preview released its slot midway through a close burst.
+        set(manager, "generationEnqueues", 40L);
+        set(manager, "nearGenerationAdmissions", 2);
+        hint(wide);
+        assertTrue(turn());
+        assertEquals(seam, takePreview());
+        assertEquals(2, get(manager, "nearGenerationAdmissions"));
+        assertEquals(12L, get(manager, "nextFarTurn"));
+        set(manager, "generationEnqueues", 44L);
+        assertTrue(turn());
+        assertEquals(wide, takePreview(), "keep the unspent far turn");
+    }
+
     @Test void retryKeepsTheReservationAndSkipsAnOccludedHead() throws Exception {
         start(8);
         var hidden = resident(raw(3, 2, 8), true);
