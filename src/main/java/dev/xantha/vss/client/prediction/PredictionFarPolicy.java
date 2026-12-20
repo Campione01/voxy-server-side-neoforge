@@ -102,10 +102,14 @@ final class PredictionFarPolicy {
         }
 
         void admitted(int lod, int ring) {
-            if (ring == 0) return;
+            int span = VssLodLayout.BASE_TILE_BLOCKS << lod;
+            charge(lod, ring, span * span);
+        }
+
+        void charge(int lod, int ring, int area) {
+            if (ring == 0 || area <= 0) return;
             int size = size(lod);
-            long span = (long) VssLodLayout.BASE_TILE_BLOCKS << lod;
-            charged[size] += span * span;
+            charged[size] += area;
             // No class can bank more than one wide tile while absent.
             long floor = charged[size] - 1024L * 1024;
             for (int i = 0; i < SIZES; i++) charged[i] = Math.max(floor, charged[i]);

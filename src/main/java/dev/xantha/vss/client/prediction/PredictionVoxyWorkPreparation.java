@@ -101,8 +101,8 @@ final class PredictionVoxyWorkPreparation {
             int bucket = ring == 0 ? 0 : PreviewRotation.bucket(ring, PreviewRotation.size(key.lod()));
             queues.get(bucket).insert(key, priority);
         }
-        void admitted(PredictionTileKey key, int ring) {
-            rotation.admitted(key.lod(), ring);
+        void charge(PredictionTileKey key, int ring, int area) {
+            rotation.charge(key.lod(), ring, area);
         }
         boolean hasSmallerVisible(int lod) {
             int size = PreviewRotation.size(lod);
