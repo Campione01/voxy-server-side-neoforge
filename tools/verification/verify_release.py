@@ -112,6 +112,33 @@ def class_references(data):
 
 
 
+def verify_far_decoration_phases(prefix, manager, decorations, scatter):
+    """Follow the invoked overloads in the packaged worker and both generation paths."""
+    service = prefix + "PredictionFarDecorations"
+    generator = prefix + "PredictionFarDecoration"
+
+    def follow(calls, owner, name, methods):
+        # Match the descriptor from the caller, so an unused overload cannot
+        # supply the implementation of a stub on the actual path.
+        targets = {(method, desc) for cls, method, desc in calls
+                   if cls == owner and method == name and (method, desc) in methods}
+        if not targets:
+            raise ValueError("Missing far decoration call: " + owner + "." + name)
+        return {ref for target in targets for ref in methods[target]}
+
+    # The compiler numbers the enqueue worker lambda differently across builds.
+    worker = {ref for (name, _), refs in manager.items()
+              if name == "enqueue" or name.startswith("lambda$enqueue$")
+              for ref in refs}
+    preview = follow(worker, service, "previewRegion", decorations)
+    region = follow(preview, generator, "generateRegion", scatter)
+    completion = follow(worker, service, "build", decorations)
+    for phase in (region, completion):
+        mesh = follow(phase, generator, "generateForMesh", scatter)
+        generate = follow(mesh, generator, "generate", scatter)
+        follow(generate, generator, "select", scatter)
+
+
 def verify(jar, platform, build_id, source):
     def require(condition, message):
         if not condition:
@@ -161,19 +188,13 @@ def verify(jar, platform, build_id, source):
                 "FTF non-ore compatibility is not registered")
         prefix="dev/xantha/vss/client/prediction/"
         manager = check_class("client/prediction/PredictionTileManager", "activeFarCompletions")
-        check_class("client/prediction/PredictionFarDecorations", "previewBuilds", "previewNanos", "completionBuilds")
-        references = class_references(manager)
-        for called in ("preview", "build"):
-            require(any(ref[0] == prefix + "PredictionFarDecorations" and ref[1] == called
-                        for entries in references.values() for ref in entries),
-                    "Manager does not execute far decoration phase: " + called)
+        decorations = check_class("client/prediction/PredictionFarDecorations", "previewBuilds", "previewNanos", "completionBuilds")
         scatter = check_class("client/prediction/PredictionFarDecoration", "densityPlacements")
-        check_class("client/prediction/PredictionFarPlacementCount", "java/lang/invoke/MethodHandle", "ClassValue")
-        count_refs = class_references(scatter)
-        require(any(ref[:2] == (prefix + "PredictionFarPlacementCount", "sample")
-                    for (method, _), entries in count_refs.items() if method == "parsePlacedNew" for ref in entries),
-                "Template count still executes live-world placement wrappers")
         references = class_references(scatter)
+        verify_far_decoration_phases(prefix, class_references(manager), class_references(decorations), references)
+        require(any(ref[:2] == (prefix + "PredictionFarPlacementCount", "sample")
+                    for (method, _), entries in references.items() if method == "parsePlacedNew" for ref in entries),
+                "Template count still executes live-world placement wrappers")
         require(any(ref[0] == prefix + "PredictionFarDecoration" and ref[1] == "densityPlacements"
                     for (method, _), entries in references.items() if method == "select" for ref in entries),
                 "Far decoration still caps biome density at one candidate per cell")
