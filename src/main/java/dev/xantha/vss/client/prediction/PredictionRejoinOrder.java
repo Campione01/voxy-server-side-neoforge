@@ -1,0 +1,104 @@
+package dev.xantha.vss.client.prediction;
+
+import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
+import java.util.*;
+
+/** A short-lived subdivision frontier. All access is under the manager monitor. */
+final class PredictionRejoinOrder {
+    // One 1024-block sector has 340 possible descendants. Bound the header
+    // lookups even when a distant view contains many unrelated sectors.
+    private static final int LIMIT = 4096;
+    private final Set<PredictionTileKey> direct = new HashSet<>();
+    private final Set<PredictionTileKey> open = new LinkedHashSet<>();
+    private final Map<PredictionTileKey,Integer> children = new HashMap<>();
+    private final int levels;
+    private final int read;
+    private final long start;
+    private int selected, restored, missing, skipped, extraRestored, vegetated;
+
+    PredictionRejoinOrder(int read, int levels, long start) {
+        this.read = read;
+        this.levels = levels;
+        this.start = start;
+    }
+
+    private static PredictionTileKey parent(PredictionTileKey key) {
+        return new PredictionTileKey(key.dimension(), key.tileX() >> 1, key.tileZ() >> 1, key.lod()+1);
+    }
+
+    List<PredictionTileKey> plan(List<PredictionTileKey> hints, VssLodLayout layout,
+                                 double x, double z, double radius) {
+        direct.addAll(hints);
+        open.addAll(hints);
+        // A hint describes last session's plants, not all the terrain needed to
+        // subdivide to them. Probe siblings too, including across negative axes.
+        var sectors = new LinkedHashSet<PredictionTileKey>();
+        int root = Math.min(4, levels-1);
+        for (var key : hints) {
+            while (key.lod() < root) key = parent(key);
+            sectors.add(key);
+        }
+        outer: for (var sector : sectors) {
+            for (int lod=0; lod<root; lod++) {
+                int side = 1 << (root-lod);
+                for (int j=0; j<side; j++) for (int i=0; i<side; i++) {
+                    var key = new PredictionTileKey(sector.dimension(), sector.tileX()*side+i,
+                            sector.tileZ()*side+j, lod);
+                    if (PredictionWorkOrder.distanceSquared(key,layout,x,z) <= radius*radius) open.add(key);
+                    if (open.size() >= LIMIT) break outer;
+                }
+            }
+        }
+        selected = open.size();
+        for (var key : open)
+            for (var ancestor=key; ancestor.lod()+1<levels; ) {
+                ancestor = parent(ancestor);
+                children.merge(ancestor,1,Integer::sum);
+            }
+        var order = new ArrayList<>(open);
+        order.sort(Comparator.comparingInt((PredictionTileKey key) -> direct.contains(key) ? 0 : 1)
+                .thenComparingDouble(key -> PredictionWorkOrder.distanceSquared(key,layout,x,z))
+                .thenComparingInt(PredictionTileKey::lod));
+        return order;
+    }
+
+    boolean contains(PredictionTileKey key) { return open.contains(key); }
+    boolean waitingForChildren(PredictionTileKey key) { return children.containsKey(key); }
+    // Release a stalled dependency even if the ordinary two-minute last-view
+    // queue still has time to retry (e.g. sustained memory pressure).
+    boolean prefersFine(long now) { return now-start < 30_000_000_000L; }
+    boolean empty() { return open.isEmpty(); }
+
+    private boolean resolve(PredictionTileKey key) {
+        if (!open.remove(key)) return false;
+        for (var ancestor=key; ancestor.lod()+1<levels; ) {
+            ancestor = parent(ancestor);
+            int left = children.get(ancestor)-1;
+            if (left == 0) children.remove(ancestor);
+            else children.put(ancestor,left);
+        }
+        return true;
+    }
+
+    void absent(PredictionTileKey key) {
+        if (resolve(key) && direct.contains(key)) missing++;
+    }
+
+    void skip(PredictionTileKey key) {
+        if (resolve(key) && direct.contains(key)) skipped++;
+    }
+
+    void published(PredictionTileKey key, boolean plants) {
+        if (!resolve(key)) return;
+        if (direct.contains(key)) restored++;
+        else extraRestored++;
+        if (plants) vegetated++;
+    }
+
+    String summary(long now, String reason) {
+        return "read="+read+", eligible="+direct.size()+", restored="+restored+", missing="+missing
+                +", skipped="+skipped+", unresolved="+(direct.size()-restored-missing-skipped)
+                +", extraProbes="+(selected-direct.size())+", extraRestored="+extraRestored
+                +", withFeatures="+vegetated+", elapsedMs="+((now-start)/1_000_000L)+", end="+reason;
+    }
+}

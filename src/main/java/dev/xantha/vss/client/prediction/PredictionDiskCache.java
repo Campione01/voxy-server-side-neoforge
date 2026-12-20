@@ -1085,6 +1085,8 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
+    int previousViewCount() { return previousView.keys().size(); }
+
     List<Key> previousView(double x, double z) {
         return Math.hypot(x - previousView.x(), z - previousView.z()) <= 128
                 ? previousView.keys() : List.of();
