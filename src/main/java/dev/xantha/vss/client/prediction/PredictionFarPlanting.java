@@ -480,8 +480,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         }
         // The sampled surface already includes the generator's preview rules.
         // Pending chunk refinement does not invalidate the supplied planting soil.
-        return session.previewSoil(x,z,s.surfaceY(),
-                BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState());
+        int block = preview == null ? s.topBlockIndex() : preview.plantingBlock(x,z,s,this);
+        return session.previewSoil(x,z,s.surfaceY(),BuiltInRegistries.BLOCK.byId(block).defaultBlockState());
     }
 
     @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> predicate) {

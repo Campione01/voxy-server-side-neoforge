@@ -221,4 +221,34 @@ class PredictionPlantingBoundaryTest {
                     .anyMatch(span -> Math.abs(span.x()) == 3 && span.state().is(BlockTags.LEAVES)));
         }
     }
+
+    @Test void aBoundaryRootUsesNearbySoilFromItsOwnBiomeWithoutMovingTheSlope() {
+        var data = fixture();
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(
+                new PredictionVoxySource.Run(-64,64,Blocks.GRASS_BLOCK.defaultBlockState())), "minecraft:plains"));
+        var tile = PredictionFirstPreviewTest.terrain(2, columns);
+        var grid = new ClientColumnSample[81];
+        Arrays.fill(grid, PredictionVoxelFixtures.sample(64));
+        grid[1] = new ClientColumnSample(64,64,1,
+                net.minecraft.core.registries.BuiltInRegistries.BLOCK.getId(Blocks.PODZOL),
+                0,0,0,0,0,0,0,PredictionMaterialPalette.dirtIndex(),PredictionMaterialPalette.stoneIndex(),
+                -32768,-32768,-32768,-32768);
+        var catalog = new PredictionFarPlanting.Catalog();
+        catalog.indices.put(data.forest.value(),1);
+        catalog.indices.put(data.plains.value(),0);
+        var view = new PredictionPreviewGround(tile,data.catalog.context.cacheBiomes(),grid);
+        var level = new PredictionFarPlanting(data.catalog,catalog,view);
+        boolean forest=false, plains=false;
+        for(int x=tile.baseX();x<tile.baseX()+32;x++){
+            int z=tile.baseZ()+3;
+            boolean inForest=data.climate.getBiome(new BlockPos(x,64,z))==data.forest;
+            forest |= inForest;
+            plains |= !inForest;
+            assertEquals(64,level.getHeight(Heightmap.Types.OCEAN_FLOOR,x,z));
+            assertTrue(level.getBlockState(new BlockPos(x,63,z)).is(
+                    inForest ? Blocks.PODZOL : Blocks.GRASS_BLOCK), "wrong substrate at "+x);
+        }
+        assertTrue(forest && plains);
+    }
 }
