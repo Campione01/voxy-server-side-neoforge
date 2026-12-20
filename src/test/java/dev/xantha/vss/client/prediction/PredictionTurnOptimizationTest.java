@@ -25,8 +25,11 @@ class PredictionTurnOptimizationTest {
         return new PredictionTileKey(Level.OVERWORLD, x, z, lod);
     }
     private static PredictionTile tile(PredictionTileKey key, long revision, boolean scoped) {
-        return new PredictionTile(key, new int[0], new int[0], new ClientColumnSample[0], null,
-                new PredictionDepthBound(64, 64), 0, revision, 8, (64 << key.lod()) / 8, scoped);
+        int step = (64 << key.lod()) / 8;
+        // The fixture inserts directly into ready, bypassing normal voxel publication.
+        return new PredictionTile(key, new int[0], new int[0], new ClientColumnSample[0],
+                PredictionVoxelFixtures.flat(key, 8, step, 64),
+                new PredictionDepthBound(64, 64), 0, revision, 8, step, scoped);
     }
     private static Object field(Object target, String name) throws Exception {
         Field field = target.getClass().getDeclaredField(name); field.setAccessible(true); return field.get(target);
