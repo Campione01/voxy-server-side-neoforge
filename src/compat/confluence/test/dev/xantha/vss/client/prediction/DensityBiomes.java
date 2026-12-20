@@ -43,6 +43,10 @@ import org.objectweb.asm.Type;
 
 /** Same S30 stand-producing features for both passes. No feature counts or geometry from the measured tiles. */
 final class DensityBiomes {
+    static final String PINE_SOIL = "regions_unexplored:dirt_and_podzol";
+    static final List<String> PINE_GRASS = List.of("minecraft:grass_block",
+            "regions_unexplored:peat_grass_block", "regions_unexplored:silt_grass_block",
+            "regions_unexplored:stone_grass_block", "regions_unexplored:deepslate_grass_block");
     private static final String LITHO = "dev.worldgen.lithostitched.";
     private static final String RU = "net.regions_unexplored.worldgen.";
     private static final String SLOPE = LITHO + "worldgen.placementmodifier.NoiseSlopePlacement";
@@ -92,7 +96,7 @@ final class DensityBiomes {
         return new PlacedFeature(Holder.direct(selector(configured, definition)), modifiers);
     }
 
-    // Only vanilla soils occur in the captured RU ground. Preserve the offset, negation and
+    // Match the soil carriers assigned by PredictionSoilReplay. Preserve the offset, negation and
     // conjunctions, including the redwood neighbour check and the distinction between grass and podzol.
     private static void carriers(JsonObject predicate) {
         if (predicate.has("predicates"))
@@ -103,7 +107,7 @@ final class DensityBiomes {
             if (state.get("Name").getAsString().startsWith("regions_unexplored:"))
                 state.addProperty("Name", "minecraft:spruce_sapling");
         }
-        if (predicate.has("tag") && predicate.get("tag").getAsString().equals("regions_unexplored:dirt_and_podzol")) {
+        if (predicate.has("tag") && predicate.get("tag").getAsString().equals(PINE_SOIL)) {
             predicate.remove("tag");
             predicate.addProperty("type", "minecraft:matching_blocks");
             var blocks = new JsonArray();
@@ -112,7 +116,7 @@ final class DensityBiomes {
         } else if (predicate.has("blocks")) {
             var blocks = predicate.get("blocks");
             if (blocks.isJsonArray() && blocks.getAsJsonArray().asList().stream()
-                    .allMatch(block -> block.getAsString().endsWith("grass_block")))
+                    .map(block -> block.getAsString()).toList().equals(PINE_GRASS))
                 predicate.addProperty("blocks", "minecraft:grass_block");
             else if (blocks.isJsonPrimitive() && blocks.getAsString().equals("regions_unexplored:redwood_log"))
                 predicate.addProperty("blocks", "minecraft:jungle_log");

@@ -4,6 +4,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 
 /** Temporary support for template scattering. Never shared with exact placement or other terrain revisions. */
 final class PredictionPreviewGround {
@@ -112,11 +114,25 @@ final class PredictionPreviewGround {
         return sample == null || sample.biomeIndex() < 0 || sample.captured() ? fallback : sample.biomeIndex();
     }
 
-    ClientColumnSample sample(int x, int z) {
+    private int index(int x, int z) {
         // Only the canopy halo extends outside this tile. Its boxes are clipped at the tile edge.
         int cx = Math.max(0,Math.min(tile.axis()-1,(x-tile.baseX())/tile.step()));
         int cz = Math.max(0,Math.min(tile.axis()-1,(z-tile.baseZ())/tile.step()));
-        int index = cz*tile.axis()+cx;
+        return cz*tile.axis()+cx;
+    }
+
+    BlockState blockAt(int x, int y, int z) {
+        // Later runs can override generic rock. Preserve explicit gaps.
+        var runs = tile.columns()[index(x,z)].runs();
+        for (int i=runs.size()-1; i>=0; i--) {
+            var run = runs.get(i);
+            if (run.bottom()<=y && y<run.top()) return run.state();
+        }
+        return Blocks.AIR.defaultBlockState();
+    }
+
+    ClientColumnSample sample(int x, int z) {
+        int index = index(x,z);
         if (samples[index]!=null) return samples[index];
         var column = tile.columns()[index];
         int biome = biomes.getOrDefault(column.biome(),-1);
@@ -130,6 +146,13 @@ final class PredictionPreviewGround {
             }
         }
         int flags = top==Integer.MIN_VALUE ? ClientColumnSample.FLAG_NO_SURFACE : 0;
+        // Material comes from this cell's origin, not the nearest biome
+        // anchor. Do not infer pending surface rules from the block ID alone.
+        if (anchors != null) {
+            var source = anchors[index + index / tile.axis()];
+            if (source != null && source.surfacePending() && !source.cityGround())
+                flags |= ClientColumnSample.FLAG_SURFACE_PENDING;
+        }
         return samples[index] = new ClientColumnSample(top,water,biome,block,0,0,0,0,water>top?1:0,flags,0,0,0,0,0,0,0);
     }
 }

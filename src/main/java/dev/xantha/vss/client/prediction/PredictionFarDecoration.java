@@ -14,6 +14,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.configurations.*;
+import net.minecraft.world.level.levelgen.feature.trunkplacers.TrunkPlacer;
 import net.minecraft.world.level.levelgen.placement.*;
 
 /** Distant appearance. Immutable captured rules are shared; every build owns its scope and scratch. */
@@ -65,6 +66,7 @@ final class PredictionFarDecoration {
     final Map<Integer,List<Rule>> biomeRules;
     private final PredictionFarPlanting.Catalog plantingCatalog;
     private PredictionFarPlanting planting;
+    private boolean gridTrees;
     final Map<PlacedFeature,List<Choice>> parsed;
     final Map<PlacementModifier,Double> densities;
     private PlacementContext slopeContext;
@@ -340,6 +342,7 @@ final class PredictionFarDecoration {
             checkCurrent();
             var holder=context.cacheBiomeHolder(index);
             if(holder==null)continue;
+            plantingCatalog.indices.put(holder.value(), index);
             var features=context.generatorContext().getBiomeGenerationSettings(holder).features();
             var rules = new ArrayList<Rule>();
             boolean biomePending = false;
@@ -374,10 +377,16 @@ final class PredictionFarDecoration {
                 String name=String.valueOf(registry.getKey(feature));
                 var rule = new Rule(stringHash(name),count,choices,woody,chunkSlope(feature));
                 rules.add(rule);
-                if (woody) plantingCatalog.register(rule, feature);
+                if (woody) {
+                    plantingCatalog.register(rule, feature);
+                    if (!plantingCatalog.plans.containsKey(rule)) gridTrees = true;
+                }
                 replaced.add(feature);
             }
-            if (!biomePending) biomeRules.put(index, List.copyOf(rules));
+            if (!biomePending) {
+                biomeRules.put(index,List.copyOf(rules));
+                plantingCatalog.split(index,rules);
+            }
         }
         if (!awaiting.isEmpty()) throw new PredictionWorkDeferred();
     }
@@ -388,6 +397,7 @@ final class PredictionFarDecoration {
         replaced=model.replaced; biomeRules=model.biomeRules; parsed=model.parsed;
         densities=model.densities;
         plantingCatalog=model.plantingCatalog;
+        gridTrees=model.gridTrees;
         selections=model.selections;rotations=model.rotations;projections=model.projections;
         templates=model.templates; audit=model.audit;
     }
@@ -563,7 +573,16 @@ final class PredictionFarDecoration {
         // special pine. Retain all four without changing the selector or anchors.
         int variants = feature.feature().getClass().getName().equals(
                 "org.confluence.mod.common.worldgen.feature.PineTreeFeature") ? 4 : 3;
+        // With the first three seeds, straight spruce foliage with a uniform
+        // 2..3 radius always draws 2. The next five balance both radii, so
+        // later attempts see the full distribution of occupied ground.
+        if (feature.feature() == Feature.TREE && feature.config() instanceof TreeConfiguration tree
+                && tree.foliagePlacer instanceof net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer)
+            variants = 8;
+        var probe = new PredictionFarPlanting.RootProbe();
+        var captureFeature = probe.wrap(feature);
         for(int variant=0;variant<variants;variant++) {
+            probe.reset();
             checkCurrent();
             templateAttempts++;
             long seed=mix(0x4652415254454d50L+variant);
@@ -572,7 +591,15 @@ final class PredictionFarDecoration {
                 @Override public net.minecraft.resources.ResourceLocation predictionDimension() { return context.profile().dimension(); }
                 @Override public boolean isStateAtPosition(BlockPos p,java.util.function.Predicate<BlockState> predicate) {
                     boolean result=super.isStateAtPosition(p,predicate);
-                    if(p.getY()==GROUND_Y-1 && !placed().containsKey(p))soils.add(new GroundCondition(predicate,result));
+                    if (p.getY()==GROUND_Y-1 && !placed().containsKey(p)) {
+                        // TrunkPlacer.setDirtAt asks whether it can leave dirt in
+                        // place. A different answer changes only the subsurface
+                        // write, never whether the tree grows. Keep the actual
+                        // survival predicates, including modded ground filters.
+                        boolean replaceDirt = !result && predicate.getClass().getNestHost()==TrunkPlacer.class
+                                && predicate.test(Blocks.DIRT.defaultBlockState());
+                        if (!replaceDirt) soils.add(new GroundCondition(predicate,result));
+                    }
                     return result;
                 }
                 int writes;
@@ -584,7 +611,7 @@ final class PredictionFarDecoration {
                 }
             };
             try {
-                boolean success=PredictionConfiguredFeaturePlacement.place(feature,level,
+                boolean success=PredictionConfiguredFeaturePlacement.place(captureFeature,level,
                         context.generatorContext(),RandomSource.create(seed),new BlockPos(0,64,0));
                 var cells=level.placed().entrySet().stream()
                         .filter(e->!e.getValue().isAir() && e.getKey().getY()>=64 && PredictionVegetation.renderable(e.getValue()))
@@ -602,7 +629,10 @@ final class PredictionFarDecoration {
                     spans.add(new Span(cell.x,cell.z,cell.y,cell.y+1,cell.state));
                 }
                 boolean woody=cells.stream().anyMatch(c->c.state.is(BlockTags.LOGS) || c.state.is(BlockTags.LEAVES));
-                results.add(new Template(List.copyOf(spans),cells.stream().mapToInt(Cell::y).max().orElse(0)+1,woody,Set.copyOf(soils)));
+                var template = new Template(List.copyOf(spans),cells.stream().mapToInt(Cell::y).max().orElse(0)+1,woody,Set.copyOf(soils));
+                var roots = probe.roots();
+                if (roots!=null) plantingCatalog.roots.put(template,roots);
+                results.add(template);
             } catch(java.util.concurrent.CancellationException | PredictionWorkDeferred cancelled) {
                 throw cancelled;
             } catch(RuntimeException unsupported) { templateFailures++; }
@@ -683,13 +713,14 @@ final class PredictionFarDecoration {
         int biome = previewGround == null ? ground.biomeIndex()
                 : previewGround.biomeAt(anchorX, anchorZ, ground.biomeIndex());
         int chosen=0;
+        if (planting == null && (gridTrees || !plantingCatalog.plans.isEmpty()))
+            planting = new PredictionFarPlanting(this, plantingCatalog, previewGround);
+        if (gridTrees && ground.hasSurface()) biome = planting.biomeAt(anchorX,anchorZ,ground);
         if (!plantingCatalog.plans.isEmpty()) {
-            if (planting == null) planting = new PredictionFarPlanting(this, plantingCatalog, previewGround);
             planting.collect(cx,cz,buffer.sites);
             chosen = buffer.sites.size();
         }
-        if(ground.hasSurface() && !ground.hasFluid())for(var rule:biomeRules.getOrDefault(biome,List.of())) {
-            if (plantingCatalog.plans.containsKey(rule)) continue;
+        if(ground.hasSurface() && !ground.hasFluid())for(var rule:plantingCatalog.gridRules(biome,biomeRules)) {
             // Each rule owns its random stream. A discarded rule cannot shift another tree.
             if(omitTiny && rule.tinyOnly)continue;
             long cellHash=mix(root^rule.salt);
@@ -704,6 +735,8 @@ final class PredictionFarDecoration {
                 if(candidate!=0 && previewGround==null)anchorSamples++;
                 int localBiome = previewGround == null ? support.biomeIndex()
                         : previewGround.biomeAt(x, z, support.biomeIndex());
+                if (gridTrees && support.hasSurface())
+                    localBiome = candidate==0 ? biome : planting.biomeAt(x,z,support);
                 if(!support.hasSurface() || support.hasFluid()
                         || localBiome!=biome && !biomeRules.getOrDefault(localBiome,List.of()).contains(rule))continue;
                 chosen++;

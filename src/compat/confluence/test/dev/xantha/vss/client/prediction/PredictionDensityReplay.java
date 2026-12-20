@@ -111,6 +111,8 @@ class PredictionDensityReplay {
             names.add(name);
             return names.size() - 1;
         });
+        var captured = System.getProperty("vss.densityGround");
+        if (captured != null) ground.overlay(Path.of(captured));
         assertEquals(8, names.size(), names::toString);
         var registry = JsonParser.parseString(Files.readString(capture.resolve("registries.json"))).getAsJsonObject();
         var noises = DensityBiomes.setup(harness, registry);
