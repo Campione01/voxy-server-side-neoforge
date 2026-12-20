@@ -1485,14 +1485,16 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
 
         // A hint carries no voxel content or version. It can only reorder an
         // outstanding request, never invalidate a section or enqueue a new one.
-        private record Gap(int x, int minY, int z, int maxY, int span) { }
+        private record Gap(int x, int z, int span) { }
         private static final class GapScan {
+            final int minY, maxY;
             int lod = 4;
             long index, lastHint;
+            GapScan(int minY, int maxY) { this.minY=minY; this.maxY=maxY; }
         }
         private final LinkedHashMap<Gap,GapScan> gaps = new LinkedHashMap<>();
         private java.lang.ref.WeakReference<Source> gapOwner = new java.lang.ref.WeakReference<>(null);
-        private void prioritize(Source owner, Gap gap) {
+        private void prioritize(Source owner, Gap gap, int minY, int maxY) {
             synchronized (gaps) {
                 if (closed || source != owner) return;
                 if (gapOwner.get() != owner) {
@@ -1506,7 +1508,11 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
                         if (now - gaps.firstEntry().getValue().lastHint <= 500_000_000L) return;
                         gaps.pollFirstEntry();
                     }
-                    scan = new GapScan();
+                    scan = new GapScan(minY,maxY);
+                    gaps.put(gap,scan);
+                } else if (minY < scan.minY || maxY > scan.maxY) {
+                    // Replace the immutable extent without racing the worker cursor.
+                    scan = new GapScan(Math.min(scan.minY,minY),Math.max(scan.maxY,maxY));
                     gaps.put(gap,scan);
                 }
                 scan.lastHint = now;
@@ -1529,16 +1535,21 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
                     // A concurrent hint refreshes this cursor instead of starting at L4 again.
                     gaps.put(gap,scan);
                 }
+                var trace = pending.watch;
+                int hits = 0, covered = 0;
+                long now = System.nanoTime();
                 for (int n = 0; n < 64 && scan.lod >= 0 && System.nanoTime() < until; n++) {
                     if (closed || owner != source || !enabled()) return;
                     int shift = 5 + scan.lod, side = Math.max(1,gap.span() >> shift);
-                    int bottom = gap.minY() >> shift, height = (gap.maxY() >> shift) - bottom + 1;
+                    int bottom = scan.minY >> shift, height = (scan.maxY >> shift) - bottom + 1;
                     long cell = scan.index / height;
                     long pos = position(scan.lod,(gap.x() >> shift) + (int)(cell % side),
                             bottom + (int)(scan.index % height),(gap.z() >> shift) + (int)(cell / side));
-                    if (requested.containsKey(pos)) pending.promote(pos);
+                    if (trace != null && scan.lod == 4 && pending.rootReady(pos)) covered++;
+                    if (requested.containsKey(pos) && pending.promoteGap(pos,now)) hits++;
                     if (++scan.index == (long)side*side*height) { scan.lod--; scan.index = 0; }
                 }
+                if (trace != null && VSSClientConfig.CONFIG.farDiagnostics) trace.scan(hits,covered);
                 if (scan.lod < 0) synchronized (gaps) { gaps.remove(gap,scan); }
             }
         }
@@ -1771,7 +1782,33 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
     public static void prioritizeNotifications(Source owner, int x, int minY, int z, int maxY, int span) {
         Context ctx = current;
         if (ctx != null && owner != null && ctx.source == owner && enabled() && minY <= maxY && span > 0)
-            ctx.prioritize(owner,new Context.Gap(x,minY,z,maxY,span));
+            ctx.prioritize(owner,new Context.Gap(x,z,span),minY,maxY);
+    }
+
+    /** @hidden Internal observer of this manager's pending notifications. */
+    public static void watchNotifications(Source owner, long[] points, long origin) {
+        Context ctx = current;
+        if (ctx == null || ctx.closed || ctx.source != owner || !(ctx.dirty instanceof VoxyPendingSections pending)
+                || ctx.feedback == null) return;
+        if (points == null || !VSSClientConfig.CONFIG.farDiagnostics) {
+            pending.watch = ctx.feedback.watch = null;
+            return;
+        }
+        var trace = pending.watch;
+        if (trace == null || trace.points != points || trace.origin != origin) {
+            trace = new VoxyPublicationFeedback.GapWatch(points, origin);
+            pending.watch = ctx.feedback.watch = trace;
+        }
+        trace.sample(ctx.dimension);
+    }
+
+    /** @hidden Called with the existing far-ring report. */
+    public static String notificationSummary(Source owner) {
+        Context ctx = current;
+        if (ctx == null || ctx.closed || ctx.source != owner || !(ctx.dirty instanceof VoxyPendingSections pending))
+            return "";
+        var trace = pending.watch;
+        return trace == null ? "" : trace.drain();
     }
     private static final ClassValue<Map<String, java.lang.reflect.Field>> FIELDS = new ClassValue<>() {
         protected Map<String, java.lang.reflect.Field> computeValue(Class<?> type) { return new ConcurrentHashMap<>(); }

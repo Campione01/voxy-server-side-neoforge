@@ -1220,6 +1220,13 @@ public final class PredictionTileManager implements AutoCloseable {
         private long demand, cacheQueued, queued, terrainStarted, terrainPublished, started, lastStart, display, firstDecorated;
         private long wall, cpu;
         private int dirtyCount, segments, resumes;
+        private long firstGoalUpload;
+        private int replacements;
+        private String lastGoalLoss = "-";
+        synchronized void observedGoal(boolean uploaded, String reason) {
+            if (uploaded && firstGoalUpload == 0) firstGoalUpload = System.nanoTime();
+            if (reason != null) { replacements++; lastGoalLoss = reason; }
+        }
         private String previous, lastRegion="-/-", weather="-/-", snow="-/-", commit="-/-";
 
         void deferred(Wait reason) { refusals[reason.ordinal()]++; }
@@ -1270,7 +1277,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     +" weatherNs="+weather+" snowNs="+snow+" commitNs="+commit
                     +" terrainStep="+(raw==null?-1:raw.step())+" decorationStep="+(raw==null?-1:raw.decorationStep())
                     +" surfacePending="+(tile==null?"-":PredictionSurfaceRefinement.pending(tile))
-                    +" displayHandoffMs="+ms(display,origin)+" firstDecoratedHandoffMs="+ms(firstDecorated,origin)+" uploaded="+uploaded;
+                    +" displayHandoffMs="+ms(display,origin)+" firstDecoratedHandoffMs="+ms(firstDecorated,origin)+" uploaded="+uploaded
+                    +" firstGoalUploadMs="+ms(firstGoalUpload,origin)+" goalLoss="+replacements+"/"+lastGoalLoss;
             if (row.equals(previous)) return "";
             previous=row;
             String change=" {watch="+key.tileX()+"/"+key.tileZ()+"/"+key.lod()+row+" segmentAreas="+areas+"}";
@@ -1486,6 +1494,7 @@ public final class PredictionTileManager implements AutoCloseable {
             schedulingCounts = null;
             previewTimeline=null;
             if (watchedText!=null) {
+                dev.xantha.vss.compat.VoxyPredictionBridge.watchNotifications(voxySource,null,0);
                 watchedTiles=Map.of();
                 watchedText=null;
                 watchedPoints=new long[0];
@@ -1496,6 +1505,7 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         if (previewTimeline==null) previewTimeline=new PreviewTimeline();
         refreshWatches(now);
+        dev.xantha.vss.compat.VoxyPredictionBridge.watchNotifications(voxySource,unifiedVoxy ? watchedPoints : null,watchOrigin);
         for (var key:watchedTiles.keySet()) if (desiredKeys.contains(key) || surfaceDesired.contains(key)) watchDemand(key,now);
         reportSeam(now);
         reportFarRings(now);
@@ -1519,7 +1529,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ", " + memoryBudget.budgetSummary() + ", " + voxelWriteSummary()
                 + (diskCache==null?"":diskCache.writeTotals()) + residentSummary(scan)
                 + (counts == null ? "" : counts.drain(parentDemand, now))
-                + previewTimeline.drain(now,canopyWork,pending,parkedPreviews.keySet()) + watchedSummary(now));
+                + previewTimeline.drain(now,canopyWork,pending,parkedPreviews.keySet()) + watchedSummary(now)
+                + dev.xantha.vss.compat.VoxyPredictionBridge.notificationSummary(voxySource));
     }
 
     // Counted only while farDiagnostics is on; each report starts a new interval.
@@ -2836,6 +2847,21 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         loadingReadinessCommits++;
         loadingDisplayCurrent = true;
+        if (VSSClientConfig.CONFIG.farDiagnostics) {
+            for (var entry : watchedTiles.entrySet()) {
+                var key = entry.getKey();
+                var old = displayGoals.get(key);
+                var next = result.goals().get(key);
+                if (old == next) continue;
+                String reason = old == null ? null
+                        : next != null && old.revision() != next.revision() ? "revised"
+                        : next != null ? null
+                        : voxyOwnedTiles.contains(key) ? "real" : !terrainLeaves.contains(key) ? "not-leaf"
+                        : dirtyTiles.contains(key) ? "dirty" : !ready.containsKey(key) ? "removed"
+                        : surfaceDesired.contains(key) && !surfaceReady.contains(key) ? "surface" : "refining";
+                entry.getValue().observedGoal(next != null && next.uploaded(),reason);
+            }
+        }
         loadingProgress = result.progress(); displayGoals = result.goals();
         drawableCovers = result.covers(); arrivingCovers.clear();
         if (unifiedVoxy) {
@@ -2844,9 +2870,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (drawableCursor >= gaps.size()) drawableCursor = 0;
                 var key = gaps.get(drawableCursor++);
                 if (!terrainLeaves.contains(key) || captureHandoff.blocked(key)) continue;
-                var tile = ready.get(key);
-                if (tile == null) tile = drawableAncestor(key);
-                if (tile != null && !tile.scopeOnly() && !pending.contains(tile.key())) prioritizeGap(key,tile);
+                prioritizeVisibleGap(key, ready.get(key));
             }
         }
         foregroundWorkPending = result.foreground(); previewWorkPending = result.preview();
@@ -3434,11 +3458,25 @@ public final class PredictionTileManager implements AutoCloseable {
         return null;
     }
 
-    private void prioritizeGap(PredictionTileKey key, PredictionTile tile) {
+    // A resident child can be waiting on an outstanding parent or sibling section.
+    // Reorder existing notifications only, without treating a source put as an upload.
+    private void prioritizeVisibleGap(PredictionTileKey key, PredictionTile child) {
         int span = layout.tileBlocks(key.lod());
-        var bounds = tile.depthBound();
-        dev.xantha.vss.compat.VoxyPredictionBridge.prioritizeNotifications(voxySource,
-                key.tileX()*span,bounds.minY(),key.tileZ()*span,bounds.maxY(),span);
+        int x = key.tileX()*span, z = key.tileZ()*span;
+        var parent = drawableAncestor(key);
+        if (parent != null) {
+            // The native root is 512 blocks across. Do not scan an entire distant
+            // ancestor for one missing leaf, even when the nearest parent is absent.
+            int width = Math.max(span, Math.min(512, parent.spanBlocks()));
+            var bounds = parent.depthBound();
+            dev.xantha.vss.compat.VoxyPredictionBridge.prioritizeNotifications(voxySource,
+                    Math.floorDiv(x,width)*width,bounds.minY(),Math.floorDiv(z,width)*width,bounds.maxY(),width);
+        }
+        if (child != null && !child.scopeOnly() && !urgentDirty(key)) {
+            var bounds = child.depthBound();
+            dev.xantha.vss.compat.VoxyPredictionBridge.prioritizeNotifications(voxySource,
+                    x,bounds.minY(),z,bounds.maxY(),span);
+        }
     }
 
     // A burst of restores can invalidate several consecutive loading observations.
@@ -3453,7 +3491,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (goal != null && (goal.uploaded() || goal.empty()) && goal.revision() == tile.revision()
                 && goal.meshRevision() == meshRevision.get()
                 && goal.captureEpoch() == captureEpochs.getOrDefault(key,0L)) return;
-        prioritizeGap(key,tile);
+        prioritizeVisibleGap(key,tile);
         for (int lod = key.lod()+1; lod < layout.levelCount(); lod++) {
             int shift = lod-key.lod();
             if (!arrivingCovers.add(new PredictionTileKey(dimension,key.tileX()>>shift,key.tileZ()>>shift,lod))) break;

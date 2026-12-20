@@ -23,6 +23,104 @@ final class VoxyPublicationFeedback {
     private long commits, droppedSamples;
     private long failures, retries, exhausted, fallbackFaces, lastLog;
     private volatile long pressureYields;
+    volatile GapWatch watch;
+
+    // One renderer session, one bounded trace for the configured diagnostic columns.
+    // This data never controls queue ordering or certifies an uploaded display goal.
+    static final class GapWatch {
+        enum Event { REQUEST, CANDIDATE, PROMOTE, TAKE, MESH, ROOT_DRAW, COVERED, UNWATCHED, CANCEL, ROOT_REMOVED }
+        private static final int LIMIT = 512;
+        private static final class Row {
+            final long[] first = new long[Event.values().length];
+            boolean changed;
+        }
+        final long[] points;
+        final long origin;
+        private final it.unimi.dsi.fastutil.longs.LongOpenHashSet columns =
+                new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+        private final java.util.Map<Long,Row> rows = new java.util.HashMap<>();
+        private final java.util.ArrayDeque<Long> changed = new java.util.ArrayDeque<>();
+        private final java.util.ArrayDeque<Long> probes = new java.util.ArrayDeque<>();
+        private final long[] totals = new long[Event.values().length];
+        private long scans, empty, hits, coveredRoots, overflow;
+
+        GapWatch(long[] points, long origin) {
+            this.points = points;
+            this.origin = origin;
+            for (long point : points) for (int lod = 0; lod <= 4; lod++) {
+                int shift = lod + 5;
+                columns.add(VoxyPredictionBridge.position(lod,(int)(point >> 32) >> shift,0,(int)point >> shift));
+            }
+        }
+
+        synchronized void scan(int promoted, int alreadyDrawable) {
+            scans++;
+            if (promoted == 0) empty++;
+            hits += promoted;
+            coveredRoots += alreadyDrawable;
+        }
+
+        void event(long pos, Event event) {
+            int lod = VoxyPredictionBridge.level(pos);
+            if (lod > 4 || !columns.contains(VoxyPredictionBridge.position(lod,
+                    VoxyPredictionBridge.x(pos),0,VoxyPredictionBridge.z(pos)))) return;
+            if (!dev.xantha.vss.config.VSSClientConfig.CONFIG.farDiagnostics) return;
+            synchronized (this) {
+                totals[event.ordinal()]++;
+                var row = rows.get(pos);
+                if (row == null) {
+                    if (rows.size() == LIMIT) { overflow++; return; }
+                    rows.put(pos,row=new Row());
+                }
+                if (row.first[event.ordinal()] != 0) return;
+                row.first[event.ordinal()] = System.nanoTime();
+                if (!row.changed) { row.changed = true; changed.addLast(pos); }
+                if (event == Event.MESH && lod < 4) probes.addLast(pos);
+            }
+        }
+
+        // Sample only a few committed sections per tick, never under the watcher
+        // lock. A resident ancestor can supply coverage before this section does.
+        void sample(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension) {
+            int budget;
+            synchronized (this) { budget=Math.min(8,probes.size()); }
+            while (budget-- > 0) {
+                Long pos;
+                synchronized (this) { pos=probes.pollFirst(); }
+                if (pos == null) return;
+                int width = 2 << VoxyPredictionBridge.level(pos);
+                int x = VoxyPredictionBridge.x(pos)*width, z = VoxyPredictionBridge.z(pos)*width;
+                int y = VoxyPredictionBridge.y(pos)*width*16;
+                if (StrictLodVisibility.overlayResident(dimension,x,y,z,x+width-1,y+width*16-1,z+width-1))
+                    event(pos,Event.COVERED);
+                else synchronized (this) { probes.addLast(pos); }
+            }
+        }
+
+        synchronized String drain() {
+            StringBuilder text = new StringBuilder(", nativeGap(scans/empty/new/rootReady/overflow)=")
+                    .append(scans).append('/').append(empty).append('/').append(hits)
+                    .append('/').append(coveredRoots).append('/').append(overflow);
+            scans=empty=hits=coveredRoots=overflow=0;
+            text.append(" nativeCounts(request/candidate/promote/take/mesh/rootDraw/covered/unwatched/cancel/rootRemoved)=")
+                    .append(Arrays.toString(totals)).append(" firstMs");
+            Arrays.fill(totals,0);
+            for (int i=0; i<64 && !changed.isEmpty(); i++) {
+                long pos=changed.removeFirst();
+                Row row=rows.get(pos);
+                row.changed=false;
+                text.append(" {native=").append(VoxyPredictionBridge.x(pos)).append('/')
+                        .append(VoxyPredictionBridge.y(pos)).append('/').append(VoxyPredictionBridge.z(pos))
+                        .append('/').append(VoxyPredictionBridge.level(pos)).append(" ms=");
+                for (int j=0;j<row.first.length;j++) {
+                    if (j!=0) text.append('/');
+                    text.append(row.first[j]==0 ? -1 : (row.first[j]-origin)/1_000_000L);
+                }
+                text.append('}');
+            }
+            return text.toString();
+        }
+    }
 
     synchronized boolean retry(long position, long version, boolean withdrawal) {
         failures++;
@@ -53,9 +151,15 @@ final class VoxyPublicationFeedback {
     synchronized void resetPending() {
         failed.clear(); pendingRetries = false; remeshes.clear(); sentVersions.clear(); deferred.clear();
     }
-    synchronized void retire(long position) { failed.remove(position); cancelRemesh(position); }
+    synchronized void retire(long position) {
+        var trace = watch;
+        if (trace != null) trace.event(position,GapWatch.Event.UNWATCHED);
+        failed.remove(position); cancelRemesh(position);
+    }
     synchronized void cancelRemesh(long position) {
         if (remeshes.remove(position) != 0) {
+            var trace = watch;
+            if (trace != null) trace.event(position,GapWatch.Event.CANCEL);
             sentVersions.remove(position);
             deferred.remove(position);
         }
@@ -106,6 +210,8 @@ final class VoxyPublicationFeedback {
         }
     }
     synchronized void committed(long position) {
+        var trace = watch;
+        if (trace != null) trace.event(position,GapWatch.Event.MESH);
         long started = remeshes.remove(position);
         if (started != 0) {
             sentVersions.remove(position);

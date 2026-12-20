@@ -12,6 +12,14 @@ final class VoxyPendingSections extends AbstractSet<Long> {
     private long claims;
     private final Map<Long, Set<Long>> regions = new LinkedHashMap<>();
     private final Map<Long,Set<Long>> urgent = new HashMap<>();
+    // A gap can promote only existing dirty entries. Rotate occupied roots so
+    // one large parent cannot monopolize every visible handoff.
+    private static final class GapBucket {
+        final LinkedHashSet<Long> keys = new LinkedHashSet<>();
+        long lastHint;
+    }
+    private final LinkedHashMap<Long,GapBucket> gapTurns = new LinkedHashMap<>();
+    volatile VoxyPublicationFeedback.GapWatch watch;
     private final Map<Long, Set<Long>> coarse = new HashMap<>();
     private final Map<Long, Integer> uploadedRoots = new HashMap<>();
     private final Map<Long, Integer> coveredRegions = new HashMap<>();
@@ -82,8 +90,12 @@ final class VoxyPendingSections extends AbstractSet<Long> {
         if (drawable) {
             if (uploadedRoots.merge(pos, 1, Integer::sum) != 1) return;
             if (coveredRegions.merge(region, 1, Integer::sum) == 1) coverageOrder.remove(region);
+            var trace = watch;
+            if (trace != null) trace.event(pos,VoxyPublicationFeedback.GapWatch.Event.ROOT_DRAW);
         } else if (uploadedRoots.containsKey(pos)
                 && uploadedRoots.compute(pos, (key, count) -> count == 1 ? null : count - 1) == null) {
+            var trace = watch;
+            if (trace != null) trace.event(pos,VoxyPublicationFeedback.GapWatch.Event.ROOT_REMOVED);
             if (coveredRegions.compute(region, (key, count) -> count == 1 ? null : count - 1) == null
                     && coarse.containsKey(region) && coverageRegion(region)) coverageOrder.add(region);
         }
@@ -114,10 +126,30 @@ final class VoxyPendingSections extends AbstractSet<Long> {
         return 2 + distance * (onRoute(x, z, v.lead()) ? 0.25 : 1);
     }
     synchronized void promote(long pos) {
+        var trace = watch;
+        if (trace != null) trace.event(pos,VoxyPublicationFeedback.GapWatch.Event.REQUEST);
         if(!positions.containsKey(pos))return;
         long region=region(pos);
         urgent.computeIfAbsent(region,key->{urgentOrder.add(key);return new LinkedHashSet<>();}).add(pos);
     }
+    synchronized boolean promoteGap(long pos, long now) {
+        if (!positions.containsKey(pos)) return false;
+        var trace = watch;
+        if (trace != null) trace.event(pos,VoxyPublicationFeedback.GapWatch.Event.CANDIDATE);
+        long region = region(pos);
+        GapBucket bucket = gapTurns.get(region);
+        if (bucket == null) {
+            if (gapTurns.size() >= 256) return false;
+            gapTurns.put(region, bucket = new GapBucket());
+        }
+        bucket.lastHint = now;
+        if (!bucket.keys.add(pos)) return false;
+        if (VoxyPredictionBridge.level(pos)==4 && !uploadedRoots.containsKey(pos)) bucket.keys.addFirst(pos);
+        if (trace != null) trace.event(pos,VoxyPublicationFeedback.GapWatch.Event.PROMOTE);
+        return true;
+    }
+    synchronized boolean rootReady(long pos) { return uploadedRoots.containsKey(pos); }
+
     private double priority(long region) {
         View v = orderedView==null ? view : orderedView;
         double dx = (int)(region >> 32) * 512.0 + 256 - v.x() * 64.0;
@@ -156,9 +188,19 @@ final class VoxyPendingSections extends AbstractSet<Long> {
             claim(pos, claimed); return pos;
         }
         // Borrow unused coverage turns. Old work and live mesh requests keep their turns.
-        if (restore != null && turn != 0 && (turn != 3 || urgent.isEmpty())) {
+        if (restore != null && turn != 0 && (turn != 3 || urgent.isEmpty() && gapTurns.isEmpty())) {
             Long pos = nextRing();
             if (pos != null) { claim(pos, claimed); return pos; }
+        }
+        if (turn != 0 && (turn == 3 || urgent.isEmpty()) && !gapTurns.isEmpty()) {
+            var next = gapTurns.pollFirstEntry();
+            GapBucket bucket = next.getValue();
+            if (now - bucket.lastHint <= 500_000_000L) {
+                long pos = bucket.keys.removeFirst();
+                if (!bucket.keys.isEmpty()) gapTurns.put(next.getKey(),bucket);
+                claim(pos,claimed);
+                return pos;
+            }
         }
         if (turn != 0 && !urgent.isEmpty()) {
             long pos = urgent.get(urgentOrder.peek()).iterator().next();
@@ -179,6 +221,8 @@ final class VoxyPendingSections extends AbstractSet<Long> {
     }
     private void claim(long pos, java.util.function.LongConsumer claimed) {
         claimed.accept(pos);
+        var trace = watch;
+        if (trace != null) trace.event(pos,VoxyPublicationFeedback.GapWatch.Event.TAKE);
         waits[(int) (claims++ % waits.length)] = System.nanoTime() - positions.get(pos);
         remove(pos);
     }
@@ -212,6 +256,8 @@ final class VoxyPendingSections extends AbstractSet<Long> {
         positions.remove(position.longValue());
         if (positions.isEmpty()) cancelRestore();
         long key = region(position); Set<Long> bucket = regions.get(key);
+        GapBucket gap = gapTurns.get(key);
+        if (gap != null && gap.keys.remove(position) && gap.keys.isEmpty()) gapTurns.remove(key);
         Set<Long> promoted=urgent.get(key);
         if(promoted!=null && promoted.remove(position) && promoted.isEmpty()) {
             urgent.remove(key);urgentOrder.remove(key);
@@ -229,7 +275,7 @@ final class VoxyPendingSections extends AbstractSet<Long> {
     }
     @Override public synchronized void clear() {
         cancelRestore();
-        positions.clear(); regions.clear(); urgent.clear(); coarse.clear();
+        positions.clear(); regions.clear(); urgent.clear(); coarse.clear(); gapTurns.clear();
         order.clear(); urgentOrder.clear(); coverageOrder.clear(); orderedView = null; turns = 0;
     }
     synchronized void resetUploads() {
