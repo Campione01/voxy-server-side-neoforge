@@ -2601,11 +2601,12 @@ public final class PredictionTileManager implements AutoCloseable {
             while (left-- > 0) {
                 var candidate = restoredSnow.removeFirst();
                 var current = ready.get(candidate);
-                if (current == null || dirtyTiles.contains(candidate)) continue;
-                if (pending.contains(candidate) || !effectivelyDesired(candidate)) {
-                    restoredSnow.add(candidate);
-                    continue;
-                }
+                if (current == null) continue;
+                // One snow worker owns the computation, not the request. Keep the
+                // key across invalidation and equivalent resident replacements.
+                restoredSnow.add(candidate);
+                if (dirtyTiles.contains(candidate) || pending.contains(candidate)
+                        || !effectivelyDesired(candidate)) continue;
                 tile = current;
                 break;
             }
@@ -2614,7 +2615,6 @@ public final class PredictionTileManager implements AutoCloseable {
             epoch = captureEpochs.getOrDefault(tile.key(),0L);
         }
         var key = tile.key();
-        boolean retry = true;
         try (var request = sampler.terrainRequest()) {
             if (!captureCurrent(key,epoch,revision) || ready.get(key)!=tile) return;
             var raw = tile.data().voxyTile;
@@ -2622,7 +2622,7 @@ public final class PredictionTileManager implements AutoCloseable {
             synchronized (this) {
                 if (ready.get(key)!=tile || !captureCurrent(key,epoch,revision)
                         || dirtyTiles.contains(key) || tile.data().voxyTile!=raw) return;
-                retry = false;
+                restoredSnow.remove(key);
                 tile.data().snowPreview = display==raw ? null : display;
                 var resident = residentMemory.get(key);
                 if (resident!=null) resident.accountResident(tile.retainedHeapBytes());
@@ -2632,12 +2632,11 @@ public final class PredictionTileManager implements AutoCloseable {
         } catch (PredictionWorkDeferred | java.util.concurrent.CancellationException later) {
             // No retry on the worker itself. The next normal turn revalidates the key.
         } catch (RuntimeException failure) {
-            retry = false;
-            dev.xantha.vss.common.VSSLogger.error("VSS restored weather failed: "+key,failure);
-        } finally {
-            if (retry) synchronized (this) {
-                if (!closed && ready.get(key)==tile && !dirtyTiles.contains(key)) restoredSnow.add(key);
+            synchronized (this) {
+                if (ready.get(key)==tile && !dirtyTiles.contains(key) && captureCurrent(key,epoch,revision))
+                    restoredSnow.remove(key);
             }
+            dev.xantha.vss.common.VSSLogger.error("VSS restored weather failed: "+key,failure);
         }
     }
 
@@ -2665,10 +2664,11 @@ public final class PredictionTileManager implements AutoCloseable {
                     && java.util.Arrays.equals(tile.heights(), observed.heights())
                     && java.util.Arrays.equals(tile.groundHeights(), observed.groundHeights());
             boolean sameDisplay = sameTerrain && canonical == observed.data().voxyTile;
-            var display = sameDisplay ? observed.data().displayTerrain()
-                    : restoring ? canonical : PredictionSnowCover.preview(canonical, tile.samples(), sampler);
+            var prepared = sameDisplay || restoring ? canonical : PredictionSnowCover.preview(canonical, tile.samples(), sampler);
             synchronized (this) {
                 if (ready.get(tile.key()) != observed) continue;
+                // A deferred display may have committed while we compared the raw arrays.
+                var display = sameDisplay ? observed.data().displayTerrain() : prepared;
                 tile.data().snowPreview = display == canonical ? null : display;
                 tile.data().voxyTile = canonical;
                 if (sameTerrain) tile.data().terrainRevision = observed.terrainRevision();

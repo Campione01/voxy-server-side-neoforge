@@ -11,8 +11,11 @@ import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionPro
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.ArgumentCaptor;
 
 @SuppressWarnings("unchecked")
@@ -21,7 +24,20 @@ class PredictionDeferredSnowTest {
     private final PredictionTileKey key=new PredictionTileKey(Level.OVERWORLD,-1,0,0);
     private final AtomicReference<Thread> observed=new AtomicReference<>();
     private final PredictionMemoryBudget budget=new PredictionMemoryBudget(1024L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,2);
+    private boolean snowyCrown;
+    private Executable duringCrown;
     private final ClientTerrainSampler sampler=new ClientTerrainSampler(42,profile) {
+        @Override List<String> cacheBiomes() {
+            return snowyCrown ? List.of("minecraft:plains") : super.cacheBiomes();
+        }
+        @Override boolean snowAt(int index,BlockPos pos) {
+            if(!snowyCrown)return super.snowAt(index,pos);
+            if(pos.getY()!=76)return false;
+            var action=duringCrown;
+            duringCrown=null;
+            if(action!=null)assertDoesNotThrow(action);
+            return true;
+        }
         @Override ClientTerrainSampler decorationContext() {
             observed.compareAndSet(null,Thread.currentThread());
             return this;
@@ -71,6 +87,71 @@ class PredictionDeferredSnowTest {
         while(observed.get()==null && System.nanoTime()<until)Thread.sleep(5);
         assertNotNull(observed.get());
         assertNotSame(current,observed.get());
+    }
+
+    private void invalidate() throws Exception {
+        var mark=PredictionTileManager.class.getDeclaredMethod("markDirty",PredictionTileKey.class);
+        mark.setAccessible(true);
+        synchronized(manager) { mark.invoke(manager,key); }
+    }
+
+    private void runSnow() throws Exception {
+        var run=PredictionTileManager.class.getDeclaredMethod("runRestoredSnow");
+        run.setAccessible(true);
+        run.invoke(manager);
+    }
+
+    private PredictionTile restoreCrown() throws Exception {
+        snowyCrown=true;
+        var tile=PredictionVoxelCacheTest.tile(key,8,true);
+        restore(tile);
+        assertSame(tile.data().voxyTile,tile.data().displayTerrain());
+        return tile;
+    }
+
+    private void assertRefreshed(PredictionTile old,PredictionTile replacement) throws Exception {
+        assertSame(replacement,manager.readyTiles().iterator().next());
+        assertSame(old.data().voxyTile,replacement.data().voxyTile,"equivalent terrain must reuse the raw tile");
+        assertSame(old.data().voxyTile,old.data().displayTerrain(),"stale work cannot update the invalidated tile");
+        runSnow();
+        var display=replacement.data().displayTerrain();
+        assertTrue(display.features().stream().anyMatch(b->b.minY()==76 && b.state().is(Blocks.SNOW)),
+                "the replacement must display snow above the restored leaves");
+        assertTrue(replacement.data().voxyTile.features().stream().noneMatch(b->b.state().is(Blocks.SNOW)));
+        assertEquals(Set.of(),get(manager,"restoredSnow"));
+    }
+
+    @Test void queuedSnowSurvivesDirtyTurnAndEquivalentReplacement() throws Exception {
+        var old=restoreCrown();
+        invalidate();
+        runSnow();
+        assertNull(observed.get(),"dirty terrain must wait for replacement");
+        var replacement=PredictionVoxelCacheTest.tile(key,8,true);
+        restore(replacement);
+        assertRefreshed(old,replacement);
+    }
+
+    @Test void inFlightSnowSurvivesInvalidationUntilEquivalentReplacement() throws Exception {
+        var old=restoreCrown();
+        duringCrown=this::invalidate;
+        runSnow();
+        assertNull(duringCrown,"the first preview must reach the crown");
+        var replacement=PredictionVoxelCacheTest.tile(key,8,true);
+        restore(replacement);
+        assertRefreshed(old,replacement);
+    }
+
+    @Test void equivalentReplacementDuringSnowPreviewGetsItsOwnRefresh() throws Exception {
+        var old=restoreCrown();
+        var replacement=PredictionVoxelCacheTest.tile(key,8,true);
+        // Publish between dequeue and commit without racing a wall-clock timeout.
+        duringCrown=()->{
+            invalidate();
+            restore(replacement);
+        };
+        runSnow();
+        assertNull(duringCrown,"the first preview must reach the crown");
+        assertRefreshed(old,replacement);
     }
 
     @Test void lifecycleTracksTheWatchedKeyAndBothSidesOnlyWhenEnabled() throws Exception {
