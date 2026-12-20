@@ -3,10 +3,15 @@ package dev.xantha.vss.client.prediction;
 import dev.xantha.vss.api.VoxelColumnData;
 import java.util.HashMap;
 import java.util.Map;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
 
 /**
  * Extracts the compact capture used at the authoritative/predicted boundary.
@@ -19,6 +24,9 @@ import net.minecraft.world.level.block.state.BlockState;
  * and underground spans remain the responsibility of the exact renderer.</p>
  */
 final class ClientCaptureExtractor {
+    private static final ResourceKey<Block> GRASS_SLAB = ResourceKey.create(Registries.BLOCK,
+            ResourceLocation.fromNamespaceAndPath("terrain_slabs", "grass_slab"));
+
     private ClientCaptureExtractor() {
     }
 
@@ -201,7 +209,19 @@ final class ClientCaptureExtractor {
                 || state.is(Blocks.TUFF) || state.is(Blocks.DRIPSTONE_BLOCK)
                 || state.is(Blocks.COARSE_DIRT) || state.is(Blocks.ROOTED_DIRT)
                 || state.is(Blocks.PODZOL) || state.is(Blocks.MYCELIUM)
-                || state.is(Blocks.OBSIDIAN) || state.is(Blocks.DIRT_PATH));
+                || state.is(Blocks.OBSIDIAN) || state.is(Blocks.DIRT_PATH)
+                || isGeneratedGrassSlab(state));
+    }
+
+    // Terrain Slabs leaves dirt under a generated slope. Keep the actual cap
+    // material without promoting player-built steps to natural ground.
+    private static boolean isGeneratedGrassSlab(BlockState state) {
+        if (!state.is(GRASS_SLAB)) return false;
+        for (var property : state.getProperties()) {
+            if (property instanceof BooleanProperty flag && flag.getName().equals("generated"))
+                return state.getValue(flag);
+        }
+        return false;
     }
 
     private static boolean isGroundFeature(BlockState state) {
