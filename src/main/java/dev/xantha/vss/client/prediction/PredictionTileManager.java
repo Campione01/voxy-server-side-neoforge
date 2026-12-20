@@ -200,11 +200,11 @@ public final class PredictionTileManager implements AutoCloseable {
     }
     private void markDirty(PredictionTileKey key) { markDirty(key,"settings-or-refresh"); }
     private void markDirty(PredictionTileKey key,String reason) {
-        discardPreview(key);
+        discardPreview(key, reason);
         derivedRefresh.remove(key);
         if (dirtyTiles.add(key)) {
             var counts = schedulingCounts();
-            if (counts != null) counts.dirtySince.put(key, System.nanoTime());
+            if (counts != null) counts.beginDirty(key, reason);
             var watch=watched(key);
             if (watch!=null) watch.dirtyCount++;
             var t=ready.get(key);
@@ -348,6 +348,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private enum Admission { DEFERRED, CPU_BUSY, QUEUED }
     private Admission deferAdmission(PredictionTileKey key, Stage stage, Wait reason) {
         if (reason == Wait.MEMORY || reason == Wait.CPU) recordBudgetRefusal(key, layout, stage, reason);
+        else if (schedulingCounts != null && VSSClientConfig.CONFIG.farDiagnostics)
+            schedulingCounts.rejected(key, stage, reason);
         var trace=previewTimeline;
         if (trace!=null && stage==Stage.SURFACE) trace.waitFor(key,reason);
         waits.defer(key, stage, reason);
@@ -553,20 +555,46 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private PredictionFarDecorations.PreviewState takePreview(PredictionTileKey key,
             PredictionFarDecorations owner, PredictionFarDecorations.PreviewVersion version) {
+        return takePreview(key, owner, version, "base-replaced");
+    }
+
+    private PredictionFarDecorations.PreviewState takePreview(PredictionTileKey key,
+            PredictionFarDecorations owner, PredictionFarDecorations.PreviewVersion version, String reason) {
         var saved=parkedPreviews.remove(key);
         if (saved==null) return null;
         parkedPreviewBytes-=saved.bytes();
         saved.charge().close();
         if (owner==saved.owner() && saved.version().equals(version)) return saved.state();
         saved.state().discard();
+        if (version != null) {
+            var prior = saved.version();
+            reason = owner != saved.owner() ? "owner" : prior.viewGeneration() != version.viewGeneration() ? "view"
+                    : prior.captureGeneration() != version.captureGeneration() ? "capture"
+                    : prior.settings() != version.settings() ? "settings" : "base-replaced";
+        }
+        recordPreviewDiscard(key, reason);
         return null;
     }
 
-    private void discardPreview(PredictionTileKey key) {
+    private void recordPreviewDiscard(PredictionTileKey key, String reason) {
+        var counts = schedulingCounts();
+        if (counts == null) return;
+        counts.discards.put(reason, counts.discards.getOrDefault(reason, 0) + 1);
+        var watch = watched(key);
+        if (watch != null) {
+            watch.discards++;
+            watch.lastDiscard = reason;
+        }
+    }
+
+    private void discardPreview(PredictionTileKey key, String reason) {
         forgetWideTurn(key);
-        takePreview(key,null,null);
+        takePreview(key, null, null, reason);
         var running=runningPreviews.get(key);
-        if (running!=null) running.cancelled=true;
+        if (running!=null && !running.cancelled) {
+            running.discardReason = reason;
+            running.cancelled = true;
+        }
     }
 
     private void resetPreviews() {
@@ -574,7 +602,7 @@ public final class PredictionTileManager implements AutoCloseable {
         largeOwner=mediumOwner=null;
         largeSlices=mediumArea=0;
         previewGeneration++;
-        while (!parkedPreviews.isEmpty()) discardPreview(parkedPreviews.firstEntry().getKey());
+        while (!parkedPreviews.isEmpty()) discardPreview(parkedPreviews.firstEntry().getKey(), "generation-reset");
     }
 
     // Moving an interior tile within the placement window leaves every
@@ -591,7 +619,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private synchronized void invalidatePreviewMask(long column) {
         if (parkedPreviews.isEmpty() && runningPreviews.isEmpty()) return;
         for (var key:captureDependencies(it.unimi.dsi.fastutil.longs.LongSets.singleton(column)))
-            discardPreview(key);
+            discardPreview(key, "capture-mask");
     }
 
     private final class PreviewTurn implements java.util.function.BooleanSupplier {
@@ -604,6 +632,7 @@ public final class PredictionTileManager implements AutoCloseable {
         final int ring;
         final WatchedTile watch;
         volatile boolean cancelled;
+        String discardReason;
 
         PreviewTurn(PredictionTile base,PredictionFarDecorations owner,BuildSlots slots,
                     long epoch,int settings,long revision,java.util.function.BooleanSupplier current) {
@@ -665,7 +694,10 @@ public final class PredictionTileManager implements AutoCloseable {
                     long bytes=result.retainedBytes();
                     // Preserve paid work. Limit new starts at admission; an
                     // existing continuation still pays its actual memory cost.
-                    if (!workspace.retain(bytes)) throw new PredictionWorkDeferred();
+                    if (!workspace.retain(bytes)) {
+                        discardReason = "memory";
+                        throw new PredictionWorkDeferred();
+                    }
                     workspace.completeBuild(bytes,0,false);
                     parkedPreviews.put(base.key(),new ParkedPreview(owner,version,result.next(),range,workspace,bytes));
                     parkedPreviewBytes+=bytes;
@@ -1220,7 +1252,8 @@ public final class PredictionTileManager implements AutoCloseable {
         private final StringBuilder areas = new StringBuilder();
         private long demand, cacheQueued, queued, terrainStarted, terrainPublished, started, lastStart, display, firstDecorated;
         private long wall, cpu;
-        private int dirtyCount, segments, resumes;
+        private int dirtyCount, segments, resumes, discards;
+        private String lastDiscard = "none";
         private String mediumReason="-";
         private int openParts, edgeParts, paid;
         private long since;
@@ -1295,7 +1328,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     +" terrainStep="+(raw==null?-1:raw.step())+" decorationStep="+(raw==null?-1:raw.decorationStep())
                     +" surfacePending="+(tile==null?"-":PredictionSurfaceRefinement.pending(tile))
                     +" displayHandoffMs="+ms(display,origin)+" firstDecoratedHandoffMs="+ms(firstDecorated,origin)+" uploaded="+uploaded
-                    +" firstGoalUploadMs="+ms(firstGoalUpload,origin)+" goalLoss="+replacements+"/"+lastGoalLoss;
+                    +" firstGoalUploadMs="+ms(firstGoalUpload,origin)+" goalLoss="+replacements+"/"+lastGoalLoss
+                    +" previewDiscards="+discards+" lastDiscard="+lastDiscard;
             if (key.lod()==3) {
                 row+=" l3Pick="+mediumReason+" gapParts="+openParts+" edgeParts="+edgeParts
                         +" bareSinceMs="+ms(since,origin)+" paidMs=";
@@ -1442,20 +1476,83 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Count events at the gate, using the camera at refusal time. The worker
     // rechecks both budgets, so its updates share a lock with the interval drain.
-    private static final class SchedulingCounts {
+    private static final class DirtyInterval {
+        final long since = System.nanoTime();
+        final String first;
+        final int step;
+        Stage stage;
+        Wait rejection;
+
+        DirtyInterval(String first, PredictionTile tile) {
+            this.first = first;
+            this.step = tile == null ? -1 : tile.spacingBlocks();
+        }
+    }
+
+    private final class SchedulingCounts {
         private final long[][] refusals = new long[4][6];
-        private final java.util.LinkedHashMap<PredictionTileKey, Long> dirtySince = new java.util.LinkedHashMap<>();
+        private final java.util.LinkedHashMap<PredictionTileKey, DirtyInterval> dirtySince = new java.util.LinkedHashMap<>();
+        private final Map<String, Integer> discards = new java.util.LinkedHashMap<>();
+        private String longestEnded = "none";
         private long eligible, preferred, exchanged, swapBlocked, slotBlocked;
         private long maxDirtyNanos, expired, lastExpiry;
 
-        synchronized void refused(int ring, Stage stage, Wait reason) {
+        synchronized void refused(PredictionTileKey key, int ring, Stage stage, Wait reason) {
+            rejected(key, stage, reason);
             int column = stage == Stage.TERRAIN ? 0 : stage == Stage.SURFACE ? 1 : 2;
             refusals[ring][column + (reason == Wait.CPU ? 3 : 0)]++;
         }
 
-        void finishDirty(PredictionTileKey key) {
-            Long since = dirtySince.remove(key);
-            if (since != null) maxDirtyNanos = Math.max(maxDirtyNanos, System.nanoTime() - since);
+        synchronized void rejected(PredictionTileKey key, Stage stage, Wait reason) {
+            var interval = dirtySince.get(key);
+            if (interval != null) {
+                interval.stage = stage;
+                interval.rejection = reason;
+            }
+        }
+
+        synchronized void beginDirty(PredictionTileKey key, String reason) {
+            dirtySince.put(key, new DirtyInterval(reason, ready.get(key)));
+        }
+
+        // Capture the longest closed interval at removal, before the key can be reused.
+        synchronized void finishDirty(PredictionTileKey key, String end) {
+            var interval = dirtySince.remove(key);
+            if (interval != null) ended(key, interval, end);
+        }
+
+        synchronized void pruneDirty(String end) {
+            for (var it = dirtySince.entrySet().iterator(); it.hasNext();) {
+                var entry = it.next();
+                if (!dirtyTiles.contains(entry.getKey())) {
+                    ended(entry.getKey(), entry.getValue(), end);
+                    it.remove();
+                }
+            }
+        }
+
+        private void ended(PredictionTileKey key, DirtyInterval interval, String end) {
+            long elapsed = System.nanoTime() - interval.since;
+            if (elapsed <= maxDirtyNanos && !longestEnded.equals("none")) return;
+            maxDirtyNanos = elapsed;
+            longestEnded = describe(key, interval, elapsed) + " end=" + end;
+        }
+
+        private String describe(PredictionTileKey key, DirtyInterval interval, long age) {
+            String band = workView == null ? "unknown" : switch (viewBand(key)) {
+                case PredictionWorkView.VISIBLE -> "visible";
+                case PredictionWorkView.BUFFER -> "buffer";
+                case PredictionWorkView.RECENT -> "recent";
+                default -> "background";
+            };
+            // Report a clean resident fallback, never infer GPU visibility.
+            var ancestor = drawableAncestor(key);
+            String cover = voxyOwnedTiles.contains(key) ? "real" : ancestor == null ? "none"
+                    : ancestor.key().tileX()+"/"+ancestor.key().tileZ()+"/"+ancestor.key().lod();
+            return key.tileX()+"/"+key.tileZ()+"/"+key.lod()+" ageMs="+TimeUnit.NANOSECONDS.toMillis(age)
+                    +" first="+interval.first+" view="+band+" demand="+effectivelyDesired(key)
+                    +" step="+interval.step+" ancestor="+cover+" lastRefusal="
+                    +(interval.rejection == null ? "none" : interval.stage+"/"+interval.rejection);
         }
 
         // A loan covers the whole selected path. Repeated lookups of one
@@ -1470,7 +1567,7 @@ public final class PredictionTileManager implements AutoCloseable {
         synchronized String drain(ParentDemand loan, long now) {
             checkExpiry(loan, now);
             var first = dirtySince.firstEntry();
-            if (first != null) maxDirtyNanos = Math.max(maxDirtyNanos, now - first.getValue());
+            long activeAge = first == null ? 0 : Math.max(0L, now - first.getValue().since);
             var text = new StringBuilder(", refusals(MEMORY|CPU,terrain/surface/restore)");
             for (int i = 0; i < refusals.length; i++) {
                 long[] row = refusals[i];
@@ -1482,8 +1579,14 @@ public final class PredictionTileManager implements AutoCloseable {
             text.append(", parentSwap(eligible/preferred/queued/continuationBlocked)=")
                     .append(eligible).append('/').append(preferred).append('/').append(exchanged).append('/').append(swapBlocked)
                     .append(", wideSlotContinuationBlocked=").append(slotBlocked)
-                    .append(", dirtyMaxMs=").append(TimeUnit.NANOSECONDS.toMillis(maxDirtyNanos))
-                    .append(", parentLoansExpired=").append(expired);
+                    .append(", dirtyMaxMs=").append(TimeUnit.NANOSECONDS.toMillis(Math.max(activeAge, maxDirtyNanos)))
+                    .append(", parentLoansExpired=").append(expired)
+                    .append(", oldestActive={").append(first == null ? "none" :
+                            describe(first.getKey(), first.getValue(), activeAge))
+                    .append("}, longestEnded={").append(longestEnded)
+                    .append("}, previewDiscardReasons=").append(discards);
+            longestEnded = "none";
+            discards.clear();
             eligible = preferred = exchanged = swapBlocked = slotBlocked = maxDirtyNanos = expired = 0;
             return text.toString();
         }
@@ -1503,7 +1606,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private void recordBudgetRefusal(PredictionTileKey key, VssLodLayout grid, Stage stage, Wait reason) {
         var counts = schedulingCounts();
-        if (counts != null) counts.refused(FarRings.ringIndex(key, grid, cameraBlockX, cameraBlockZ), stage, reason);
+        if (counts != null) counts.refused(key, FarRings.ringIndex(key, grid, cameraBlockX, cameraBlockZ), stage, reason);
     }
 
     private void recordContinuationBlock() {
@@ -3687,7 +3790,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (coarseHorizon(tile) && residentSurface.approximateDecorations()) horizonRepairs.add(tile.key());
         else if (!coarseHorizon(tile)) horizonRepairs.remove(tile.key());
         coarseRepairs.remove(tile.key());
-        if (dirtyTiles.remove(tile.key()) && schedulingCounts != null) schedulingCounts.finishDirty(tile.key());
+        if (dirtyTiles.remove(tile.key()) && schedulingCounts != null) schedulingCounts.finishDirty(tile.key(), "published");
         derivedRefresh.remove(tile.key());
         localSurfaceEdits.remove(tile.key());
         invalidatedSurfaces.remove(tile.key());
@@ -3860,10 +3963,10 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void releaseTileResources(PredictionTileKey key) {
-        if (schedulingCounts != null) schedulingCounts.finishDirty(key);
+        if (schedulingCounts != null) schedulingCounts.finishDirty(key, "retired");
         horizonRepairs.remove(key);
         coarseRepairs.remove(key);
-        discardPreview(key);
+        discardPreview(key, "retired");
         restoredSnow.remove(key);
         refinableSurfaces.remove(key);
         surfaceHandoffs.remove(key);
@@ -3905,7 +4008,7 @@ public final class PredictionTileManager implements AutoCloseable {
             snapshotChanges.addAll(coverageEpochs.keySet());
             coverageHot.addAll(ready.keySet());
         }
-        if (dirtyTiles.removeIf(retire) && schedulingCounts != null) schedulingCounts.dirtySince.keySet().retainAll(dirtyTiles);
+        if (dirtyTiles.removeIf(retire) && schedulingCounts != null) schedulingCounts.pruneDirty("distance");
         derivedRefresh.retainAll(dirtyTiles);
         deferredUntil.keySet().removeIf(retire);
         failedAt.keySet().removeIf(retire);
@@ -3986,7 +4089,7 @@ public final class PredictionTileManager implements AutoCloseable {
         var previous = decorationRange;
         if (next.equals(previous)) return;
         for (var key : List.copyOf(parkedPreviews.keySet()))
-            if (!samePreviewMask(parkedPreviews.get(key).range(),next,key)) discardPreview(key);
+            if (!samePreviewMask(parkedPreviews.get(key).range(),next,key)) discardPreview(key, "range");
         decorationRange = next;
         boolean settingsChanged = next.enabled() != previous.enabled() || next.radius() != previous.radius();
         if (settingsChanged) { planning.invalidate(); selectionTicks = 0; scheduleAgain = true; }
@@ -4223,7 +4326,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (!ready.containsKey(key) && !pending.contains(key)) continue;
             captureEpochs.merge(key, 1L, Long::sum);
             storedTiles.remove(key);
-            discardPreview(key);
+            discardPreview(key, "capture-wait");
             detailEvent(key, "capture-wait");
         }
     }
@@ -4873,7 +4976,7 @@ public final class PredictionTileManager implements AutoCloseable {
         captureRefresh.retain(dirtyTiles);
         captureEpochs.keySet().removeIf(key -> !ready.containsKey(key) && !pending.contains(key));
         if (dirtyTiles.removeIf(key -> !ready.containsKey(key) && !pending.contains(key)) && schedulingCounts != null)
-            schedulingCounts.dirtySince.keySet().retainAll(dirtyTiles);
+            schedulingCounts.pruneDirty("orphan");
         derivedRefresh.retainAll(dirtyTiles);
         localSurfaceEdits.removeIf(key -> !ready.containsKey(key) && !pending.contains(key));
         invalidatedSurfaces.removeIf(key -> !ready.containsKey(key) && !pending.contains(key));
@@ -6600,7 +6703,15 @@ public final class PredictionTileManager implements AutoCloseable {
                 activeBuildThreads.remove(Thread.currentThread());
                 runningTileBuilds.remove(key);
                 if (buildSlots!=null && buildSlots.farPreview) synchronized (this) {
-                    runningPreviews.remove(key);
+                    var turn = runningPreviews.remove(key);
+                    // Both a successful commit and a parked continuation transfer the reservation.
+                    if (turn != null && reservation != null && VSSClientConfig.CONFIG.farDiagnostics)
+                        recordPreviewDiscard(key, turn.discardReason != null ? turn.discardReason
+                                : turn.version.viewGeneration() != previewGeneration ? "generation-reset"
+                                : turn.owner != farDecorations ? "owner"
+                                : ready.get(key) != turn.base ? "base-replaced"
+                                : !samePreviewMask(turn.range, decorationRange, key) ? "range"
+                                : buildOutcome == PredictionMemoryBudget.BuildOutcome.FAILED ? "failure" : "withdrawn");
                 }
                 if (buildSlots != null) buildSlots.close();
                 if (reservation != null) { reservation.finishBuild(buildOutcome); reservation.close(); }
