@@ -95,14 +95,24 @@ final class PredictionTreeModels {
         var decoration = level instanceof PredictionDecorationLevel d ? d : null;
         boolean previous = decoration != null && decoration.usesDisplayTerrain();
         if (decoration != null && !supports(feature)) decoration.useDisplayTerrain(false);
+        var trace = decoration == null ? null : decoration.featureEvidence;
+        int before = trace == null ? 0 : trace.terminals;
+        if (trace != null && !biomeCheck) trace.selected(feature, origin);
         try {
         var context = new PlacementContext(level, generator, biomeCheck ? Optional.of(feature) : Optional.empty());
         java.util.function.Consumer<BlockPos> terminal =
-                pos -> placeConfigured(feature.feature().value(), level, random, pos);
+                pos -> placeTerminal(feature, level, random, pos);
         if (PredictionPlacementExecutor.available())
             PredictionPlacementExecutor.visit(feature, context, random, origin, terminal);
         else PredictionPlacementExecutor.stream(feature, context, random, origin, terminal);
+        if (trace != null && !biomeCheck && trace.terminals == before) trace.result(decoration, "modifier-filtered");
         } finally { if (decoration != null) decoration.useDisplayTerrain(previous); }
+    }
+
+    private void placeTerminal(PlacedFeature feature, WorldGenLevel level, RandomSource random, BlockPos pos) {
+        if (level instanceof PredictionDecorationLevel d && d.featureEvidence != null)
+            d.featureEvidence.terminal(feature, pos);
+        placeConfigured(feature.feature().value(), level, random, pos);
     }
 
     private void placeConfigured(ConfiguredFeature<?, ?> feature, WorldGenLevel level, RandomSource random, BlockPos pos) {
@@ -123,18 +133,27 @@ final class PredictionTreeModels {
             place((random.nextBoolean() ? config.featureTrue : config.featureFalse).value(), level, random, pos, false);
         } else {
             BlockState ground = level.getBlockState(pos.below());
+            var decoration = level instanceof PredictionDecorationLevel d ? d : null;
+            var trace = decoration == null ? null : decoration.featureEvidence;
+            if (trace != null) trace.soil = ground;
             // Don't invent an island/soil patch to make a cached tree fit.
             if (!ground.is(BlockTags.DIRT) || !ground.getFluidState().isEmpty()
-                    || !level.getFluidState(pos).isEmpty()) return;
+                    || !level.getFluidState(pos).isEmpty()) {
+                if (trace != null) trace.result(decoration, "soil-or-fluid-rejected");
+                return;
+            }
             int variant = variant(level.getSeed(), pos);
-            var decoration = level instanceof PredictionDecorationLevel d ? d : null;
             List<Cell> model = model(new Key(feature, ground, variant,
                     decoration == null ? null : decoration.getBiome(pos),
                     decoration == null ? null : decoration.predictionDimension()));
             if (model.isEmpty()) {
                 fallbacks.increment();
                 placeExact(feature,level,random,pos);
-            } else if (replay(model, level, pos, (TreeConfiguration) feature.config(), random)) placed.increment();
+            } else {
+                boolean accepted = replay(model, level, pos, (TreeConfiguration) feature.config(), random);
+                if (accepted) placed.increment();
+                if (trace != null) trace.result(decoration, accepted ? "model-placed" : "preflight-rejected");
+            }
         }
     }
 
@@ -147,7 +166,11 @@ final class PredictionTreeModels {
         if (level instanceof PredictionDecorationLevel decoration) {
             boolean display = decoration.usesDisplayTerrain();
             decoration.useDisplayTerrain(false);
-            try { PredictionConfiguredFeaturePlacement.place(feature,level,generator,random,pos); }
+            try {
+                boolean accepted = PredictionConfiguredFeaturePlacement.place(feature,level,generator,random,pos);
+                if (decoration.featureEvidence != null)
+                    decoration.featureEvidence.result(decoration, accepted ? "exact-placed" : "exact-rejected");
+            }
             finally { decoration.useDisplayTerrain(display); }
         } else PredictionConfiguredFeaturePlacement.place(feature,level,generator,random,pos);
     }

@@ -101,6 +101,7 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
     private boolean transaction;
     private boolean structureTransaction;
     private int writes;
+    PredictionSnowDiagnostics.FeatureEvidence featureEvidence;
     private final net.minecraft.world.level.chunk.ChunkAccess[] virtualChunks =
             new net.minecraft.world.level.chunk.ChunkAccess[5 * 5];
 
@@ -375,6 +376,10 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
             rebuildChangedTops();
         }
         if (success && structureTransaction) structureBlocks.addAll(undo.keySet());
+        if (featureEvidence != null) {
+            featureEvidence.finish(this, success, undo.size());
+            featureEvidence = null;
+        }
         undo.clear();
         if (undoColumnModes != null) undoColumnModes.clear();
         transaction = false;
@@ -396,10 +401,12 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         int slot = blockQuerySlot(x, y, z);
         if (blockQueryEpochs[slot] == blockQueryEpoch
                 && blockQueryXs[slot] == x && blockQueryYs[slot] == y && blockQueryZs[slot] == z) {
+            if (featureEvidence != null) featureEvidence.observe(pos, blockQueryStates[slot]);
             return blockQueryStates[slot];
         }
         BlockState result = resolveBlockState(pos);
         cacheBlockQuery(slot, x, y, z, result);
+        if (featureEvidence != null) featureEvidence.observe(pos, result);
         return result;
     }
 

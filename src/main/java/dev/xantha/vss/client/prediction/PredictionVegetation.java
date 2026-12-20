@@ -528,6 +528,7 @@ final class PredictionVegetation {
         Map<Boolean, List<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>>> columnBiomes = null;
         var enabled = enabledFeatures().indices();
         var pruning = biomePruning.job();
+        String featureSource = PredictionSnowDiagnostics.featureSource(chunkX, chunkZ);
         boolean checked = false;
         int outside = 0;
         // Native and Java placements share complete cave columns and ordered edits.
@@ -546,28 +547,53 @@ final class PredictionVegetation {
                 for (int index : enabled[step]) {
                     requireCurrent(current);
                     PlacedFeature feature = features.get(index);
-                    if(PredictionFarDecoration.replace(feature))continue;
-                    if (!missingRegistryFailures.isEmpty() && missingRegistryFailures.contains(feature)) continue;
+                    var trace = featureSource != null && step == GenerationStep.Decoration.VEGETAL_DECORATION.ordinal()
+                            ? new PredictionSnowDiagnostics.FeatureEvidence(featureSource, step, index, feature, featureIds.get(feature))
+                            : null;
+                    if (PredictionFarDecoration.replace(feature)) {
+                        if (trace != null) trace.skipped("far-replaced");
+                        continue;
+                    }
+                    if (!missingRegistryFailures.isEmpty() && missingRegistryFailures.contains(feature)) {
+                        if (trace != null) trace.skipped("missing-registry");
+                        continue;
+                    }
                     boolean freezes = step == GenerationStep.Decoration.TOP_LAYER_MODIFICATION.ordinal() && freeze(feature);
-                    if (pruning.excludes(feature,level,origin)) { if (freezes) outside++; continue; }
+                    if (pruning.excludes(feature,level,origin)) {
+                        if (trace != null) trace.skipped("biome-pruned");
+                        if (freezes) outside++;
+                        continue;
+                    }
                     boolean reusableTree = treeModels != null && treeModels.supports(feature);
                     level.useDisplayTerrain(reusableTree);
                     if (!biomeFiltered.contains(feature)) {
                         // Unfiltered modded features must still belong to a local biome.
                         if (columnBiomes == null) columnBiomes = new HashMap<>();
-                        if (!belongsToColumn(level, feature, origin, columnBiomes)) { if (freezes) outside++; continue; }
+                        if (!belongsToColumn(level, feature, origin, columnBiomes)) {
+                            if (trace != null) trace.skipped("outside-biome");
+                            if (freezes) outside++;
+                            continue;
+                        }
                     }
                     boolean weather = freezes;
                     if (!reusableTree && nativeStage != null && nativeStage.place(index)) {
+                        if (trace != null) trace.skipped("native");
                         if (weather && feature.placement().isEmpty()) checked = true;
                         continue;
                     }
-                    if (!reusableTree && PredictionFarPlacementCount.firstRarityRejects(feature, random, seed, index, step, origin)) continue;
+                    if (!reusableTree && PredictionFarPlacementCount.firstRarityRejects(feature, random, seed, index, step, origin)) {
+                        if (trace != null) trace.skipped("rarity");
+                        continue;
+                    }
                     if (nativeStage != null) nativeStage.beforeJava();
                     level.useDisplayTerrain(reusableTree);
                     // Keep the global index even when other features were filtered.
                     random.setFeatureSeed(seed, index, step);
                     level.beginFeature();
+                    if (trace != null) {
+                        trace.model = reusableTree;
+                        level.featureEvidence = trace;
+                    }
                     boolean success = false;
                     long javaStarted = nativeStage == null ? 0 : System.nanoTime();
                     try {
@@ -576,8 +602,10 @@ final class PredictionVegetation {
                         else PredictionSurfaceFeatureAdapters.place(feature,level,context.generatorContext(),random,origin);
                         success = true;
                     } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | java.util.concurrent.CancellationException cancelled) {
+                        if (trace != null) trace.failure = cancelled;
                         throw cancelled;
                     } catch (RuntimeException failure) {
+                        if (trace != null) trace.failure = failure;
                         if (failure instanceof PredictionDecorationLevel.LocalPlacementFailure) localFailures.increment();
                         else if (PredictionMissingRegistry.permanent(failure, access)) missingRegistryFailures.add(feature);
                         else if (failure instanceof UnsupportedOperationException) {

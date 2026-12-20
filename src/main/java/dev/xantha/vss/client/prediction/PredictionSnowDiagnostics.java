@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.Blocks;
@@ -14,6 +15,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.synth.PerlinSimplexNoise;
 
 /** Optional observations only. No state from these events is used in a prediction or persisted. */
@@ -45,6 +48,94 @@ final class PredictionSnowDiagnostics {
         }
         last = new Selection(text, List.copyOf(result));
         return result;
+    }
+
+    // Match the write window, not just the chunk containing the target. A tree
+    // anywhere in that source can fail and undo an earlier crown at the target.
+    static String featureSource(int cx, int cz) {
+        StringBuilder targets = null;
+        for (var p : points()) {
+            if (Math.abs((p.x >> 4) - cx) > 1 || Math.abs((p.z >> 4) - cz) > 1) continue;
+            if (targets == null) targets = new StringBuilder();
+            else targets.append(';');
+            targets.append(p.x).append(',').append(p.z);
+        }
+        if (targets == null) return null;
+        return PREFIX + "feature sourceChunk=" + cx + "," + cz + " targets=" + targets
+                + " source=" + (PredictionFarDecoration.current() == null ? "formal" : "far");
+    }
+
+    /** One transaction on one decoration level. Never retained in the shared model cache. */
+    static final class FeatureEvidence {
+        private final PlacedFeature root;
+        private final String header;
+        private int candidates;
+        int terminals;
+        private BlockPos site;
+        private String species;
+        boolean model;
+        BlockState soil;
+        RuntimeException failure;
+
+        FeatureEvidence(String source, int step, int index, PlacedFeature root, ResourceLocation id) {
+            this.root = root;
+            this.header = source + " step=" + step + " index=" + index + " feature=" + (id == null ? name(root) : id);
+        }
+
+        private static String name(PlacedFeature feature) {
+            var key = feature.feature().unwrapKey().orElse(null);
+            if (key != null) return key.location().toString();
+            return feature.feature().isBound() ? "direct/" + feature.feature().value().feature().getClass().getSimpleName()
+                    : "unbound";
+        }
+
+        private boolean treeOrSelector() {
+            if (!root.feature().isBound()) return false;
+            var type = root.feature().value().feature();
+            return type == Feature.TREE || type == Feature.RANDOM_SELECTOR
+                    || type == Feature.SIMPLE_RANDOM_SELECTOR || type == Feature.RANDOM_BOOLEAN_SELECTOR;
+        }
+
+        void skipped(String reason) {
+            if (treeOrSelector()) VSSLogger.warn(header + " path=" + reason);
+        }
+
+        // A selected species may fail its own modifiers before it reaches a terminal.
+        void selected(PlacedFeature feature, BlockPos pos) {
+            site = pos.immutable();
+            species = name(feature);
+            soil = null;
+        }
+
+        void terminal(PlacedFeature feature, BlockPos pos) {
+            terminals++;
+            if (feature == root) candidates++;
+            if (feature == root || !pos.equals(site)) selected(feature, pos);
+        }
+
+        void observe(BlockPos pos, BlockState state) {
+            if (site != null && soil == null && pos.getY() == site.getY()-1
+                    && pos.getX() == site.getX() && pos.getZ() == site.getZ()) soil = state;
+        }
+
+        void result(PredictionDecorationLevel level, String outcome) {
+            if (site == null) return;
+            var ground = soil;
+            var edit = level.placed().get(site);
+            VSSLogger.warn(header + " candidate=" + candidates + " pos=" + site.getX() + "," + site.getY()
+                    + "," + site.getZ() + " species=" + species + " soil=" + (ground == null ? "unobserved" : ground)
+                    + " result=" + outcome + " siteEdit=" + edit + " writesSoFar=" + level.featureWriteCount());
+            site = null;
+        }
+
+        void finish(PredictionDecorationLevel level, boolean success, int distinct) {
+            if (site != null) result(level, "interrupted");
+            if (success && !model && !treeOrSelector()) return;
+            VSSLogger.warn(header + (model ? " path=tree-model candidates=" + candidates : " path=java candidates=unobserved")
+                    + " success=" + success
+                    + " writes=" + level.featureWriteCount() + " distinct=" + distinct
+                    + " rolledBack=" + (success ? 0 : distinct) + (failure == null ? "" : " failure=" + failure));
+        }
     }
 
     // Biome.getTemperature is private. Reconstruct the 1.21.1 height adjustment
