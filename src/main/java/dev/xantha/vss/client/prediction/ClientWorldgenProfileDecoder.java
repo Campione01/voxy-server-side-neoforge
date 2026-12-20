@@ -366,7 +366,7 @@ final class ClientWorldgenProfileDecoder {
             BiomeSource biomeSource) {
         biomeSource = dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.wrap(generatorRoot, biomeSource);
         NoiseGeneratorSettings settings = NoiseGeneratorSettings.DIRECT_CODEC
-                .parse(registries.ops(), generatorRoot.get("settings"))
+                .parse(registries.ops(), PredictionSurfacePlan.settings(generatorRoot))
                 .getOrThrow();
         boolean freeTerraForged = generatorRoot.has("vss_freeterraforged")
                 && generatorRoot.get("vss_freeterraforged").getAsBoolean();
