@@ -32,7 +32,8 @@ import net.minecraft.world.level.levelgen.placement.PlacementContext;
 
 /** Visual tree geometry, scoped to one worldgen context. Placement still uses the actual biome features. */
 final class PredictionTreeModels {
-    private static final int VARIANTS = 8, MAX_MODELS = 256, MAX_BLOCKS = 65_536;
+    static final int VARIANTS = 8;
+    private static final int MAX_MODELS = 256, MAX_BLOCKS = 65_536;
     private static final BlockPos MODEL_ORIGIN = new BlockPos(0, FeatureStampLevel.GROUND_Y, 0);
     private final RegistryAccess access;
     private final ChunkGenerator generator;
@@ -157,6 +158,21 @@ final class PredictionTreeModels {
         }
     }
 
+    // Larches can use the same foliage placer behind an opaque selector.
+    // Keep their independent template population. Formal spruce models use
+    // a simple, constant foliage provider and no contextual decorators.
+    static boolean sharedSpruce(ConfiguredFeature<?, ?> feature) {
+        return feature.config() instanceof TreeConfiguration tree && tree.decorators.isEmpty()
+                && tree.foliagePlacer instanceof net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer
+                && supports(feature,0)
+                && tree.foliageProvider.getState(RandomSource.create(0), MODEL_ORIGIN)
+                        .is(net.minecraft.world.level.block.Blocks.SPRUCE_LEAVES);
+    }
+
+    static long modelSeed(int variant) {
+        return mix(0x565353545245454CL ^ variant);
+    }
+
     static int variant(long seed, BlockPos pos) {
         return (int) mix(seed ^ (long) pos.getX() * 0x9E3779B97F4A7C15L
                 ^ (long) pos.getZ() * 0xC2B2AE3D27D4EB4FL) & (VARIANTS - 1);
@@ -203,7 +219,7 @@ final class PredictionTreeModels {
 
     private List<Cell> build(Key key) {
         ConfiguredFeature<?, ?> feature = key.feature;
-        long seed = mix(0x565353545245454CL ^ key.variant);
+        long seed = modelSeed(key.variant);
         var level = new FeatureStampLevel(seed, access, key.ground) {
             // A reusable model has one biome: the predicted planting site, never the stamp's synthetic origin.
             private final BiomeManager biomes = key.biome == null ? null : new BiomeManager(this, getSeed());
