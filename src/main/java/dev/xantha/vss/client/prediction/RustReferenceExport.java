@@ -3,6 +3,8 @@ package dev.xantha.vss.client.prediction;
 import com.google.gson.JsonParser;
 import dev.xantha.vss.common.processing.LodByteCompression;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.io.IOException;
 import java.nio.file.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -24,6 +26,14 @@ public final class RustReferenceExport {
         var dimension = minecraft.level.dimension().location();
         var selected = payload.dimensions().stream().filter(p -> p.dimension().equals(dimension)).findFirst();
         if (selected.isEmpty()) return CompletableFuture.failedFuture(new IllegalStateException("No profile for current dimension"));
+        var profile = selected.get();
+        // Session decoding can validate and replace the generator before publishing the sampler.
+        // Snapshot only its immutable profile here. The export worker must never borrow a live sampler.
+        var manager = ClientPredictionState.acceptanceManager(profile.levelKey());
+        var installed = manager == null ? profile : manager.sampler().profile();
+        var samplingProfile = installed.dimension().equals(dimension) && installed.seed() == profile.seed()
+                && installed.fingerprint() == profile.fingerprint() && installed.generatorRawSize() > 0
+                ? installed : profile;
         String areaText = dev.xantha.vss.config.VSSClientConfig.CONFIG.referenceCaptureArea;
         final int[] area;
         if (areaText == null || areaText.isBlank()) area = null;
@@ -42,7 +52,6 @@ public final class RustReferenceExport {
         } catch (Exception failure) { RUNNING.set(false); return CompletableFuture.failedFuture(failure); }
         return CompletableFuture.supplyAsync(() -> {
             try {
-                var profile = selected.get();
                 Path root = storage.base().resolveSibling("rust-reference");
                 Files.createDirectories(root);
                 Path output = Files.createTempDirectory(root, "capture-");
@@ -55,14 +64,15 @@ public final class RustReferenceExport {
                 } finally { encoded.release(); }
                 byte[] registries = LodByteCompression.decompress(payload.registries(), payload.registriesCompression(),
                         payload.registriesRawSize(), WorldgenProfileS2CPayload.MAX_REGISTRIES_RAW_BYTES);
-                byte[] generator = LodByteCompression.decompress(profile.generatorData(), profile.generatorCompression(),
-                        profile.generatorRawSize(), WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
+                byte[] generator = generatorBytes(profile);
+                byte[] samplingGenerator = samplingProfile == profile ? generator : generatorBytes(samplingProfile);
                 var snapshot = JsonParser.parseString(new String(registries, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
                 var decoded = ClientWorldgenRegistries.decodeForWorld(snapshot, access, payload.seed());
-                var context = ClientWorldgenProfileDecoder.decodeJavaSampler(profile, generator, decoded, access);
-                ClientWorldgenBiomeDiagnostics.seeded("capture", decoded);
-                RustReferenceCapture.capture(output, profile, generator, registries, context, x, z, area);
-                ClientWorldgenBiomeDiagnostics.sampler("capture", context, generator);
+                try (var context = ClientWorldgenProfileDecoder.decodeJavaSampler(samplingProfile, samplingGenerator, decoded, access)) {
+                    ClientWorldgenBiomeDiagnostics.seeded("capture", decoded);
+                    RustReferenceCapture.capture(output, profile, generator, registries, context, x, z, area);
+                    ClientWorldgenBiomeDiagnostics.sampler("capture", context, samplingGenerator);
+                }
                 return output;
             } catch (Exception failure) { throw new CompletionException(failure); }
             finally { RUNNING.set(false); }
@@ -70,5 +80,10 @@ public final class RustReferenceExport {
             Thread thread = new Thread(task, "vss-rust-reference");
             thread.setDaemon(true); thread.setPriority(Thread.MIN_PRIORITY); thread.start();
         });
+    }
+
+    private static byte[] generatorBytes(DimensionProfile profile) throws IOException {
+        return LodByteCompression.decompress(profile.generatorData(), profile.generatorCompression(),
+                profile.generatorRawSize(), WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
     }
 }
