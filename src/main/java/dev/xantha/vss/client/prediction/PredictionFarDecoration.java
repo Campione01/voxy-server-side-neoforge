@@ -534,6 +534,13 @@ final class PredictionFarDecoration {
         return result.stream().map(c->new Choice(c.feature,c.weight*rate,c.models)).toList();
     }
 
+    // Only a direct tree that reached valid soil and declined every stamp
+    // without a write may contribute zero weight. Unsupported placement
+    // modifiers and exceptions must still leave the selector on its real path.
+    private boolean emptyTree(PlacedFeature branch) {
+        return branch.placement().isEmpty() && plantingCatalog.emptyTrees.contains(branch.feature().value());
+    }
+
     private List<Choice> parseConfigured(ConfiguredFeature<?,?> feature,int depth) {
         if(depth>12)return List.of();
         var out=new ArrayList<Choice>();
@@ -541,13 +548,13 @@ final class PredictionFarDecoration {
             double remaining=1;
             for(var child:c.features) {
                 var choices=parsePlaced(child.feature.value(),depth+1);
-                if(choices.isEmpty())return List.of();
+                if(choices.isEmpty() && !emptyTree(child.feature.value()))return List.of();
                 double weight=remaining*child.chance;
                 for(var choice:choices)out.add(new Choice(choice.feature,choice.weight*weight,choice.models));
                 remaining*=1-child.chance;
             }
             var choices=parsePlaced(c.defaultFeature.value(),depth+1);
-            if(choices.isEmpty())return List.of();
+            if(choices.isEmpty() && !emptyTree(c.defaultFeature.value()))return List.of();
             for(var choice:choices)out.add(new Choice(choice.feature,choice.weight*remaining,choice.models));
             return out;
         }
@@ -603,6 +610,7 @@ final class PredictionFarDecoration {
         if (shared) variants = PredictionTreeModels.VARIANTS;
         var probe = new PredictionFarPlanting.RootProbe();
         var captureFeature = probe.wrap(feature);
+        int declined = 0;
         for(int variant=0;variant<variants;variant++) {
             probe.reset();
             checkCurrent();
@@ -629,6 +637,7 @@ final class PredictionFarDecoration {
             try {
                 boolean success=PredictionConfiguredFeaturePlacement.place(captureFeature,level,
                         context.generatorContext(),RandomSource.create(seed),new BlockPos(0,64,0));
+                if (!success && level.writes==0 && probe.foundSupport()) declined++;
                 var cells=level.placed().entrySet().stream()
                         .filter(e->!e.getValue().isAir() && e.getKey().getY()>=64 && PredictionVegetation.renderable(e.getValue()))
                         .map(e->new Cell(e.getKey().getX(),e.getKey().getY()-64,e.getKey().getZ(),e.getValue()))
@@ -653,6 +662,7 @@ final class PredictionFarDecoration {
                 throw cancelled;
             } catch(RuntimeException unsupported) { templateFailures++; }
         }
+        if (declined==variants) plantingCatalog.emptyTrees.add(feature);
         if (shared && results.size()==variants) plantingCatalog.sharedSpruce.add(feature);
         return List.copyOf(results);
     }

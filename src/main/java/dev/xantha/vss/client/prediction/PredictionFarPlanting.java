@@ -64,13 +64,16 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         private final Map<Long,BlockPos> starts = new LinkedHashMap<>();
         private BlockPredicate soil;
         private int depth;
+        private boolean supported;
 
         @Override public BlockPredicateType<?> type() { return soil.type(); }
 
         @Override public boolean test(WorldGenLevel level, BlockPos pos) {
             starts.putIfAbsent(BlockPos.asLong(pos.getX(),0,pos.getZ()),
                     new BlockPos(pos.getX(),pos.getY()-GROUND_Y,pos.getZ()));
-            return soil.test(level,pos);
+            boolean match = soil.test(level,pos);
+            supported |= match;
+            return match;
         }
 
         // Wrap only a detached capture copy. The registered feature and its
@@ -103,7 +106,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             }
         }
 
-        void reset() { starts.clear(); }
+        void reset() { starts.clear(); supported=false; }
+        boolean foundSupport() { return supported; }
         Roots roots() {
             return starts.isEmpty() ? null : new Roots(soil,depth,List.copyOf(starts.values()));
         }
@@ -123,6 +127,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
 
     static final class Catalog {
         final PredictionSnowDiagnostics.CanopyLog observations = new PredictionSnowDiagnostics.CanopyLog();
+        final Set<ConfiguredFeature<?,?>> emptyTrees = Collections.newSetFromMap(new IdentityHashMap<>());
         final Set<ConfiguredFeature<?,?>> sharedSpruce = Collections.newSetFromMap(new IdentityHashMap<>());
         final IdentityHashMap<Template,Roots> roots = new IdentityHashMap<>();
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
@@ -317,6 +322,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             }
         }
         var variants = session.templates.get(configured);
+        // A cleanly rejected branch still consumes its original selector draw.
+        if (variants.isEmpty()) return;
         int x=pos.getX(), z=pos.getZ(), y=pos.getY();
         var ground = sample(x,z);
         if (!ground.hasSurface() || ground.hasFluid()) {

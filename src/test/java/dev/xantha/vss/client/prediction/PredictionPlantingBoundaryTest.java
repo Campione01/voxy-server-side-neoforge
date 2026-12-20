@@ -21,6 +21,11 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
+import net.minecraft.world.level.levelgen.feature.FeaturePlaceContext;
+import net.minecraft.world.level.levelgen.feature.WeightedPlacedFeature;
+import net.minecraft.world.level.levelgen.feature.configurations.FeatureConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.RandomFeatureConfiguration;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.configurations.TreeConfiguration;
@@ -54,6 +59,10 @@ class PredictionPlantingBoundaryTest {
                 ? TerrainPredictionFixtures.access().registryOrThrow(Registries.CONFIGURED_FEATURE)
                         .getHolderOrThrow(net.minecraft.data.worldgen.features.TreeFeatures.SPRUCE)
                 : Holder.direct(new ConfiguredFeature<>(Feature.TREE,tree));
+        return fixture(seed, spruce);
+    }
+
+    private static Fixture fixture(long seed, Holder<ConfiguredFeature<?,?>> spruce) {
         var trees = new PlacedFeature(spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(),
                 HeightmapPlacement.onHeightmap(Heightmap.Types.OCEAN_FLOOR), BiomeFilter.biome()));
         var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
@@ -140,6 +149,48 @@ class PredictionPlantingBoundaryTest {
             assertFalse(PredictionFarDecoration.supportsSoil(tree, Blocks.SAND.defaultBlockState()),
                     "a true site condition must still reject sand");
         }
+    }
+
+    public record SoilCheck(BlockPredicate growableOn, int maxLogDepth, String orientation)
+            implements FeatureConfiguration {}
+
+    private static Fixture selector(boolean broken) {
+        var check = new SoilCheck(BlockPredicate.alwaysTrue(), 1, "STANDARD");
+        var rejected = new Feature<SoilCheck>(com.mojang.serialization.Codec.unit(check)) {
+            @Override public boolean place(FeaturePlaceContext<SoilCheck> c) {
+                c.config().growableOn().test(c.level(), c.origin().below());
+                if (broken) throw new UnsupportedOperationException("unavailable branch");
+                return false;
+            }
+        };
+        var empty = new PlacedFeature(Holder.direct(new ConfiguredFeature<>(rejected, check)), List.of());
+        var spruce = TerrainPredictionFixtures.access().registryOrThrow(Registries.CONFIGURED_FEATURE)
+                .getHolderOrThrow(net.minecraft.data.worldgen.features.TreeFeatures.SPRUCE);
+        var good = new PlacedFeature(spruce, List.of());
+        var config = new RandomFeatureConfiguration(List.of(
+                new WeightedPlacedFeature(Holder.direct(good), .25f),
+                new WeightedPlacedFeature(Holder.direct(empty), .5f)), Holder.direct(good));
+        return fixture(20261216L, Holder.direct(new ConfiguredFeature<>(Feature.RANDOM_SELECTOR, config)));
+    }
+
+    @Test void rejectedTreeDoesNotCancelItsSelectorOrRerollItsChance() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var data = selector(false);
+        var rules = data.catalog.biomeRules.get(1);
+        assertEquals(1, rules.size(), "other tree templates must survive a clean rejection");
+        // Twelve attempts, first choice 1/4 plus fallback (3/4)*(1/2).
+        assertEquals(7.5, rules.getFirst().count(), 1e-6);
+        var session = data.catalog.session();
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64,64,
+                Blocks.GRASS_BLOCK.defaultBlockState())), "minecraft:plains"));
+        var base = PredictionFirstPreviewTest.terrain(2,columns);
+        try (var scope = session.enter(() -> true, k -> false, base)) {
+            session.usePreviewGround();
+            assertFalse(session.generate(base.baseX(),base.baseZ(),base.span(),1,false).anchors().isEmpty());
+        }
+        assertTrue(selector(true).catalog.replaced.isEmpty(), "unsupported features must retain formal placement");
     }
 
     @Test void changingTheDirtWriteDoesNotRejectPodzol() {
