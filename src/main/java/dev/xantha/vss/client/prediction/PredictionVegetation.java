@@ -57,6 +57,8 @@ final class PredictionVegetation {
     private static final int FORMAL_FREEZE_SETTINGS_VERSION = 1 << 24;
     // Pre-bridge surface records and voxel tiles can lack the entire taiga selector.
     private static final int CANOPY_SETTINGS_VERSION = 1 << 25;
+    // Old stamps and derived voxel tiles may have filtered saplings against synthetic snow.
+    private static final int PLACEMENT_SOIL_SETTINGS_VERSION = 1 << 26;
     private static final int DIMENSION_FILTER_SETTINGS = ModList.get() != null
             && (ModList.get().isLoaded("freeterraforged") || ModList.get().isLoaded("reterraforged"))
             ? DIMENSION_FILTER_SETTINGS_VERSION : 0;
@@ -127,7 +129,7 @@ final class PredictionVegetation {
     static int predicateSettings() { return PREDICATE_SETTINGS; }
 
     static int runtimeSettings() {
-        return CANOPY_SETTINGS_VERSION | FORMAL_FREEZE_SETTINGS_VERSION | CAPTURED_GROUND_SETTINGS_VERSION
+        return PLACEMENT_SOIL_SETTINGS_VERSION | CANOPY_SETTINGS_VERSION | FORMAL_FREEZE_SETTINGS_VERSION | CAPTURED_GROUND_SETTINGS_VERSION
                 | STRUCTURE_RUNTIME_SETTINGS_VERSION | REGISTRY_CONTEXT_SETTINGS_VERSION
                 | STABLE_GROUND_SETTINGS_VERSION | PREDICATE_SETTINGS | DIMENSION_FILTER_SETTINGS
                 | TEMPLATE_FOOTPRINT_SETTINGS_VERSION | TREE_HEIGHT_SETTINGS_VERSION | WWOO_SURFACE_SETTINGS_VERSION

@@ -437,9 +437,10 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         }
         if (!sample.hasSurface()) return Blocks.AIR.defaultBlockState();
         int depth = sample.surfaceY() - 1 - pos.getY();
-        // Snow on walked ground fell after generation; the vegetation stage saw the ground block.
+        // Placement precedes FREEZE_TOP_LAYER. Climate snow is a display layer,
+        // never a replacement for the soil. Actual snow blocks retain their ID.
         int block = depth == 0
-                ? (walked != null ? PredictionMaterialPalette.groundBlock(sample) : PredictionMaterialPalette.surfaceBlock(sample))
+                ? PredictionMaterialPalette.groundBlock(sample)
                 : depth < 4 ? sample.underBlockIndex() : sample.deepBlockIndex();
         return block == ClientColumnSample.NO_BLOCK ? Blocks.STONE.defaultBlockState()
                 : BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
