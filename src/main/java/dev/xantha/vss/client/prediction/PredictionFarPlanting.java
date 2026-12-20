@@ -122,6 +122,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     }
 
     static final class Catalog {
+        final Set<ConfiguredFeature<?,?>> sharedSpruce = Collections.newSetFromMap(new IdentityHashMap<>());
         final IdentityHashMap<Template,Roots> roots = new IdentityHashMap<>();
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
         final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
@@ -319,7 +320,10 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         var soil = getBlockState(pos.below());
         if (soil.is(BlockTags.LEAVES) || soil.is(BlockTags.LOGS)) return;
         long id=mix(plan.salt ^ BlockPos.asLong(x,0,z) ^ getSeed() ^ (long)attempt++ * 0x632be59bd9b4e019L);
-        var model=variants.get((int)Long.remainderUnsigned(mix(id^31),variants.size()));
+        int variant = catalog.sharedSpruce.contains(configured)
+                ? PredictionTreeModels.variant(getSeed(),pos)
+                : (int)Long.remainderUnsigned(mix(id^31),variants.size());
+        var model=variants.get(variant);
         if (!supportsSoil(model,soil)) return;
         // A wide trunk cannot start through a higher adjacent bank.
         if (configured.config() instanceof TreeConfiguration tree) {

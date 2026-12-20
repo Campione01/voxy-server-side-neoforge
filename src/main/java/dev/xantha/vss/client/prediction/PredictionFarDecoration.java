@@ -579,13 +579,15 @@ final class PredictionFarDecoration {
         if (feature.feature() == Feature.TREE && feature.config() instanceof TreeConfiguration tree
                 && tree.foliagePlacer instanceof net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer)
             variants = 8;
+        boolean shared = PredictionTreeModels.sharedSpruce(feature);
+        if (shared) variants = PredictionTreeModels.VARIANTS;
         var probe = new PredictionFarPlanting.RootProbe();
         var captureFeature = probe.wrap(feature);
         for(int variant=0;variant<variants;variant++) {
             probe.reset();
             checkCurrent();
             templateAttempts++;
-            long seed=mix(0x4652415254454d50L+variant);
+            long seed=shared ? PredictionTreeModels.modelSeed(variant) : mix(0x4652415254454d50L+variant);
             var soils=new LinkedHashSet<GroundCondition>();
             var level=new PredictionTemplateStampLevel(seed,context,Blocks.GRASS_BLOCK.defaultBlockState(),nbtTree) {
                 @Override public net.minecraft.resources.ResourceLocation predictionDimension() { return context.profile().dimension(); }
@@ -637,6 +639,7 @@ final class PredictionFarDecoration {
                 throw cancelled;
             } catch(RuntimeException unsupported) { templateFailures++; }
         }
+        if (shared && results.size()==variants) plantingCatalog.sharedSpruce.add(feature);
         return List.copyOf(results);
     }
 

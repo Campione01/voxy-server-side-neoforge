@@ -30,7 +30,9 @@ class PredictionPlantingBoundaryTest {
     private record Fixture(PredictionFarDecoration catalog, Holder<ConfiguredFeature<?,?>> spruce,
                            BiomeManager climate, Holder<Biome> forest, Holder<Biome> plains) {}
 
-    private static Fixture fixture() {
+    private static Fixture fixture() { return fixture(false); }
+
+    private static Fixture fixture(boolean vanilla) {
         TerrainPredictionFixtures.bootstrap();
         FarVanillaTags.bootstrap();
         long seed = 20261216;
@@ -39,7 +41,10 @@ class PredictionPlantingBoundaryTest {
                 new StraightTrunkPlacer(6,3,3),BlockStateProvider.simple(Blocks.SPRUCE_LEAVES),
                 new SpruceFoliagePlacer(UniformInt.of(2,3), UniformInt.of(1,2), UniformInt.of(1,2)),
                 new TwoLayersFeatureSize(2,0,2)).build();
-        Holder<ConfiguredFeature<?,?>> spruce = Holder.direct(new ConfiguredFeature<>(Feature.TREE,tree));
+        Holder<ConfiguredFeature<?,?>> spruce = vanilla
+                ? TerrainPredictionFixtures.access().registryOrThrow(Registries.CONFIGURED_FEATURE)
+                        .getHolderOrThrow(net.minecraft.data.worldgen.features.TreeFeatures.SPRUCE)
+                : Holder.direct(new ConfiguredFeature<>(Feature.TREE,tree));
         var trees = new PlacedFeature(spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(),
                 HeightmapPlacement.onHeightmap(Heightmap.Types.OCEAN_FLOOR), BiomeFilter.biome()));
         var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
@@ -71,6 +76,33 @@ class PredictionPlantingBoundaryTest {
         var model = new PredictionFarDecoration(sampler,true,8);
         model.initialize(() -> true);
         return new Fixture(model,spruce,climate,forest,plains);
+    }
+
+    @Test void previewSpruceRetainsTheFormalLeafWidthAtEachRoot() {
+        var data=fixture(true);
+        var models=data.catalog.templates.get(data.spruce.value());
+        // Distinct XZ columns in the eight vanilla spruce models on grass.
+        int[] formal={21,21,21,21,21,45,21,21};
+        assertEquals(formal.length,models.size());
+        for (int i=0;i<formal.length;i++) {
+            long width=models.get(i).spans().stream().filter(s -> s.state().is(BlockTags.LEAVES))
+                    .map(s -> BlockPos.asLong(s.x(),0,s.z())).distinct().count();
+            assertEquals(formal[i],width,"spruce footprint "+i);
+        }
+        var columns=new PredictionVoxySource.Column[64];
+        Arrays.fill(columns,new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64,64,
+                Blocks.GRASS_BLOCK.defaultBlockState())), "minecraft:plains"));
+        var base=PredictionFirstPreviewTest.terrain(2,columns);
+        var session=data.catalog.session();
+        try (var scope=session.enter(() -> true,k -> false,base)) {
+            session.usePreviewGround();
+            var anchors=session.generate(base.baseX(),base.baseZ(),base.span(),1,false).anchors();
+            assertFalse(anchors.isEmpty());
+            for (var root:anchors) {
+                int i=PredictionTreeModels.variant(20261216L,new BlockPos(root.x(),root.y(),root.z()));
+                assertSame(models.get(i),root.model(), "wrong spruce variant at "+root.x()+","+root.z());
+            }
+        }
     }
 
     @Test void changingTheDirtWriteDoesNotRejectPodzol() {
