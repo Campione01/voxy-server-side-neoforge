@@ -146,7 +146,7 @@ class PredictionWeatherHandoffTest {
         }
     }
 
-    @Test void onlyExecutedFreezeOwnsGroundAndCrown() {
+    @Test void executedFreezeOwnsGroundButNotHigherComposedLeaves() {
         var sampler = sampler(.8F, false);
         var dry = new PredictionVegetation(sampler, null, false);
         dry.chunk(0, 0);
@@ -157,7 +157,8 @@ class PredictionWeatherHandoffTest {
         var verified = PredictionSnowCover.withWeather(samples(), raw, exact, null);
         var bare = PredictionSnowCover.preview(raw, verified, sampler);
         assertFalse(hasSnow(bare, 1));
-        assertEquals(List.of(leaf), bare.features(), "a completed dry freeze owns the crown too");
+        assertTrue(bare.features().stream().anyMatch(b -> b.minY() == 74 && b.state().is(Blocks.SNOW)),
+                "the ground freeze did not examine these higher leaves");
 
         // A replacement without a freeze must forget the old sample's dry result.
         var failed = new PredictionVegetation(sampler(-.5F, true), null, false);
