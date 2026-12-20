@@ -38,6 +38,48 @@ class PredictionHorizonRestoreTest {
         return t;
     }
 
+    @Test void plantingRevisionRejectsOldPreviewLayersBeforeHandoffOnly() throws Exception {
+        int planting = 1 << 27;
+        int settings = 3 | PredictionVoxelCache.SURFACE_PREVIEW_VERSION
+                | PredictionVegetation.runtimeSettings(Level.OVERWORLD.location());
+        assertEquals(0, settings & planting);
+        var id = new byte[32];
+        try (var disk = new PredictionDiskCache(directory, 77)) {
+            var bare = PredictionVoxelCache.Data.snapshot(preview(false)).terrainOnly();
+            var exact = PredictionVoxelCache.Data.snapshot(PredictionVoxelCacheTest.tile(key, 8, true));
+            for (var data : List.of(PredictionVoxelCache.Data.snapshot(preview(false)),
+                    PredictionVoxelCache.Data.snapshot(preview(true)), bare, exact)) {
+                var bytes = new ByteArrayOutputStream();
+                PredictionVoxelCache.write(new DataOutputStream(bytes), data, settings, id, null, disk);
+                var current = bytes.toByteArray();
+                var legacy = current.clone();
+                // V13 starts with axis and settings. Only the planting revision differs.
+                java.nio.ByteBuffer.wrap(legacy).putInt(4, settings);
+                if (data.voxels().approximateDecorations()) {
+                    try (var stage = PredictionVoxelCache.staged(key, ignored -> fail("published stale terrain"))) {
+                        var rejected = assertThrows(IOException.class, () -> decode(legacy, settings, id, disk));
+                        assertEquals("voxel settings changed", rejected.getMessage());
+                    }
+                    assertEquals(settings | planting, java.nio.ByteBuffer.wrap(current).getInt(4));
+                } else {
+                    assertArrayEquals(current, legacy, "terrain and exact placements keep the old header");
+                }
+                var restored = decode(current, settings, id, disk);
+                assertEquals(PredictionVoxelCache.stage(data.voxels()), PredictionVoxelCache.stage(restored.voxels()));
+                assertEquals(data.voxels().features(), restored.voxels().features());
+                assertArrayEquals(PredictionVoxelCache.contentIdentity(data, 0, new byte[32], null, disk),
+                        restored.cacheIdentity());
+            }
+        }
+    }
+
+    private PredictionVoxelCache.Data decode(byte[] bytes, int settings, byte[] id,
+                                              PredictionDiskCache disk) throws IOException {
+        try (var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            return PredictionVoxelCache.read(input, key, settings, id, null, disk, 13);
+        }
+    }
+
     @Test void rejoinPublishesLayeredHorizonWithoutSampling() throws Exception {
         var profile = new DimensionProfile(Level.OVERWORLD.location(), 42L, -64, 384, "noise", "overworld", 77);
         var sampler = new ClientTerrainSampler(42L, profile) {

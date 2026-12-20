@@ -19,6 +19,8 @@ final class PredictionVoxelCache {
     static final int VERSION = 13;
     static final int STAGES = 4;
     static final int SURFACE_PREVIEW_VERSION = 1 << 21;
+    // Only stage 1/2 records embed the old template placement decisions.
+    private static final int PLANTING_VERSION = 1 << 27;
     static final int FEATURE_PAGE_SIZE = 4096, MAX_FEATURES = 2_097_152;
     private static final int MAX_STATES = 262_144, MAX_RUNS = 1_048_576;
     private static long tagGeneration = -1;
@@ -312,12 +314,16 @@ final class PredictionVoxelCache {
         return tile.surfaceComplete() ? 3 : 0;
     }
 
+    private static int recordSettings(PredictionVoxySource.Tile tile, int settings) {
+        return tile.approximateDecorations() ? settings | PLANTING_VERSION : settings;
+    }
+
     static void write(DataOutputStream out, Data data, int settings, byte[] identity, byte[] catalog,
                       PredictionDiskCache disk) throws IOException {
         var tile = data.voxels();
         if (tile.approximateDecorations() && !persistablePreview(tile)) throw new IOException("Unversioned approximation");
         out.writeInt(tile.axis()); // The region index can probe this without decompressing the record.
-        out.writeInt(settings); out.write(identity);
+        out.writeInt(recordSettings(tile, settings)); out.write(identity);
         out.writeBoolean(catalog != null); if (catalog != null) out.write(catalog);
         writeBody(out, data, disk);
     }
@@ -327,11 +333,11 @@ final class PredictionVoxelCache {
                                PredictionDiskCache disk, PredictionVoxelData payload) throws IOException {
         var tile = data.voxels();
         if (tile.approximateDecorations() && !persistablePreview(tile)) throw new IOException("Unversioned approximation");
-        out.writeInt(tile.axis()); out.writeInt(settings); out.write(identity);
+        out.writeInt(tile.axis()); out.writeInt(recordSettings(tile, settings)); out.write(identity);
         out.writeBoolean(catalog != null); if (catalog != null) out.write(catalog);
         try {
             var digest = MessageDigest.getInstance("SHA-256");
-            digest.update(java.nio.ByteBuffer.allocate(41).putInt(tile.axis()).array());
+            digest.update(ByteBuffer.allocate(41).putInt(tile.axis()).putInt(recordSettings(tile, 0)).array());
             var body = new DataOutputStream(new BufferedOutputStream(
                     new java.security.DigestOutputStream(out, digest), 32 * 1024));
             writeBody(body, data, disk);
@@ -515,7 +521,9 @@ final class PredictionVoxelCache {
                      PredictionDiskCache disk, int version) throws IOException {
         int axis = count(in.readInt(), 64);
         if (axis == 0 || (axis & (axis-1)) != 0) throw new IOException("voxel axis invalid");
-        int storedSettings = in.readInt();
+        int header = in.readInt();
+        int planting = header & PLANTING_VERSION;
+        int storedSettings = header & ~PLANTING_VERSION;
         boolean legacyPreview = storedSettings != settings && (storedSettings | SURFACE_PREVIEW_VERSION) == settings;
         if (storedSettings != settings && !legacyPreview) {
             mismatch(disk, key, "settings");
@@ -532,16 +540,23 @@ final class PredictionVoxelCache {
             throw new IOException("voxel template catalog changed");
         }
         // Hash the canonical body while decoding it. Settings, world identity and catalog
-        // are separate write namespaces, so their canonical prefix contains zeroes.
+        // are separate write namespaces. Keep the per-record planting bit in
+        // the canonical prefix, exactly as write(..., 0, ...) would encode it.
         MessageDigest digest;
         try { digest = MessageDigest.getInstance("SHA-256"); }
         catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
-        digest.update(java.nio.ByteBuffer.allocate(41).putInt(axis).array());
+        digest.update(ByteBuffer.allocate(41).putInt(axis).putInt(planting).array());
         in = new DataInputStream(new BufferedInputStream(new java.security.DigestInputStream(in, digest),32*1024));
         int span = in.readInt(), expected = VssLodLayout.BASE_TILE_BLOCKS << key.lod();
         if (span != expected || span % axis != 0) throw new IOException("voxel layout changed");
         boolean complete = in.readBoolean(); int cities = in.readInt();
         boolean approximate = version == VERSION && cities < 0;
+        // Reject before any staged terrain callback. Reusing even the bare
+        // stage of a mismatched record would retain its old upgrade hint.
+        if (approximate != (planting != 0)) {
+            mismatch(disk, key, "settings");
+            throw new IOException("voxel settings changed");
+        }
         if (approximate) cities = ~cities;
         var bounds = new PredictionDepthBound(in.readInt(), in.readInt());
         if (bounds.maxY() < bounds.minY()) throw new IOException("voxel bounds invalid");
