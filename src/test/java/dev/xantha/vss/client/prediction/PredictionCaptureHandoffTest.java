@@ -260,4 +260,70 @@ class PredictionCaptureHandoffTest {
     }
     @SuppressWarnings("unchecked") private static <T>T field(Object object,String name) throws Exception { var f=object.getClass().getDeclaredField(name);f.setAccessible(true);return(T)f.get(object); }
     @SuppressWarnings("unchecked") private static Map<Object,Object> stateMap() throws Exception { var f=ClientPredictionState.class.getDeclaredField("MANAGERS");f.setAccessible(true);return(Map<Object,Object>)f.get(null); }
+
+    private static PredictionTileManager.PredictionTile purePreview(PredictionTileManager.PredictionTileKey key) {
+        var tile = PredictionVoxelCacheTest.tile(key,64,false);
+        var raw = tile.data().voxyTile;
+        PredictionFarProjection.Levels levels = null;
+        if (raw.step() == 16) {
+            var leaves = net.minecraft.world.level.block.Blocks.SPRUCE_LEAVES.defaultBlockState();
+            var eight = PredictionVoxyBoxes.of(List.of(new PredictionVoxySource.Box(8,72,0,16,80,8,leaves)));
+            var sixteen = PredictionVoxyBoxes.of(List.of(new PredictionVoxySource.Box(0,64,0,16,80,16,leaves)));
+            tile.samples()[1] = PredictionVoxelFixtures.sample(80);
+            levels = new PredictionFarProjection.Levels(eight, sixteen, 64, 80,
+                    new PredictionPreviewGround.Surface(raw, tile.samples()));
+        }
+        tile.data().voxyTile = new PredictionVoxySource.Tile(key,raw.baseX(),raw.baseZ(),raw.span(),64,raw.step(),
+                raw.columns(),raw.features(),raw.terrainBytes(),false,1,null,true,raw.step(),1,levels);
+        return tile;
+    }
+
+    @Test void firstArrivalOutsideRefinedRidgeLeavesItsPublishedAndStoredPreviewAlone() throws Exception {
+        VSSClientConfig.CONFIG.predictionDistanceBlocks=8192;
+        var terrain = new ClientTerrainSampler(42,PredictionDecorationQueryTest.PROFILE) {
+            @Override int initialTerrainCellAxis(int lod) { return PredictionWorkOrder.initialCellAxis(lod); }
+            @Override public ClientColumnSample samplePreview(int x,int z,int step) { return PredictionVoxelFixtures.sample(120); }
+        };
+        var key = key(-22,7,4);
+        var tile = purePreview(key);
+        var record = PredictionDiskCache.Key.voxels(-22,7,4);
+        int settings = PredictionVoxelCache.SURFACE_PREVIEW_VERSION | PredictionVegetation.runtimeSettings(Level.OVERWORLD.location());
+        var identity = PredictionVoxelCache.identity(terrain);
+        try (var disk=new PredictionDiskCache(directory,77); var manager=manager(terrain,disk)) {
+            Map<PredictionTileManager.PredictionTileKey,PredictionTileManager.PredictionTile> ready=field(manager,"ready");
+            ready.put(key,tile);
+            Set<PredictionTileManager.PredictionTileKey> dirty=field(manager,"dirtyTiles");
+            try (var lease=disk.lease(record)) {
+                assertTrue(disk.writeVoxelsLater(lease,tile,settings,identity).get(5,TimeUnit.SECONDS));
+            }
+            // 80 blocks north, inside the initial 128-block halo but outside the actual 16-block grid.
+            assertTrue(manager.captureExactColumn(-1370,443,data(1))); awaitIdle(manager); disk.flush();
+            assertFalse(dirty.contains(key),"a first observation outside the refined grid cannot revoke the ridge");
+            try (var lease=disk.lease(record)) {
+                assertNotNull(disk.readVoxels(lease,key,settings,identity));
+            }
+            // The previous mip immediately north of the tile is a real dependency.
+            assertTrue(manager.captureExactColumn(-1370,447,data(2))); awaitIdle(manager); disk.flush();
+            assertTrue(dirty.contains(key));
+            try (var lease=disk.lease(record)) {
+                assertNull(disk.readVoxels(lease,key,settings,identity));
+            }
+        }
+    }
+
+    @Test void initialSeamSnapshotDoesNotCancelAdjacentPreviewButEditsAndFormalSupportStillCount() throws Exception {
+        try (var manager=manager(source(),null)) {
+            var preview=key(-174,52,1);
+            var formal=key(-173,52,1);
+            Map<PredictionTileManager.PredictionTileKey,PredictionTileManager.PredictionTile> ready=field(manager,"ready");
+            ready.put(preview,purePreview(preview));
+            ready.put(formal,PredictionVoxelCacheTest.tile(formal,64,true));
+            Set<PredictionTileManager.PredictionTileKey> dirty=field(manager,"dirtyTiles");
+            assertTrue(manager.captureLocalColumn(-1385,413,data(1),false)); awaitIdle(manager);
+            assertFalse(dirty.contains(preview),"a terrain arrival is not a 64-block placement edit");
+            assertTrue(dirty.contains(formal),"formal stamps use neighbouring captured soil");
+            manager.invalidate(-1385,413);
+            assertTrue(dirty.contains(preview),"explicit notices still revoke placement across the halo");
+        }
+    }
 }

@@ -127,8 +127,11 @@ final class PredictionDiskCache implements AutoCloseable {
         final java.lang.ref.WeakReference<PredictionVoxelData> payload;
         final java.lang.ref.WeakReference<PredictionTileManager.PredictionTile> tile;
         volatile byte[] savedContent;
+        final int arrivalMargin;
         final CompletableFuture<Boolean> result;
-        VoxelWrite(VoxelIdentity identity, byte[] content, PredictionTileManager.PredictionTile tile, CompletableFuture<Boolean> result) {
+        VoxelWrite(VoxelIdentity identity, byte[] content, PredictionTileManager.PredictionTile tile,
+                   PredictionVoxySource.Tile raw, CompletableFuture<Boolean> result) {
+            this.arrivalMargin=PredictionTileManager.arrivalMargin(raw);
             this.identity=identity; this.savedContent=content;
             this.tile=new java.lang.ref.WeakReference<>(tile);
             this.payload=new java.lang.ref.WeakReference<>(tile==null?null:tile.data()); this.result=result;
@@ -393,7 +396,7 @@ final class PredictionDiskCache implements AutoCloseable {
                 rememberVoxelIdentity(lease.key,settings,identity);
                 rememberWriteColumns(lease.key,quality);
                 var namespace=new VoxelIdentity(settings,java.util.HexFormat.of().formatHex(identity));
-                voxelWrites.putIfAbsent(lease.key,new VoxelWrite(namespace,data.cacheIdentity(),null,CompletableFuture.completedFuture(true)));
+                voxelWrites.putIfAbsent(lease.key,new VoxelWrite(namespace,data.cacheIdentity(),null,data.voxels(),CompletableFuture.completedFuture(true)));
                 while(voxelWrites.size()>32768)voxelWrites.remove(voxelWrites.keySet().iterator().next());
             } else if(observed!=null && observed.result.isDone()) {
                 voxelWrites.remove(lease.key,observed);
@@ -434,7 +437,7 @@ final class PredictionDiskCache implements AutoCloseable {
                 return new PendingWrite(retain(lease),PredictionVoxelCache.VERSION,
                         output -> PredictionVoxelCache.writeAndDigest(output,snapshot,settings,identity,templateIdentity,this,tile.data()),bytes);
             });
-            var stamp=new VoxelWrite(namespace,digest,tile,result);
+            var stamp=new VoxelWrite(namespace,digest,tile,voxels,result);
             synchronized(shared) {
                 if(lease.valid()) {
                     voxelWrites.put(lease.key,stamp);
@@ -1440,11 +1443,24 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     private void invalidate(Collection<Key> keys, Set<Long> surfaces) {
+        invalidate(keys, surfaces, null);
+    }
+
+    private void invalidate(Collection<Key> keys, Set<Long> surfaces, Long arrival) {
         synchronized (shared) {
             if (closed || shared.owner != this) return;
             var expanded = new HashSet<>(keys);
             for (Key key : keys) if (key.kind == 0) expanded.add(Key.voxels(key.x,key.z,key.detail));
             for (Key key : expanded) {
+                // Only a confirmed, idle V13 record has a known footprint.
+                // Revoke unverified, pending and raw terrain records as before.
+                if (arrival != null && key.kind == 4 && !shared.active.containsKey(key)) {
+                    var stamp = voxelWrites.get(key);
+                    if (stamp != null && stamp.result.isDone() && !stamp.result.isCompletedExceptionally()
+                            && stamp.result.getNow(false) && !PredictionTileManager.arrivalTouches(
+                                    key.x, key.z, VssLodLayout.BASE_TILE_BLOCKS << key.detail,
+                                    stamp.arrivalMargin, arrival)) continue;
+                }
                 readAhead.remove(key);
                 terrainHints.remove(key);
                 if (key.kind == 4) {
@@ -1648,6 +1664,14 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     void invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns) {
+        invalidateChunks(columns, null);
+    }
+
+    void invalidateArrival(long column) {
+        invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(column), column);
+    }
+
+    private void invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns, Long arrival) {
         var terrain = new HashSet<Key>();
         var surfaces = new HashSet<Long>();
         for (long column : columns) {
@@ -1656,7 +1680,7 @@ final class PredictionDiskCache implements AutoCloseable {
             for (int dz=-2;dz<=2;dz++) for (int dx=-2;dx<=2;dx++)
                 surfaces.add((long)(x+dx) << 32 | (z+dz) & 0xffffffffL);
         }
-        invalidate(terrain,surfaces);
+        invalidate(terrain,surfaces,arrival);
     }
 
     void invalidateCapture(int x, int z) {

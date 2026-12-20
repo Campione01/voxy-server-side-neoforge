@@ -3878,6 +3878,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         if (closed || version != captureVersions.getOrDefault(captureKey, -1L)) continue;
                     }
                     // Disk IO and mip generation never hold the monitor used by rendering/ticks.
+                    boolean arrival = capturedTerrain.exact(chunkX * 16, chunkZ * 16) == null;
                     boolean changed = capturedTerrain.put(chunkX, chunkZ, samples);
                     synchronized (this) {
                         // A newer notice can arrive during IO. It alone owns the input barrier now.
@@ -3895,7 +3896,10 @@ public final class PredictionTileManager implements AutoCloseable {
                             // New ground invalidates old placements without treating
                             // an ordinary capture as a player edit in editedCells.
                             boolean placementChanged = edited || refreshed || changed && !sampler.basicInteriorTerrain();
-                            capturedTerrainChanged(it.unimi.dsi.fastutil.longs.LongSets.singleton(captureKey), placementChanged);
+                            var columns = arrival && !edited && !refreshed && placementChanged
+                                    ? new FirstTerrainArrival(captureKey)
+                                    : it.unimi.dsi.fastutil.longs.LongSets.singleton(captureKey);
+                            capturedTerrainChanged(columns, placementChanged);
                         }
                         latestCaptures.remove(captureKey);
                         pendingCaptureBytes -= captureBytes(current);
@@ -3939,9 +3943,35 @@ public final class PredictionTileManager implements AutoCloseable {
         capturedTerrainChanged(it.unimi.dsi.fastutil.longs.LongSets.singleton(pack(chunkX, chunkZ)), false);
     }
 
+    // Carry provenance on the immutable singleton, not on the manager. Keep
+    // the capture dependency and epoch hooks in the same two-argument path.
+    private static final class FirstTerrainArrival extends it.unimi.dsi.fastutil.longs.LongSets.Singleton {
+        FirstTerrainArrival(long column) { super(column); }
+    }
+
+    // A first snapshot changes sampled ground, not the edit mask. The initial
+    // coarse grid and the formal placement halo are upper bounds, not inputs
+    // of every resident. Keep the actual mip footprint, including both seams.
+    static int arrivalMargin(PredictionVoxySource.Tile tile) {
+        if (tile == null || tile.surfaceComplete()) return Integer.MAX_VALUE;
+        if (tile.hasVegetation() && (!tile.approximateDecorations()
+                || tile.features().size() != tile.cityFeatures() + tile.templateFeatures()))
+            return Integer.MAX_VALUE;
+        return Math.max(tile.step(), tile.approximateDecorations() ? tile.decorationStep() : 0);
+    }
+
+    static boolean arrivalTouches(int tx, int tz, int span, int margin, long column) {
+        long dx = (column >> 32) * 16 - (long) tx * span;
+        long dz = (int) column * 16L - (long) tz * span;
+        return dx + 15 >= -margin && dz + 15 >= -margin
+                && dx < (long) span + margin && dz < (long) span + margin;
+    }
+
     private void capturedTerrainChanged(it.unimi.dsi.fastutil.longs.LongSet columns, boolean worldEdit) {
+        boolean arrival = columns instanceof FirstTerrainArrival;
         if (diskCache != null) {
-            if (worldEdit) diskCache.invalidateChunks(columns);
+            if (arrival) diskCache.invalidateArrival(columns.iterator().nextLong());
+            else if (worldEdit) diskCache.invalidateChunks(columns);
             else diskCache.invalidateCaptures(columns);
         }
         if (worldEdit) for (long column : columns) {
@@ -3955,11 +3985,16 @@ public final class PredictionTileManager implements AutoCloseable {
         affected.removeIf(key -> !ready.containsKey(key) && !pending.contains(key));
         long now = System.nanoTime();
         for (PredictionTileKey key : affected) {
+            var resident = ready.get(key);
+            // In-flight work can still be reading the larger grid or stamping
+            // formal vegetation. Never exempt it, edits, or a version refresh.
+            if (arrival && resident != null && !pending.contains(key)
+                    && !arrivalTouches(key.tileX(), key.tileZ(), resident.spanBlocks(),
+                            arrivalMargin(resident.data().voxyTile), columns.iterator().nextLong())) continue;
             captureEpochs.merge(key, 1L, Long::sum);
             captureRefresh.changed(key, now);
             storedTiles.remove(key);
-            markDirty(key,worldEdit?"capture-placement":"capture-grid");
-            var resident = ready.get(key);
+            markDirty(key,arrival ? "capture-arrival" : worldEdit ? "capture-placement" : "capture-grid");
             if (resident != null && horizonKey(key) && resident.spacingBlocks() <= 16)
                 horizonRepairs.add(key);
             if (worldEdit) {
