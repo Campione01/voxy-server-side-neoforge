@@ -180,6 +180,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     private final Catalog catalog;
     private final PredictionPreviewGround preview;
     private final BiomeManager climate;
+    private final Holder<Biome> pineTaiga;
+    private net.minecraft.world.level.levelgen.synth.NormalNoise pineSurface;
     private final WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0));
     private final LongOpenHashSet visited = new LongOpenHashSet();
     private final Long2ObjectOpenHashMap<List<Anchor>> buckets = new Long2ObjectOpenHashMap<>();
@@ -201,6 +203,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         this.catalog = catalog;
         this.preview = preview;
         climate = new BiomeManager(session.context::noiseBiome, BiomeManager.obfuscateSeed(getSeed()));
+        var index = session.context.cacheBiomeIndices().get("regions_unexplored:pine_taiga");
+        pineTaiga = index == null ? null : session.context.cacheBiomeHolder(index);
     }
 
     // The five-block grid remains a spatial index only. Roots can cross a
@@ -447,7 +451,22 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             return block==ClientColumnSample.NO_BLOCK ? Blocks.STONE.defaultBlockState()
                     : BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
         }
-        return session.previewSoil(x,z,s.surfaceY(),BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState());
+        var top = session.previewSoil(x,z,s.surfaceY(),BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState());
+        // The basic terrain pass has not applied RU's Lithostitched pine_taiga
+        // surface rule. Its two tree groups test different substrates before
+        // template selection. Both accept the vanilla equivalents of peat soils.
+        if (pineTaiga != null && s.surfacePending() && !s.hasFluid() && top.is(Blocks.GRASS_BLOCK)
+                && pineTaiga.equals(getBiome(pos))) {
+            if (pineSurface == null) {
+                var random = session.context.randomStateContext();
+                if (random == null) return top;
+                pineSurface = random.getOrCreateNoise(Noises.SURFACE);
+            }
+            double value = pineSurface.getValue(x,0,z);
+            if (value >= 0.2) return Blocks.COARSE_DIRT.defaultBlockState();
+            if (value >= -0.12) return Blocks.PODZOL.defaultBlockState();
+        }
+        return top;
     }
 
     @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> predicate) {

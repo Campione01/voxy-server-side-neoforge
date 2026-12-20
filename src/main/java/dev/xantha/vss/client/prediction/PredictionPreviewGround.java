@@ -146,6 +146,13 @@ final class PredictionPreviewGround {
             }
         }
         int flags = top==Integer.MIN_VALUE ? ClientColumnSample.FLAG_NO_SURFACE : 0;
+        // Material comes from this cell's origin, not the nearest biome
+        // anchor. Do not infer pending surface rules from the block ID alone.
+        if (anchors != null) {
+            var source = anchors[index + index / tile.axis()];
+            if (source != null && source.surfacePending() && !source.cityGround())
+                flags |= ClientColumnSample.FLAG_SURFACE_PENDING;
+        }
         return samples[index] = new ClientColumnSample(top,water,biome,block,0,0,0,0,water>top?1:0,flags,0,0,0,0,0,0,0);
     }
 }
