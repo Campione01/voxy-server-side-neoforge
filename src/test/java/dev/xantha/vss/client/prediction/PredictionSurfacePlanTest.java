@@ -6,6 +6,27 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 
 class PredictionSurfacePlanTest {
+    @Test void flattensNestedSequencesInOrderWithoutLiftingGuardedResults() {
+        var root = JsonParser.parseString("""
+                {"vss_effective_surface_applied":true,"settings":{"surface_rule":{"type":"minecraft:sequence","sequence":[
+                  {"type":"minecraft:sequence","sequence":[
+                    {"type":"minecraft:condition","if_true":{"type":"minecraft:above_preliminary_surface"},
+                     "then_run":{"type":"minecraft:sequence","sequence":[
+                       {"type":"minecraft:block","result_state":{"Name":"minecraft:grass_block"}}]}},
+                    {"type":"minecraft:sequence","sequence":[
+                      {"type":"minecraft:block","result_state":{"Name":"minecraft:dirt"}}]}]},
+                  {"type":"minecraft:block","result_state":{"Name":"minecraft:stone"}}]}}}
+                """).getAsJsonObject();
+        var original = root.deepCopy().getAsJsonObject("settings");
+        var outer = original.getAsJsonObject("surface_rule").getAsJsonArray("sequence");
+        var inner = outer.get(0).getAsJsonObject().getAsJsonArray("sequence");
+        var result = PredictionSurfacePlan.settings(root).getAsJsonObject()
+                .getAsJsonObject("surface_rule").getAsJsonArray("sequence");
+        assertEquals(java.util.List.of(inner.get(0),
+                inner.get(1).getAsJsonObject().getAsJsonArray("sequence").get(0), outer.get(1)), result.asList());
+        assertEquals(original, root.get("settings"));
+    }
+
     @Test void skipsOnlyTheRunWhoseEveryResultNeedsALocalBiome() {
         var root = JsonParser.parseString("""
                 {"settings":{"surface_rule":{"type":"minecraft:sequence","sequence":[]}}}
