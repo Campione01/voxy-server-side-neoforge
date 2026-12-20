@@ -10,12 +10,15 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.FeatureSorter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
+import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicateType;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.configurations.*;
 import net.minecraft.world.level.levelgen.placement.*;
@@ -54,7 +57,72 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         return null;
     }
 
+    // OTTYG tests each red marker downwards before placing a standard tree.
+    // BlockPredicate reads getBlockState directly, bypassing isStateAtPosition.
+    // Capture the first query per column, not the later search or fill writes.
+    static final class RootProbe implements BlockPredicate {
+        private final Map<Long,BlockPos> starts = new LinkedHashMap<>();
+        private BlockPredicate soil;
+        private int depth;
+
+        @Override public BlockPredicateType<?> type() { return soil.type(); }
+
+        @Override public boolean test(WorldGenLevel level, BlockPos pos) {
+            starts.putIfAbsent(BlockPos.asLong(pos.getX(),0,pos.getZ()),
+                    new BlockPos(pos.getX(),pos.getY()-GROUND_Y,pos.getZ()));
+            return soil.test(level,pos);
+        }
+
+        // Wrap only a detached capture copy. The registered feature and its
+        // predicate remain untouched, including during parallel formal jobs.
+        @SuppressWarnings({"rawtypes","unchecked"})
+        ConfiguredFeature<?,?> wrap(ConfiguredFeature<?,?> original) {
+            var config = original.config();
+            var type = config.getClass();
+            if (!type.isRecord()) return original;
+            var fields = type.getRecordComponents();
+            int slot = -1;
+            for (int i=0; i<fields.length; i++)
+                if (fields[i].getName().equals("growableOn") && fields[i].getType()==BlockPredicate.class) slot=i;
+            if (slot<0) return original;
+            try {
+                var orientation = type.getMethod("orientation").invoke(config);
+                if (!"STANDARD".equals(orientation instanceof Enum<?> e ? e.name() : orientation)) return original;
+                depth=(int)type.getMethod("maxLogDepth").invoke(config);
+                var types = new Class<?>[fields.length];
+                var args = new Object[fields.length];
+                for (int i=0; i<fields.length; i++) {
+                    types[i]=fields[i].getType();
+                    args[i]=fields[i].getAccessor().invoke(config);
+                }
+                soil=(BlockPredicate)args[slot];
+                args[slot]=this;
+                return new ConfiguredFeature(original.feature(),type.getConstructor(types).newInstance(args));
+            } catch (ReflectiveOperationException | ClassCastException changed) {
+                return original;
+            }
+        }
+
+        void reset() { starts.clear(); }
+        Roots roots() {
+            return starts.isEmpty() ? null : new Roots(soil,depth,List.copyOf(starts.values()));
+        }
+    }
+
+    record Roots(BlockPredicate soil, int depth, List<BlockPos> starts) {
+        boolean supported(WorldGenLevel level, BlockPos origin, int turn) {
+            for (var offset : starts) {
+                var p = origin.offset(offset.rotate(net.minecraft.world.level.block.Rotation.values()[turn]));
+                int d=0;
+                while (d<depth && !soil.test(level,p.below(d))) d++;
+                if (d==depth) return false;
+            }
+            return true;
+        }
+    }
+
     static final class Catalog {
+        final IdentityHashMap<Template,Roots> roots = new IdentityHashMap<>();
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
         final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
         final IdentityHashMap<Biome,Integer> indices = new IdentityHashMap<>();
@@ -256,6 +324,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                 if ((dx!=0 || dz!=0) && !tree.trunkPlacer.isFree(this,pos.offset(dx,0,dz))) return;
         }
         int rotation=(int)mix(id^41)&3;
+        var supports = catalog.roots.get(model);
+        if (supports!=null && !supports.supported(this,pos,rotation)) return;
         var root=new Anchor(x,y,z,id,model);
         long key=BlockPos.asLong(Math.floorDiv(x+2,5),0,Math.floorDiv(z+2,5));
         buckets.computeIfAbsent(key,ignored -> new ArrayList<>()).add(root);
@@ -365,7 +435,18 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         var s=sample(x,z);
         int surface=floor(x,z,s);
         if (y>=surface) return s.hasFluid() && y<s.fluidY() ? Blocks.WATER.defaultBlockState() : Blocks.AIR.defaultBlockState();
-        if (y<surface-1) return BuiltInRegistries.BLOCK.byId(s.underBlockIndex()).defaultBlockState();
+        if (y<surface-1) {
+            int depth=surface-1-y;
+            if (preview!=null) {
+                // Undo the interpolated offset and skip the display snow layer.
+                int top=s.surfaceY();
+                if (BuiltInRegistries.BLOCK.byId(s.topBlockIndex())==Blocks.SNOW) top--;
+                return preview.blockAt(x,top-1-depth,z);
+            }
+            int block=depth<4 ? s.underBlockIndex() : s.deepBlockIndex();
+            return block==ClientColumnSample.NO_BLOCK ? Blocks.STONE.defaultBlockState()
+                    : BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
+        }
         return session.previewSoil(x,z,s.surfaceY(),BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState());
     }
 

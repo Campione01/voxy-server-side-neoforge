@@ -22,7 +22,7 @@ import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.FeaturePlaceContext;
 import net.minecraft.world.level.levelgen.feature.WeightedPlacedFeature;
-import net.minecraft.world.level.levelgen.feature.configurations.NoneFeatureConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.FeatureConfiguration;
 import net.minecraft.world.level.levelgen.feature.configurations.RandomFeatureConfiguration;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
@@ -36,6 +36,11 @@ import net.minecraft.world.level.levelgen.placement.PlacementModifier;
  */
 final class SkyrisReplayFeatures {
     private SkyrisReplayFeatures() { }
+
+    // Expose the same predicate to template capture as the mod's public record.
+    // This fixture has always checked one position immediately below the origin.
+    public record SoilFilter(BlockPredicate growableOn, int maxLogDepth, String orientation)
+            implements FeatureConfiguration {}
 
     static PlacedFeature placed(JsonObject registries, String key) throws Exception {
         boolean skyris = switch (key) {
@@ -104,11 +109,12 @@ final class SkyrisReplayFeatures {
         };
         // The renderer prepends a single synthetic trunk. Use the actual base footprint instead.
         var canopy = crown.spans().subList(1, crown.spans().size());
-        Feature<NoneFeatureConfiguration> stamp = new Feature<>(NoneFeatureConfiguration.CODEC) {
-            @Override public boolean place(FeaturePlaceContext<NoneFeatureConfiguration> context) {
+        var filter = new SoilFilter(soil,1,"STANDARD");
+        Feature<SoilFilter> stamp = new Feature<>(com.mojang.serialization.Codec.unit(filter)) {
+            @Override public boolean place(FeaturePlaceContext<SoilFilter> context) {
                 var level = context.level();
                 var origin = context.origin();
-                if (!soil.test(level, origin.below())) return false;
+                if (!context.config().growableOn().test(level, origin.below())) return false;
                 var random = context.random();
                 int rise = height.sample(random);
                 var turn = rotate ? Rotation.getRandom(random) : Rotation.NONE;
@@ -138,7 +144,7 @@ final class SkyrisReplayFeatures {
                 return true;
             }
         };
-        return Holder.direct(placement(entry, new ConfiguredFeature<>(stamp, NoneFeatureConfiguration.INSTANCE)));
+        return Holder.direct(placement(entry, new ConfiguredFeature<>(stamp, filter)));
     }
 
     private static String path(JsonObject config, String field) {

@@ -579,7 +579,10 @@ final class PredictionFarDecoration {
         if (feature.feature() == Feature.TREE && feature.config() instanceof TreeConfiguration tree
                 && tree.foliagePlacer instanceof net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer)
             variants = 8;
+        var probe = new PredictionFarPlanting.RootProbe();
+        var captureFeature = probe.wrap(feature);
         for(int variant=0;variant<variants;variant++) {
+            probe.reset();
             checkCurrent();
             templateAttempts++;
             long seed=mix(0x4652415254454d50L+variant);
@@ -608,7 +611,7 @@ final class PredictionFarDecoration {
                 }
             };
             try {
-                boolean success=PredictionConfiguredFeaturePlacement.place(feature,level,
+                boolean success=PredictionConfiguredFeaturePlacement.place(captureFeature,level,
                         context.generatorContext(),RandomSource.create(seed),new BlockPos(0,64,0));
                 var cells=level.placed().entrySet().stream()
                         .filter(e->!e.getValue().isAir() && e.getKey().getY()>=64 && PredictionVegetation.renderable(e.getValue()))
@@ -626,7 +629,10 @@ final class PredictionFarDecoration {
                     spans.add(new Span(cell.x,cell.z,cell.y,cell.y+1,cell.state));
                 }
                 boolean woody=cells.stream().anyMatch(c->c.state.is(BlockTags.LOGS) || c.state.is(BlockTags.LEAVES));
-                results.add(new Template(List.copyOf(spans),cells.stream().mapToInt(Cell::y).max().orElse(0)+1,woody,Set.copyOf(soils)));
+                var template = new Template(List.copyOf(spans),cells.stream().mapToInt(Cell::y).max().orElse(0)+1,woody,Set.copyOf(soils));
+                var roots = probe.roots();
+                if (roots!=null) plantingCatalog.roots.put(template,roots);
+                results.add(template);
             } catch(java.util.concurrent.CancellationException | PredictionWorkDeferred cancelled) {
                 throw cancelled;
             } catch(RuntimeException unsupported) { templateFailures++; }
