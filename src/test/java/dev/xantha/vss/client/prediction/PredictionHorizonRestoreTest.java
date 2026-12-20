@@ -39,10 +39,10 @@ class PredictionHorizonRestoreTest {
     }
 
     @Test void plantingRevisionRejectsOldPreviewLayersBeforeHandoffOnly() throws Exception {
-        int planting = 1 << 27;
+        int planting = 2 << 27;
         int settings = 3 | PredictionVoxelCache.SURFACE_PREVIEW_VERSION
                 | PredictionVegetation.runtimeSettings(Level.OVERWORLD.location());
-        assertEquals(0, settings & planting);
+        assertEquals(0, settings & (3 << 27));
         var id = new byte[32];
         try (var disk = new PredictionDiskCache(directory, 77)) {
             var bare = PredictionVoxelCache.Data.snapshot(preview(false)).terrainOnly();
@@ -56,9 +56,12 @@ class PredictionHorizonRestoreTest {
                 // V13 starts with axis and settings. Only the planting revision differs.
                 java.nio.ByteBuffer.wrap(legacy).putInt(4, settings);
                 if (data.voxels().approximateDecorations()) {
-                    try (var stage = PredictionVoxelCache.staged(key, ignored -> fail("published stale terrain"))) {
-                        var rejected = assertThrows(IOException.class, () -> decode(legacy, settings, id, disk));
-                        assertEquals("voxel settings changed", rejected.getMessage());
+                    for (int revision : new int[]{0, 1, 3}) {
+                        java.nio.ByteBuffer.wrap(legacy).putInt(4, settings | (revision << 27));
+                        try (var stage = PredictionVoxelCache.staged(key, ignored -> fail("published stale terrain"))) {
+                            var rejected = assertThrows(IOException.class, () -> decode(legacy, settings, id, disk));
+                            assertEquals("voxel settings changed", rejected.getMessage());
+                        }
                     }
                     assertEquals(settings | planting, java.nio.ByteBuffer.wrap(current).getInt(4));
                 } else {

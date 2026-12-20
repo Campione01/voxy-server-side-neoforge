@@ -19,8 +19,9 @@ final class PredictionVoxelCache {
     static final int VERSION = 13;
     static final int STAGES = 4;
     static final int SURFACE_PREVIEW_VERSION = 1 << 21;
-    // Only stage 1/2 records embed the old template placement decisions.
-    private static final int PLANTING_VERSION = 1 << 27;
+    // Only stage 1/2 records embed preview planting decisions. Revision 1 used bit 27 alone.
+    private static final int PLANTING_MASK = 3 << 27;
+    private static final int PLANTING_VERSION = 2 << 27;
     static final int FEATURE_PAGE_SIZE = 4096, MAX_FEATURES = 2_097_152;
     private static final int MAX_STATES = 262_144, MAX_RUNS = 1_048_576;
     private static long tagGeneration = -1;
@@ -522,8 +523,8 @@ final class PredictionVoxelCache {
         int axis = count(in.readInt(), 64);
         if (axis == 0 || (axis & (axis-1)) != 0) throw new IOException("voxel axis invalid");
         int header = in.readInt();
-        int planting = header & PLANTING_VERSION;
-        int storedSettings = header & ~PLANTING_VERSION;
+        int planting = header & PLANTING_MASK;
+        int storedSettings = header & ~PLANTING_MASK;
         boolean legacyPreview = storedSettings != settings && (storedSettings | SURFACE_PREVIEW_VERSION) == settings;
         if (storedSettings != settings && !legacyPreview) {
             mismatch(disk, key, "settings");
@@ -540,7 +541,7 @@ final class PredictionVoxelCache {
             throw new IOException("voxel template catalog changed");
         }
         // Hash the canonical body while decoding it. Settings, world identity and catalog
-        // are separate write namespaces. Keep the per-record planting bit in
+        // are separate write namespaces. Keep the per-record planting revision in
         // the canonical prefix, exactly as write(..., 0, ...) would encode it.
         MessageDigest digest;
         try { digest = MessageDigest.getInstance("SHA-256"); }
@@ -553,7 +554,7 @@ final class PredictionVoxelCache {
         boolean approximate = version == VERSION && cities < 0;
         // Reject before any staged terrain callback. Reusing even the bare
         // stage of a mismatched record would retain its old upgrade hint.
-        if (approximate != (planting != 0)) {
+        if (planting != (approximate ? PLANTING_VERSION : 0)) {
             mismatch(disk, key, "settings");
             throw new IOException("voxel settings changed");
         }
