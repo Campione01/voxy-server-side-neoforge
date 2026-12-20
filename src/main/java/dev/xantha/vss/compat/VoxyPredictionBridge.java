@@ -1480,6 +1480,66 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
                     + " (version=" + version + ", withdrawal=" + withdrawal + ")", failure);
         }
 
+        // A hint carries no voxel content or version. It can only reorder an
+        // outstanding request, never invalidate a section or enqueue a new one.
+        private record Gap(int x, int minY, int z, int maxY, int span) { }
+        private static final class GapScan {
+            int lod = 4;
+            long index, lastHint;
+        }
+        private final LinkedHashMap<Gap,GapScan> gaps = new LinkedHashMap<>();
+        private java.lang.ref.WeakReference<Source> gapOwner = new java.lang.ref.WeakReference<>(null);
+        private void prioritize(Source owner, Gap gap) {
+            synchronized (gaps) {
+                if (closed || source != owner) return;
+                if (gapOwner.get() != owner) {
+                    gaps.clear();
+                    gapOwner = new java.lang.ref.WeakReference<>(owner);
+                }
+                long now = System.nanoTime();
+                var scan = gaps.get(gap);
+                if (scan == null) {
+                    if (gaps.size() >= NOTIFICATIONS_PER_BATCH) {
+                        if (now - gaps.firstEntry().getValue().lastHint <= 500_000_000L) return;
+                        gaps.pollFirstEntry();
+                    }
+                    scan = new GapScan();
+                    gaps.put(gap,scan);
+                }
+                scan.lastHint = now;
+            }
+        }
+        private void promoteGaps(long until) {
+            Source owner = source;
+            if (owner == null || !enabled() || !(dirty instanceof VoxyPendingSections pending)) return;
+            // Walk aligned native ancestors first. A tall or wide tile must
+            // yield even when no watched sections intersect it.
+            for (int i = 0; i < 4 && System.nanoTime() < until; i++) {
+                Gap gap;
+                GapScan scan;
+                synchronized (gaps) {
+                    if (gaps.isEmpty() || gapOwner.get() != owner) return;
+                    var next = gaps.pollFirstEntry();
+                    gap = next.getKey();
+                    scan = next.getValue();
+                    if (System.nanoTime()-scan.lastHint > 500_000_000L) continue;
+                    // A concurrent hint refreshes this cursor instead of starting at L4 again.
+                    gaps.put(gap,scan);
+                }
+                for (int n = 0; n < 64 && scan.lod >= 0 && System.nanoTime() < until; n++) {
+                    if (closed || owner != source || !enabled()) return;
+                    int shift = 5 + scan.lod, side = Math.max(1,gap.span() >> shift);
+                    int bottom = gap.minY() >> shift, height = (gap.maxY() >> shift) - bottom + 1;
+                    long cell = scan.index / height;
+                    long pos = position(scan.lod,(gap.x() >> shift) + (int)(cell % side),
+                            bottom + (int)(scan.index % height),(gap.z() >> shift) + (int)(cell / side));
+                    if (requested.containsKey(pos)) pending.promote(pos);
+                    if (++scan.index == (long)side*side*height) { scan.lod--; scan.index = 0; }
+                }
+                if (scan.lod < 0) synchronized (gaps) { gaps.remove(gap,scan); }
+            }
+        }
+
         void schedule() { schedule(0); }
         private void schedule(long delayMillis) {
             if (closed || !(supported || source == null) || !scheduled.compareAndSet(false, true)) return;
@@ -1531,6 +1591,7 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
                     if (keyPublication && feedback.due(started)) synchronized (this) {
                         if (!closed) feedback.expire(started, dirty);
                     }
+                    if (limit > 0 && !dirty.isEmpty()) promoteGaps(started + UPDATE_SLICE_NANOS/4);
                     // Bound scanning separately: dropped and coalesced keys create no native pressure.
                     int dispatched = 0;
                     for (int count = 0; count < NOTIFICATIONS_PER_BATCH && dispatched < limit
@@ -1700,6 +1761,14 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
                 throw failure;
             }
         }
+    }
+    /** Internal scheduling handoff for the attached prediction manager.
+     * @hidden
+     */
+    public static void prioritizeNotifications(Source owner, int x, int minY, int z, int maxY, int span) {
+        Context ctx = current;
+        if (ctx != null && owner != null && ctx.source == owner && enabled() && minY <= maxY && span > 0)
+            ctx.prioritize(owner,new Context.Gap(x,minY,z,maxY,span));
     }
     private static final ClassValue<Map<String, java.lang.reflect.Field>> FIELDS = new ClassValue<>() {
         protected Map<String, java.lang.reflect.Field> computeValue(Class<?> type) { return new ConcurrentHashMap<>(); }

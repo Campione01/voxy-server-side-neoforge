@@ -32,6 +32,11 @@ final class PredictionFarPolicy {
                 && !tile.surfaceComplete() && !tile.approximateDecorations() && !tile.hasVegetation();
     }
 
+    // One loan buys a single 512 footprint. Only committed regions advance
+    // the streak; retries and queue replacement must not consume a turn.
+    static final int LARGE_BURST = 2;
+    static final int MEDIUM_AREA = 512 * 512;
+
     // Zero keeps ordinary near-first ordering, including refinements and buffered demand.
     static int firstRing(PredictionVoxySource.Tile tile, int band, double distance) {
         return firstRing(tile, band, distance, false);

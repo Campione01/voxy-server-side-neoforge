@@ -213,7 +213,22 @@ class PredictionSchedulerRegionTest {
         hint.setAccessible(true);
         for (int n=0;n<16;n++) {
             set(manager,"generationEnqueues",16L*(n+1));
-            if(n>0) hint.invoke(manager,KEY); // A new closer wide tile is always available.
+            if (n==1) hint.invoke(manager,KEY);
+            if (n==2) {
+                // Keep the exact paid state and charge while all four L3 regions run.
+                var held=parked().get(key);
+                assertNotNull(held);
+                for (int j=0;j<4;j++) {
+                    set(manager,"generationEnqueues",16L*(n+1)+4L*j);
+                    turn(KEY,false);
+                    assertSame(held,parked().get(key));
+                    assertSame(initial,ready.get(key));
+                    if (j<3) assertSame(base,ready.get(KEY));
+                }
+                assertTrue(ready.get(KEY).data().voxyTile.hasVegetation());
+                assertEquals(1,weather.get());
+            }
+            set(manager,"generationEnqueues",16L*(n+1)+(n>=2 ? 16 : 0));
             turn(key,n==0);
             if(n<15) assertSame(initial,ready.get(key));
         }
@@ -221,7 +236,9 @@ class PredictionSchedulerRegionTest {
         assertEquals(1,PredictionVoxelCache.stage(published));
         assertTrue(published.hasVegetation());
         assertNotNull(published.levels());
-        assertEquals(1L,((LongAdder)get(manager,"publishedTileCount")).sum());
+        assertEquals(2L,((LongAdder)get(manager,"publishedTileCount")).sum());
+        assertTrue(parked().isEmpty());
+        assertEquals(0L,get(manager,"parkedPreviewBytes"));
         int settings=(int)get(manager,"surfaceSettings");
         byte[] identity=PredictionVoxelCache.identity(sampler);
         disk.flush();

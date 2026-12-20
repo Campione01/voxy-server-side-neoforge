@@ -145,6 +145,19 @@ final class PredictionVoxyWorkPreparation {
         void removeIf(java.util.function.Predicate<PredictionTileKey> filter) {
             for (var queue : queues) queue.removeIf(filter);
         }
+        // Only first-cover L3 candidates live in these distance-ordered
+        // buckets. Skip stale hints, with a bounded scan on the client.
+        PredictionTileKey closestMedium(java.util.function.Predicate<PredictionTileKey> ready) {
+            for (int ring=1;ring<=3;ring++) {
+                int checked=0;
+                for (var key : queues.get(PreviewRotation.bucket(ring,1))) {
+                    if (++checked>16) break;
+                    if (ready.test(key)) return key;
+                }
+            }
+            return null;
+        }
+
         PredictionTileKey firstInRing(int start) {
             int available = 0;
             for (int b = 1; b < queues.size(); b++) if (!queues.get(b).isEmpty()) available |= 1 << b;
@@ -224,10 +237,13 @@ final class PredictionVoxyWorkPreparation {
             double distance=PredictionWorkOrder.distanceSquared(k,in.layout(),in.x(),in.z());
             int extent = Math.min(2048,in.layout().maxDistanceBlocks());
             if (distance<=PredictionFarPolicy.DIRECT_BLOCKS*PredictionFarPolicy.DIRECT_BLOCKS || distance>extent*extent
-                    || in.dirty().contains(k) || in.residents().voxyOwned().contains(k)
+                    || in.residents().voxyOwned().contains(k)
                     || PredictionWorkOrder.scoped(k,in.layout(),in.focus())
                     || in.range()!=null && !in.range().allows(k.tileX()*512,k.tileZ()*512,512)) continue;
             var tile=in.residents().tiles().get(k);
+            // Keep a still-demanded bare coarse parent ranked through a capture.
+            // Only its terrain can run until a current publication clears dirty.
+            if (in.dirty().contains(k) && (tile==null || tile.spacingBlocks()<=16)) continue;
             if (tile!=null && (tile.scopeOnly() || !PredictionFarPolicy.preview(tile.data().voxyTile,
                     in.x(),in.z(),in.farRadius(),false) || tile.data().voxyTile.approximateDecorations()
                     || tile.data().voxyTile.hasVegetation())) continue;

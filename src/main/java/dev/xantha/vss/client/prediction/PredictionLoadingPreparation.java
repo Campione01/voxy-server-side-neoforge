@@ -12,7 +12,7 @@ final class PredictionLoadingPreparation {
                  int settings, long stateVersion) { }
     record Result(Input input, PredictionLoadingProgress progress, Map<PredictionTileKey,DisplayGoal> goals,
                   boolean foreground, boolean preview, boolean surfacePreview, Set<PredictionTileKey> hidden,
-                  Set<PredictionTileKey> reads) { }
+                  Set<PredictionTileKey> reads, List<PredictionTileKey> drawableGaps, Set<PredictionTileKey> covers) { }
     static Result build(Input input) { return new Calculation(input).build(); }
     private static final class Calculation {
         final Input request;
@@ -27,6 +27,7 @@ final class PredictionLoadingPreparation {
         Map<PredictionTileKey,DisplayGoal> displayGoals;
         boolean goalsChanged;
         final Set<PredictionTileKey> reads = new HashSet<>();
+        final List<PredictionTileKey> drawableGaps = new ArrayList<>();
         final Map<PredictionTileKey,PredictionSchedulePreparation.Facts> facts=new HashMap<>();
         final net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension;
         PredictionLoadingProgress loadingProgress;
@@ -74,6 +75,13 @@ final class PredictionLoadingPreparation {
                     &&!voxyOwnedTiles.contains(key)&&!surfaceReady.contains(key))return true;
             return false;
         }
+        boolean previewUploaded(PredictionTile tile) {
+            var voxel = tile.data().voxyTile;
+            int x = Math.floorDiv(voxel.baseX(),16), z = Math.floorDiv(voxel.baseZ(),16);
+            int maxX = Math.floorDiv(voxel.baseX()+voxel.span()-1,16), maxZ = Math.floorDiv(voxel.baseZ()+voxel.span()-1,16);
+            int y = tile.depthBound().minY(), maxY = tile.depthBound().maxY();
+            return dev.xantha.vss.compat.StrictLodVisibility.overlayUploaded(dimension,x,y,z,maxX,maxY,maxZ);
+        }
         boolean preview(PredictionTileKey key) {
             var tile=ready.get(key);
             return retry(key) && (tile==null||tile.cellAxis()<Math.min(PredictionWorkOrder.PREVIEW_CELL_AXIS,facts(key).target()));
@@ -92,8 +100,18 @@ final class PredictionLoadingPreparation {
                 if(!input.scoped(key)&&request.visibility().hidden(key,layout,workView,input.now(),
                         ready,input.residents().epochs(),dirtyTiles))hidden.add(key);
             }
+            drawableGaps.removeAll(hidden);
+            var covers = new HashSet<PredictionTileKey>();
+            for (var gap : drawableGaps) {
+                for (int lod = gap.lod()+1; lod < layout.levelCount(); lod++) {
+                    int shift = lod - gap.lod();
+                    if (!covers.add(new PredictionTileKey(dimension, gap.tileX() >> shift, gap.tileZ() >> shift, lod))) break;
+                }
+            }
+            drawableGaps.sort(Comparator.comparingDouble(key -> facts(key).distance()));
             return new Result(request,loadingProgress,goalsChanged ? Map.copyOf(displayGoals) : displayGoals,
-                    foreground(),preview,surfacePreview,Set.copyOf(hidden),Set.copyOf(reads));
+                    foreground(),preview,surfacePreview,Set.copyOf(hidden),Set.copyOf(reads),
+                    List.copyOf(drawableGaps),Set.copyOf(covers));
         }
     private void progress(List<PredictionTileKey> leaves, double x, double z) {
         int covered = 0, near = 0, nearReady = 0, targetReady = 0, importantSurfaces = 0, surfacesReady = 0;
@@ -134,8 +152,12 @@ final class PredictionLoadingPreparation {
                 }
                 // Optional upgrades preserve the ordinary goal; content changes require a new revision.
                 DisplayGoal goal = displayGoals.get(key);
-                if (!complete || surface && !surfaceReady.contains(key)) removeGoal(key);
-                else {
+                if (!complete || surface && !surfaceReady.contains(key)) {
+                    removeGoal(key);
+                    // A restored terrain preview can already reach the renderer. It must
+                    // still earn the ordinary display goal after the surface is ready.
+                    if (!dirtyTiles.contains(key) && (!current || !previewUploaded(tile))) drawableGaps.add(key);
+                } else {
                     long epoch = captureEpochs.getOrDefault(key, 0L), revision = input.revision();
                     if (goal == null || goal.captureEpoch() != epoch || goal.meshRevision() != revision || goal.axis() != target) {
                         boolean empty = tile.data().voxyTile.features().isEmpty()
@@ -143,6 +165,7 @@ final class PredictionLoadingPreparation {
                         goal = new DisplayGoal(tile.revision(), epoch, revision, target, empty, false);
                         putGoal(key, goal);
                     }
+                    // Preserve the endpoint observation on a completed goal only.
                     var voxel=tile.data().voxyTile;
                     boolean uploadedGoal = goal.uploaded()
                             ? dev.xantha.vss.compat.StrictLodVisibility.overlayResident(dimension,
@@ -158,6 +181,7 @@ final class PredictionLoadingPreparation {
                         putGoal(key,goal);
                     }
                     if (goal.empty() || uploadedGoal) drawable++;
+                    else drawableGaps.add(key);
                 }
             } else if (tracking && viewBand(key) == PredictionWorkView.BACKGROUND
                     && (!complete || surfaceDesired.contains(key) && !surfaceReady.contains(key))) deferred++;

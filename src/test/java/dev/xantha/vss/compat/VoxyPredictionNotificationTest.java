@@ -34,6 +34,9 @@ class VoxyPredictionNotificationTest {
         set("self", new WeakReference<>(context));
         set("engine",engine); set("nodes",engine); set("supported",true);
         set("feedback", new VoxyPublicationFeedback()); set("fastFaces",true);
+        // CALLS_REAL_METHODS bypasses Context's instance field initializers.
+        set("gaps",new LinkedHashMap<>());
+        set("gapOwner",new WeakReference<>(null));
         set("dimension",net.minecraft.world.level.Level.OVERWORLD);
         set("requested",new VoxySectionVersions());
         set("pruner",new VoxySectionPruner());
