@@ -2122,6 +2122,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Set<PredictionTileKey> cachePending = tileStates.flag(5);
     private final java.util.ArrayDeque<PredictionTileKey> cacheCandidates = new java.util.ArrayDeque<>();
     private final ArrayDeque<PredictionTileKey> horizonCandidates = new ArrayDeque<>();
+    private PredictionTileKey coverAdmission;
     private final ArrayDeque<PredictionTileKey> rejoinCandidates = new ArrayDeque<>();
     private PredictionRejoinOrder rejoin;
     private int rejoinBurst;
@@ -5494,7 +5495,9 @@ public final class PredictionTileManager implements AutoCloseable {
         rejoinCandidates.addAll(keys);
         var probes = new ArrayList<PredictionDiskCache.Key>(keys.size());
         for (var key : keys) probes.add(diskKey(key));
-        diskCache.probeTerrain(probes, hints.size());
+        var covers = new ArrayList<PredictionDiskCache.Key>();
+        for (var key : rejoin.covers()) covers.add(diskKey(key));
+        diskCache.probeView(probes, hints.size(), covers);
     }
 
     private void finishLastView(String reason) {
@@ -5513,6 +5516,47 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private synchronized boolean lastViewKey(PredictionTileKey key) {
         return rejoin != null && rejoin.contains(key);
+    }
+
+    // While the camera loads, the direct hints describe the last visible view.
+    // A cache reservation still validates the record and the current demand.
+    private boolean restoreFirstCover(int cx, int cz) {
+        if (rejoin == null || !rejoin.coverDue()) return false;
+        for (var key : rejoin.covers()) {
+            if (pending.contains(key) || ready.containsKey(key) || dirtyTiles.contains(key)
+                    || voxyOwnedTiles.contains(key) || captureHandoff.blocked(key)
+                    || !decorationAllowed(key) || scheduledOccluded.contains(key)
+                    || workView != null && viewBand(key) != PredictionWorkView.VISIBLE) continue;
+            boolean covered = false;
+            for (int lod = key.lod()+1; lod < layout.levelCount(); lod++) {
+                int shift = lod-key.lod();
+                var ancestor = new PredictionTileKey(dimension,key.tileX()>>shift,key.tileZ()>>shift,lod);
+                var goal = displayGoals.get(ancestor);
+                var tile = ready.get(ancestor);
+                if (goal != null && goal.uploaded() && tile != null && !tile.scopeOnly()
+                        && !dirtyTiles.contains(ancestor) && !captureHandoff.blocked(ancestor)
+                        && goal.revision() == tile.revision() && goal.meshRevision() == meshRevision.get()
+                        && goal.captureEpoch() == captureEpochs.getOrDefault(ancestor,0L)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered) continue;
+            int bytes = diskCache.prefetchedCoverSize(diskKey(key));
+            if (!rejoin.fits(bytes)) continue;
+            coverAdmission = key;
+            try {
+                if (enqueue(key,cx,cz,false,true) == Admission.QUEUED) {
+                    desiredGrace.put(key,System.nanoTime());
+                    rejoin.admitted(key,bytes);
+                    rejoinBurst++;
+                    return true;
+                }
+            } finally {
+                coverAdmission = null;
+            }
+        }
+        return false;
     }
 
     private boolean restoreLastView(int cx, int cz) {
@@ -5540,6 +5584,7 @@ public final class PredictionTileManager implements AutoCloseable {
         rejoinCandidates.addLast(key);
         if (enqueue(key, cx, cz, false, true) == Admission.QUEUED) {
             desiredGrace.put(key, System.nanoTime());
+            rejoin.admitted(key,0);
             rejoinBurst++;
             return true;
         }
@@ -5561,6 +5606,7 @@ public final class PredictionTileManager implements AutoCloseable {
             // Independent of planner refreshes and the five-second generation
             // head start. Give ordinary holes at least one in three turns.
             if (prior > 0 && (rejoinBurst < 2 || restoreQueueEmpty())) {
+                if (restoreFirstCover(centerChunkX, centerChunkZ)) continue;
                 prior--;
                 if (restoreLastView(centerChunkX, centerChunkZ) || restoreQueueEmpty()) continue;
             }
@@ -5580,7 +5626,10 @@ public final class PredictionTileManager implements AutoCloseable {
             rejoinBurst = 0;
             if (effectivelyDesired(key) && !pending.contains(key)) {
                 enqueue(key, centerChunkX, centerChunkZ, false, true);
-                if (cachePending.contains(key)) nearCacheAdmissions = horizon || fair ? 0 : nearCacheAdmissions+1;
+                if (cachePending.contains(key)) {
+                    if (rejoin != null) rejoin.admitted(key,0);
+                    nearCacheAdmissions = horizon || fair ? 0 : nearCacheAdmissions+1;
+                }
             }
         }
         if (rejoin != null && rejoin.empty()) finishLastView("drained");
@@ -5696,7 +5745,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (voxyOwnedTiles.contains(key)) return Admission.DEFERRED;
         // Apply the same ordering to ordinary plan, fallback and generation
         // admissions. A coarse task must not bypass a queued fine disk read.
-        if (!surface && rejoin != null && rejoin.waitingForChildren(key)
+        if (!surface && rejoin != null && !(cacheOnly && key.equals(coverAdmission)) && rejoin.waitingForChildren(key)
                 && rejoin.prefersFine(System.nanoTime()) && reclaimAdmissionTarget == null)
             return deferAdmission(key,stage,Wait.CACHE);
         if (captureHandoff.blocked(key)) { detailEvent(key, "capture-wait"); return deferAdmission(key, stage, Wait.CAPTURE); }

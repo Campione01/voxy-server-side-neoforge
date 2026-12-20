@@ -1011,6 +1011,33 @@ final class PredictionDiskCache implements AutoCloseable {
     private boolean visibleQueued;
     private boolean priming;
     private Key heldWide;
+    private final Set<Key> firstCovers = new LinkedHashSet<>();
+
+    void probeView(List<Key> probes, int visiblePrefix, List<Key> covers) {
+        synchronized (shared) {
+            if (startupOrigin != null && !visibleQueued) {
+                firstCovers.addAll(covers);
+                visibleWide.addAll(covers);
+            }
+            probeTerrain(probes, visiblePrefix);
+        }
+    }
+
+    // The shortcut never opens a file or estimates an unknown compressed length.
+    int prefetchedCoverSize(Key key) {
+        synchronized (shared) {
+            var record = readAhead.get(voxelKey(key));
+            return record == null ? 0 : record.bytes().length;
+        }
+    }
+
+    private int reservedCoverBytes() {
+        int bytes = 0;
+        for (var key : firstCovers) {
+            if (!key.equals(heldWide)) bytes += prefetchedCoverSize(key);
+        }
+        return bytes;
+    }
     private int fetchedBytes;
 
     private static final int READ_AHEAD_BYTES = 8 * 1024 * 1024;
@@ -1209,7 +1236,16 @@ final class PredictionDiskCache implements AutoCloseable {
                     rememberTerrain(tile, observed);
                     if (visible) readyProbeRevision++;
                     if (wide) {
-                        if (size > WIDE_RECORD_BYTES || !preferWide(tile, observed)) continue;
+                        // Split the existing wide reserve; do not extend the IO pass.
+                        int remaining = WIDE_RECORD_BYTES - reservedCoverBytes();
+                        if (size > remaining) continue;
+                        if (visible && firstCovers.contains(tile) && size <= PredictionRejoinOrder.SMALL_COVER) {
+                            var held = heldWide == null ? null : readAhead.get(voxelKey(heldWide));
+                            if (held != null && held.bytes().length > remaining - size) continue;
+                            readAhead.put(key, record);
+                            continue;
+                        }
+                        if (!preferWide(tile, observed)) continue;
                         if (heldWide != null) readAhead.remove(voxelKey(heldWide));
                         heldWide = tile;
                     } else {
@@ -1250,6 +1286,7 @@ final class PredictionDiskCache implements AutoCloseable {
         synchronized (shared) {
             priming = false;
             visibleWide.clear();
+            firstCovers.clear();
             heldWide = null;
             readAhead.clear();
         }

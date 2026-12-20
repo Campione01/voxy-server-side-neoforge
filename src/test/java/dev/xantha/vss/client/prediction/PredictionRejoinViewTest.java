@@ -123,6 +123,46 @@ class PredictionRejoinViewTest {
         }
     }
 
+    @Test void lastViewUnlocksOneSmallCoverWhileFineReadsArePending() throws Exception {
+        var profile = new DimensionProfile(Level.OVERWORLD.location(), 42L, -64, 384, "noise", "overworld", 77);
+        var sampler = new ClientTerrainSampler(42L, profile) {
+            @Override boolean supportsFarDecorations() { return true; }
+        };
+        var parent = new PredictionTileKey(Level.OVERWORLD, -1, 0, 4);
+        var child = fine(0);
+        var disk = new PredictionDiskCache(directory, 77);
+        try (var first = manager(sampler, disk);
+             var lease = disk.lease(PredictionDiskCache.Key.voxels(-1, 0, 4))) {
+            var cover = PredictionVoxelCacheTest.tile(parent, 64, false);
+            assertTrue(disk.writeVoxelsLater(lease, cover, (int)get(first, "surfaceSettings"),
+                    PredictionVoxelCache.identity(sampler)).get(10, TimeUnit.SECONDS));
+            // The visible child is the only direct hint. Its sector still has a stored base.
+            ((Map<PredictionTileKey,PredictionTile>)get(first,"ready")).put(child.key(), child);
+        }
+        var next = new PredictionDiskCache(directory, 77);
+        try (var second = manager(sampler, next)) {
+            set(second, "admissionBatch", true);
+            set(second, "layout", VssLodLayout.of(8192, 6, true, false));
+            next.startupOrigin(0, 0);
+            var plan = PredictionTileManager.class.getDeclaredMethod("queueLastView", double.class, double.class);
+            plan.setAccessible(true);
+            plan.invoke(second, 0., 0.);
+            next.flush();
+            PredictionCacheTestFiles.awaitBackgroundClose();
+            var order = (PredictionRejoinOrder)get(second,"rejoin");
+            assertTrue(order.waitingForChildren(parent));
+            var restore = PredictionTileManager.class.getDeclaredMethod("restoreCached", int.class, int.class);
+            restore.setAccessible(true);
+            restore.invoke(second, 0, 0);
+            long until = System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+            while (second.pendingCount()>0 && System.nanoTime()<until) Thread.sleep(5);
+            assertTrue(second.readyTiles().stream().anyMatch(tile -> tile.key().equals(parent)),
+                    "a small cover cannot wait for every unrelated descendant");
+            assertTrue(order.waitingForChildren(parent), "early cover must not resolve the child frontier");
+            assertEquals(1L, ((java.util.concurrent.atomic.LongAdder)get(second,"voxelRestores")).sum());
+        }
+    }
+
     @Test void interruptedHintsCannotGrantDemand() throws Exception {
         java.nio.file.Files.write(directory.resolve("last-view-v1.bin"), new byte[]{0x56,0x53,0x52,0x31});
         try (var disk = new PredictionDiskCache(directory, 77)) {

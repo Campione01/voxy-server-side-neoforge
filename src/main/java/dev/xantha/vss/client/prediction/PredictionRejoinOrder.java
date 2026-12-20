@@ -14,6 +14,12 @@ final class PredictionRejoinOrder {
     private final int levels;
     private final int read;
     private final long start;
+    // One coarse footprint per path, selected from the last visible leaves even
+    // when the footprint itself had no plants and was not a direct hint.
+    private final LinkedHashSet<PredictionTileKey> covers = new LinkedHashSet<>();
+    private int ordinarySinceCover = 3;
+    private int coveredBytes;
+    static final int SMALL_COVER = 1 << 20;
     private int selected, restored, missing, skipped, extraRestored, vegetated;
 
     PredictionRejoinOrder(int read, int levels, long start) {
@@ -37,6 +43,17 @@ final class PredictionRejoinOrder {
         for (var key : hints) {
             while (key.lod() < root) key = parent(key);
             sectors.add(key);
+        }
+        if (root == 4) {
+            var nearest = new ArrayList<>(hints);
+            nearest.sort(Comparator.comparingDouble(k -> PredictionWorkOrder.distanceSquared(k,layout,x,z)));
+            for (var key : nearest) {
+                if (key.lod() >= root) continue;
+                while (key.lod() < root) key = parent(key);
+                covers.add(key);
+                open.add(key);
+                if (covers.size() == 4) break;
+            }
         }
         outer: for (var sector : sectors) {
             for (int lod=0; lod<root; lod++) {
@@ -62,6 +79,23 @@ final class PredictionRejoinOrder {
         return order;
     }
 
+    Set<PredictionTileKey> covers() { return covers; }
+
+    boolean coverDue() { return ordinarySinceCover >= 3 && !covers.isEmpty(); }
+
+    boolean fits(int bytes) {
+        return bytes > 0 && bytes <= SMALL_COVER && bytes <= 4 * SMALL_COVER - coveredBytes;
+    }
+
+    void admitted(PredictionTileKey key, int bytes) {
+        covers.remove(key);
+        if (bytes == 0) ordinarySinceCover++;
+        else {
+            coveredBytes += bytes;
+            ordinarySinceCover = 0;
+        }
+    }
+
     boolean contains(PredictionTileKey key) { return open.contains(key); }
     boolean waitingForChildren(PredictionTileKey key) { return children.containsKey(key); }
     // Release a stalled dependency even if the ordinary two-minute last-view
@@ -71,6 +105,7 @@ final class PredictionRejoinOrder {
 
     private boolean resolve(PredictionTileKey key) {
         if (!open.remove(key)) return false;
+        covers.remove(key);
         for (var ancestor=key; ancestor.lod()+1<levels; ) {
             ancestor = parent(ancestor);
             int left = children.get(ancestor)-1;
