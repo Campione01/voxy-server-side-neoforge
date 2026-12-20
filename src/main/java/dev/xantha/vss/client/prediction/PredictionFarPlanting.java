@@ -10,6 +10,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.FeatureSorter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -55,6 +57,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     static final class Catalog {
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
         final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
+        final IdentityHashMap<Biome,Integer> indices = new IdentityHashMap<>();
         private final Map<PlacedFeature,Integer> order = new HashMap<>();
         void index(ClientTerrainSampler context) {
             if (!order.isEmpty()) return;
@@ -88,6 +91,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     private final PredictionFarDecoration session;
     private final Catalog catalog;
     private final PredictionPreviewGround preview;
+    private final BiomeManager climate;
     private final WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0));
     private final LongOpenHashSet visited = new LongOpenHashSet();
     private final Long2ObjectOpenHashMap<List<Anchor>> buckets = new Long2ObjectOpenHashMap<>();
@@ -105,6 +109,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         this.session = session;
         this.catalog = catalog;
         this.preview = preview;
+        climate = new BiomeManager(session.context::noiseBiome, BiomeManager.obfuscateSeed(getSeed()));
     }
 
     // The five-block grid remains a spatial index only. Roots can cross a
@@ -123,20 +128,21 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         Arrays.fill(cover,null);
         Arrays.fill(stems,null);
         Arrays.fill(terrain,null);
-        // Gather the rules of all sampled biomes, then test actual candidate
-        // positions. Coarse previews only consult their resident terrain.
-        for (int gz=Math.floorDiv(z+2,5); gz<=Math.floorDiv(z+17,5); gz++)
-            for (int gx=Math.floorDiv(x+2,5); gx<=Math.floorDiv(x+17,5); gx++) {
-                var g = session.anchorGround;
-                long hash = g.root(gx,gz);
-                int ax=g.x(gx,hash), az=g.z(gz,hash);
-                var sample = preview == null ? g.at(gx,gz,session::checkCurrent) : preview.sample(ax,az);
-                int biome = biome(ax,az,sample);
-                for (var rule : session.biomeRules.getOrDefault(biome,List.of())) {
-                    var p = catalog.plans.get(rule);
-                    if (p != null) features.put(p.index,p);
+        // This union only schedules attempts. BiomeFilter makes the final
+        // decision at each root. Reuse the display pages on fine terrain.
+        if (preview == null) {
+            var g = session.anchorGround;
+            for (int gz=Math.floorDiv(z+2,5); gz<=Math.floorDiv(z+17,5); gz++)
+                for (int gx=Math.floorDiv(x+2,5); gx<=Math.floorDiv(x+17,5); gx++) {
+                    long hash = g.root(gx,gz);
+                    gather(g.x(gx,hash),g.z(gz,hash),g.at(gx,gz,session::checkCurrent));
                 }
-            }
+        } else {
+            // A 32-block terrain sample can miss a forest narrower than a
+            // single cell. Include both edges without sampling new terrain.
+            for (int dz=0; dz<=15; dz+=5) for (int dx=0; dx<=15; dx+=5)
+                gather(x+dx,z+dz,preview.sample(x+dx,z+dz));
+        }
         if (features.isEmpty()) return;
         long seed = random.setDecorationSeed(getSeed(),x,z);
         var origin = new BlockPos(x,session.sampler.profile().minY(),z);
@@ -146,6 +152,15 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             attempt=0;
             random.setFeatureSeed(seed,rule.index,9);
             visit(rule.feature,origin);
+        }
+    }
+
+    private void gather(int x, int z, ClientColumnSample ground) {
+        if (!ground.hasSurface()) return;
+        int biome = biomeAt(x,z,ground);
+        for (var rule : session.biomeRules.getOrDefault(biome,List.of())) {
+            var p = catalog.plans.get(rule);
+            if (p != null) features.put(p.index,p);
         }
     }
 
@@ -199,7 +214,6 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                 if ((dx!=0 || dz!=0) && !tree.trunkPlacer.isFree(this,pos.offset(dx,0,dz))) return;
         }
         int rotation=(int)mix(id^41)&3;
-        if (preview!=null && model.woody()) y=preview.anchorY(x,z,y);
         var root=new Anchor(x,y,z,id,model);
         long key=BlockPos.asLong(Math.floorDiv(x+2,5),0,Math.floorDiv(z+2,5));
         buckets.computeIfAbsent(key,ignored -> new ArrayList<>()).add(root);
@@ -225,8 +239,14 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         return ((x-bx | z-bz) & ~15) == 0 ? (z-bz)*16+x-bx : -1;
     }
 
-    private int biome(int x, int z, ClientColumnSample sample) {
-        return preview == null ? sample.biomeIndex() : preview.biomeAt(x,z,sample.biomeIndex());
+    int biomeAt(int x, int z, ClientColumnSample ground) {
+        var holder = climate.getBiome(new BlockPos(x,floor(x,z,ground),z));
+        var index = holder == null ? null : catalog.indices.get(holder.value());
+        return index != null ? index : fallback(x,z,ground);
+    }
+
+    private int fallback(int x, int z, ClientColumnSample ground) {
+        return preview == null ? ground.biomeIndex() : preview.biomeAt(x,z,ground.biomeIndex());
     }
 
     private ClientColumnSample sample(int x, int z) {
@@ -237,9 +257,12 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         return s;
     }
 
-    @Override public Holder<net.minecraft.world.level.biome.Biome> getBiome(BlockPos pos) {
+    @Override public Holder<Biome> getBiome(BlockPos pos) {
+        // Same seeded quart selection and placement Y as PredictionDecorationLevel.
+        var local = climate.getBiome(pos);
+        if (local != null) return local;
         int x=pos.getX(),z=pos.getZ();
-        return session.context.cacheBiomeHolder(biome(x,z,sample(x,z)));
+        return session.context.cacheBiomeHolder(fallback(x,z,sample(x,z)));
     }
 
     @Override public int getMinBuildHeight() { return session.sampler.profile().minY(); }
@@ -247,8 +270,11 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
 
     private int floor(int x, int z, ClientColumnSample s) {
         if (!s.hasSurface()) return getMinBuildHeight();
+        if (preview==null) return s.surfaceY();
+        // Resolve the slope before clearance and heightmap updates, not just
+        // when drawing. Otherwise a wide trunk can pass through the uphill bank.
         var block=BuiltInRegistries.BLOCK.byId(s.topBlockIndex());
-        return preview!=null && block==Blocks.SNOW ? s.surfaceY()-1 : s.surfaceY();
+        return preview.anchorY(x,z,block==Blocks.SNOW ? s.surfaceY()-1 : s.surfaceY());
     }
 
     @Override public int getHeight(Heightmap.Types type, int x, int z) {

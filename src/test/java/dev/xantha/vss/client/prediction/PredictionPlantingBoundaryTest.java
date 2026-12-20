@@ -1,0 +1,87 @@
+package dev.xantha.vss.client.prediction;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.mojang.serialization.Lifecycle;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import dev.xantha.vss.testutil.TerrainPredictionFixtures;
+import java.util.Arrays;
+import java.util.List;
+import net.minecraft.core.*;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.util.valueproviders.UniformInt;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.*;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.configurations.TreeConfiguration;
+import net.minecraft.world.level.levelgen.feature.featuresize.TwoLayersFeatureSize;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
+import net.minecraft.world.level.levelgen.feature.trunkplacers.StraightTrunkPlacer;
+import net.minecraft.world.level.levelgen.placement.*;
+import org.junit.jupiter.api.Test;
+
+class PredictionPlantingBoundaryTest {
+    @Test void rootsUseSeededClimateInsideAPlainsCellAndLeavesCanCross() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        long seed = 20261216;
+        // Same height and foliage draws as the captured larch.
+        var tree = new TreeConfiguration.TreeConfigurationBuilder(BlockStateProvider.simple(Blocks.SPRUCE_LOG),
+                new StraightTrunkPlacer(6,3,3),BlockStateProvider.simple(Blocks.SPRUCE_LEAVES),
+                new SpruceFoliagePlacer(UniformInt.of(2,3), UniformInt.of(1,2), UniformInt.of(1,2)),
+                new TwoLayersFeatureSize(2,0,2)).build();
+        Holder<ConfiguredFeature<?,?>> spruce = Holder.direct(new ConfiguredFeature<>(Feature.TREE,tree));
+        var trees = new PlacedFeature(spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(),
+                HeightmapPlacement.onHeightmap(Heightmap.Types.OCEAN_FLOOR), BiomeFilter.biome()));
+        var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
+        Registry.register(registry, ResourceLocation.parse("test:spruce"), trees);
+        var access = new RegistryAccess.ImmutableRegistryAccess(List.of(registry.freeze()));
+        var effects = new BiomeSpecialEffects.Builder().fogColor(0).waterColor(0).waterFogColor(0).skyColor(0).build();
+        var plains = Holder.direct(new Biome.BiomeBuilder().hasPrecipitation(true).temperature(.5f).downfall(.5f)
+                .specialEffects(effects).mobSpawnSettings(MobSpawnSettings.EMPTY)
+                .generationSettings(BiomeGenerationSettings.EMPTY).build());
+        var settings = new BiomeGenerationSettings.PlainBuilder();
+        settings.addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, Holder.direct(trees));
+        var forest = Holder.direct(new Biome.BiomeBuilder().hasPrecipitation(true).temperature(.3f).downfall(.7f)
+                .specialEffects(effects).mobSpawnSettings(MobSpawnSettings.EMPTY)
+                .generationSettings(settings.build()).build());
+        var generator = new NoiseBasedChunkGenerator(new FixedBiomeSource(forest),
+                TerrainPredictionFixtures.noise().generatorSettings());
+        var profile = new DimensionProfile(Level.OVERWORLD.location(), seed, -64, 384, "noise", "overworld", 1);
+        var sampler = new ClientTerrainSampler(seed, profile) {
+            @Override NoiseBasedChunkGenerator generatorContext() { return generator; }
+            @Override RegistryAccess decorationAccess() { return access; }
+            @Override List<String> cacheBiomes() { return List.of("minecraft:plains", "test:forest"); }
+            @Override Holder<Biome> cacheBiomeHolder(int i) { return i == 0 ? plains : forest; }
+            @Override Holder<Biome> noiseBiome(int x, int y, int z) {
+                return (x & 7) == 3 || (x & 7) == 4 ? forest : plains;
+            }
+            @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("wide terrain read"); }
+        };
+        var climate = new BiomeManager(sampler::noiseBiome, BiomeManager.obfuscateSeed(seed));
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns,new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64,64,
+                Blocks.GRASS_BLOCK.defaultBlockState())), "minecraft:plains"));
+        var base = PredictionFirstPreviewTest.terrain(2, columns);
+        var catalog = new PredictionFarDecoration(sampler,true,8);
+        catalog.initialize(() -> true);
+        var session = catalog.session();
+        try (var scope = session.enter(() -> true, k -> false, base)) {
+            session.usePreviewGround();
+            var result = session.generate(base.baseX(),base.baseZ(),base.span(),1,false);
+            assertFalse(result.anchors().isEmpty(), "forest strip missing from step 32");
+            for (var root : result.anchors())
+                assertSame(forest,climate.getBiome(new BlockPos(root.x(),root.y(),root.z())));
+            assertTrue(result.boxes().stream().anyMatch(box -> box.state().is(BlockTags.LEAVES)
+                    && climate.getBiome(new BlockPos(base.baseX()+box.minX(),64,base.baseZ()+box.minZ())) == plains));
+            assertTrue(catalog.templates.get(spruce.value()).stream().flatMap(model -> model.spans().stream())
+                    .anyMatch(span -> Math.abs(span.x()) == 3 && span.state().is(BlockTags.LEAVES)));
+        }
+    }
+}

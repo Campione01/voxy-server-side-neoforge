@@ -65,6 +65,7 @@ final class PredictionFarDecoration {
     final Map<Integer,List<Rule>> biomeRules;
     private final PredictionFarPlanting.Catalog plantingCatalog;
     private PredictionFarPlanting planting;
+    private boolean gridTrees;
     final Map<PlacedFeature,List<Choice>> parsed;
     final Map<PlacementModifier,Double> densities;
     private PlacementContext slopeContext;
@@ -340,6 +341,7 @@ final class PredictionFarDecoration {
             checkCurrent();
             var holder=context.cacheBiomeHolder(index);
             if(holder==null)continue;
+            plantingCatalog.indices.put(holder.value(), index);
             var features=context.generatorContext().getBiomeGenerationSettings(holder).features();
             var rules = new ArrayList<Rule>();
             boolean biomePending = false;
@@ -374,7 +376,10 @@ final class PredictionFarDecoration {
                 String name=String.valueOf(registry.getKey(feature));
                 var rule = new Rule(stringHash(name),count,choices,woody,chunkSlope(feature));
                 rules.add(rule);
-                if (woody) plantingCatalog.register(rule, feature);
+                if (woody) {
+                    plantingCatalog.register(rule, feature);
+                    if (!plantingCatalog.plans.containsKey(rule)) gridTrees = true;
+                }
                 replaced.add(feature);
             }
             if (!biomePending) biomeRules.put(index, List.copyOf(rules));
@@ -388,6 +393,7 @@ final class PredictionFarDecoration {
         replaced=model.replaced; biomeRules=model.biomeRules; parsed=model.parsed;
         densities=model.densities;
         plantingCatalog=model.plantingCatalog;
+        gridTrees=model.gridTrees;
         selections=model.selections;rotations=model.rotations;projections=model.projections;
         templates=model.templates; audit=model.audit;
     }
@@ -563,6 +569,12 @@ final class PredictionFarDecoration {
         // special pine. Retain all four without changing the selector or anchors.
         int variants = feature.feature().getClass().getName().equals(
                 "org.confluence.mod.common.worldgen.feature.PineTreeFeature") ? 4 : 3;
+        // With the first three seeds, straight spruce foliage with a uniform
+        // 2..3 radius always draws 2. The next five balance both radii, so
+        // later attempts see the full distribution of occupied ground.
+        if (feature.feature() == Feature.TREE && feature.config() instanceof TreeConfiguration tree
+                && tree.foliagePlacer instanceof net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer)
+            variants = 8;
         for(int variant=0;variant<variants;variant++) {
             checkCurrent();
             templateAttempts++;
@@ -683,8 +695,10 @@ final class PredictionFarDecoration {
         int biome = previewGround == null ? ground.biomeIndex()
                 : previewGround.biomeAt(anchorX, anchorZ, ground.biomeIndex());
         int chosen=0;
+        if (planting == null && (gridTrees || !plantingCatalog.plans.isEmpty()))
+            planting = new PredictionFarPlanting(this, plantingCatalog, previewGround);
+        if (gridTrees && ground.hasSurface()) biome = planting.biomeAt(anchorX,anchorZ,ground);
         if (!plantingCatalog.plans.isEmpty()) {
-            if (planting == null) planting = new PredictionFarPlanting(this, plantingCatalog, previewGround);
             planting.collect(cx,cz,buffer.sites);
             chosen = buffer.sites.size();
         }
@@ -704,6 +718,8 @@ final class PredictionFarDecoration {
                 if(candidate!=0 && previewGround==null)anchorSamples++;
                 int localBiome = previewGround == null ? support.biomeIndex()
                         : previewGround.biomeAt(x, z, support.biomeIndex());
+                if (gridTrees && support.hasSurface())
+                    localBiome = candidate==0 ? biome : planting.biomeAt(x,z,support);
                 if(!support.hasSurface() || support.hasFluid()
                         || localBiome!=biome && !biomeRules.getOrDefault(localBiome,List.of()).contains(rule))continue;
                 chosen++;
