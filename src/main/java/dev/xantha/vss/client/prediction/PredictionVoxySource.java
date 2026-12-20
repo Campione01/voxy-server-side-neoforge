@@ -230,6 +230,11 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         boolean templateFits(int voxelStep) {
             return !approximateDecorations || Math.min(16, decorationStep) <= 2 * voxelStep;
         }
+        // Fine previews store their main boxes without precomputed levels.
+        // A coarse display read must still use the same native reduction.
+        boolean nativeCanopy() {
+            return levels != null || approximateDecorations && templateFeatures > 0 && decorationStep < 4;
+        }
         boolean template(int index) { return approximateDecorations && index>=cityFeatures && index<cityFeatures+templateFeatures; }
         boolean hasVegetation() { return features.size() > cityFeatures || levels != null && levels.count() > 0; }
 
@@ -1868,7 +1873,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         int stride=x1-x0, level=Integer.numberOfTrailingZeros(step);
         PredictionFarProjection.NativeMip mip=null;
         for (Tile tile:scratch.templateTiles) {
-            if (tile.levels()==null || tile.features().isEmpty()) continue;
+            if (!tile.nativeCanopy() || tile.features().isEmpty()) continue;
             int left=Math.max(tile.baseX(),bx+x0*step), right=Math.min(tile.baseX()+tile.span(),bx+x1*step);
             int near=Math.max(tile.baseZ(),bz+z0*step), far=Math.min(tile.baseZ()+tile.span(),bz+z1*step);
             if (left>=right || near>=far) continue;
@@ -2208,7 +2213,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (state == null) continue;
             if (nativeMapper!=null && woody(state)) {
                 Tile owner=templateOwners[index%area];
-                if (owner!=null && owner.levels()!=null) continue;
+                if (owner!=null && owner.nativeCanopy()) continue;
             }
             // A snow sample from this same preview has already participated
             // in the fine reduction. Only use it if the mip has no winner.
@@ -2231,7 +2236,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             // Ground and canopy were reduced together. The old cap must
             // neither veto the winner nor introduce a second, sampled tree.
             // A different terrain owner has not been through that reduction.
-            boolean nativeCap = nativeMapper!=null && ground==templateOwners[i] && ground.levels()!=null;
+            boolean nativeCap = nativeMapper!=null && ground==templateOwners[i] && ground.nativeCanopy();
             if (nativeCap) scratch.nativeTargets.set(index);
             int top = scratch.probeTop[i];
             if (step <= 16 && top != Integer.MIN_VALUE && scratch.probeVoxel[i] > scratch.capTop[i] - 1) continue;
@@ -2263,7 +2268,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if (own && woody(state)) continue;
                 // Keep other placements, including snow from another source.
                 if (!own || !state.is(Blocks.SNOW)) scratch.nativeTargets.clear(index);
-            } else if (nativeMapper!=null && templateOwners[i]!=null && templateOwners[i].levels()!=null && woody(state)) {
+            } else if (nativeMapper!=null && templateOwners[i]!=null && templateOwners[i].nativeCanopy() && woody(state)) {
                 scratch.nativeTargets.set(index);
             }
             long cell = cachedMapper.map(state, biome);

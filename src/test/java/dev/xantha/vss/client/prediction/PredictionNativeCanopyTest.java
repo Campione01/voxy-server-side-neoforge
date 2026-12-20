@@ -159,4 +159,31 @@ class PredictionNativeCanopyTest {
             }
         }
     }
+
+    @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")
+    void fineTemplateStillUsesNativeReductionOnCoarseDisplay() throws Exception {
+        var mapper=fixture().mapper();
+        var key=new PredictionTileKey(Level.OVERWORLD,-1,0,1);
+        var columns=new Column[64*64];
+        Arrays.fill(columns,new Column(List.of(new Run(0,16,Blocks.GRASS_BLOCK.defaultBlockState())),
+                "minecraft:forest"));
+        var leaf=Blocks.SPRUCE_LEAVES.defaultBlockState();
+        for(int lod=3;lod<=4;lod++) {
+            int size=1<<lod;
+            int probe=PredictionFarDecoration.probe(-128/size,0,size);
+            int x=probe&0xfffe, z=(probe>>>16)&~1;
+            var main=List.of(new Box(x,32,z,x+2,34,z+2,leaf),
+                    new Box(16,32,0,32,48,16,leaf));
+            var tile=new Tile(key,-128,0,128,64,2,columns,main,1024,false,0,null,true,2,2,null);
+            try(var source=new PredictionVoxySource()){
+                source.put(tile);
+                var data=source.section(VoxyPredictionBridge.position(lod,-1,0,0),mapper);
+                int at=32/size*1024+32-128/size;
+                assertEquals(15L<<56,data[at],"one sampled twig cannot fill a coarse cell");
+                assertEquals(mapper.map(leaf,"minecraft:forest")>>>27,data[at+16/size]>>>27);
+                var fine=source.section(VoxyPredictionBridge.position(1,-2,0,0),mapper);
+                assertEquals(mapper.map(leaf,"minecraft:forest"),fine[16*1024+z/2*32+x/2]);
+            }
+        }
+    }
 }
