@@ -35,9 +35,20 @@ class PredictionFormalFreezeTest {
     }
 
     private static ClientTerrainSampler hill(boolean detached) {
+        return hill(detached, false);
+    }
+
+    static ClientTerrainSampler hill(boolean detached, boolean overhang) {
         var canopy = new Feature<NoneFeatureConfiguration>(NoneFeatureConfiguration.CODEC) {
             @Override public boolean place(FeaturePlaceContext<NoneFeatureConfiguration> ctx) {
                 var level = (PredictionDecorationLevel)ctx.level();
+                if (overhang) {
+                    if (ctx.origin().getX() >> 4 == -1381 && ctx.origin().getZ() >> 4 == 419) {
+                        level.setBlock(new BlockPos(-22085,149,6703), Blocks.SPRUCE_LEAVES.defaultBlockState(), 2);
+                        level.setBlock(new BlockPos(-22080,152,6706), Blocks.SPRUCE_LEAVES.defaultBlockState(), 2);
+                    }
+                    return true;
+                }
                 for (var p : TARGETS) {
                     if (p.getX() >> 4 != ctx.origin().getX() >> 4 || p.getZ() >> 4 != ctx.origin().getZ() >> 4) continue;
                     var initial = level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, p);

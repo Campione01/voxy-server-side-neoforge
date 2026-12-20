@@ -62,6 +62,8 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
         return node.methods.stream().anyMatch(m -> m.name.equals(name) && m.desc.equals(desc));
     }
     @Override public boolean shouldApplyMixin(String target, String mixin) {
+        if (mixin.endsWith(".ConfluencePinePredictionMixin"))
+            return dev.xantha.vss.compat.confluence.PinePatch.available(target);
         if (mixin.endsWith(".LithostitchedBiomeInjectorMixin")) {
             try {
                 var node = MixinService.getService().getBytecodeProvider().getClassNode(target);
@@ -180,6 +182,8 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
             "e525a19803d0589d9c2a7c03d7e797e67b0bd4489d063600801cffc8e812790e",
             "37eedd25cbbb473b74d026e99bf657688d1ba77202e69df4edb00d974cc3b039");
     @Override public void preApply(String target, ClassNode node, String mixin, IMixinInfo info) {
+        if (mixin.endsWith(".ConfluencePinePredictionMixin"))
+            dev.xantha.vss.compat.confluence.PinePatch.apply(node);
         if(mixin.endsWith(".FreeTerraForgedPredictionDecorationMixin"))
             dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.instrument(node);
         if(mixin.endsWith(".PredictionVoxyNeighborSourceMixin"))

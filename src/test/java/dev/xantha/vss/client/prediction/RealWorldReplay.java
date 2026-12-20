@@ -62,6 +62,7 @@ import static org.mockito.Mockito.*;
  * and snow-free stamp inputs unverified. Default: legacy all-loaded-chunks control.
  * replay.formalFreeze=true runs the actual weather pass on snow-free region placements
  * for F and F0, measuring P1p/F/F0/settled in H and T at display steps 1, 2, 4 and 8.
+ * Add replay.canopyMetrics=true for same-step crown hits and per-tile voxel residency.
  */
 @EnabledIfSystemProperty(named = "replay.out", matches = ".+")
 class RealWorldReplay {
@@ -776,26 +777,35 @@ class RealWorldReplay {
     // ------------------------------------------------------------------ section reads
 
     /** cls/top: highest occupied voxel; crown: highest occupied voxel that is not snow (AIR when none). */
-    record Lod(int step, int nx, int nz, int[] cls, int[] top, int[] crown, int sections) {
+    record Lod(int step, int nx, int nz, int[] cls, int[] top, int[] crown, int sections, BitSet snowyCrowns) {
+        Lod(int step, int nx, int nz, int[] cls, int[] top, int[] crown, int sections) {
+            this(step, nx, nz, cls, top, crown, sections, null);
+        }
         int index(int x, int z) { return Math.floorDiv(z - FZ0, step) * nx + Math.floorDiv(x - FX0, step); }
     }
     static Lod read(PredictionVoxySource source, int step) {
-        return read(source, step, null);
+        return read(source, step, Boolean.getBoolean("replay.canopyMetrics") ? new Canopy(FSPAN / step * (FSPAN / step)) : null);
     }
 
     // Scan downward through the displayed voxels. Record only gaps bounded by leaves
     // in this column, across section boundaries, excluding wood and snow from air.
     private static final class Canopy {
         final int[] first, occupied, depth, air;
+        final BitSet snowyCrowns;
         Canopy(int size) {
             first = new int[size];
+            Arrays.fill(first, Integer.MIN_VALUE);
+            snowyCrowns = new BitSet(size);
             occupied = new int[size];
             depth = new int[size];
             air = new int[size];
         }
         void visit(int i, int y, int value) {
             if (occupied[i] == 0) {
+                // Until the highest leaf, remember the last snow voxel, even across a section boundary.
+                if (value == SNOW) first[i] = y;
                 if (!isLeaf(value)) return;
+                if (first[i] == y + 1) snowyCrowns.set(i);
                 first[i] = y;
             }
             occupied[i]++;
@@ -841,7 +851,7 @@ class RealWorldReplay {
                     }
                 }
         for (int i = 0; i < crown.length; i++) if (crown[i] == -1) crown[i] = AIR;
-        return new Lod(step, nx, nz, cls, top, crown, sections);
+        return new Lod(step, nx, nz, cls, top, crown, sections, canopy == null ? null : canopy.snowyCrowns);
     }
 
     // ------------------------------------------------------------------ metrics
@@ -929,8 +939,21 @@ class RealWorldReplay {
                 Integer.toString(leafLost));
     }
 
+    private static final String CANOPY_HEADER = "version\tstage\tarea\tstep\tcolumns\ttruthSnow\tpredSnow\ttruthLeaf\tpredLeaf"
+            + "\ttruthSnowPct\tpredSnowPct\ttruthLeafPct\tpredLeafPct\tmatched\tmatchedPct\ttruthSnowyCrown"
+            + "\tpredSnowyCrown\tcrownHits\tcrownRecallPct\tmissing";
+
+    private static String percent(int numerator, int denominator) {
+        return denominator == 0 ? "-" : String.format(Locale.ROOT, "%.4f", 100.0 * numerator / denominator);
+    }
+
     static String metrics(String version, String stage, Area area, Lod truth, Lod predicted) {
+        return metrics(version, stage, area, truth, predicted, null);
+    }
+
+    private static String metrics(String version, String stage, Area area, Lod truth, Lod predicted, List<String> canopy) {
         int n = 0, tSnow = 0, pSnow = 0, bothSnow = 0, agreeSnow = 0, tLeaf = 0, pLeaf = 0, bothLeaf = 0, empty = 0;
+        int matched = 0, tCap = 0, pCap = 0, hits = 0;
         int[] t = new int[10], p = new int[10], both = new int[10];
         for (int iz = 0; iz < truth.nz(); iz++) for (int ix = 0; ix < truth.nx(); ix++) {
             int x = FX0 + ix * truth.step(), z = FZ0 + iz * truth.step();
@@ -939,6 +962,13 @@ class RealWorldReplay {
             int a = truth.cls()[i], b = predicted.cls()[i];
             n++;
             if (predicted.top()[i] == Integer.MIN_VALUE) empty++;
+            if (canopy != null) {
+                if (predicted.top()[i] != Integer.MIN_VALUE && surface(a) == surface(b)) matched++;
+                boolean tc = truth.snowyCrowns().get(i), pc = predicted.snowyCrowns().get(i);
+                if (tc) tCap++;
+                if (pc) pCap++;
+                if (tc && pc) hits++;
+            }
             boolean ts = a == SNOW, ps = b == SNOW, tl = isLeaf(a), pl = isLeaf(b);
             if (ts) tSnow++;
             if (ps) pSnow++;
@@ -950,6 +980,11 @@ class RealWorldReplay {
             t[a]++; p[b]++;
             if (a == b) both[a]++;
         }
+        if (canopy != null) canopy.add(String.join("\t", version, stage, area.name(), Integer.toString(truth.step()),
+                Integer.toString(n), Integer.toString(tSnow), Integer.toString(pSnow), Integer.toString(tLeaf), Integer.toString(pLeaf),
+                percent(tSnow, n), percent(pSnow, n), percent(tLeaf, n), percent(pLeaf, n), Integer.toString(matched),
+                percent(matched, n), Integer.toString(tCap), Integer.toString(pCap), Integer.toString(hits), percent(hits, tCap),
+                Integer.toString(empty)));
         var line = new StringBuilder(String.join("\t", version, stage, area.name(), Integer.toString(truth.step()),
                 Integer.toString(n), Integer.toString(tSnow), Integer.toString(pSnow), Integer.toString(bothSnow),
                 pct(agreeSnow, n), pct(bothSnow, tSnow), pct(bothSnow, pSnow), Integer.toString(tLeaf), Integer.toString(pLeaf),
@@ -959,6 +994,53 @@ class RealWorldReplay {
         line.append('\t').append(t[GRASS]).append('\t').append(p[GRASS]).append('\t').append(empty);
         line.append('\t').append(p[GROUND] + p[GRASS]).append('\t').append(pLeaf - bothLeaf).append('\t').append(tLeaf - bothLeaf);
         return line.toString();
+    }
+
+    private static final String TILE_HEADER = "version\tstage\tlod\ttileX\ttileZ\tspan\tgroundLogBases\trawBoxes\tdisplayBoxes"
+            + "\trawStoredBoxes\tdisplayStoredBoxes\trawVoxelBytes\textraDisplayBytes\tresidentVoxelBytes";
+
+    // Same input proxy as trunkDensity. A wide trunk may have multiple bases.
+    private int groundLogBases(Tile tile) {
+        if (!tile.surfaceComplete()) return 0;
+        int bases = 0;
+        for (int z = tile.baseZ(); z < tile.baseZ() + tile.span(); z += 16)
+            for (int x = tile.baseX(); x < tile.baseX() + tile.span(); x += 16) {
+                var blocks = world.vegetation.get(World.chunk(x >> 4, z >> 4));
+                if (blocks == null) continue;
+                for (int i = 0; i < blocks.length; i += 4)
+                    if (world.known(blocks[i], blocks[i + 2])
+                            && blocks[i + 1] == world.ground[world.at(blocks[i], blocks[i + 2])]
+                            && world.state(blocks[i + 3]).is(BlockTags.LOGS)) bases++;
+            }
+        return bases;
+    }
+
+    // FarRings voxel accounting for the formal stages (no projection levels).
+    // Read after the display steps so lazy page indexes are charged once materialized.
+    private void tileMetrics(List<String> rows, Stage stage, List<Published> published) {
+        long bases = 0, boxes = 0, bytes = 0;
+        for (var p : published) {
+            Tile raw = p.raw(), display = p.display();
+            int trunks = groundLogBases(raw);
+            long voxel = Math.max(256L + 4L * raw.columns().length, raw.terrainBytes()) + raw.boxes().residentBytesBeyond(null);
+            long extra = 0;
+            if (display != raw) {
+                extra = 96L + display.boxes().residentBytesBeyond(raw.boxes());
+                if (display.columns() != raw.columns())
+                    extra += Math.max(16L + 4L * display.columns().length, display.terrainBytes() - raw.terrainBytes());
+            }
+            var key = raw.key();
+            rows.add(version + "\t" + stage.name() + "\t" + key.lod() + "\t" + key.tileX() + "\t" + key.tileZ()
+                    + "\t" + raw.span() + "\t" + trunks + "\t" + raw.boxCount() + "\t" + display.boxCount()
+                    + "\t" + raw.boxes().storedBoxes() + "\t" + display.boxes().storedBoxes()
+                    + "\t" + voxel + "\t" + extra + "\t" + (voxel + extra));
+            bases += trunks;
+            boxes += display.boxCount();
+            bytes += voxel + extra;
+        }
+        double count = published.size();
+        System.out.printf(Locale.ROOT, "TILES %s %s n=%d meanGroundLogBases=%.2f meanDisplayBoxes=%.2f meanResidentVoxelBytes=%.2f%n",
+                version, stage.name(), published.size(), bases / count, boxes / count, bytes / count);
     }
 
     // ------------------------------------------------------------------ acceptance
@@ -1116,6 +1198,7 @@ class RealWorldReplay {
     PredictionVegetation formalWeather;
     PredictionVegetation.Tile lastFallback;
     final boolean liveWeather = Boolean.getBoolean("replay.liveWeather");
+    final boolean canopyMetrics = Boolean.getBoolean("replay.canopyMetrics");
     boolean placementSnow = !"false".equals(System.getProperty("replay.placementSnow"));
     final boolean truthSnowFeature = "feature".equals(System.getProperty("replay.truthSnow"));
 
@@ -1130,7 +1213,7 @@ class RealWorldReplay {
         System.setProperty("replay.placementSnow", "false");
         System.setProperty("replay.render", "false");
         var run = new RealWorldReplay();
-        run.compareDisplay = true;
+        run.compareDisplay = !run.canopyMetrics;
         run.replay();
     }
 
@@ -1143,6 +1226,7 @@ class RealWorldReplay {
         var only = new HashSet<>(Arrays.asList(System.getProperty("replay.stages", "").split(",")));
         only.remove("");
         boolean formalFreeze = Boolean.getBoolean("replay.formalFreeze");
+        if (canopyMetrics && !formalFreeze) throw new IllegalArgumentException("Canopy metrics require replay.formalFreeze=true");
         var areas = formalFreeze ? AREAS.subList(0, 2) : AREAS;
         var steps = formalFreeze || compareDisplay ? new int[]{1, 2, 4, 8} : STEPS;
         if (formalFreeze) {
@@ -1188,6 +1272,12 @@ class RealWorldReplay {
 
         var metricLines = new ArrayList<String>();
         metricLines.add(METRIC_HEADER);
+        var canopyRows = canopyMetrics ? new ArrayList<String>() : null;
+        var tileRows = new ArrayList<String>();
+        if (canopyMetrics) {
+            canopyRows.add(CANOPY_HEADER);
+            tileRows.add(TILE_HEADER);
+        }
         var provenance = new ArrayList<String>();
         provenance.add("version\tstage\tkind\tlod\ttileSpan\trequestedSpacing\tdecorationStep\tapproximate\tsurfaceComplete"
                 + "\tboxes\tdisplayStep\tnonNullSections\tsubdivisionAllowedH\tsubdivisionAllowedT");
@@ -1259,13 +1349,14 @@ class RealWorldReplay {
                         var lod = read(source, displayStep);
                         lods.put(displayStep, lod);
                         stageShares(stageShares, stage.name(), lod, snowless);
-                        for (var area : areas) metricLines.add(metrics(version, stage.name(), area, truth.get(displayStep), lod));
+                        for (var area : areas) metricLines.add(metrics(version, stage.name(), area, truth.get(displayStep), lod, canopyRows));
                         provenance.add(String.join("\t", version, stage.name(), stage.kind(), Integer.toString(first.key().lod()),
                                 Integer.toString(stage.span()), Integer.toString(stage.step()), Integer.toString(first.decorationStep()),
                                 Boolean.toString(first.approximateDecorations()), Boolean.toString(first.surfaceComplete()),
                                 Integer.toString(boxes), Integer.toString(displayStep), Integer.toString(lod.sections()),
                                 ready(source, displayStep, -22080, 6680), ready(source, displayStep, -22300, 6850)));
                     }
+                    if (canopyMetrics) tileMetrics(tileRows, stage, published);
                     if (previous != null) for (int displayStep : steps) for (var area : areas)
                         transitions.add(transition(version, previousStage, stage.name(), area, truth.get(displayStep),
                                 previous.get(displayStep), lods.get(displayStep)));
@@ -1297,7 +1388,7 @@ class RealWorldReplay {
                             Files.write(out.resolve("snow-mask-" + version + ".bin"), mask);
                         }
                     }
-                    for (var area : areas) metricLines.add(metrics(version, "settled", area, truth.get(displayStep), lod));
+                    for (var area : areas) metricLines.add(metrics(version, "settled", area, truth.get(displayStep), lod, canopyRows));
                     if (previous != null) for (var area : areas)
                         transitions.add(transition(version, previousStage, "settled", area, truth.get(displayStep),
                                 previous.get(displayStep), lod));
@@ -1307,6 +1398,11 @@ class RealWorldReplay {
                 }
                 render(settled, version, "settled");
             }
+        }
+        if (canopyMetrics) {
+            Files.write(out.resolve("canopy-" + version + ".tsv"), canopyRows);
+            Files.write(out.resolve("tiles-" + version + ".tsv"), tileRows);
+            for (var line : canopyRows) System.out.println("CANOPY " + line);
         }
         if (snowless != null) Files.write(out.resolve("stage-shares-" + version + ".tsv"), stageShares);
         Files.write(out.resolve("metrics-" + version + ".tsv"), metricLines);

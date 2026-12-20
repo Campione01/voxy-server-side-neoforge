@@ -12,10 +12,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
@@ -91,14 +95,24 @@ final class PredictionTreeModels {
         var decoration = level instanceof PredictionDecorationLevel d ? d : null;
         boolean previous = decoration != null && decoration.usesDisplayTerrain();
         if (decoration != null && !supports(feature)) decoration.useDisplayTerrain(false);
+        var trace = decoration == null ? null : decoration.featureEvidence;
+        int before = trace == null ? 0 : trace.terminals;
+        if (trace != null && !biomeCheck) trace.selected(feature, origin);
         try {
         var context = new PlacementContext(level, generator, biomeCheck ? Optional.of(feature) : Optional.empty());
         java.util.function.Consumer<BlockPos> terminal =
-                pos -> placeConfigured(feature.feature().value(), level, random, pos);
+                pos -> placeTerminal(feature, level, random, pos);
         if (PredictionPlacementExecutor.available())
             PredictionPlacementExecutor.visit(feature, context, random, origin, terminal);
         else PredictionPlacementExecutor.stream(feature, context, random, origin, terminal);
+        if (trace != null && !biomeCheck && trace.terminals == before) trace.result(decoration, "modifier-filtered");
         } finally { if (decoration != null) decoration.useDisplayTerrain(previous); }
+    }
+
+    private void placeTerminal(PlacedFeature feature, WorldGenLevel level, RandomSource random, BlockPos pos) {
+        if (level instanceof PredictionDecorationLevel d && d.featureEvidence != null)
+            d.featureEvidence.terminal(feature, pos);
+        placeConfigured(feature.feature().value(), level, random, pos);
     }
 
     private void placeConfigured(ConfiguredFeature<?, ?> feature, WorldGenLevel level, RandomSource random, BlockPos pos) {
@@ -119,15 +133,27 @@ final class PredictionTreeModels {
             place((random.nextBoolean() ? config.featureTrue : config.featureFalse).value(), level, random, pos, false);
         } else {
             BlockState ground = level.getBlockState(pos.below());
+            var decoration = level instanceof PredictionDecorationLevel d ? d : null;
+            var trace = decoration == null ? null : decoration.featureEvidence;
+            if (trace != null) trace.soil = ground;
             // Don't invent an island/soil patch to make a cached tree fit.
             if (!ground.is(BlockTags.DIRT) || !ground.getFluidState().isEmpty()
-                    || !level.getFluidState(pos).isEmpty()) return;
+                    || !level.getFluidState(pos).isEmpty()) {
+                if (trace != null) trace.result(decoration, "soil-or-fluid-rejected");
+                return;
+            }
             int variant = variant(level.getSeed(), pos);
-            List<Cell> model = model(feature, ground, variant);
+            List<Cell> model = model(new Key(feature, ground, variant,
+                    decoration == null ? null : decoration.getBiome(pos),
+                    decoration == null ? null : decoration.predictionDimension()));
             if (model.isEmpty()) {
                 fallbacks.increment();
                 placeExact(feature,level,random,pos);
-            } else if (replay(model, level, pos, (TreeConfiguration) feature.config(), random)) placed.increment();
+            } else {
+                boolean accepted = replay(model, level, pos, (TreeConfiguration) feature.config(), random);
+                if (accepted) placed.increment();
+                if (trace != null) trace.result(decoration, accepted ? "model-placed" : "preflight-rejected");
+            }
         }
     }
 
@@ -140,13 +166,16 @@ final class PredictionTreeModels {
         if (level instanceof PredictionDecorationLevel decoration) {
             boolean display = decoration.usesDisplayTerrain();
             decoration.useDisplayTerrain(false);
-            try { PredictionConfiguredFeaturePlacement.place(feature,level,generator,random,pos); }
+            try {
+                boolean accepted = PredictionConfiguredFeaturePlacement.place(feature,level,generator,random,pos);
+                if (decoration.featureEvidence != null)
+                    decoration.featureEvidence.result(decoration, accepted ? "exact-placed" : "exact-rejected");
+            }
             finally { decoration.useDisplayTerrain(display); }
         } else PredictionConfiguredFeaturePlacement.place(feature,level,generator,random,pos);
     }
 
-    private List<Cell> model(ConfiguredFeature<?, ?> feature, BlockState ground, int variant) {
-        Key key = new Key(feature, ground, variant);
+    private List<Cell> model(Key key) {
         synchronized (models) {
             var result = models.get(key);
             if (result != null) { hits.increment(); return result; }
@@ -158,7 +187,7 @@ final class PredictionTreeModels {
             }
             long start = System.nanoTime();
             List<Cell> result;
-            try { result = build(feature, ground, variant); }
+            try { result = build(key); }
             finally { builds.increment(); buildNanos.add(System.nanoTime() - start); }
             synchronized (models) {
                 models.put(key, result);
@@ -172,10 +201,23 @@ final class PredictionTreeModels {
         }
     }
 
-    private List<Cell> build(ConfiguredFeature<?, ?> feature, BlockState ground, int variant) {
-        long seed = mix(0x565353545245454CL ^ variant);
-        var level = new FeatureStampLevel(seed, access, ground) {
+    private List<Cell> build(Key key) {
+        ConfiguredFeature<?, ?> feature = key.feature;
+        long seed = mix(0x565353545245454CL ^ key.variant);
+        var level = new FeatureStampLevel(seed, access, key.ground) {
+            // A reusable model has one biome: the predicted planting site, never the stamp's synthetic origin.
+            private final BiomeManager biomes = key.biome == null ? null : new BiomeManager(this, getSeed());
             private int writes;
+            @Override public ResourceLocation predictionDimension() { return key.dimension; }
+            @Override public BiomeManager getBiomeManager() {
+                return biomes == null ? super.getBiomeManager() : biomes;
+            }
+            @Override public Holder<Biome> getNoiseBiome(int x, int y, int z) {
+                return key.biome == null ? super.getNoiseBiome(x, y, z) : key.biome;
+            }
+            @Override public Holder<Biome> getUncachedNoiseBiome(int x, int y, int z) {
+                return getNoiseBiome(x, y, z);
+            }
             @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursion) {
                 if (++writes > 32_768 || Math.abs(pos.getX()) > 15 || Math.abs(pos.getZ()) > 15
                         || pos.getY() < GROUND_Y - 1 || pos.getY() > GROUND_Y + 63)
@@ -270,6 +312,7 @@ final class PredictionTreeModels {
         return x ^ (x >>> 31);
     }
 
-    private record Key(ConfiguredFeature<?, ?> feature, BlockState ground, int variant) { }
+    private record Key(ConfiguredFeature<?, ?> feature, BlockState ground, int variant,
+                       Holder<Biome> biome, ResourceLocation dimension) { }
     private record Cell(BlockPos offset, BlockState state) { }
 }

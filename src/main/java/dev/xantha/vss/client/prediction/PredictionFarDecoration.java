@@ -538,7 +538,12 @@ final class PredictionFarDecoration {
         var featureId = BuiltInRegistries.FEATURE.getKey(feature.feature());
         boolean nbtTree = featureId != null && featureId.getNamespace().equals("ohthetreesyoullgrow");
         var results=new ArrayList<Template>();
-        for(int variant=0;variant<3;variant++) {
+        // PineTreeFeature starts with nextInt(4) in its overworld. The first four
+        // existing template seeds draw 2, 1, 3, 0. Stopping at three loses every
+        // special pine. Retain all four without changing the selector or anchors.
+        int variants = feature.feature().getClass().getName().equals(
+                "org.confluence.mod.common.worldgen.feature.PineTreeFeature") ? 4 : 3;
+        for(int variant=0;variant<variants;variant++) {
             checkCurrent();
             templateAttempts++;
             long seed=mix(0x4652415254454d50L+variant);
