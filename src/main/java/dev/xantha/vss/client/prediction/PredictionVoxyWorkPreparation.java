@@ -15,7 +15,20 @@ final class PredictionVoxyWorkPreparation {
                  RenderSnapshot residents, Map<PredictionTileKey,Integer> bands, int farRadius, boolean coverageEstablished,
                  Map<PredictionVoxySource.Detail, Long> rendererDemand, Map<PredictionTileKey, Long> parentSince,
                  Set<PredictionTileKey> refinable, PredictionDecorationRange range, Set<PredictionTileKey> pending,
+                 Set<PredictionTileKey> ordinary, Map<PredictionTileKey, Long> smallSince) {
+        Input(VssLodLayout layout, VssLodFocus focus, PredictionWorkView view,
+                 double x, double y, double z, double pixels, double minY, double maxY,
+                 int surfaceRadius, long revision, long navigation,
+                 Set<PredictionTileKey> targets, Set<PredictionTileKey> surfaces,
+                 Set<PredictionTileKey> surfaceReady, Set<PredictionTileKey> dirty,
+                 RenderSnapshot residents, Map<PredictionTileKey,Integer> bands, int farRadius, boolean coverageEstablished,
+                 Map<PredictionVoxySource.Detail, Long> rendererDemand, Map<PredictionTileKey, Long> parentSince,
+                 Set<PredictionTileKey> refinable, PredictionDecorationRange range, Set<PredictionTileKey> pending,
                  Set<PredictionTileKey> ordinary) {
+            this(layout,focus,view,x,y,z,pixels,minY,maxY,surfaceRadius,revision,navigation,targets,surfaces,
+                    surfaceReady,dirty,residents,bands,farRadius,coverageEstablished,rendererDemand,parentSince,
+                    refinable,range,pending,ordinary,Map.of());
+        }
         Input(VssLodLayout layout, VssLodFocus focus, PredictionWorkView view,
                  double x, double y, double z, double pixels, double minY, double maxY,
                  int surfaceRadius, long revision, long navigation,
@@ -72,6 +85,40 @@ final class PredictionVoxyWorkPreparation {
     }
     private record Ranked(PredictionTileKey key, int band, int priority, double distance) { }
     record RendererTurn(PredictionTileKey key, long since) { }
+
+    // Only the planner builds the lists. A new request shares the last immutable
+    // age table, not a tile, its grid timestamp or a mutable manager queue.
+    static final class SmallWork {
+        private final long now = System.nanoTime();
+        private Map<PredictionTileKey,Long> since = new HashMap<>();
+        final List<RendererTurn> middle = new ArrayList<>(), local = new ArrayList<>(), terrain = new ArrayList<>();
+
+        Map<PredictionTileKey,Long> ages() { return since; }
+
+        void keep(Input input, PredictionTileKey key) {
+            // Cache probes and upgrades temporarily hide a ready key from planning.
+            var age = input.smallSince().get(key);
+            if (age != null) since.put(key, age);
+        }
+
+        void offer(Input input, PredictionTileKey key, double distance, boolean preview, boolean refinement) {
+            long start = input.smallSince().getOrDefault(key, now);
+            since.put(key,start);
+            var items = refinement ? terrain
+                    : preview && distance >= 512D*512 && distance < 1024D*1024 ? middle : local;
+            items.add(new RendererTurn(key,start));
+        }
+
+        void finish(Input input) {
+            since = Map.copyOf(since);
+            var order = Comparator.comparingLong(RendererTurn::since)
+                    .thenComparingDouble(t -> PredictionWorkOrder.distanceSquared(t.key(),input.layout(),input.x(),input.z()))
+                    .thenComparingInt(t -> t.key().lod()).thenComparingInt(t -> t.key().tileX()).thenComparingInt(t -> t.key().tileZ());
+            middle.sort(order);
+            local.sort(order);
+            terrain.sort(order);
+        }
+    }
 
     /** Partition the existing hints. A key belongs to exactly one queue, so a
      * reserved turn can find its ring without walking past every nearer tile. */
@@ -153,7 +200,9 @@ final class PredictionVoxyWorkPreparation {
             return size;
         }
         boolean isEmpty() { return size() == 0; }
+        SmallWork small = new SmallWork();
         void clear() {
+            small = new SmallWork();
             for (var queue : queues) queue.clear();
             rotation = new PreviewRotation();
             mediumDue = false;
@@ -379,6 +428,10 @@ final class PredictionVoxyWorkPreparation {
             boolean dirty=input.dirty().contains(key), detail=group==0;
             var raw=tile==null ? null : tile.data().voxyTile;
             boolean allowed=raw!=null && (input.range()==null || input.range().allows(raw.baseX(),raw.baseZ(),raw.span()));
+            boolean small = key.lod() <= 2 && allowed && !dirty && !tile.scopeOnly()
+                    && input.coverageEstablished() && input.view() != null
+                    && !raw.surfaceComplete() && !raw.approximateDecorations();
+            if (small && input.pending().contains(key)) previews.small.keep(input,key);
             // Coverage-only leaves can lend one first preview, never extra
             // promotion, completion or refinement work to the ordinary lanes.
             if (group==3) {
@@ -390,6 +443,7 @@ final class PredictionVoxyWorkPreparation {
                     double distance=PredictionWorkOrder.distanceSquared(key,input.layout(),input.x(),input.z());
                     int ring=PredictionFarPolicy.firstRing(raw,band,distance,previews.parents.contains(key));
                     if(ring!=0)previews.insert(key,ring,new PredictionSurfaceQueue.Priority(band,distance));
+                    if (small && ring != 0) previews.small.offer(input,key,distance,true,false);
                 }
                 continue;
             }
@@ -414,6 +468,11 @@ final class PredictionVoxyWorkPreparation {
             if (!needsTerrain && !needsSurface) continue;
             int band=input.band(key);
             double distance=PredictionWorkOrder.distanceSquared(key,input.layout(),input.x(),input.z());
+            if (small && !scoped && band == PredictionWorkView.VISIBLE) {
+                if (needsSurface) previews.small.offer(input,key,distance,farPreview,false);
+                else if (needsTerrain && PredictionSurfaceRefinement.pending(tile))
+                    previews.small.offer(input,key,distance,false,true);
+            }
             if(needsTerrain) terrain.add(new Ranked(key,band,PredictionWorkOrder.coveragePriority(distance,
                     tile==null ? 0 : tile.cellAxis(),false,0,
                     PredictionWorkOrder.nearbyVisibleDetail(key,input.layout(),distance,band),
@@ -432,6 +491,7 @@ final class PredictionVoxyWorkPreparation {
         }
         var comparator=Comparator.comparingInt(Ranked::band).thenComparingInt(Ranked::priority).thenComparingDouble(Ranked::distance)
                 .thenComparingInt(r->r.key().lod()).thenComparingInt(r->r.key().tileX()).thenComparingInt(r->r.key().tileZ());
+        previews.small.finish(input);
         terrain.sort(comparator);
         // Keep original native request times across replans. Check the age at admission
         // so a stationary view needs no timer or fresh sort to become eligible.

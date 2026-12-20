@@ -241,7 +241,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     inputSnapshots.set(voxyDetailTargets),surfaceDesired,inputSnapshots.set(surfaceReady),inputSnapshots.set(dirtyTiles),
                     renderSnapshot(),viewBands,farDecorationRadius(), coverageEstablished(), rendererDemand, inputSnapshots.map(parentSince),
                     inputSnapshots.set(refinableSurfaces), decorationRange, inputSnapshots.set(pending),
-                    coverageEstablished() && workView != null ? ordinaryTargets.keySet() : Set.of()));
+                    coverageEstablished() && workView != null ? ordinaryTargets.keySet() : Set.of(),
+                    canopyWork.small.ages()));
         }
     }
 
@@ -1699,6 +1700,60 @@ public final class PredictionTileManager implements AutoCloseable {
         return result;
     }
 
+    private long nextSmallTurn;
+    private boolean smallTurn, preferMiddle = true;
+    private final int[] smallCursor = new int[3];
+    private final AtomicInteger activeSmallPreviews = new AtomicInteger();
+
+    // Spend at most one ordinary turn per burst. A stale head never requires
+    // a full queue walk. Global CPU refusal keeps its place for the next wake.
+    private Admission admitSmall(int cx, int cz, long until) {
+        var small = canopyWork.small;
+        for (int pass=0; pass<3; pass++) {
+            int lane = pass==2 || preferMiddle ? pass : 1-pass;
+            var turns = lane==0 ? small.middle : lane==1 ? small.local : small.terrain;
+            int limit = Math.min(8, turns.size());
+            for (int n=0; n<limit && System.nanoTime()<until; n++) {
+                if (smallCursor[lane] >= turns.size()) smallCursor[lane]=0;
+                var turn = turns.get(smallCursor[lane]);
+                if (System.nanoTime()-turn.since() < RENDERER_WAIT_NANOS) {
+                    smallCursor[lane]=0;
+                    break;
+                }
+                smallCursor[lane]++;
+                var key=turn.key();
+                var tile=ready.get(key);
+                if (tile==null || tile.scopeOnly() || !effectivelyDesired(key) || pending.contains(key)
+                        || dirtyTiles.contains(key) || captureHandoff.blocked(key) || !retryReady(key)
+                        || scheduledOccluded.contains(key) || occludedWork(key) || seamTarget(key)
+                        || classifyView(key)!=PredictionWorkView.VISIBLE || !decorationAllowed(key)
+                        || tile.data().voxyTile==null || tile.data().voxyTile.surfaceComplete()
+                        || tile.data().voxyTile.approximateDecorations()) continue;
+                boolean surface = lane!=2;
+                if (surface) {
+                    if (!visibleSurface(key) || !surfaceBuildReady(key)) continue;
+                } else if (!voxyDetail(key) || !PredictionSurfaceRefinement.pending(tile)
+                        || !terrainBuildNeeded(key) || surfaceBuildReady(key)) continue;
+                long before = generationEnqueues;
+                smallTurn=true;
+                Admission admission;
+                try { admission=enqueue(key,cx,cz,surface); }
+                finally { smallTurn=false; }
+                if (admission==Admission.CPU_BUSY) { smallCursor[lane]--; return admission; }
+                if (admission==Admission.QUEUED) {
+                    if (generationEnqueues!=before) {
+                        nextSmallTurn=generationEnqueues+NEAR_WORK_BURST;
+                        nearGenerationAdmissions++;
+                        if (surface) preferMiddle=lane!=0;
+                    }
+                    smallCursor[lane]=0;
+                    return admission;
+                }
+            }
+        }
+        return Admission.DEFERRED;
+    }
+
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
         if (!flightWork.isEmpty() && generationEnqueues>=nextFlightTurn) {
             var ahead=admitFlight(cx,cz,until);
@@ -1728,6 +1783,11 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!fair && coverage && System.nanoTime()<until) {
             var repair = repairHorizon(cx,cz);
             if (repair != Admission.DEFERRED) return repair == Admission.QUEUED;
+            if (!reserved && generationReady && !startupCacheActive() && workView!=null
+                    && buildFocus==null && generationEnqueues>=nextSmallTurn) {
+                var small = admitSmall(cx,cz,until);
+                if (small != Admission.DEFERRED) return small == Admission.QUEUED;
+            }
         }
         boolean stagedSurface = sampler.stagedSurface();
         if (!fair && (stagedSurface ? coverage || nearGenerationAdmissions == 0
@@ -2695,6 +2755,9 @@ public final class PredictionTileManager implements AutoCloseable {
         preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear(); preparedReclaim.clear();
         finishLastView("navigation");
         nearGenerationAdmissions=nearCacheAdmissions=fairGenerationLane=0;
+        nextSmallTurn=generationEnqueues;
+        preferMiddle=true;
+        java.util.Arrays.fill(smallCursor,0);
         clearValidatedReclaim(); reclaimTarget = reclaimAdmissionTarget = null; scheduledHints = Map.of();
         queuedRefresh = new Runnable[0]; queuedRefreshIndex = 0;
         for (var pool : List.of(executor, cacheExecutor)) {
@@ -5040,7 +5103,7 @@ public final class PredictionTileManager implements AutoCloseable {
         final boolean farCompletion;
         final boolean farPreview;
         final int previewRing;
-        boolean wide;
+        boolean wide, companion;
         final long viewGeneration = previewGeneration;
         final AtomicBoolean held = new AtomicBoolean(true);
         BuildSlots(boolean surface, boolean farCompletion, boolean farPreview, int previewRing) {
@@ -5054,7 +5117,8 @@ public final class PredictionTileManager implements AutoCloseable {
             if (surface) activeSurfaceBuilds.decrementAndGet();
             if (farCompletion) activeFarCompletions.decrementAndGet();
             if (wide) activeWidePreviews.decrementAndGet();
-            if (farPreview) activeFarPreviews.decrementAndGet();
+            if (companion) activeSmallPreviews.decrementAndGet();
+            else if (farPreview) activeFarPreviews.decrementAndGet();
             activeDetailBuilds.decrementAndGet();
         }
     }
@@ -5098,7 +5162,17 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         boolean edge = seamTurn && key.equals(seamPreviewKey) && seamPreviewPermit();
-        if (farPreview && !edge && activeFarPreviews.get() != 0 && (activeWidePreviews.get()!=0 || nearWaiting
+        // A small first cover can occupy one ordinary surface slot, even
+        // during a long wide merge. Leave the primary slot and seam eligible.
+        boolean companion = smallTurn && farPreview && key.lod()<=2;
+        boolean reserveEdge = surface && !seamTurn && (smallTurn || activeSmallPreviews.get()!=0)
+                && activeSurfaceBuilds.get()+1 >= surfaceLimit;
+        if (reserveEdge || companion && (activeSmallPreviews.get()!=0
+                || activeFarPreviews.get()!=activeWidePreviews.get())) {
+            admissionReasons[ADMIT_NO_SURFACE_SLOT].increment();
+            return null;
+        }
+        if (farPreview && !companion && !edge && activeFarPreviews.get() != 0 && (activeWidePreviews.get()!=0 || nearWaiting
                 || farTurnDue() || canopyWork.hasSmallerVisible(key.lod()))) {
             admissionReasons[ADMIT_NO_SURFACE_SLOT].increment();
             return null;
@@ -5113,8 +5187,10 @@ public final class PredictionTileManager implements AutoCloseable {
         activeDetailBuilds.incrementAndGet();
         if (surface) activeSurfaceBuilds.incrementAndGet();
         if (farCompletion) activeFarCompletions.incrementAndGet();
-        if (farPreview) activeFarPreviews.incrementAndGet();
+        if (companion) activeSmallPreviews.incrementAndGet();
+        else if (farPreview) activeFarPreviews.incrementAndGet();
         var slots = new BuildSlots(surface, farCompletion, farPreview, farPreview ? firstPreviewRing(key) : 0);
+        slots.companion = companion;
         slots.wide = wide;
         if (wide) activeWidePreviews.incrementAndGet();
         return slots;
@@ -6549,7 +6625,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 visibleSurfaceWork.remove(key);
                 canopyWork.remove(key);
             }
-            if (buildSlots!=null && buildSlots.farPreview) {
+            if (buildSlots!=null && buildSlots.farPreview && !buildSlots.companion) {
                 canopyAdmissions++;
                 canopyWork.mediumAdmitted(key,buildSlots.previewRing);
                 nextCanopyTurn=generationEnqueues+3;
