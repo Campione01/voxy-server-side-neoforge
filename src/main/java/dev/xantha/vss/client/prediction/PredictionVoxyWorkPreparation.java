@@ -78,6 +78,7 @@ final class PredictionVoxyWorkPreparation {
     static final class Previews {
         private final List<PredictionSurfaceQueue<PredictionTileKey>> queues = new ArrayList<>(1 + 3 * PreviewRotation.SIZES);
         private PreviewRotation rotation = new PreviewRotation();
+        private boolean mediumDue;
         private java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank;
 
         Previews(java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank) {
@@ -87,6 +88,7 @@ final class PredictionVoxyWorkPreparation {
         Previews replaceWith(Previews prepared) {
             prepared.rank = rank;
             prepared.rotation = rotation;
+            prepared.mediumDue = mediumDue;
             return prepared;
         }
         void add(PredictionTileKey key, PredictionVoxySource.Tile tile, boolean blocked) {
@@ -103,6 +105,7 @@ final class PredictionVoxyWorkPreparation {
         }
         void charge(PredictionTileKey key, int ring, int area) {
             rotation.charge(key.lod(), ring, area);
+            if (area > 0 && key.lod() >= 3) mediumDue = key.lod() == 4;
         }
         void published(int ring) { rotation.published(ring); }
         boolean hasSmallerVisible(int lod) {
@@ -132,6 +135,7 @@ final class PredictionVoxyWorkPreparation {
         void clear() {
             for (var queue : queues) queue.clear();
             rotation = new PreviewRotation();
+            mediumDue = false;
         }
         void candidates(java.util.function.Consumer<PredictionTileKey> sink) {
             for (var queue : queues) queue.forEach(sink);
@@ -143,6 +147,16 @@ final class PredictionVoxyWorkPreparation {
             int available = 0;
             for (int b = 1; b < queues.size(); b++) if (!queues.get(b).isEmpty()) available |= 1 << b;
             int selected = rotation.choose(available, start);
+            // The manager resumes an open region first. At the next fresh
+            // wide start, avoid chaining sixteen more L4 slices ahead of
+            // a visible four-slice L3 in the same or a closer ring.
+            if (mediumDue && selected != 0 && (selected-1) % PreviewRotation.SIZES == 2) {
+                int ring = 1 + (selected-1) / PreviewRotation.SIZES;
+                for (int r=1; r<=ring; r++) {
+                    var medium = queues.get(PreviewRotation.bucket(r,1)).peekFirst();
+                    if (medium != null) return medium;
+                }
+            }
             return selected == 0 ? null : queues.get(selected).peekFirst();
         }
         PredictionTileKey peekFirst() {

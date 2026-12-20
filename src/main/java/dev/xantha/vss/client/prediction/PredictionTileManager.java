@@ -1251,6 +1251,47 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ", plants=" + plants + ", promoted=" + seamAdmissions + ", " + memoryBudget.budgetSummary();
     }
 
+    // A stored preview proves coverage, not grid resolution. Also keep
+    // visible wide parents repairable after a capture invalidates their
+    // persisted copy, even if native demand has moved to the children.
+    // Keys only; bounded by residency, discarded on navigation or removal.
+    private final java.util.LinkedHashSet<PredictionTileKey> horizonRepairs = new java.util.LinkedHashSet<>();
+    private volatile PredictionTileKey repairing;
+    private long nextRepairTurn;
+
+    private boolean coarseHorizon(PredictionTile tile) {
+        return tile != null && tile.key().lod() == 2 && tile.cellAxis() < VssLodLayout.TILE_QUADS;
+    }
+
+    private Admission repairHorizon(int cx, int cz) {
+        if (horizonRepairs.isEmpty() || generationEnqueues < nextRepairTurn || !generationReady
+                || startupCacheActive() || workView == null || repairing != null && pending.contains(repairing))
+            return Admission.DEFERRED;
+        var key = horizonRepairs.removeFirst();
+        var tile = ready.get(key);
+        if (tile == null || tile.scopeOnly() || voxyOwnedTiles.contains(key)
+                || key.lod() >= layout.levelCount() || !decorationAllowed(key)
+                || !dirtyTiles.contains(key) && !coarseHorizon(tile)) return Admission.DEFERRED;
+        horizonRepairs.addLast(key);
+        if (pending.contains(key) || captureHandoff.blocked(key) || !retryReady(key)
+                || classifyView(key) != PredictionWorkView.VISIBLE
+                || PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)>2048D*2048D)
+            return Admission.DEFERRED;
+
+        // Borrow at most one ordinary admission per four, never a seam,
+        // canopy, first-coverage or reserved fairness turn. All normal
+        // leases, capture epochs and V13 validation still apply.
+        repairing = key;
+        long before = generationEnqueues;
+        Admission result = enqueue(key,cx,cz,false);
+        if (result != Admission.QUEUED) repairing = null;
+        else if (generationEnqueues != before) {
+            nextRepairTurn = generationEnqueues + NEAR_WORK_BURST;
+            nearGenerationAdmissions++;
+        }
+        return result;
+    }
+
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
         if (!flightWork.isEmpty() && generationEnqueues>=nextFlightTurn) {
             var ahead=admitFlight(cx,cz,until);
@@ -1277,6 +1318,10 @@ public final class PredictionTileManager implements AutoCloseable {
         // Reserve a close visible turn during initial coverage. Afterward, give
         // ordinary turns to visible terrain and keep the existing fair turn.
         boolean coverage = coverageEstablished();
+        if (!fair && coverage && System.nanoTime()<until) {
+            var repair = repairHorizon(cx,cz);
+            if (repair != Admission.DEFERRED) return repair == Admission.QUEUED;
+        }
         boolean stagedSurface = sampler.stagedSurface();
         if (!fair && (stagedSurface ? coverage || nearGenerationAdmissions == 0
                 : coverage && nearGenerationAdmissions == 0)) {
@@ -1690,7 +1735,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean effectivelyDesired(PredictionTileKey key) {
         if (key.lod() < 0 || key.lod() >= layout.levelCount()) return false;
         if (voxyOwnedTiles.contains(key)) return false;
-        if (voxyDetail(key)) return true;
+        if (voxyDetail(key) || key.equals(repairing) && pending.contains(key)) return true;
         return effectivelyDesired(desiredKeys, desiredGrace, key,
                 System.nanoTime(), DESIRED_GRACE_NANOS);
     }
@@ -2096,6 +2141,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     /** Navigation invalidates demand, never resident geometry or its content revision. */
     private synchronized void abandonOldViewWork() {
+        horizonRepairs.clear(); repairing = null;
         flight.reset(); flightWork=List.of(); nextFlightTurn=generationEnqueues;
         voxyDemandNeedsSync = true;
         voxySource.navigate(++navigationGeneration);
@@ -2553,7 +2599,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean idleWork(PredictionTileKey key) {
-        if (voxyDetail(key)) return false;
+        if (voxyDetail(key) || key.equals(repairing)) return false;
         if (!idleTargets.containsKey(key) || dirtyTiles.contains(key)
                 || PredictionWorkOrder.scoped(key, layout, buildFocus)) return false;
         PredictionTile tile = ready.get(key);
@@ -2965,6 +3011,8 @@ public final class PredictionTileManager implements AutoCloseable {
         } else if (tile.data().voxyTile != null && tile.data().voxyTile.surfaceComplete()
                 && !tile.data().voxyTile.needsDecorationRefinement() && !tile.data().weatherPending) surfaceReady.add(tile.key());
         else surfaceReady.remove(tile.key());
+        if (coarseHorizon(tile) && residentSurface.approximateDecorations()) horizonRepairs.add(tile.key());
+        else if (!coarseHorizon(tile)) horizonRepairs.remove(tile.key());
         dirtyTiles.remove(tile.key());
         derivedRefresh.remove(tile.key());
         localSurfaceEdits.remove(tile.key());
@@ -3113,6 +3161,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void releaseTileResources(PredictionTileKey key) {
+        horizonRepairs.remove(key);
         discardPreview(key);
         restoredSnow.remove(key);
         refinableSurfaces.remove(key);
@@ -3910,6 +3959,9 @@ public final class PredictionTileManager implements AutoCloseable {
             captureRefresh.changed(key, now);
             storedTiles.remove(key);
             markDirty(key,worldEdit?"capture-placement":"capture-grid");
+            var resident = ready.get(key);
+            if (resident != null && horizonKey(key) && resident.spacingBlocks() <= 16)
+                horizonRepairs.add(key);
             if (worldEdit) {
                 if (invalidatedSurfaces.add(key)) localSurfaceEdits.add(key);
                 surfaceReady.remove(key);
@@ -4624,7 +4676,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private int targetCellAxis(PredictionTileKey key) {
-        if (voxyDetail(key)) return layout.cellAxis(key.lod());
+        if (voxyDetail(key) || key.equals(repairing) && coarseHorizon(ready.get(key))) return layout.cellAxis(key.lod());
         // The immutable map remains valid while replanning rebuilds terrainLeaves.
         int target = terrainTargets.getOrDefault(key, sampler.initialTerrainCellAxis(key.lod()));
         if (mediumCoverage.frontier().contains(key)) target = Math.max(mediumAxis(key), target);
@@ -4801,6 +4853,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private synchronized void restoredViewTile(PredictionTile tile) {
+        if (coarseHorizon(tile)) horizonRepairs.add(tile.key());
         if (rejoin != null) rejoin.published(tile.key(),tile.data().voxyTile.hasVegetation());
     }
 
@@ -5690,6 +5743,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 backgroundPending.remove(key);
                 surfacePending.remove(key);
                 if (key.equals(seamPreviewKey)) seamPreviewKey = null;
+                if (key.equals(repairing)) repairing = null;
                 idlePending.remove(key);
                 refinementPending.remove(key);
                 cachePending.remove(key);
@@ -6332,6 +6386,7 @@ public final class PredictionTileManager implements AutoCloseable {
     @Override
     public synchronized void close() {
         if (!closed) rememberLastView();
+        horizonRepairs.clear(); repairing = null;
         finishLastView("close");
         resetPreviews();
         restoredSnow.clear();

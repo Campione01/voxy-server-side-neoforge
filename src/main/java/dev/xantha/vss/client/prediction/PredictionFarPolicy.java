@@ -12,6 +12,11 @@ final class PredictionFarPolicy {
         double distance=distanceSquared(cameraX,cameraZ,tile.baseX(),tile.baseZ(),tile.span());
         if(outside(distance,exactRadius)) return !tile.approximateDecorations()
                 ? !tile.surfaceComplete() : tile.needsDecorationRefinement();
+        // Restoring a fine grid can retain a much coarser template layer.
+        // Reproject once on the final L2 grid while exact placement catches up.
+        if (!scoped && distance > DIRECT_BLOCKS * DIRECT_BLOCKS && tile.key().lod() == 2
+                && tile.step() == 4 && tile.decorationStep() > 16
+                && tile.needsDecorationRefinement() && !tile.surfaceComplete()) return true;
         // Wide parents may be the only visible surface during bootstrap.
         // Admit their resident-column pass, not a full parent-wide world
         // sampler pass once the terrain reaches completion resolution.
