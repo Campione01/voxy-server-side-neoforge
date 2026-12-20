@@ -38,7 +38,7 @@ final class PredictionFarDecoration {
     void usePreviewGround(ClientColumnSample[] grid) {
         previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid);
     }
-    private void checkCurrent() {
+    void checkCurrent() {
         if (Thread.currentThread().isInterrupted() || (previewGround==null || (previewChecks++ & 63)==0) && !currentBuild.getAsBoolean())
             throw new java.util.concurrent.CancellationException("far decoration changed");
     }
@@ -63,6 +63,8 @@ final class PredictionFarDecoration {
     final java.nio.ByteBuffer proxyOutput=java.nio.ByteBuffer.allocateDirect(40).order(java.nio.ByteOrder.LITTLE_ENDIAN);
     final Set<PlacedFeature> replaced;
     final Map<Integer,List<Rule>> biomeRules;
+    private final PredictionFarPlanting.Catalog plantingCatalog;
+    private PredictionFarPlanting planting;
     final Map<PlacedFeature,List<Choice>> parsed;
     final Map<PlacementModifier,Double> densities;
     private PlacementContext slopeContext;
@@ -313,6 +315,7 @@ final class PredictionFarDecoration {
         this.environmentStep=environmentStep;
         context=sampler.decorationContext();
         replaced=Collections.newSetFromMap(new IdentityHashMap<>());
+        plantingCatalog = new PredictionFarPlanting.Catalog();
         biomeRules=new HashMap<>(); parsed=new IdentityHashMap<>(); densities=new IdentityHashMap<>(); templates=new IdentityHashMap<>(); audit=new ArrayList<>();
     }
 
@@ -327,6 +330,7 @@ final class PredictionFarDecoration {
 
     private void initializeBiomes() {
         var registry=context.decorationAccess().registryOrThrow(Registries.PLACED_FEATURE);
+        plantingCatalog.index(context);
         var names=context.cacheBiomes();
         // Let independent features request their templates in parallel. Completed rules
         // and captured templates stay in the catalog while resources are pending.
@@ -368,7 +372,9 @@ final class PredictionFarDecoration {
                 if(count<=0)continue;
                 boolean woody=choices.stream().anyMatch(c->c.models.stream().anyMatch(Template::woody));
                 String name=String.valueOf(registry.getKey(feature));
-                rules.add(new Rule(stringHash(name),count,choices,woody,chunkSlope(feature)));
+                var rule = new Rule(stringHash(name),count,choices,woody,chunkSlope(feature));
+                rules.add(rule);
+                if (woody) plantingCatalog.register(rule, feature);
                 replaced.add(feature);
             }
             if (!biomePending) biomeRules.put(index, List.copyOf(rules));
@@ -381,6 +387,7 @@ final class PredictionFarDecoration {
         sampler=model.sampler; context=model.context; proxyEnvironment=model.proxyEnvironment; environmentStep=model.environmentStep;
         replaced=model.replaced; biomeRules=model.biomeRules; parsed=model.parsed;
         densities=model.densities;
+        plantingCatalog=model.plantingCatalog;
         selections=model.selections;rotations=model.rotations;projections=model.projections;
         templates=model.templates; audit=model.audit;
     }
@@ -530,6 +537,19 @@ final class PredictionFarDecoration {
             }
             return out;
         }
+        var weighted = PredictionFarPlanting.branches(feature.config());
+        if (weighted != null) {
+            int total = 0;
+            for (var entry : weighted) total += entry.weight();
+            for (var entry : weighted) {
+                var choices = parsePlaced(entry.feature(),depth+1);
+                if (choices.isEmpty()) return List.of();
+                for (var choice : choices)
+                    out.add(new Choice(choice.feature,choice.weight*entry.weight()/total,choice.models));
+            }
+            plantingCatalog.branches.put(feature, weighted);
+            return out;
+        }
         List<Template> models=templates.computeIfAbsent(feature,this::capture);
         return models.isEmpty()?List.of():List.of(new Choice(feature,1,models));
     }
@@ -591,6 +611,7 @@ final class PredictionFarDecoration {
     }
 
     void reset() {
+        planting = null;
         woodyCount=anchors=selected=accepted=anchorSamples=emitted=tinyOmitted=0;
         acceptedByBiome.clear();groundByBiome.clear();
     }
@@ -632,14 +653,14 @@ final class PredictionFarDecoration {
         return new SelectionPage(cells,bytes);
     }
 
-    private static boolean supportsSoil(Template model,BlockState soil) {
+    static boolean supportsSoil(Template model,BlockState soil) {
         for(var predicate:model.soils)if(!predicate.matches(soil))return false;
         return true;
     }
 
     // A display column may end with a thin weather layer. Test the actual
     // supporting block, without removing snow or treating snow blocks as soil.
-    private BlockState previewSoil(int x, int z, int top, BlockState surface) {
+    BlockState previewSoil(int x, int z, int top, BlockState surface) {
         if (previewGround == null || !surface.is(Blocks.SNOW)) return surface;
         int cx = Math.clamp((x - displayGround.baseX()) / displayGround.step(), 0, displayGround.axis() - 1);
         int cz = Math.clamp((z - displayGround.baseZ()) / displayGround.step(), 0, displayGround.axis() - 1);
@@ -662,7 +683,13 @@ final class PredictionFarDecoration {
         int biome = previewGround == null ? ground.biomeIndex()
                 : previewGround.biomeAt(anchorX, anchorZ, ground.biomeIndex());
         int chosen=0;
+        if (!plantingCatalog.plans.isEmpty()) {
+            if (planting == null) planting = new PredictionFarPlanting(this, plantingCatalog, previewGround);
+            planting.collect(cx,cz,buffer.sites);
+            chosen = buffer.sites.size();
+        }
         if(ground.hasSurface() && !ground.hasFluid())for(var rule:biomeRules.getOrDefault(biome,List.of())) {
+            if (plantingCatalog.plans.containsKey(rule)) continue;
             // Each rule owns its random stream. A discarded rule cannot shift another tree.
             if(omitTiny && rule.tinyOnly)continue;
             long cellHash=mix(root^rule.salt);
@@ -699,7 +726,7 @@ final class PredictionFarDecoration {
         buffer.selected=chosen;
         return biome;
     }
-    private List<Span> rotated(Template model,int rotation) {
+    List<Span> rotated(Template model,int rotation) {
         if(rotation==0)return model.spans;
         return rotations.get(new RotationKey(model,rotation),()->{
             var result=new ArrayList<Span>(model.spans.size());
@@ -782,9 +809,9 @@ final class PredictionFarDecoration {
                 selected+=selection.selected;
                 candidates=selection.sites;
             }
-            if (biomeIndex<0) continue;
-            String biome=auditSites ? sampler.cacheBiomes().get(biomeIndex) : null;
-            if(auditSites)groundByBiome.merge(biome,1L,Long::sum);
+            if (biomeIndex<0 && candidates.isEmpty()) continue;
+            String biome=auditSites && biomeIndex>=0 ? sampler.cacheBiomes().get(biomeIndex) : null;
+            if(biome!=null)groundByBiome.merge(biome,1L,Long::sum);
             for(int i=0;i<candidates.size();i++) {
                 var site=candidates.get(i);
                 int x=site.x,z=site.z;
@@ -794,7 +821,7 @@ final class PredictionFarDecoration {
                 accepted++;
                 if(model.woody) {
                     woodyCount++;
-                    if(auditSites)acceptedByBiome.merge(biome,1L,Long::sum);
+                    if(biome!=null)acceptedByBiome.merge(biome,1L,Long::sum);
                 }
                 int rotation=(int)mix(site.id^41)&3;
                 if(auditSites)sites.add(site);
