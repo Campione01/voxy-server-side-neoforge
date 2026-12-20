@@ -99,6 +99,7 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
     private it.unimi.dsi.fastutil.ints.Int2ByteOpenHashMap undoColumnModes;
     private final java.util.Set<BlockPos> structureBlocks = new java.util.HashSet<>();
     private boolean transaction;
+    private boolean freezing;
     private boolean structureTransaction;
     private int writes;
     PredictionSnowDiagnostics.FeatureEvidence featureEvidence;
@@ -354,6 +355,8 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         structureTransaction = false;
     }
 
+    void beginFreeze() { freezing = true; }
+
     int featureWriteCount() { return writes; }
 
     void beginStructure() { beginFeature(); structureTransaction = true; }
@@ -383,6 +386,7 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         undo.clear();
         if (undoColumnModes != null) undoColumnModes.clear();
         transaction = false;
+        freezing = false;
     }
 
     private void rebuildChangedTops() {
@@ -470,6 +474,16 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         }
         if (!ensureCanWrite(pos)) {
             throw new LocalPlacementFailure("decoration write outside its bounded region");
+        }
+        // A sampled snowy cap already owns the terrain side texture. A second
+        // solid box would claim its entire coarse voxel. Keep newly frozen soil,
+        // previously placed supports and all actual material changes.
+        var snowy = net.minecraft.world.level.block.SnowyDirtBlock.SNOWY;
+        if (freezing && state.hasProperty(snowy) && state.getValue(snowy)
+                && !placed().containsKey(pos) && getBlockState(pos) == state.setValue(snowy, false)
+                && getBlockState(pos.above()).is(Blocks.SNOW)) {
+            var sample = columnActive(pos.getX(), pos.getZ());
+            if (sample.snow() && sample.surfaceY() == pos.getY()+1) return true;
         }
         if (++writes > MAX_WRITES) {
             throw new LocalPlacementFailure("decoration exceeded its work budget");
