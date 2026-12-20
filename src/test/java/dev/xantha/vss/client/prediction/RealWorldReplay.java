@@ -63,6 +63,8 @@ import static org.mockito.Mockito.*;
  * replay.formalFreeze=true runs the actual weather pass on snow-free region placements
  * for F and F0, measuring P1p/F/F0/settled in H and T at display steps 1, 2, 4 and 8.
  * Add replay.canopyMetrics=true for same-step crown hits and per-tile voxel residency.
+ * With those metrics, replay.columnDeltas=true also exports mapped H/T voxel columns
+ * for paired comparisons in columns-&lt;version&gt;.bin.gz.
  */
 @EnabledIfSystemProperty(named = "replay.out", matches = ".+")
 class RealWorldReplay {
@@ -792,6 +794,8 @@ class RealWorldReplay {
     private static final class Canopy {
         final int[] first, occupied, depth, air;
         final BitSet snowyCrowns;
+        int[] exportOffsets;
+        byte[] exportVoxels;
         Canopy(int size) {
             first = new int[size];
             Arrays.fill(first, Integer.MIN_VALUE);
@@ -801,6 +805,7 @@ class RealWorldReplay {
             air = new int[size];
         }
         void visit(int i, int y, int value) {
+            if (exportOffsets != null && exportOffsets[i] >= 0) exportVoxels[exportOffsets[i] + y] = (byte) value;
             if (occupied[i] == 0) {
                 // Until the highest leaf, remember the last snow voxel, even across a section boundary.
                 if (value == SNOW) first[i] = y;
@@ -852,6 +857,51 @@ class RealWorldReplay {
                 }
         for (int i = 0; i < crown.length; i++) if (crown[i] == -1) crown[i] = AIR;
         return new Lod(step, nx, nz, cls, top, crown, sections, canopy == null ? null : canopy.snowyCrowns);
+    }
+
+    // Capture the same section reads as metrics. Keep only this stage and step in memory.
+    private static Lod readStage(PredictionVoxySource source, String stage, Lod truth, DataOutputStream columns) throws IOException {
+        int step = truth.step();
+        if (columns == null) return read(source, step);
+        int y0 = Math.floorDiv(MIN_Y, 32 * step) * 32;
+        int height = (Math.floorDiv(TOP_Y - 1, 32 * step) + 1) * 32 - y0;
+        int size = truth.cls().length, count = 0;
+        var canopy = new Canopy(size);
+        var masks = new byte[size];
+        canopy.exportOffsets = new int[size];
+        Arrays.fill(canopy.exportOffsets, -1);
+        for (int i = 0; i < size; i++) {
+            if (truth.top()[i] == Integer.MIN_VALUE) continue;
+            int x = FX0 + i % truth.nx() * step, z = FZ0 + i / truth.nx() * step;
+            if (AREAS.get(0).contains(x, z)) masks[i] |= 1;
+            if (AREAS.get(1).contains(x, z)) masks[i] |= 2;
+            // y is the signed LOD voxel coordinate, including any section padding.
+            if (masks[i] != 0) canopy.exportOffsets[i] = count++ * height - y0;
+        }
+        canopy.exportVoxels = new byte[count * height];
+        var lod = read(source, step, canopy);
+        columns.writeUTF(stage);
+        columns.writeInt(step);
+        columns.writeInt(y0 * step);
+        columns.writeInt(height);
+        columns.writeInt(count);
+        for (int i = 0; i < size; i++) {
+            if (masks[i] == 0) continue;
+            columns.writeInt(FX0 + i % truth.nx() * step);
+            columns.writeInt(FZ0 + i / truth.nx() * step);
+            columns.writeByte(masks[i]);
+            writeSurface(columns, truth, i);
+            writeSurface(columns, lod, i);
+            columns.write(canopy.exportVoxels, canopy.exportOffsets[i] + y0, height);
+        }
+        return lod;
+    }
+
+    private static void writeSurface(DataOutputStream columns, Lod lod, int i) throws IOException {
+        columns.writeByte(lod.cls()[i]);
+        columns.writeInt(lod.top()[i]);
+        columns.writeByte(lod.crown()[i]);
+        columns.writeBoolean(lod.snowyCrowns().get(i));
     }
 
     // ------------------------------------------------------------------ metrics
@@ -1226,6 +1276,8 @@ class RealWorldReplay {
         var only = new HashSet<>(Arrays.asList(System.getProperty("replay.stages", "").split(",")));
         only.remove("");
         boolean formalFreeze = Boolean.getBoolean("replay.formalFreeze");
+        boolean columnDeltas = Boolean.getBoolean("replay.columnDeltas");
+        if (columnDeltas && !canopyMetrics) throw new IllegalArgumentException("Column deltas require replay.canopyMetrics=true");
         if (canopyMetrics && !formalFreeze) throw new IllegalArgumentException("Canopy metrics require replay.formalFreeze=true");
         var areas = formalFreeze ? AREAS.subList(0, 2) : AREAS;
         var steps = formalFreeze || compareDisplay ? new int[]{1, 2, 4, 8} : STEPS;
@@ -1317,7 +1369,9 @@ class RealWorldReplay {
 
         // The settled view holds the terrain parent and formal children.
         // FC is a distinct intermediate view, not a second set of settled trees.
-        try (var settled = new PredictionVoxySource()) {
+        try (var settled = new PredictionVoxySource();
+             var columns = columnDeltas ? new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(
+                     Files.newOutputStream(out.resolve("columns-" + version + ".bin.gz")), 65536), 65536)) : null) {
             settled.window(FAR_CAMERA.x(), FAR_CAMERA.z(), 32768);
             for (var stage : STAGES) {
                 if (!only.isEmpty() && !only.contains(stage.name())) continue;
@@ -1346,7 +1400,7 @@ class RealWorldReplay {
                     for (var p : published) boxes += p.display().features().size();
                     var lods = new LinkedHashMap<Integer, Lod>();
                     for (int displayStep : steps) {
-                        var lod = read(source, displayStep);
+                        var lod = readStage(source, stage.name(), truth.get(displayStep), columns);
                         lods.put(displayStep, lod);
                         stageShares(stageShares, stage.name(), lod, snowless);
                         for (var area : areas) metricLines.add(metrics(version, stage.name(), area, truth.get(displayStep), lod, canopyRows));
@@ -1376,7 +1430,7 @@ class RealWorldReplay {
             }
             if (only.isEmpty() || only.containsAll(List.of("P1p", "F", "F0"))) {
                 for (int displayStep : steps) {
-                    var lod = read(settled, displayStep);
+                    var lod = readStage(settled, "settled", truth.get(displayStep), columns);
                     stageShares(stageShares, "settled", lod, snowless);
                     if (snowless != null && displayStep == 1) {
                         exposedColours(truth.get(1), lod);
