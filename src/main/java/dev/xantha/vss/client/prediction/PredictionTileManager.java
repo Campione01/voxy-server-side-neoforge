@@ -1582,6 +1582,9 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Set<PredictionTileKey> cachePending = tileStates.flag(5);
     private final java.util.ArrayDeque<PredictionTileKey> cacheCandidates = new java.util.ArrayDeque<>();
     private final ArrayDeque<PredictionTileKey> horizonCandidates = new ArrayDeque<>();
+    private final ArrayDeque<PredictionTileKey> rejoinCandidates = new ArrayDeque<>();
+    private int rejoinBurst;
+    private long rejoinUntil;
     private int nearCacheAdmissions;
     private static final long STARTUP_CACHE_NANOS = 5_000_000_000L;
     private PredictionTileKey startupGenerationPending;
@@ -2105,6 +2108,7 @@ public final class PredictionTileManager implements AutoCloseable {
         displayGoals = Map.of();
         loadingDisplayProgress = PredictionLoadingProgress.INITIALIZING; loadingDisplayAt = 0; loadingDisplayCurrent = false;
         preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear(); preparedReclaim.clear();
+        rejoinCandidates.clear();
         nearGenerationAdmissions=nearCacheAdmissions=fairGenerationLane=0;
         clearValidatedReclaim(); reclaimTarget = reclaimAdmissionTarget = null; scheduledHints = Map.of();
         queuedRefresh = new Runnable[0]; queuedRefreshIndex = 0;
@@ -2217,6 +2221,7 @@ public final class PredictionTileManager implements AutoCloseable {
         int cx = Math.floorDiv((int) Math.floor(cameraX), 16), cz = Math.floorDiv((int) Math.floor(cameraZ), 16);
         if (diskCache != null && startupCacheState.equals("waiting")) {
             diskCache.startupOrigin(cameraX, cameraZ);
+            queueLastView(cameraX, cameraZ);
             startupCacheStarted = now;
             startupCacheState = "restoring";
         }
@@ -4686,13 +4691,94 @@ public final class PredictionTileManager implements AutoCloseable {
         return !cacheCandidates.isEmpty() && visibleCacheHole(cacheCandidates.getFirst());
     }
 
+    // Voxy may request last session's visible children only after the coarse
+    // ancestors arrive. Remember their coordinates, never their content or leases.
+    private record LastCoverage(PredictionDiskCache.Key key, double distance)
+            implements Comparable<LastCoverage> {
+        @Override public int compareTo(LastCoverage other) {
+            int c = Double.compare(distance, other.distance);
+            if (c == 0) c = Integer.compare(key.detail(), other.key.detail());
+            if (c == 0) c = Integer.compare(key.x(), other.key.x());
+            return c != 0 ? c : Integer.compare(key.z(), other.key.z());
+        }
+    }
+
+    private void rememberLastView() {
+        if (diskCache == null || ready.isEmpty()) return;
+        var near = new java.util.PriorityQueue<LastCoverage>();
+        var wide = new java.util.PriorityQueue<LastCoverage>();
+        for (var tile : ready.values()) {
+            var key = tile.key();
+            if (key.lod() > 4 || key.lod() >= layout.levelCount() || tile.scopeOnly()
+                    || dirtyTiles.contains(key) || voxyOwnedTiles.contains(key)
+                    || tile.data().voxyTile == null || !tile.data().voxyTile.hasVegetation()
+                    || classifyView(key) != PredictionWorkView.VISIBLE) continue;
+            double distance = PredictionWorkOrder.distanceSquared(key, layout, cameraBlockX, cameraBlockZ);
+            (horizonKey(key) ? wide : near).add(new LastCoverage(diskKey(key), distance));
+        }
+        var keys = new ArrayList<PredictionDiskCache.Key>();
+        while (!near.isEmpty() || !wide.isEmpty()) {
+            boolean ancestor = near.isEmpty() || !wide.isEmpty() && keys.size() % (NEAR_WORK_BURST+1) == NEAR_WORK_BURST;
+            keys.add((ancestor ? wide : near).remove().key());
+        }
+        diskCache.rememberView((int)Math.floor(cameraBlockX), (int)Math.floor(cameraBlockZ), keys);
+    }
+
+    private void queueLastView(double x, double z) {
+        var prior = diskCache.previousView(x, z);
+        if (prior.isEmpty()) return;
+        rejoinUntil = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
+        double radius = Math.min(layout.maxDistanceBlocks(), decorationRange.radius());
+        var probes = new ArrayList<PredictionDiskCache.Key>();
+        for (var k : prior) {
+            var key = new PredictionTileKey(dimension, k.x(), k.z(), k.detail());
+            if (k.detail() >= layout.levelCount() || !decorationRange.enabled()
+                    || PredictionWorkOrder.distanceSquared(key, layout, x, z) > radius*radius
+                    || classifyView(key) != PredictionWorkView.VISIBLE) continue;
+            rejoinCandidates.addLast(key);
+            probes.add(k);
+        }
+        diskCache.probeTerrain(probes, probes.size());
+    }
+
+    private boolean restoreLastView(int cx, int cz) {
+        var key = rejoinCandidates.removeFirst();
+        if (ready.containsKey(key) || pending.contains(key) || dirtyTiles.contains(key)
+                || voxyOwnedTiles.contains(key) || scheduledOccluded.contains(key)
+                || classifyView(key) != PredictionWorkView.VISIBLE) return false;
+        var record = diskKey(key);
+        if (diskCache.terrainProbePending(record)) {
+            rejoinCandidates.addLast(key);
+            return false;
+        }
+        if (diskCache.cachedTerrainHint(record).voxelQuality() == 0) return false;
+        // Only a real header can earn the usual short demand grace. The worker
+        // still checks identity, the current capture epoch and range at publish.
+        if (enqueue(key, cx, cz, false, true) == Admission.QUEUED) {
+            desiredGrace.put(key, System.nanoTime());
+            rejoinBurst++;
+            return true;
+        }
+        rejoinCandidates.addLast(key);
+        return false;
+    }
+
     private synchronized void restoreCached(int centerChunkX, int centerChunkZ) {
         if (!admissionBatch) cachePending.retainAll(pending);
         int inspected = 0;
         int maxInspected = 32;
         long until = System.nanoTime() + 250_000L;
-        while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT && !restoreQueueEmpty()
+        if (!rejoinCandidates.isEmpty() && System.nanoTime() - rejoinUntil >= 0) rejoinCandidates.clear();
+        int prior = rejoinCandidates.size();
+        while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT
                 && inspected++ < maxInspected && System.nanoTime() < until) {
+            // Independent of planner refreshes and the five-second generation
+            // head start. Give ordinary holes at least one in three turns.
+            if (prior > 0 && (rejoinBurst < 2 || restoreQueueEmpty())) {
+                prior--;
+                if (restoreLastView(centerChunkX, centerChunkZ) || restoreQueueEmpty()) continue;
+            }
+            if (restoreQueueEmpty()) break;
             // Preserve the three nearby admissions across schedule refreshes.
             // Prefer the nearest visible wide hole over the arbitrary queue tail.
             boolean horizon = !horizonCandidates.isEmpty()
@@ -4705,6 +4791,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 cacheCandidates.addLast(key);
                 continue;
             }
+            rejoinBurst = 0;
             if (effectivelyDesired(key) && !pending.contains(key)) {
                 enqueue(key, centerChunkX, centerChunkZ, false, true);
                 if (cachePending.contains(key)) nearCacheAdmissions = horizon || fair ? 0 : nearCacheAdmissions+1;
@@ -5169,7 +5256,8 @@ public final class PredictionTileManager implements AutoCloseable {
                             reservation.completeBuild(completed.retainedHeapBytes(), 0, false);
                             reservation = null;
                             if(promote)flightExactPromotions.increment();
-                            if (complete || approximateSurface && surfaceVoxels.levels() != null)
+                            if (complete || approximateSurface && (surfaceVoxels.levels() != null
+                                    || PredictionVoxelCache.finePreview(surfaceVoxels)))
                                 persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                             builtTiles.incrementAndGet();
                         }
@@ -6151,6 +6239,8 @@ public final class PredictionTileManager implements AutoCloseable {
 
     @Override
     public synchronized void close() {
+        if (!closed) rememberLastView();
+        rejoinCandidates.clear();
         resetPreviews();
         restoredSnow.clear();
         dispatch.close();

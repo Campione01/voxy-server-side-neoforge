@@ -498,6 +498,7 @@ final class PredictionDiskCache implements AutoCloseable {
             maintenanceAtOpen = shared.regions.compactionStats();
             shared.owner = this;
         }
+        previousView = RejoinView.read(root, fingerprint);
         // Inspect existing regions after the initial world load, without adding to login latency.
         COMPACTIONS.schedule(() -> {
             if (!maintenanceCurrent()) return;
@@ -1054,8 +1055,70 @@ final class PredictionDiskCache implements AutoCloseable {
         return near;
     }
 
+    // A bounded priority hint, never proof of presence, validity or ownership.
+    // Keep it independent of the voxel database and its native schema.
+    private final RejoinView previousView;
+    private record RejoinView(int x, int z, List<Key> keys) {
+        static final int LIMIT = 2048;
+        static final int MAGIC = 0x56535231;
+        static final String FILE = "last-view-v1.bin";
+        static final RejoinView EMPTY = new RejoinView(0, 0, List.of());
+
+        static RejoinView read(Path root, long fingerprint) {
+            var path = root.resolve(FILE);
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return EMPTY;
+            try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
+                if (in.readInt() != MAGIC || in.readLong() != fingerprint) return EMPTY;
+                int x = in.readInt(), z = in.readInt(), count = in.readInt();
+                if (count < 1 || count > LIMIT) return EMPTY;
+                var keys = new LinkedHashSet<Key>();
+                for (int i = 0; i < count; i++) {
+                    int tx = in.readInt(), tz = in.readInt(), lod = in.readUnsignedByte();
+                    if (lod > 4 || Math.abs((long)tx << (6 + lod)) > 30_001_024L
+                            || Math.abs((long)tz << (6 + lod)) > 30_001_024L) return EMPTY;
+                    keys.add(Key.terrain(tx, tz, lod));
+                }
+                return in.read() == -1 ? new RejoinView(x, z, List.copyOf(keys)) : EMPTY;
+            } catch (IOException ignored) {
+                return EMPTY; // A truncated hint falls back to ordinary probes.
+            }
+        }
+    }
+
+    List<Key> previousView(double x, double z) {
+        return Math.hypot(x - previousView.x(), z - previousView.z()) <= 128
+                ? previousView.keys() : List.of();
+    }
+
+    void rememberView(int x, int z, List<Key> keys) {
+        if (keys.isEmpty() && previousView.keys().isEmpty()) return;
+        var limited = List.copyOf(keys.subList(0, Math.min(RejoinView.LIMIT, keys.size())));
+        COMMITS.execute(new ViewWrite(new RejoinView(x, z, limited)));
+    }
+
+    private final class ViewWrite implements Runnable {
+        private final RejoinView view;
+        ViewWrite(RejoinView view) { this.view = view; }
+        @Override public void run() {
+            synchronized (shared) { if (shared.owner != PredictionDiskCache.this || closed) return; }
+            try {
+                Files.createDirectories(root);
+                try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(
+                        root.resolve(RejoinView.FILE), StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS)))) {
+                    out.writeInt(RejoinView.MAGIC);
+                    out.writeLong(fingerprint);
+                    out.writeInt(view.x()); out.writeInt(view.z()); out.writeInt(view.keys().size());
+                    for (var key : view.keys()) {
+                        out.writeInt(key.x()); out.writeInt(key.z()); out.writeByte(key.detail());
+                    }
+                }
+            } catch (IOException failure) { error(failure); }
+        }
+    }
+
     void prime(int x, int z) {
-        List<Key> nearby = new ArrayList<>();
+        List<Key> nearby = new ArrayList<>(previousView(x, z));
         int horizon = Math.clamp(VSSClientConfig.CONFIG.predictionDistanceBlocks,
                 VSSClientConfig.MIN_PREDICTION_DISTANCE_BLOCKS, VSSClientConfig.MAX_PREDICTION_DISTANCE_BLOCKS);
         for (int lod = 0; ; lod++) {

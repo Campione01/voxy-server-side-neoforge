@@ -1,0 +1,111 @@
+package dev.xantha.vss.client.prediction;
+
+import static dev.xantha.vss.client.prediction.PredictionPlanningTestSupport.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import dev.xantha.vss.client.prediction.PredictionTileManager.*;
+import dev.xantha.vss.client.prediction.PredictionVoxySource.*;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.io.*;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+
+@SuppressWarnings("unchecked")
+class PredictionRejoinViewTest {
+    @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
+    @AfterEach void cleanup() throws Exception { PredictionCacheTestFiles.awaitBackgroundClose(); }
+    @TempDir Path directory;
+    private static final PredictionDecorationRange FULL = new PredictionDecorationRange(true, 8192, 0, 0);
+
+    private static PredictionTile fine(int lod) {
+        var key = new PredictionTileKey(Level.OVERWORLD, -1, 2, lod);
+        var tile = PredictionVoxelCacheTest.tile(key, 64, false);
+        var raw = tile.data().voxyTile;
+        tile.data().voxyTile = new Tile(key, raw.baseX(), raw.baseZ(), raw.span(), raw.axis(), raw.step(),
+                raw.columns(), raw.features(), raw.terrainBytes(), false, 1, null, true, raw.step(), 1, null);
+        return tile;
+    }
+
+    @Test void fineTemplatesKeepTheirSingleLayerAndClippedCopiesStayTerrainOnly() throws Exception {
+        byte[] id = new byte[32];
+        try (var disk = new PredictionDiskCache(directory, 77)) {
+            for (int lod = 0; lod <= 1; lod++) {
+                var tile = fine(lod);
+                var saved = PredictionVoxelCache.persistable(tile, FULL);
+                assertTrue(saved.data().voxyTile.approximateDecorations());
+                var edge = new PredictionDecorationRange(true, 8, 0, 0);
+                assertFalse(PredictionVoxelCache.persistable(tile, edge).data().voxyTile.hasVegetation());
+                try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-1, 2, lod))) {
+                    assertTrue(disk.writeVoxelsLater(lease, saved, 3, id).get(10, TimeUnit.SECONDS));
+                    var restored = disk.readVoxels(lease, tile.key(), 3, id).voxels();
+                    assertEquals(tile.data().voxyTile.features(), restored.features());
+                    assertEquals(1, restored.templateFeatures());
+                    assertEquals(1 << lod, restored.decorationStep());
+                    assertTrue(restored.approximateDecorations());
+                    assertFalse(restored.surfaceComplete());
+                    assertNull(restored.levels());
+                }
+            }
+        }
+    }
+
+    private static PredictionTileManager manager(ClientTerrainSampler sampler, PredictionDiskCache disk) throws Exception {
+        var manager = new PredictionTileManager(Level.OVERWORLD, sampler,
+                new PredictionMemoryBudget(512L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1), disk);
+        set(manager, "decorationRange", FULL);
+        set(manager, "unifiedVoxy", true);
+        return manager;
+    }
+
+    @Test void lastViewRestoresBeforeNativeDemandEvenAfterStartupTimeout() throws Exception {
+        var profile = new DimensionProfile(Level.OVERWORLD.location(), 42L, -64, 384, "noise", "overworld", 77);
+        var sampler = new ClientTerrainSampler(42L, profile) {
+            @Override boolean supportsFarDecorations() { return true; }
+            @Override public ClientColumnSample samplePreview(int x, int z, int step) {
+                throw new AssertionError("rejoin must not sample terrain");
+            }
+        };
+        var tile = fine(0);
+        var disk = new PredictionDiskCache(directory, 77);
+        try (var first = manager(sampler, disk);
+             var lease = disk.lease(PredictionDiskCache.Key.voxels(-1, 2, 0))) {
+            assertTrue(disk.writeVoxelsLater(lease, tile, (int)get(first, "surfaceSettings"),
+                    PredictionVoxelCache.identity(sampler)).get(10, TimeUnit.SECONDS));
+            ((Map<PredictionTileKey,PredictionTile>)get(first,"ready")).put(tile.key(), tile);
+        }
+        var next = new PredictionDiskCache(directory, 77);
+        try (var second = manager(sampler, next)) {
+            assertEquals(List.of(PredictionDiskCache.Key.terrain(-1, 2, 0)), next.previousView(0, 0));
+            assertTrue(next.previousView(500, 500).isEmpty());
+            set(second, "startupCacheState", "timeout");
+            var queue = PredictionTileManager.class.getDeclaredMethod("queueLastView", double.class, double.class);
+            queue.setAccessible(true);
+            queue.invoke(second, 0., 0.);
+            next.flush();
+            assertTrue(((Set<?>)get(second, "desiredKeys")).isEmpty());
+            var restore = PredictionTileManager.class.getDeclaredMethod("restoreCached", int.class, int.class);
+            restore.setAccessible(true);
+            for (int i = 0; i < 8 && !((Deque<?>)get(second,"rejoinCandidates")).isEmpty(); i++)
+                restore.invoke(second, 0, 0);
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (second.pendingCount() > 0 && System.nanoTime() < until) Thread.sleep(5);
+            assertEquals(0, second.pendingCount());
+            assertEquals(1, second.readyTiles().size());
+            var raw = second.readyTiles().iterator().next().data().voxyTile;
+            assertEquals(1, raw.templateFeatures());
+            assertEquals(tile.data().voxyTile.features(), raw.features());
+        }
+    }
+
+    @Test void interruptedHintsCannotGrantDemand() throws Exception {
+        java.nio.file.Files.write(directory.resolve("last-view-v1.bin"), new byte[]{0x56,0x53,0x52,0x31});
+        try (var disk = new PredictionDiskCache(directory, 77)) {
+            assertTrue(disk.previousView(0, 0).isEmpty());
+        }
+    }
+}

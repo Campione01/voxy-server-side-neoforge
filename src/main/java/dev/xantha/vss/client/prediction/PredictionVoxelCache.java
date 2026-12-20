@@ -149,7 +149,19 @@ final class PredictionVoxelCache {
                 && Objects.equals(a.levels(), b.levels()) && a.boxes().equals(b.boxes());
     }
 
-    // Only the layered mesh format can reproduce the actual display at all steps.
+    // Steps 1 and 2 have just the main template layer. Keep their two empty
+    // V13 reduction slots explicit; an absent coarse reduction is still unsafe.
+    static boolean finePreview(PredictionVoxySource.Tile tile) {
+        return tile.approximateDecorations() && tile.levels() == null
+                && (tile.decorationStep() == 1 || tile.decorationStep() == 2)
+                && tile.decorationStep() >= tile.step() && tile.templateFeatures() > 0
+                && tile.boxCount() <= MAX_FEATURES;
+    }
+
+    private static boolean persistablePreview(PredictionVoxySource.Tile tile) {
+        return finePreview(tile) || layered(tile);
+    }
+
     private static boolean layered(PredictionVoxySource.Tile tile) {
         return tile.approximateDecorations() && tile.levels() != null && tile.span() <= 1024
                 && tile.boxCount() <= MAX_FEATURES;
@@ -158,7 +170,7 @@ final class PredictionVoxelCache {
     static PredictionTile persistable(PredictionTile tile, PredictionDecorationRange window) {
         var data = tile.data();
         var voxels = data.voxyTile;
-        if (layered(voxels) && window.contains(voxels.baseX(), voxels.baseZ(), voxels.span())
+        if (persistablePreview(voxels) && window.contains(voxels.baseX(), voxels.baseZ(), voxels.span())
                 && !PredictionDecorationRange.partial(voxels) && reproducibleSlope(voxels, tile.samples())) return tile;
         if (!voxels.approximateDecorations() && (!(voxels.surfaceComplete() || voxels.hasVegetation())
                 || window.contains(voxels.baseX(), voxels.baseZ(), voxels.span()))) return tile;
@@ -182,6 +194,7 @@ final class PredictionVoxelCache {
 
     // The reader rebuilds a saved slope from the saved samples.
     private static boolean reproducibleSlope(PredictionVoxySource.Tile voxels, ClientColumnSample[] samples) {
+        if (finePreview(voxels)) return true;
         var surface = voxels.levels().surface();
         return surface == null || voxels.step() != voxels.decorationStep()
                 || surface.derivedFrom(voxels.axis(), voxels.step(), samples);
@@ -302,7 +315,7 @@ final class PredictionVoxelCache {
     static void write(DataOutputStream out, Data data, int settings, byte[] identity, byte[] catalog,
                       PredictionDiskCache disk) throws IOException {
         var tile = data.voxels();
-        if (tile.approximateDecorations() && !layered(tile)) throw new IOException("Unversioned approximation");
+        if (tile.approximateDecorations() && !persistablePreview(tile)) throw new IOException("Unversioned approximation");
         out.writeInt(tile.axis()); // The region index can probe this without decompressing the record.
         out.writeInt(settings); out.write(identity);
         out.writeBoolean(catalog != null); if (catalog != null) out.write(catalog);
@@ -313,7 +326,7 @@ final class PredictionVoxelCache {
     static void writeAndDigest(DataOutputStream out, Data data, int settings, byte[] identity, byte[] catalog,
                                PredictionDiskCache disk, PredictionVoxelData payload) throws IOException {
         var tile = data.voxels();
-        if (tile.approximateDecorations() && !layered(tile)) throw new IOException("Unversioned approximation");
+        if (tile.approximateDecorations() && !persistablePreview(tile)) throw new IOException("Unversioned approximation");
         out.writeInt(tile.axis()); out.writeInt(settings); out.write(identity);
         out.writeBoolean(catalog != null); if (catalog != null) out.write(catalog);
         try {
@@ -341,7 +354,7 @@ final class PredictionVoxelCache {
         var boxes=tile.boxes();
         for (int i=0;i<boxes.size();i++) states.computeIfAbsent(boxes.state(i), ignored -> states.size());
         var levels = tile.levels();
-        if (tile.approximateDecorations()) {
+        if (tile.approximateDecorations() && levels != null) {
             for (var layer : List.of(levels.eight(), levels.sixteen()))
                 for (int i = 0; i < layer.size(); i++) states.computeIfAbsent(layer.state(i), ignored -> states.size());
         }
@@ -382,6 +395,12 @@ final class PredictionVoxelCache {
         if (tile.approximateDecorations()) {
             out.writeInt(tile.decorationStep());
             out.writeInt(tile.templateFeatures());
+            if (levels == null) {
+                out.writeBoolean(false);
+                out.writeInt(0);
+                out.writeInt(0);
+                return;
+            }
             // A retained preview from a coarser terrain grid no longer offsets this grid.
             out.writeBoolean(levels.surface() != null && tile.step() == tile.decorationStep());
             for (var layer : List.of(levels.eight(), levels.sixteen())) {
@@ -594,12 +613,15 @@ final class PredictionVoxelCache {
             preview = in.readInt();
             templates = count(in.readInt(), features - cities);
             boolean slope = in.readBoolean();
-            if (span > 1024 || preview < 4 || preview > 128 || (preview & (preview - 1)) != 0
+            if (span > 1024 || preview < 1 || preview > 128 || (preview & (preview - 1)) != 0
                     || preview < step || slope && preview != step) throw new IOException("Invalid preview grid");
             int[] range = {Integer.MAX_VALUE, Integer.MIN_VALUE};
             var eight = readLayer(in, states, span, 8, MAX_FEATURES - features, range);
             var sixteen = readLayer(in, states, span, 16, MAX_FEATURES - features - eight.size(), range);
-            levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
+            if (preview < 4) {
+                if (slope || templates == 0 || eight.size() != 0 || sixteen.size() != 0)
+                    throw new IOException("Invalid fine preview");
+            } else levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
         }
         if (in.read() != -1) throw new IOException("voxel record has trailing data");
