@@ -7,6 +7,11 @@ import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionPro
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.BiConsumer;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.LevelSimulatedReader;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.FoliagePlacer;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.util.valueproviders.UniformInt;
@@ -35,10 +40,14 @@ class PredictionPlantingBoundaryTest {
     private static Fixture fixture(boolean vanilla) {
         TerrainPredictionFixtures.bootstrap();
         FarVanillaTags.bootstrap();
+        return fixture(vanilla, new StraightTrunkPlacer(6,3,3));
+    }
+
+    private static Fixture fixture(boolean vanilla, StraightTrunkPlacer trunk) {
         long seed = 20261216;
         // Same height and foliage draws as the captured larch.
         var tree = new TreeConfiguration.TreeConfigurationBuilder(BlockStateProvider.simple(Blocks.SPRUCE_LOG),
-                new StraightTrunkPlacer(6,3,3),BlockStateProvider.simple(Blocks.SPRUCE_LEAVES),
+                trunk,BlockStateProvider.simple(Blocks.SPRUCE_LEAVES),
                 new SpruceFoliagePlacer(UniformInt.of(2,3), UniformInt.of(1,2), UniformInt.of(1,2)),
                 new TwoLayersFeatureSize(2,0,2)).build();
         Holder<ConfiguredFeature<?,?>> spruce = vanilla
@@ -102,6 +111,34 @@ class PredictionPlantingBoundaryTest {
                 int i=PredictionTreeModels.variant(20261216L,new BlockPos(root.x(),root.y(),root.z()));
                 assertSame(models.get(i),root.model(), "wrong spruce variant at "+root.x()+","+root.z());
             }
+        }
+    }
+
+    @Test void aPeatReplacementMustNotBecomeACrownFilter() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var trunk = new StraightTrunkPlacer(6,3,3) {
+            @Override public List<FoliagePlacer.FoliageAttachment> placeTrunk(
+                    LevelSimulatedReader level, BiConsumer<BlockPos, BlockState> write,
+                    RandomSource random, int height, BlockPos origin, TreeConfiguration config) {
+                // A real site condition, evaluated before the dirt writer.
+                if (level.isStateAtPosition(origin.below(), s -> s.is(Blocks.SAND))) return List.of();
+                return super.placeTrunk(level, (pos, state) -> {
+                    // Like RU, inspect the previous substrate inside setDirtAt.
+                    if (pos.equals(origin.below()) && level.isStateAtPosition(pos, s -> s.is(Blocks.ROOTED_DIRT)))
+                        state = Blocks.ROOTED_DIRT.defaultBlockState();
+                    write.accept(pos, state);
+                }, random, height, origin, config);
+            }
+        };
+        var data = fixture(false, trunk);
+        var templates = data.catalog.templates.get(data.spruce.value());
+        assertFalse(templates.isEmpty());
+        for (var tree : templates) {
+            assertTrue(PredictionFarDecoration.supportsSoil(tree, Blocks.ROOTED_DIRT.defaultBlockState()),
+                    "a substrate-specific dirt write cannot veto the crown");
+            assertFalse(PredictionFarDecoration.supportsSoil(tree, Blocks.SAND.defaultBlockState()),
+                    "a true site condition must still reject sand");
         }
     }
 
