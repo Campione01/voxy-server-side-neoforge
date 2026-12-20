@@ -58,6 +58,26 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
         final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
         final IdentityHashMap<Biome,Integer> indices = new IdentityHashMap<>();
+        private final Map<Integer,Plan[]> byBiome = new HashMap<>();
+        private final Map<Integer,List<Rule>> grid = new HashMap<>();
+
+        void split(int biome, List<Rule> rules) {
+            var scheduled = new TreeMap<Integer,Plan>();
+            var remaining = new ArrayList<Rule>();
+            for (var rule : rules) {
+                var p = plans.get(rule);
+                if (p == null) remaining.add(rule);
+                else scheduled.put(p.index,p);
+            }
+            byBiome.put(biome,scheduled.values().toArray(new Plan[0]));
+            grid.put(biome,List.copyOf(remaining));
+        }
+
+        List<Rule> gridRules(int biome, Map<Integer,List<Rule>> rules) {
+            var remaining = grid.get(biome);
+            return remaining == null ? rules.getOrDefault(biome,List.of()) : remaining;
+        }
+
         private final Map<PlacedFeature,Integer> order = new HashMap<>();
         void index(ClientTerrainSampler context) {
             if (!order.isEmpty()) return;
@@ -95,7 +115,10 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     private final WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0));
     private final LongOpenHashSet visited = new LongOpenHashSet();
     private final Long2ObjectOpenHashMap<List<Anchor>> buckets = new Long2ObjectOpenHashMap<>();
-    private final TreeMap<Integer,Plan> features = new TreeMap<>();
+    private final TreeMap<Integer,Plan> mixed = new TreeMap<>();
+    private Plan[] first;
+    private int previousBiome;
+    private final IdentityHashMap<Template,Footprint[]> footprints = new IdentityHashMap<>();
     private final int[] tops = new int[256];
     private final BlockState[] cover = new BlockState[256];
     private final BlockState[] stems = new BlockState[256];
@@ -124,7 +147,9 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
 
     private void generate(int x, int z) {
         bx=x; bz=z;
-        features.clear();
+        mixed.clear();
+        first=null;
+        previousBiome=Integer.MIN_VALUE;
         Arrays.fill(cover,null);
         Arrays.fill(stems,null);
         Arrays.fill(terrain,null);
@@ -143,28 +168,45 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             for (int dz=0; dz<=15; dz+=5) for (int dx=0; dx<=15; dx+=5)
                 gather(x+dx,z+dz,preview.sample(x+dx,z+dz));
         }
-        if (features.isEmpty()) return;
+        if (first==null) return;
         long seed = random.setDecorationSeed(getSeed(),x,z);
         var origin = new BlockPos(x,session.sampler.profile().minY(),z);
-        for (var rule : features.values()) {
-            session.checkCurrent();
-            plan=rule;
-            attempt=0;
-            random.setFeatureSeed(seed,rule.index,9);
-            visit(rule.feature,origin);
+        if (mixed.isEmpty()) {
+            for (var rule : first) plant(rule,seed,origin);
+        } else {
+            for (var rule : mixed.values()) plant(rule,seed,origin);
         }
+    }
+
+    private void plant(Plan rule, long seed, BlockPos origin) {
+        session.checkCurrent();
+        plan=rule;
+        attempt=0;
+        random.setFeatureSeed(seed,rule.index,9);
+        visit(rule.feature,origin);
     }
 
     private void gather(int x, int z, ClientColumnSample ground) {
         if (!ground.hasSurface()) return;
         int biome = biomeAt(x,z,ground);
-        for (var rule : session.biomeRules.getOrDefault(biome,List.of())) {
-            var p = catalog.plans.get(rule);
-            if (p != null) features.put(p.index,p);
+        if (biome==previousBiome) return;
+        previousBiome=biome;
+        var rules = catalog.byBiome.get(biome);
+        if (rules==null || rules.length==0) return;
+        // Single-biome chunks can use the sorted catalog array directly.
+        // For A,B,A the last A must still win repeated feature indices.
+        if (first==null) first=rules;
+        else if (first!=rules || !mixed.isEmpty()) {
+            if (mixed.isEmpty()) for (var p : first) mixed.put(p.index,p);
+            for (var p : rules) mixed.put(p.index,p);
         }
     }
 
     private void visit(PlacedFeature feature, BlockPos origin) {
+        if (feature.placement().isEmpty()) {
+            select(feature.feature().value(),origin);
+            return;
+        }
         var context = new PlacementContext(this,session.context.generatorContext(),Optional.of(plan.feature));
         PredictionPlacementExecutor.visit(feature,context,random,origin,
                 pos -> select(feature.feature().value(),pos));
@@ -219,20 +261,50 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         buckets.computeIfAbsent(key,ignored -> new ArrayList<>()).add(root);
         // A tree may extend across chunk boundaries in the output. Only its
         // own source's heightmap observes it during this phase.
-        for (var span : session.rotated(model,rotation)) {
+        var footprint = footprint(model,rotation);
+        for (var span : footprint.canopy) {
             int at=slot(x+span.x(),z+span.z());
-            if (at<0 || !span.state().blocksMotion()) continue;
+            if (at<0) continue;
             int top=y+span.top();
-            if (span.state().is(BlockTags.LOGS) && span.bottom()==0) {
-                stems[at]=span.state();
-                stemBase[at]=y;
-                stemTop[at]=top;
-            }
             if (cover[at]==null || top>tops[at]) {
                 cover[at]=span.state();
                 tops[at]=top;
             }
         }
+        for (var stem : footprint.bases) {
+            int at=slot(x+stem.x(),z+stem.z());
+            if (at<0) continue;
+            stems[at]=stem.state();
+            stemBase[at]=y;
+            stemTop[at]=y+stem.top();
+        }
+    }
+
+    private record Footprint(Span[] canopy, Span[] bases) {}
+
+    private Footprint footprint(Template model,int rotation) {
+        var turns = footprints.get(model);
+        if (turns==null) {
+            turns=new Footprint[4];
+            footprints.put(model,turns);
+        }
+        if (turns[rotation]!=null) return turns[rotation];
+        // Capture groups spans by (x,z); rotation preserves those groups.
+        // Keep the first maximum and every base write in original order.
+        var canopy=new ArrayList<Span>();
+        var bases=new ArrayList<Span>();
+        Span highest=null;
+        for (var span : session.rotated(model,rotation)) {
+            if (!span.state().blocksMotion()) continue;
+            if (span.bottom()==0 && span.state().is(BlockTags.LOGS)) bases.add(span);
+            if (highest!=null && (span.x()!=highest.x() || span.z()!=highest.z())) {
+                canopy.add(highest);
+                highest=null;
+            }
+            if (highest==null || span.top()>highest.top()) highest=span;
+        }
+        if (highest!=null) canopy.add(highest);
+        return turns[rotation]=new Footprint(canopy.toArray(new Span[0]),bases.toArray(new Span[0]));
     }
 
     private int slot(int x, int z) {

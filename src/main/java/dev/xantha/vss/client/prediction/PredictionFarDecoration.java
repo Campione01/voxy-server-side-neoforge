@@ -383,7 +383,10 @@ final class PredictionFarDecoration {
                 }
                 replaced.add(feature);
             }
-            if (!biomePending) biomeRules.put(index, List.copyOf(rules));
+            if (!biomePending) {
+                biomeRules.put(index,List.copyOf(rules));
+                plantingCatalog.split(index,rules);
+            }
         }
         if (!awaiting.isEmpty()) throw new PredictionWorkDeferred();
     }
@@ -711,8 +714,7 @@ final class PredictionFarDecoration {
             planting.collect(cx,cz,buffer.sites);
             chosen = buffer.sites.size();
         }
-        if(ground.hasSurface() && !ground.hasFluid())for(var rule:biomeRules.getOrDefault(biome,List.of())) {
-            if (plantingCatalog.plans.containsKey(rule)) continue;
+        if(ground.hasSurface() && !ground.hasFluid())for(var rule:plantingCatalog.gridRules(biome,biomeRules)) {
             // Each rule owns its random stream. A discarded rule cannot shift another tree.
             if(omitTiny && rule.tinyOnly)continue;
             long cellHash=mix(root^rule.salt);
