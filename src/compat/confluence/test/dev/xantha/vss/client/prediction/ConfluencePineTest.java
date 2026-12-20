@@ -75,6 +75,11 @@ class ConfluencePineTest {
              "plugin":"dev.xantha.vss.mixin.voxy.VoxyPredictionPlugin",
              "client":["client.ConfluencePinePredictionMixin"]}
             """);
+        loadPine(weave, harness);
+    }
+
+    static void loadPine(boolean weave, VoxyMixinHarness harness) throws Exception {
+        var jar = System.getProperty("vss.confluenceJar");
         try (var in = harness.getResourceAsStream(PINE.replace('.','/') + ".class")) {
             original = in.readAllBytes();
         }

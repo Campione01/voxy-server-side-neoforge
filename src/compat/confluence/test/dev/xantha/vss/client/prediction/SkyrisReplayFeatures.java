@@ -40,7 +40,8 @@ final class SkyrisReplayFeatures {
     static PlacedFeature placed(JsonObject registries, String key) throws Exception {
         boolean skyris = switch (key) {
             case "biomeswevegone:skyris_trees" -> true;
-            case "biomeswevegone:sparse_blue_spruce_trees" -> false;
+            case "biomeswevegone:sparse_blue_spruce_trees", "biomeswevegone:cika_trees",
+                    "biomeswevegone:zelkova_trees" -> false;
             default -> throw new IllegalArgumentException(key);
         };
         var outer = registries.getAsJsonObject("placed_features").getAsJsonObject(key);
@@ -91,8 +92,16 @@ final class SkyrisReplayFeatures {
         var leaves = BlockStateProvider.CODEC.parse(JsonOps.INSTANCE, provider).getOrThrow();
 
         var base = base(zip, path(config, "base_location"));
-        var crown = CanopyViewRenderer.tree(zip, path(config, "canopy_location"), 0,
+        String crownName = path(config, "canopy_location");
+        var crown = CanopyViewRenderer.tree(zip, crownName, 0,
                 (skyris ? Blocks.MANGROVE_LEAVES : Blocks.ACACIA_LEAVES).defaultBlockState());
+        // The renderer anchors at the last red marker. Cika has several, so centre the
+        // lowest cross instead. Zelkova's single marker is on the template floor.
+        var offset = switch (crownName) {
+            case "cika/cika_canopy1" -> new BlockPos(1, -1, 0);
+            case "cika/cika_canopy3" -> new BlockPos(-2, 0, -3);
+            default -> skyris || crownName.startsWith("zelkova/") ? BlockPos.ZERO : BlockPos.ZERO.below();
+        };
         // The renderer prepends a single synthetic trunk. Use the actual base footprint instead.
         var canopy = crown.spans().subList(1, crown.spans().size());
         Feature<NoneFeatureConfiguration> stamp = new Feature<>(NoneFeatureConfiguration.CODEC) {
@@ -117,8 +126,7 @@ final class SkyrisReplayFeatures {
                     for (int y = stem.getY(); y <= rise; y++, pos = pos.above())
                         if (wood.test(level, pos)) level.setBlock(pos, log, 2);
                 }
-                // Blue spruce's red join marker sits one block above its template floor.
-                var join = origin.above(rise - (skyris ? 0 : 1));
+                var join = origin.above(rise).offset(offset.rotate(turn));
                 for (var span : canopy) {
                     var pos = join.offset(new BlockPos(span.x(), span.bottom(), span.z()).rotate(turn));
                     if (span.state().is(Blocks.OAK_LOG)) {

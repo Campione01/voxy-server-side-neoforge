@@ -1,0 +1,277 @@
+package dev.xantha.vss.client.prediction;
+
+import static dev.xantha.vss.client.prediction.PredictionFarDecoration.*;
+
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import java.util.*;
+import java.util.function.Predicate;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.biome.FeatureSorter;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.feature.configurations.*;
+import net.minecraft.world.level.levelgen.placement.*;
+
+/** Replay planting attempts, not full block generation. Earlier crowns in the
+ * same source chunk change the height and substrate of subsequent attempts. */
+final class PredictionFarPlanting extends PredictionTemplateStampLevel {
+    record Branch(PlacedFeature feature, int weight) {}
+    record Plan(PlacedFeature feature, int index, long salt) {}
+
+    // Lithostitched wraps placed trees. Flatten its public configuration at catalog
+    // time so three sampled outputs cannot silently lose a minority species.
+    static List<Branch> branches(Object config) {
+        String type = config.getClass().getName();
+        String prefix = "dev.worldgen.lithostitched.worldgen.feature.config.";
+        try {
+            if (type.equals(prefix+"SimplePlacedConfig")) {
+                var child = (Holder<?>)config.getClass().getMethod("feature").invoke(config);
+                return List.of(new Branch((PlacedFeature)child.value(),1));
+            }
+            if (type.equals(prefix+"WeightedSelectorConfig")) {
+                Object weighted = config.getClass().getMethod("features").invoke(config);
+                var entries = (List<?>)weighted.getClass().getMethod("unwrap").invoke(weighted);
+                var result = new ArrayList<Branch>();
+                for (Object entry : entries) {
+                    var child = (Holder<?>)entry.getClass().getMethod("value").invoke(entry);
+                    int weight = (int)entry.getClass().getMethod("weight").invoke(entry);
+                    result.add(new Branch((PlacedFeature)child.value(),weight));
+                }
+                return List.copyOf(result);
+            }
+        } catch (ReflectiveOperationException | ClassCastException changed) {
+            // Other mod versions retain the original opaque template path.
+            return null;
+        }
+        return null;
+    }
+
+    static final class Catalog {
+        final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
+        final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
+        private final Map<PlacedFeature,Integer> order = new HashMap<>();
+        void index(ClientTerrainSampler context) {
+            if (!order.isEmpty()) return;
+            var generator = context.generatorContext();
+            if (generator == null) return;
+            // Use the same local numbering as PredictionVegetation, including
+            // slots occupied by non-tree features. No server order is assumed.
+            try {
+                var steps = FeatureSorter.buildFeaturesPerStep(List.copyOf(generator.getBiomeSource().possibleBiomes()),
+                        biome -> generator.getBiomeGenerationSettings(biome).features(), true);
+                if (steps.size() <= 9) return;
+                var plants = steps.get(9).features();
+                for (int i=0; i<plants.size(); i++) order.put(plants.get(i),i);
+            } catch (IllegalStateException cycle) {
+                dev.xantha.vss.common.VSSLogger.warn("VSS preview keeps grid rules without local feature order: " + cycle);
+            }
+        }
+
+        void register(Rule rule, PlacedFeature feature) {
+            Integer index = order.get(feature);
+            if (index == null) return;
+            boolean square = false, height = false;
+            for (var modifier : feature.placement()) {
+                if (modifier instanceof InSquarePlacement) square = true;
+                if (modifier instanceof HeightmapPlacement) height = true;
+            }
+            if (square && height) plans.put(rule,new Plan(feature,index,rule.salt()));
+        }
+    }
+
+    private final PredictionFarDecoration session;
+    private final Catalog catalog;
+    private final PredictionPreviewGround preview;
+    private final WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0));
+    private final LongOpenHashSet visited = new LongOpenHashSet();
+    private final Long2ObjectOpenHashMap<List<Anchor>> buckets = new Long2ObjectOpenHashMap<>();
+    private final TreeMap<Integer,Plan> features = new TreeMap<>();
+    private final int[] tops = new int[256];
+    private final BlockState[] cover = new BlockState[256];
+    private final BlockState[] stems = new BlockState[256];
+    private final int[] stemBase = new int[256], stemTop = new int[256];
+    private final ClientColumnSample[] terrain = new ClientColumnSample[256];
+    private int bx, bz, attempt;
+    private Plan plan;
+
+    PredictionFarPlanting(PredictionFarDecoration session, Catalog catalog, PredictionPreviewGround preview) {
+        super(session.sampler.profile().seed(), session.context, Blocks.GRASS_BLOCK.defaultBlockState(), false);
+        this.session = session;
+        this.catalog = catalog;
+        this.preview = preview;
+    }
+
+    // The five-block grid remains a spatial index only. Roots can cross a
+    // grid boundary but every source is evaluated in full, even at tile edges.
+    void collect(int gx, int gz, List<Anchor> out) {
+        for (int z = (gz*5-2)&~15; z <= gz*5+2; z+=16)
+            for (int x = (gx*5-2)&~15; x <= gx*5+2; x+=16)
+                if (visited.add(BlockPos.asLong(x,0,z))) generate(x,z);
+        var roots = buckets.get(BlockPos.asLong(gx,0,gz));
+        if (roots != null) out.addAll(roots);
+    }
+
+    private void generate(int x, int z) {
+        bx=x; bz=z;
+        features.clear();
+        Arrays.fill(cover,null);
+        Arrays.fill(stems,null);
+        Arrays.fill(terrain,null);
+        // Gather the rules of all sampled biomes, then test actual candidate
+        // positions. Coarse previews only consult their resident terrain.
+        for (int gz=Math.floorDiv(z+2,5); gz<=Math.floorDiv(z+17,5); gz++)
+            for (int gx=Math.floorDiv(x+2,5); gx<=Math.floorDiv(x+17,5); gx++) {
+                var g = session.anchorGround;
+                long hash = g.root(gx,gz);
+                int ax=g.x(gx,hash), az=g.z(gz,hash);
+                var sample = preview == null ? g.at(gx,gz,session::checkCurrent) : preview.sample(ax,az);
+                int biome = biome(ax,az,sample);
+                for (var rule : session.biomeRules.getOrDefault(biome,List.of())) {
+                    var p = catalog.plans.get(rule);
+                    if (p != null) features.put(p.index,p);
+                }
+            }
+        if (features.isEmpty()) return;
+        long seed = random.setDecorationSeed(getSeed(),x,z);
+        var origin = new BlockPos(x,session.sampler.profile().minY(),z);
+        for (var rule : features.values()) {
+            session.checkCurrent();
+            plan=rule;
+            attempt=0;
+            random.setFeatureSeed(seed,rule.index,9);
+            visit(rule.feature,origin);
+        }
+    }
+
+    private void visit(PlacedFeature feature, BlockPos origin) {
+        var context = new PlacementContext(this,session.context.generatorContext(),Optional.of(plan.feature));
+        PredictionPlacementExecutor.visit(feature,context,random,origin,
+                pos -> select(feature.feature().value(),pos));
+    }
+
+    private void select(ConfiguredFeature<?,?> configured, BlockPos pos) {
+        session.checkCurrent();
+        if (configured.config() instanceof RandomFeatureConfiguration selector) {
+            for (var child : selector.features) if (random.nextFloat() < child.chance) {
+                visit(child.feature.value(),pos);
+                return;
+            }
+            visit(selector.defaultFeature.value(),pos);
+            return;
+        }
+        if (configured.config() instanceof SimpleRandomFeatureConfiguration selector) {
+            visit(selector.features.get(random.nextInt(selector.features.size())).value(),pos);
+            return;
+        }
+        if (configured.config() instanceof RandomBooleanFeatureConfiguration selector) {
+            visit((random.nextBoolean()?selector.featureTrue:selector.featureFalse).value(),pos);
+            return;
+        }
+        var branches = catalog.branches.get(configured);
+        if (branches != null) {
+            int total=0;
+            for (var child : branches) total+=child.weight;
+            int pick=branches.size()==1 ? 0 : random.nextInt(total);
+            for (var child : branches) if ((pick-=child.weight)<0) {
+                visit(child.feature,pos);
+                return;
+            }
+        }
+        var variants = session.templates.get(configured);
+        int x=pos.getX(), z=pos.getZ(), y=pos.getY();
+        var ground = sample(x,z);
+        if (!ground.hasSurface() || ground.hasFluid()) return;
+        var soil = getBlockState(pos.below());
+        if (soil.is(BlockTags.LEAVES) || soil.is(BlockTags.LOGS)) return;
+        long id=mix(plan.salt ^ BlockPos.asLong(x,0,z) ^ getSeed() ^ (long)attempt++ * 0x632be59bd9b4e019L);
+        var model=variants.get((int)Long.remainderUnsigned(mix(id^31),variants.size()));
+        if (!supportsSoil(model,soil)) return;
+        // A wide trunk cannot start through a higher adjacent bank.
+        if (configured.config() instanceof TreeConfiguration tree) {
+            int radius=tree.minimumSize.getSizeAtHeight(model.height(),0);
+            for (int dx=-radius; dx<=radius; dx++) for (int dz=-radius; dz<=radius; dz++)
+                if ((dx!=0 || dz!=0) && !tree.trunkPlacer.isFree(this,pos.offset(dx,0,dz))) return;
+        }
+        int rotation=(int)mix(id^41)&3;
+        if (preview!=null && model.woody()) y=preview.anchorY(x,z,y);
+        var root=new Anchor(x,y,z,id,model);
+        long key=BlockPos.asLong(Math.floorDiv(x+2,5),0,Math.floorDiv(z+2,5));
+        buckets.computeIfAbsent(key,ignored -> new ArrayList<>()).add(root);
+        // A tree may extend across chunk boundaries in the output. Only its
+        // own source's heightmap observes it during this phase.
+        for (var span : session.rotated(model,rotation)) {
+            int at=slot(x+span.x(),z+span.z());
+            if (at<0 || !span.state().blocksMotion()) continue;
+            int top=y+span.top();
+            if (span.state().is(BlockTags.LOGS) && span.bottom()==0) {
+                stems[at]=span.state();
+                stemBase[at]=y;
+                stemTop[at]=top;
+            }
+            if (cover[at]==null || top>tops[at]) {
+                cover[at]=span.state();
+                tops[at]=top;
+            }
+        }
+    }
+
+    private int slot(int x, int z) {
+        return ((x-bx | z-bz) & ~15) == 0 ? (z-bz)*16+x-bx : -1;
+    }
+
+    private int biome(int x, int z, ClientColumnSample sample) {
+        return preview == null ? sample.biomeIndex() : preview.biomeAt(x,z,sample.biomeIndex());
+    }
+
+    private ClientColumnSample sample(int x, int z) {
+        int at=slot(x,z);
+        if (at>=0 && terrain[at]!=null) return terrain[at];
+        var s=preview == null ? session.anchorGround.sample(x,z,session::checkCurrent) : preview.sample(x,z);
+        if (at>=0) terrain[at]=s;
+        return s;
+    }
+
+    @Override public Holder<net.minecraft.world.level.biome.Biome> getBiome(BlockPos pos) {
+        int x=pos.getX(),z=pos.getZ();
+        return session.context.cacheBiomeHolder(biome(x,z,sample(x,z)));
+    }
+
+    @Override public int getMinBuildHeight() { return session.sampler.profile().minY(); }
+    @Override public int getHeight() { return session.sampler.profile().height(); }
+
+    private int floor(int x, int z, ClientColumnSample s) {
+        if (!s.hasSurface()) return getMinBuildHeight();
+        var block=BuiltInRegistries.BLOCK.byId(s.topBlockIndex());
+        return preview!=null && block==Blocks.SNOW ? s.surfaceY()-1 : s.surfaceY();
+    }
+
+    @Override public int getHeight(Heightmap.Types type, int x, int z) {
+        var s=sample(x,z);
+        int y=floor(x,z,s);
+        if (s.hasFluid() && type.isOpaque().test(Blocks.WATER.defaultBlockState())) y=Math.max(y,s.fluidY());
+        int at=slot(x,z);
+        if (at>=0 && cover[at]!=null && type.isOpaque().test(cover[at])) y=Math.max(y,tops[at]);
+        return y;
+    }
+
+    @Override public BlockState getBlockState(BlockPos pos) {
+        int x=pos.getX(), z=pos.getZ(), y=pos.getY(), at=slot(x,z);
+        if (at>=0 && cover[at]!=null && tops[at]==y+1) return cover[at];
+        if (at>=0 && stems[at]!=null && y>=stemBase[at] && y<stemTop[at]) return stems[at];
+        var s=sample(x,z);
+        int surface=floor(x,z,s);
+        if (y>=surface) return s.hasFluid() && y<s.fluidY() ? Blocks.WATER.defaultBlockState() : Blocks.AIR.defaultBlockState();
+        if (y<surface-1) return BuiltInRegistries.BLOCK.byId(s.underBlockIndex()).defaultBlockState();
+        return session.previewSoil(x,z,s.surfaceY(),BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState());
+    }
+
+    @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> predicate) {
+        return predicate.test(getBlockState(pos));
+    }
+}

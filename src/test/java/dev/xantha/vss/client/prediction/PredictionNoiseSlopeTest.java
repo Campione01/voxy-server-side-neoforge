@@ -110,28 +110,40 @@ class PredictionNoiseSlopeTest {
         // Independently run the original placement on a decoration level at each chunk origin.
         var level = new PredictionDecorationLevel(terrain, terrain, terrain.decorationAccess(), 0, 0);
         var placement = new PlacementContext(level, terrain.generatorContext(), Optional.of(placed));
-        var random = RandomSource.create(SEED);
-        var counts = new HashMap<BlockPos, Integer>();
-        var expected = new ArrayList<Long>();
-        var grid = model.anchorGround;
-        for (int gz = Math.floorDiv(BZ - 26, 5); gz <= Math.floorDiv(BZ + SPAN + 25, 5); gz++) {
-            for (int gx = Math.floorDiv(BX - 26, 5); gx <= Math.floorDiv(BX + SPAN + 25, 5); gx++) {
-                long root = grid.root(gx, gz);
-                var origin = new BlockPos(grid.x(gx, root) & ~15, terrain.profile().minY(), grid.z(gz, root) & ~15);
-                int count = counts.computeIfAbsent(origin, pos -> {
-                    try (var sites = placed.placement().getFirst().getPositions(placement, random, pos)) {
-                        return Math.toIntExact(sites.count()) * 4;
-                    }
-                });
-                long hash = PredictionFarDecoration.mix(root ^ PredictionFarDecoration.stringHash(FEATURE));
-                int sites = PredictionFarDecoration.densityPlacements(count * 25.0 / 256, hash);
-                for (int i = 0; i < sites; i++)
-                    expected.add(i == 0 ? hash : PredictionFarDecoration.mix(hash ^ i * 0x632be59bd9b4e019L));
+        var random = new WorldgenRandom(new XoroshiroRandomSource(0));
+        var counts = new HashSet<Integer>();
+        var bySite = new HashMap<BlockPos,PredictionFarDecoration.Anchor>();
+        for (var tree : actual) {
+            if (tree.x()<BX || tree.x()>=BX+SPAN || tree.z()<BZ || tree.z()>=BZ+SPAN) continue;
+            var key = new BlockPos(tree.x(),tree.y(),tree.z());
+            assertNull(bySite.put(key,tree), "duplicate tree at " + key);
+        }
+        int attempts = 0, rejected = 0;
+        for (int z=BZ; z<BZ+SPAN; z+=16) for (int x=BX; x<BX+SPAN; x+=16) {
+            var origin = new BlockPos(x,terrain.profile().minY(),z);
+            long seed = random.setDecorationSeed(SEED,x,z);
+            random.setFeatureSeed(seed,0,9);
+            int count;
+            try (var sites = placed.placement().getFirst().getPositions(placement,random,origin)) {
+                count = Math.toIntExact(sites.count()) * 4;
+            }
+            counts.add(count);
+            var occupied = new HashSet<BlockPos>();
+            for (int i=0; i<count; i++) {
+                attempts++;
+                var site = new BlockPos(x+random.nextInt(16),64,z+random.nextInt(16));
+                if (occupied.contains(site)) { rejected++; continue; }
+                var tree = bySite.remove(site);
+                assertNotNull(tree,"missing unobstructed slope attempt " + site);
+                int rotation = (int)PredictionFarDecoration.mix(tree.id()^41)&3;
+                for (var span : model.rotated(tree.model(),rotation))
+                    if (span.state().blocksMotion()) occupied.add(site.offset(span.x(),0,span.z()));
             }
         }
-        assertTrue(new HashSet<>(counts.values()).size() > 2, "the slope must vary across the tile");
-        assertEquals(expected.size(), actual.size(), "spatial noise count times the downstream count");
-        assertEquals(expected, actual.stream().map(PredictionFarDecoration.Anchor::id).toList());
+        assertTrue(counts.size()>2, "the slope must vary across the tile");
+        assertTrue(rejected>0 && rejected<attempts, "only attempts on earlier crowns should be lost");
+        assertTrue(bySite.isEmpty(),"unexplained sites: " + bySite.size());
+        System.out.println("SLOPE attempts="+attempts+" occupied="+rejected);
     }
 
     @Test void measureFarBuild() {
