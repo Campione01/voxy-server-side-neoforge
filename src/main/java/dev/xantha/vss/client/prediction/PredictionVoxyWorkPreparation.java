@@ -79,6 +79,24 @@ final class PredictionVoxyWorkPreparation {
         private final List<PredictionSurfaceQueue<PredictionTileKey>> queues = new ArrayList<>(1 + 3 * PreviewRotation.SIZES);
         private PreviewRotation rotation = new PreviewRotation();
         private boolean mediumDue;
+        // Score only from an immutable planning snapshot. One edge is a shared 256-block side.
+        record MediumGap(int open, int edges, long since) {
+            String rejection(MediumGap head) {
+                if (head == null) return "UNKNOWN_HEAD";
+                if (open < head.open) return "SMALLER_GAP";
+                if (edges == 0 || edges < head.edges) return "EDGE";
+                long younger = since - head.since;
+                if (younger > 60_000_000_000L || edges == head.edges && younger > -5_000_000_000L)
+                    return "AGE";
+                return null;
+            }
+        }
+        interface MediumWatch { void observe(PredictionTileKey key, MediumGap gap, String reason); }
+        interface MediumReady { boolean test(PredictionTileKey key, int ring); }
+        private final Map<PredictionTileKey,MediumGap> mediumGaps = new HashMap<>();
+        private final PredictionTileKey[] owed = new PredictionTileKey[4];
+        private PredictionTileKey promoted, displaced;
+
         private List<PredictionTileKey> parents = List.of();
         List<PredictionTileKey> parents() { return parents; }
         private java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank;
@@ -91,6 +109,7 @@ final class PredictionVoxyWorkPreparation {
             prepared.rank = rank;
             prepared.rotation = rotation;
             prepared.mediumDue = mediumDue;
+            System.arraycopy(owed,0,prepared.owed,0,owed.length);
             return prepared;
         }
         void add(PredictionTileKey key, PredictionVoxySource.Tile tile, boolean blocked) {
@@ -138,6 +157,9 @@ final class PredictionVoxyWorkPreparation {
             for (var queue : queues) queue.clear();
             rotation = new PreviewRotation();
             mediumDue = false;
+            mediumGaps.clear();
+            Arrays.fill(owed,null);
+            promoted=displaced=null;
         }
         void candidates(java.util.function.Consumer<PredictionTileKey> sink) {
             for (var queue : queues) queue.forEach(sink);
@@ -145,17 +167,69 @@ final class PredictionVoxyWorkPreparation {
         void removeIf(java.util.function.Predicate<PredictionTileKey> filter) {
             for (var queue : queues) queue.removeIf(filter);
         }
-        // Only first-cover L3 candidates live in these distance-ordered
-        // buckets. Skip stale hints, with a bounded scan on the client.
+        // Charge a displacement on actual submission, never on a probe or CPU refusal.
+        void mediumAdmitted(PredictionTileKey key, int ring) {
+            if (key.lod()!=3 || ring==0) return;
+            if (key.equals(owed[ring])) owed[ring]=null;
+            else if (key.equals(promoted)) owed[ring]=displaced;
+            promoted=displaced=null;
+        }
+
+        boolean protectedMedium(PredictionTileKey key, int ring) {
+            return key.equals(promoted) || key.equals(owed[ring]);
+        }
+
         PredictionTileKey closestMedium(java.util.function.Predicate<PredictionTileKey> ready) {
+            return closestMedium((key, ring) -> ready.test(key),null);
+        }
+
+        PredictionTileKey closestMedium(MediumReady ready, MediumWatch watch) {
             for (int ring=1;ring<=3;ring++) {
-                int checked=0;
-                for (var key : queues.get(PreviewRotation.bucket(ring,1))) {
-                    if (++checked>16) break;
-                    if (ready.test(key)) return key;
-                }
+                var picked = mediumInRing(ring,ready,watch);
+                if (picked != null) return picked;
             }
             return null;
+        }
+
+        // Preserve the first visible L3 and ring rotation. Once a neighbour has content,
+        // close a connected gap without repeatedly passing over the nearest ready head.
+        PredictionTileKey mediumInRing(int ring, MediumReady ready, MediumWatch watch) {
+            if (ring<=0) return null;
+            var candidates = queues.get(PreviewRotation.bucket(ring,1));
+            promoted=displaced=null;
+            var debt = owed[ring];
+            if (debt!=null && candidates.contains(debt) && ready.test(debt,ring)) {
+                if (watch!=null) watch.observe(debt,mediumGaps.get(debt),"REPAID");
+                return debt;
+            }
+            int checked=0;
+            PredictionTileKey head=null, best=null;
+            MediumGap bestGap=null;
+            for (var key : candidates) {
+                if (++checked>16) break;
+                var gap=mediumGaps.get(key);
+                if (best!=null) {
+                    String reason = gap==null ? "NO_GAP" : gap.rejection(bestGap);
+                    if (reason!=null) {
+                        if (watch!=null) watch.observe(key,gap,reason);
+                        continue;
+                    }
+                }
+                if (!ready.test(key,ring)) {
+                    if (watch!=null) watch.observe(key,gap,"NOT_READY");
+                    continue;
+                }
+                if (head==null) head=key;
+                else if (watch!=null) watch.observe(best,bestGap,"PEER");
+                best=key;
+                bestGap=gap;
+            }
+            if (best!=head) {
+                promoted=best;
+                displaced=head;
+            }
+            if (watch!=null && best!=null) watch.observe(best,bestGap,best==head ? "NEAREST" : "CONNECTED");
+            return best;
         }
 
         PredictionTileKey firstInRing(int start) {
@@ -219,7 +293,20 @@ final class PredictionVoxyWorkPreparation {
         int z() { return key.tileZ(); }
     }
 
-    private static List<PredictionTileKey> visibleParents(Input in) {
+    private static boolean handedOff(Input in, PredictionTileKey key) {
+        if (in.residents().voxyOwned().contains(key)) return true;
+        var tile = in.residents().tiles().get(key);
+        if (tile==null || tile.scopeOnly() || in.dirty().contains(key)) return false;
+        var raw=tile.data().voxyTile;
+        return raw!=null && raw.hasVegetation();
+    }
+
+    private static boolean connected(Input in, int x, int z) {
+        return handedOff(in,new PredictionTileKey(in.residents().dimension(),x,z,2))
+                || handedOff(in,new PredictionTileKey(in.residents().dimension(),x>>1,z>>1,3));
+    }
+
+    private static List<PredictionTileKey> visibleParents(Input in, Previews previews) {
         if (!in.coverageEstablished() || in.view()==null || in.farRadius()<=0
                 || !in.layout().trees() || in.layout().levelCount()<=3) return List.of();
         long now=System.nanoTime();
@@ -247,11 +334,22 @@ final class PredictionVoxyWorkPreparation {
             if (tile!=null && (tile.scopeOnly() || !PredictionFarPolicy.preview(tile.data().voxyTile,
                     in.x(),in.z(),in.farRadius(),false) || tile.data().voxyTile.approximateDecorations()
                     || tile.data().voxyTile.hasVegetation())) continue;
-            int missing=0;
+            int missing=0, edges=0;
             for (int i=0;i<4;i++) {
                 var part=child(k,i);
                 double dx=part.tileX()*256D+128-in.x(), dz=part.tileZ()*256D+128-in.z();
-                if (dx*dx+dz*dz>=512*512 && in.band(part)==PredictionWorkView.VISIBLE && !covered(in,part)) missing++;
+                if (dx*dx+dz*dz<512*512 || in.band(part)!=PredictionWorkView.VISIBLE || covered(in,part)) continue;
+                missing++;
+                if (tile!=null) {
+                    if (connected(in,part.tileX()+((i&1)==0?-1:1),part.tileZ())) edges++;
+                    if (connected(in,part.tileX(),part.tileZ()+((i&2)==0?-1:1))) edges++;
+                }
+            }
+            if (tile!=null && !in.dirty().contains(k)) {
+                long since=tile.generatedAtNanos();
+                Long requested=in.rendererDemand().get(detail(k));
+                if (requested!=null) since=Math.max(since,requested);
+                previews.mediumGaps.put(k,new Previews.MediumGap(missing,edges,since));
             }
             if (missing==0 || distance<512*512 && missing<2) continue;
             double size=PredictionScreenDetail.projected(in.view(),k,in.layout(),in.x(),in.y(),in.z(),
@@ -268,7 +366,7 @@ final class PredictionVoxyWorkPreparation {
         var terrain = new ArrayList<Ranked>();
         var plants = PredictionSurfaceQueue.<PredictionTileKey>preparing();
         var previews = new Previews(null);
-        previews.parents=visibleParents(input);
+        previews.parents=visibleParents(input,previews);
         var promotions = new ArrayList<PredictionTileKey>();
         // Walk the shared snapshots directly. Older resident previews can enter the exact band
         // even after the native renderer stopped requesting their LOD.

@@ -1220,6 +1220,22 @@ public final class PredictionTileManager implements AutoCloseable {
         private long demand, cacheQueued, queued, terrainStarted, terrainPublished, started, lastStart, display, firstDecorated;
         private long wall, cpu;
         private int dirtyCount, segments, resumes;
+        private String mediumReason="-";
+        private int openParts, edgeParts, paid;
+        private long since;
+        private final long[] paidAt=new long[4];
+
+        synchronized void medium(PredictionVoxyWorkPreparation.Previews.MediumGap gap,String reason) {
+            mediumReason=reason;
+            openParts=gap==null ? -1 : gap.open();
+            edgeParts=gap==null ? -1 : gap.edges();
+            since=gap==null ? 0 : gap.since();
+        }
+
+        synchronized void paidMedium(int area) {
+            if (area==0) paid=0;
+            if (paid<paidAt.length) paidAt[paid++]=System.nanoTime();
+        }
         private long firstGoalUpload;
         private int replacements;
         private String lastGoalLoss = "-";
@@ -1279,6 +1295,11 @@ public final class PredictionTileManager implements AutoCloseable {
                     +" surfacePending="+(tile==null?"-":PredictionSurfaceRefinement.pending(tile))
                     +" displayHandoffMs="+ms(display,origin)+" firstDecoratedHandoffMs="+ms(firstDecorated,origin)+" uploaded="+uploaded
                     +" firstGoalUploadMs="+ms(firstGoalUpload,origin)+" goalLoss="+replacements+"/"+lastGoalLoss;
+            if (key.lod()==3) {
+                row+=" l3Pick="+mediumReason+" gapParts="+openParts+" edgeParts="+edgeParts
+                        +" bareSinceMs="+ms(since,origin)+" paidMs=";
+                for(int i=0;i<paid;i++) row+=(i==0?"":"/")+ms(paidAt[i],origin);
+            }
             if (row.equals(previous)) return "";
             previous=row;
             String change=" {watch="+key.tileX()+"/"+key.tileZ()+"/"+key.lod()+row+" segmentAreas="+areas+"}";
@@ -1916,6 +1937,8 @@ public final class PredictionTileManager implements AutoCloseable {
             largeSlices=0;
             if (!key.equals(mediumOwner)) mediumArea=0;
             mediumOwner=key;
+            var watch=watched(key);
+            if (watch!=null) watch.paidMedium(mediumArea);
             mediumArea+=area;
         }
         if (!more) forgetWideTurn(key);
@@ -1929,9 +1952,14 @@ public final class PredictionTileManager implements AutoCloseable {
                     && (borrowed(key) || ordinaryTargets.containsKey(key) || surfaceDesired.contains(key)));
     }
 
-    private boolean readyMedium(PredictionTileKey key) {
+    private boolean readyMedium(PredictionTileKey key,int ring) {
         return key.lod()==3 && !parkedPreviews.containsKey(key) && !waits.blocked(key,Stage.SURFACE)
-                && resumableWide(key) && firstPreviewRing(key)!=0;
+                && resumableWide(key) && firstPreviewRing(key)==ring;
+    }
+
+    private void watchMedium(PredictionTileKey key,PredictionVoxyWorkPreparation.Previews.MediumGap gap,String reason) {
+        var watch=watched(key);
+        if (watch!=null) watch.medium(gap,reason);
     }
 
     private boolean roomForWideStart() {
@@ -1947,7 +1975,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (largeOwner!=null && parkedPreviews.containsKey(largeOwner) && resumableWide(largeOwner)) {
             if (largeSlices>=PredictionFarPolicy.LARGE_BURST && coverageEstablished() && workView!=null
                     && roomForWideStart() && !startupCacheActive()) {
-                var medium=canopyWork.closestMedium(this::readyMedium);
+                var medium=canopyWork.closestMedium(this::readyMedium,watchedTiles.isEmpty()?null:this::watchMedium);
                 if (medium!=null && (reclaimAdmissionTarget==null || medium.equals(reclaimAdmissionTarget))) return medium;
             }
             return largeOwner;
@@ -2005,14 +2033,25 @@ public final class PredictionTileManager implements AutoCloseable {
             for (int i=0; i<16 && !canopyWork.isEmpty() && System.nanoTime()<until; i++) {
                 var key = reserved ? canopyWork.firstInRing(start) : canopyWork.peekFirst();
                 if (key == null) break;
+                boolean protectedTurn=false;
+                if (i==0 && resume==null && key.lod()==3 && !parkedPreviews.containsKey(key)) {
+                    int ring=firstPreviewRing(key);
+                    var peer=canopyWork.mediumInRing(ring,this::readyMedium,watchedTiles.isEmpty()?null:this::watchMedium);
+                    if (peer!=null) {
+                        key=peer;
+                        protectedTurn=canopyWork.protectedMedium(key,ring);
+                    }
+                }
                 canopyWork.remove(key);
                 if (pending.contains(key) || !effectivelyDesired(key) || !viewWork(key,true)
                         || !farTemplatePreview(key) || !surfaceBuildReady(key)) continue;
                 if (reserved && firstPreviewRing(key) == 0) { deferred.add(key); continue; }
                 if (!voxyDetail(key) && (!coverageEstablished() || !ordinaryTargets.containsKey(key)
                         && !surfaceDesired.contains(key) && !borrowed(key))) continue;
-                var admission=enqueue(key,cx,cz,true);
+                // A freshly ranked first-cover turn must not be swapped for another parent.
+                var admission=protectedTurn ? enqueue(key,cx,cz,true,false) : enqueue(key,cx,cz,true);
                 if (admission==Admission.QUEUED) {
+                    if (protectedTurn && !cachePending.contains(key)) ordinaryPreviewTurn=false;
                     visibleSurfaceWork.remove(key);
                     return admission;
                 }
@@ -6512,6 +6551,7 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             if (buildSlots!=null && buildSlots.farPreview) {
                 canopyAdmissions++;
+                canopyWork.mediumAdmitted(key,buildSlots.previewRing);
                 nextCanopyTurn=generationEnqueues+3;
                 // Move the admission cursor for fairness after a refusal. The
                 // served mask changes only when a preview actually publishes.
