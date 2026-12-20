@@ -28,16 +28,16 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  *  Keep the same seeds, captured heights and feature indices on both classpaths. */
 @EnabledIfSystemProperty(named="vss.soilCapture", matches=".+")
 class PredictionSoilReplay {
-    private static final String TAIGA = "minecraft:taiga", SKY = "biomeswevegone:skyris_vale";
-    private static final String TREES = "minecraft:trees_taiga", PINK = "biomeswevegone:skyris_trees";
-    private static final String BLUE = "biomeswevegone:sparse_blue_spruce_trees";
-    private static final long SEED = 20261216;
-    private static final int X = -22512, Z = 6592, WIDTH = 544, DEPTH = 512;
+    static final String TAIGA = "minecraft:taiga", SKY = "biomeswevegone:skyris_vale";
+    static final String TREES = "minecraft:trees_taiga", PINK = "biomeswevegone:skyris_trees";
+    static final String BLUE = "biomeswevegone:sparse_blue_spruce_trees";
+    static final long SEED = 20261216;
+    static final int X = -22512, Z = 6592, WIDTH = 544, DEPTH = 512;
     private final ClientColumnSample[] grid = new ClientColumnSample[WIDTH * DEPTH];
     private final ClientColumnSample outside = new ClientColumnSample(-80,-80,2,0,0,0,0,0,0,
             ClientColumnSample.FLAG_NO_SURFACE,0,0,0,Short.MIN_VALUE,Short.MIN_VALUE,Short.MIN_VALUE,Short.MIN_VALUE);
 
-    private ClientColumnSample at(int x, int z) {
+    ClientColumnSample at(int x, int z) {
         return x < X || z < Z || x >= X+WIDTH || z >= Z+DEPTH ? outside : grid[(z-Z)*WIDTH+x-X];
     }
 
@@ -50,6 +50,15 @@ class PredictionSoilReplay {
     }
 
     private void read(Path capture) throws IOException {
+        read(capture, (biome, flags) -> {
+            int id = biome.equals(TAIGA) ? 0 : biome.equals(SKY) ? 1 : 2;
+            if (id == 2 && (flags & ClientColumnSample.FLAG_SNOW) != 0)
+                fail("Unrepresented snowy biome " + biome);
+            return id;
+        });
+    }
+
+    void read(Path capture, java.util.function.ToIntBiFunction<String,Integer> biomeIndex) throws IOException {
         var dirt = JsonParser.parseString(Files.readString(capture.resolve("block-tags.json")))
                 .getAsJsonObject().getAsJsonArray("minecraft:dirt");
         try (var in = new BufferedReader(new InputStreamReader(new GZIPInputStream(
@@ -58,10 +67,8 @@ class PredictionSoilReplay {
             for (String line; (line = in.readLine()) != null;) {
                 var row = line.split("\t",9);
                 int x = Integer.parseInt(row[0]), z = Integer.parseInt(row[1]);
-                int id = row[6].equals(TAIGA) ? 0 : row[6].equals(SKY) ? 1 : 2;
                 int flags = Integer.parseUnsignedInt(row[5],16);
-                if (id == 2 && (flags & ClientColumnSample.FLAG_SNOW) != 0)
-                    fail("Unrepresented snowy biome " + row[6]);
+                int id = biomeIndex.applyAsInt(row[6], flags);
                 var top = BuiltInRegistries.BLOCK.getOptional(ResourceLocation.parse(row[7])).orElseGet(
                         () -> dirt.contains(new JsonPrimitive(row[7])) ? Blocks.DIRT : Blocks.STONE);
                 grid[(z-Z)*WIDTH+x-X] = new ClientColumnSample(Integer.parseInt(row[2]),Integer.parseInt(row[3]),
