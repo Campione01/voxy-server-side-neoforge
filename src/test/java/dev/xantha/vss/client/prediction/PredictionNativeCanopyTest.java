@@ -1,0 +1,122 @@
+package dev.xantha.vss.client.prediction;
+
+import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
+import dev.xantha.vss.client.prediction.PredictionVoxySource.*;
+import dev.xantha.vss.compat.VoxyPredictionBridge;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import java.lang.reflect.Proxy;
+import java.util.Arrays;
+import java.util.List;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class PredictionNativeCanopyTest {
+    // The Voxy jar is optional. Run this test in a dedicated JVM with the
+    // real API on the test classpath and no client mapping storage.
+    private record Fixture(Object engine, Class<?> type, VoxyPredictionBridge.Mapper mapper) {}
+
+    private static Fixture fixture() throws Exception {
+        PredictionCanopyTest.bootstrap();
+        Class<?> storage=Class.forName("me.cortex.voxy.common.config.IMappingStorage");
+        Object memory=Proxy.newProxyInstance(storage.getClassLoader(),new Class<?>[]{storage},
+                (p,m,a) -> m.getName().equals("getIdMappingsData") ? new Int2ObjectOpenHashMap<>() : null);
+        Class<?> type=Class.forName("me.cortex.voxy.common.world.other.Mapper");
+        Object engine=type.getConstructor(storage).newInstance(memory);
+        var block=type.getMethod("getIdForBlockState",BlockState.class);
+        var compose=type.getMethod("composeMappingId",byte.class,int.class,int.class);
+        var mapper=new VoxyPredictionBridge.Mapper() {
+            public Object nativeMapper() { return engine; }
+            public long map(BlockState state,String biome) {
+                try {
+                    int id=(int)block.invoke(engine,state);
+                    return (long)compose.invoke(null,(byte)15,id,biome.equals("minecraft:forest")?7:3);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+            }
+        };
+        return new Fixture(engine,type,mapper);
+    }
+
+    @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")
+    void pairedLevelsReuseThePageOnlyWithinOneTileRevision() throws Exception {
+        var mapper=fixture().mapper();
+        var key=new PredictionTileKey(Level.OVERWORLD,-1,0,3);
+        var columns=new Column[64*64];
+        Arrays.fill(columns,new Column(List.of(new Run(0,16,Blocks.GRASS_BLOCK.defaultBlockState())),"minecraft:forest"));
+        var empty=PredictionVoxyBoxes.of(List.of());
+        var layers=new PredictionFarProjection.Levels(empty,empty,32,48,null);
+        var fine=VoxyPredictionBridge.position(3,-2,0,0);
+        var coarse=VoxyPredictionBridge.position(4,-1,0,0);
+        try(var source=new PredictionVoxySource()) {
+            for(var leaves:List.of(Blocks.OAK_LEAVES,Blocks.SPRUCE_LEAVES)) {
+                var state=leaves.defaultBlockState();
+                var main=List.of(new Box(0,32,0,16,48,16,state));
+                source.put(new Tile(key,-512,0,512,64,8,columns,main,1024,false,0,null,true,64,1,layers));
+                var small=source.section(fine,mapper);
+                long hits=(long)source.diagnostics().getOrDefault("mipHits",0L);
+                var large=source.section(coarse,mapper);
+                assertTrue((long)source.diagnostics().getOrDefault("mipHits",0L)>hits,
+                        "the second level should reuse the first reduction");
+                assertEquals(mapper.map(state,"minecraft:forest")>>>27,small[4*1024]>>>27);
+                assertEquals(small[4*1024]>>>27,large[2*1024]>>>27);
+            }
+            source.releaseMapper(mapper);
+            assertEquals(0L,(long)source.diagnostics().get("mipBytes"));
+        }
+    }
+
+    @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")
+    void bothCanopyLevelsMatchTheNativeSectionInsteadOfTheOldProbe() throws Exception {
+        var fixture=fixture();
+        var type=fixture.type();
+        var engine=fixture.engine();
+        var mapper=fixture.mapper();
+        var key=new PredictionTileKey(Level.OVERWORLD,-1,0,3);
+        var columns=new Column[64*64];
+        var floor=Blocks.GRASS_BLOCK.defaultBlockState();
+        Arrays.fill(columns,new Column(List.of(new Run(0,16,floor)),"minecraft:forest"));
+        var oak=Blocks.OAK_LEAVES.defaultBlockState();
+        var spruce=Blocks.SPRUCE_LEAVES.defaultBlockState();
+        var trunk=Blocks.OAK_LOG.defaultBlockState();
+        var main=List.of(new Box(0,32,0,8,48,16,oak),new Box(8,32,0,16,48,16,spruce),
+                new Box(0,32,0,8,40,8,trunk));
+        // A restored legacy page says that the adjacent, empty column has a tall crown.
+        var stale=PredictionVoxyBoxes.of(List.of(new Box(16,32,0,32,64,16,oak)));
+        var layers=new PredictionFarProjection.Levels(stale,stale,32,64,null);
+        var tile=new Tile(key,-512,0,512,64,8,columns,main,1024,false,0,null,true,64,main.size(),layers);
+
+        var section=Class.forName("me.cortex.voxy.common.voxelization.VoxelizedSection");
+        var nativeSection=section.getMethod("createEmpty").invoke(null);
+        var raw=(long[])section.getField("section").get(nativeSection);
+        for(int i=0;i<4096;i++) {
+            int x=i&15, y=i>>8, z=i>>4&15;
+            raw[i]=mapper.map(x>=8?spruce:y<8&&z<8?trunk:oak,"minecraft:forest");
+        }
+        section.getField("lvl0NonAirCount").setInt(nativeSection,4096);
+        section.getMethod("setPosition",int.class,int.class,int.class).invoke(nativeSection,-32,2,0);
+        Class.forName("me.cortex.voxy.common.voxelization.WorldVoxilizedSectionMipper")
+                .getMethod("mipSection",section,type).invoke(null,nativeSection,engine);
+        var get=section.getMethod("get",int.class,int.class,int.class,int.class);
+        try(var source=new PredictionVoxySource()) {
+            source.put(tile);
+            for(int lod=3;lod<=4;lod++) {
+                int step=1<<lod;
+                var pos=VoxyPredictionBridge.position(lod,-512/(32*step),0,0);
+                var data=source.section(pos,mapper);
+                for(int y=0;y<16/step;y++)for(int z=0;z<16/step;z++)for(int x=0;x<16/step;x++) {
+                    long expected=(long)get.invoke(nativeSection,lod,x,y,z);
+                    assertEquals(expected,data[((32/step+y)*32+z)*32+x],"native level "+lod);
+                }
+                assertEquals(15L<<56,data[(32/step)*1024+16/step],"stale crown");
+                assertEquals(mapper.map(floor,"minecraft:forest"),data[0],"ground");
+                var face=source.face(pos,mapper,4);
+                for(int y=0;y<32;y++)for(int x=0;x<32;x++)
+                    assertEquals(data[y*1024+x],face[y*32+x],"north border");
+            }
+        }
+    }
+}

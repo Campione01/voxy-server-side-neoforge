@@ -16,6 +16,8 @@ import org.lwjgl.system.MemoryUtil;
 public final class VoxyPredictionBridge {
     public interface Mapper {
         long map(BlockState state, String biome);
+        /** Only the live engine owns the block and biome IDs used by its mip API. */
+        default Object nativeMapper() { return null; }
         default boolean hasSkyLight() { return true; }
         /** A closed renderer must not regain ownership of a source's mapped cache. */
         default boolean isOpen() { return true; }
@@ -1242,6 +1244,7 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
             catch (ReflectiveOperationException e) { VSSLogger.error("VSS overlay world reference release failed", e); }
         }
         public boolean isOpen() { return !closed && source != null; }
+        @Override public Object nativeMapper() { return mapper; }
         public boolean hasSkyLight() { return skyLight != 0; }
         public long map(BlockState state, String biome) {
             if (state == null || state.isAir()) return (long) skyLight << 56;

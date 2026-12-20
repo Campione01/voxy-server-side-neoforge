@@ -1,15 +1,21 @@
 package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import dev.xantha.vss.api.VoxelColumnData;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.material.Fluids;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -44,6 +50,28 @@ class ClientCaptureExtractorTest {
     @BeforeAll
     static void bootstrap() {
         ClientTerrainSamplerTest.bootstrapMinecraft();
+    }
+
+    @Test
+    void onlyGeneratedGrassSlabsCountAsTerrain() {
+        var grass = ResourceKey.create(Registries.BLOCK,
+                ResourceLocation.fromNamespaceAndPath("terrain_slabs", "grass_slab"));
+        var generated = BooleanProperty.create("generated");
+        var slab = mock(BlockState.class);
+        when(slab.getFluidState()).thenReturn(Fluids.EMPTY.defaultFluidState());
+        when(slab.is(grass)).thenReturn(true);
+        when(slab.getProperties()).thenReturn(java.util.List.of(generated));
+        when(slab.getValue(generated)).thenReturn(true);
+        assertTrue(ClientCaptureExtractor.isGround(slab), "natural grass cap above dirt");
+
+        when(slab.getFluidState()).thenReturn(Fluids.WATER.defaultFluidState());
+        assertFalse(ClientCaptureExtractor.isGround(slab), "waterlogged slope");
+        when(slab.getFluidState()).thenReturn(Fluids.EMPTY.defaultFluidState());
+        when(slab.getValue(generated)).thenReturn(false);
+        assertFalse(ClientCaptureExtractor.isGround(slab), "player-built grass step");
+        when(slab.getProperties()).thenReturn(java.util.List.of());
+        assertFalse(ClientCaptureExtractor.isGround(slab), "missing generation marker");
+        assertFalse(ClientCaptureExtractor.isGround(Blocks.OAK_SLAB.defaultBlockState()));
     }
 
     @Test

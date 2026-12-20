@@ -91,6 +91,21 @@ final class PredictionFarDecoration {
     record Cell(int x,int y,int z,BlockState state) {}
     record Span(int x,int z,int bottom,int top,BlockState state) {}
     record GroundCondition(java.util.function.Predicate<BlockState> predicate,boolean expected) {
+        // Vanilla and modded setDirtAt callbacks choose the block *under* a tree.
+        // The template drops that write. Requiring the same branch on every soil
+        // would turn e.g. a peat replacement into a veto on the whole crown.
+        // Inspect the call site only during template capture, never per root.
+        private static final StackWalker CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+        private static boolean dirtWrite(StackWalker.StackFrame frame) {
+            return frame.getDeclaringClass() == TrunkPlacer.class && frame.getMethodName().equals("setDirtAt");
+        }
+        private static boolean replacingSoil() {
+            return CALLER.walk(GroundCondition::insideDirtWrite);
+        }
+        private static boolean insideDirtWrite(java.util.stream.Stream<StackWalker.StackFrame> frames) {
+            return frames.anyMatch(GroundCondition::dirtWrite);
+        }
+
         boolean matches(BlockState state) { return predicate.test(state)==expected; }
     }
     record Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils) {}
@@ -599,13 +614,7 @@ final class PredictionFarDecoration {
                 @Override public boolean isStateAtPosition(BlockPos p,java.util.function.Predicate<BlockState> predicate) {
                     boolean result=super.isStateAtPosition(p,predicate);
                     if (p.getY()==GROUND_Y-1 && !placed().containsKey(p)) {
-                        // TrunkPlacer.setDirtAt asks whether it can leave dirt in
-                        // place. A different answer changes only the subsurface
-                        // write, never whether the tree grows. Keep the actual
-                        // survival predicates, including modded ground filters.
-                        boolean replaceDirt = !result && predicate.getClass().getNestHost()==TrunkPlacer.class
-                                && predicate.test(Blocks.DIRT.defaultBlockState());
-                        if (!replaceDirt) soils.add(new GroundCondition(predicate,result));
+                        if (!GroundCondition.replacingSoil()) soils.add(new GroundCondition(predicate,result));
                     }
                     return result;
                 }
