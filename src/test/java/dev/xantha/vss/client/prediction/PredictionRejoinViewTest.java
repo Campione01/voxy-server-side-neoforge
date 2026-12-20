@@ -63,6 +63,14 @@ class PredictionRejoinViewTest {
     }
 
     @Test void lastViewRestoresBeforeNativeDemandEvenAfterStartupTimeout() throws Exception {
+        rejoinFinePreview(false);
+    }
+
+    @Test void lastViewCannotPublishBeforePlacementSoilVersionMatches() throws Exception {
+        rejoinFinePreview(true);
+    }
+
+    private void rejoinFinePreview(boolean priorSoil) throws Exception {
         var profile = new DimensionProfile(Level.OVERWORLD.location(), 42L, -64, 384, "noise", "overworld", 77);
         var sampler = new ClientTerrainSampler(42L, profile) {
             @Override boolean supportsFarDecorations() { return true; }
@@ -74,7 +82,10 @@ class PredictionRejoinViewTest {
         var disk = new PredictionDiskCache(directory, 77);
         try (var first = manager(sampler, disk);
              var lease = disk.lease(PredictionDiskCache.Key.voxels(-1, 2, 0))) {
-            assertTrue(disk.writeVoxelsLater(lease, tile, (int)get(first, "surfaceSettings"),
+            int settings = (int)get(first, "surfaceSettings");
+            assertEquals(7 << 24, settings & (7 << 24));
+            if (priorSoil) settings &= ~(1 << 26);
+            assertTrue(disk.writeVoxelsLater(lease, tile, settings,
                     PredictionVoxelCache.identity(sampler)).get(10, TimeUnit.SECONDS));
             ((Map<PredictionTileKey,PredictionTile>)get(first,"ready")).put(tile.key(), tile);
         }
@@ -83,6 +94,10 @@ class PredictionRejoinViewTest {
             assertEquals(List.of(PredictionDiskCache.Key.terrain(-1, 2, 0)), next.previousView(0, 0));
             assertTrue(next.previousView(500, 500).isEmpty());
             set(second, "startupCacheState", "timeout");
+            // Observe the cache handoff inside one planner batch. In headless
+            // mode the completion callback can otherwise immediately promote
+            // this near tile to exact placement before the assertion reads it.
+            set(second, "admissionBatch", true);
             var queue = PredictionTileManager.class.getDeclaredMethod("queueLastView", double.class, double.class);
             queue.setAccessible(true);
             queue.invoke(second, 0., 0.);
@@ -95,6 +110,12 @@ class PredictionRejoinViewTest {
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while (second.pendingCount() > 0 && System.nanoTime() < until) Thread.sleep(5);
             assertEquals(0, second.pendingCount());
+            if (priorSoil) {
+                assertTrue(next.startupSummary().contains("voxelIdentity={settings=1,"), next.startupSummary());
+                assertTrue(second.readyTiles().isEmpty(), "a hint must never authorize stale templates");
+                assertEquals(0L, ((java.util.concurrent.atomic.LongAdder)get(second, "voxelRestores")).sum());
+                return;
+            }
             assertEquals(1, second.readyTiles().size());
             var raw = second.readyTiles().iterator().next().data().voxyTile;
             assertEquals(1, raw.templateFeatures());
