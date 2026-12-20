@@ -86,7 +86,8 @@ final class PredictionFarDecorations {
                     session.useAnchorGrid(rust, ground);
             }
             var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
-            return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,session.levels);
+            var levels = complete ? session.levels : refreshable(base, captured, session.levels);
+            return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels);
         } finally {
             long elapsed=System.nanoTime()-start;
             if(complete)nanos.add(elapsed);else previewNanos.add(elapsed);
@@ -120,6 +121,52 @@ final class PredictionFarDecorations {
                 regenerate?base.step():base.decorationStep(),templateFeatures,
                 regenerate ? levels : base.levels());
         return new Completion(tile, fallback);
+    }
+
+    // The first coarse preview may be the only planting pass a wide parent gets.
+    // Keep the shared catalog, not its worker session, and freeze the original
+    // exclusions. A terrain-only publication has no placement callback of its own.
+    private PredictionFarProjection.Levels refreshable(PredictionVoxySource.Tile tile, LongPredicate edited,
+                                                       PredictionFarProjection.Levels levels) {
+        if (levels == null || tile.step() <= 16) return levels;
+        int x = (tile.baseX() >> 4) - 2, z = (tile.baseZ() >> 4) - 2, size = (tile.span() >> 4) + 4;
+        var mask = new java.util.BitSet(size * size);
+        for (int j=0; j<size; j++) for (int i=0; i<size; i++)
+            if (edited.test(((long)(x+i) << 32) | ((z+j) & 0xffffffffL))) mask.set(j*size+i);
+        return new PredictionFarProjection.Levels(levels.eight(), levels.sixteen(), levels.bottom(), levels.top(),
+                levels.surface(), new Refresh(models, PredictionDecorationRange.current(), x, z, size, mask));
+    }
+
+    record Refresh(PredictionFarDecoration catalog, PredictionDecorationRange range, int x, int z,
+                   int size, java.util.BitSet excluded) implements LongPredicate {
+        long bytes() { return 112L + excluded.size()/8; }
+        @Override public boolean test(long chunk) {
+            int dx = (int)(chunk >> 32) - x, dz = (int)chunk - z;
+            return dx >= 0 && dz >= 0 && dx < size && dz < size && excluded.get(dz*size+dx);
+        }
+
+        // A new grid changes root supports as well as heights. Re-run selection
+        // on the resident columns and swap all three views together. Never call
+        // the terrain sampler to build a second grid inside a terrain job.
+        PredictionVoxySource.Tile project(PredictionVoxySource.Tile base, LongPredicate edited,
+                                          PredictionVoxyBoxes placements) {
+            var session = catalog.session();
+            try (var area = range == null ? null : range.enter();
+                 var scope = session.enter(Refresh::active, edited == null ? this : edited, base)) {
+                session.usePreviewGround();
+                var page = session.generateForMesh(base.baseX(), base.baseZ(), base.span(), base.step());
+                int cities = base.cityFeatures();
+                var boxes = new PredictionVoxyBoxes.Builder();
+                boxes.addRange(placements, 0, cities);
+                boxes.addAll(page.boxes());
+                boxes.addRange(placements, cities, placements.size());
+                return new PredictionVoxySource.Tile(base.key(), base.baseX(), base.baseZ(), base.span(), base.axis(),
+                        base.step(), base.columns(), boxes.build(), base.terrainBytes(), false, cities, null, true,
+                        base.step(), page.boxes().size(), session.levels);
+            }
+        }
+
+        private static boolean active() { return !Thread.currentThread().isInterrupted(); }
     }
 
     /** Caller epochs cover the view, terrain (including halo/cities), edited chunks and settings. */
@@ -213,6 +260,7 @@ final class PredictionFarDecorations {
             checkPreview(current);
         }
         PredictionVoxySource.Tile tile;
+        if (scattered != null) session.levels = refreshable(base, captured, session.levels);
         if (scattered != null && base.features().isEmpty()) {
             // There is no city prefix or exact suffix to splice. Keep the
             // just-packed pages instead of copying every fine box again.

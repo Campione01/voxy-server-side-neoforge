@@ -63,6 +63,13 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (surfaceComplete || previous == null || !key.equals(previous.key)
                     || baseX != previous.baseX || baseZ != previous.baseZ || span != previous.span
                     || !previous.surfaceComplete && !previous.hasVegetation() && !previous.approximateDecorations) return this;
+            if (refreshOnNewGrid(previous)) {
+                var prior = previous.boxes();
+                int first = previous.cityFeatures + previous.templateFeatures;
+                var placements = first == prior.size() ? boxes()
+                        : boxes().retainVegetation(cityFeatures, prior, first);
+                return previous.levels.refresh().project(this, null, placements);
+            }
             if (!previous.approximateDecorations && !previous.surfaceComplete && hasVegetation()) {
                 var retained=boxes().retainVegetation(cityFeatures,previous.boxes(),previous.cityFeatures);
                 if (retained==features) return this;
@@ -100,6 +107,19 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             return new Tile(key,baseX,baseZ,span,axis,step,columns,retained,terrainBytes,false,cityFeatures);
         }
 
+        private boolean refreshOnNewGrid(Tile old) {
+            return old.approximateDecorations && !old.surfaceComplete && old.decorationStep > 16
+                    && step <= 16 && step < old.step && old.levels != null && old.levels.refresh() != null;
+        }
+
+        // The lower span of a split column is appended after the exterior.
+        private static Run exposed(Column column) {
+            Run highest = null;
+            for (var run : column.runs())
+                if (!run.state().isAir() && (highest == null || run.top() >= highest.top())) highest = run;
+            return highest;
+        }
+
         // A changed capture invalidates placement across the dependency halo. Only edited
         // chunks are authoritative. Keep the template prefix and both independent mesh views
         // as a preview, never as evidence that the new placement pass has finished.
@@ -118,15 +138,21 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 // together. A slope survives only on a compatible terrain grid.
                 var a = probeColumn(old, x+8, z+8);
                 var b = probeColumn(this, x+8, z+8);
-                if (a.runs().isEmpty() || b.runs().isEmpty()) continue;
-                var from = a.runs().getLast();
-                var to = b.runs().getLast();
+                var from = exposed(a);
+                var to = exposed(b);
+                if (from == null || to == null) continue;
                 if (!from.state().getFluidState().isEmpty() || !to.state().getFluidState().isEmpty()) continue;
                 before[i] = from.top() - 1;
                 after[i] = to.top() - 1;
                 if (step != old.step && old.slope() != null)
                     before[i] += old.previewOffset(a, baseX+x+8, baseZ+z+8, 1);
                 changed |= before[i] != after[i];
+            }
+            if (refreshOnNewGrid(old)) {
+                var exact = carry(old.boxes(), old.cityFeatures + old.templateFeatures, old.features.size(),
+                        0, before, after, stride, null);
+                return old.levels.refresh().project(this, edited, exact.isEmpty() ? boxes()
+                        : boxes().retainVegetation(cityFeatures, exact, 0));
             }
             if (!changed && old.cityFeatures == 0 && features.isEmpty())
                 return new Tile(key,baseX,baseZ,span,axis,step,columns,old.features,terrainBytes,false,0,
@@ -137,7 +163,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 int[] bounds = {Integer.MAX_VALUE, Integer.MIN_VALUE};
                 var eight = carry(layers.eight(), 0, layers.eight().size(), 8, before, after, stride, bounds);
                 var sixteen = carry(layers.sixteen(), 0, layers.sixteen().size(), 16, before, after, stride, bounds);
-                layers = new PredictionFarProjection.Levels(eight, sixteen, bounds[0], bounds[1], layers.surface());
+                layers = new PredictionFarProjection.Levels(eight, sixteen, bounds[0], bounds[1], layers.surface(), layers.refresh());
             }
             int end = old.cityFeatures + old.templateFeatures;
             var templates = carry(old.boxes(), old.cityFeatures, end, 1, before, after, stride, null);
@@ -1793,6 +1819,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if(result[(z-z0)*stride+x-x0]==null)result[(z-z0)*stride+x-x0]=tile;
         }
     }
+    private final PredictionSnowDiagnostics.CanopyLog canopyLog = new PredictionSnowDiagnostics.CanopyLog();
     private void buildVolume(int bx, int by, int bz, int step, int width, VoxyPredictionBridge.Mapper mapper,
                              List<Tile> snapshot, long[] result, PredictionVoxyLighting lighting) {
         buildVolume(bx,by,bz,step,width,mapper,snapshot,result,lighting,-1);
@@ -1807,6 +1834,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         var window=horizon;
         var scratch=VOLUME_SCRATCH.get();if(scratch.busy)scratch=new VolumeScratch();scratch.busy=true;
         try {
+        var trace = face < 0 ? PredictionSnowDiagnostics.draw(bx,bz,step,width) : null;
         var cachedMapper = scratch.materials;cachedMapper.reset(mapper);
         // Only completed placement can own known air. Partial cache results
         // contribute their actual boxes without hiding other known vegetation.
@@ -2025,6 +2053,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                                     && Block.getId(hit.state) <= Block.getId(state)) continue;
                             hit.top = top;
                             hit.state = state;
+                            if(trace!=null)trace.winner(columnIndex,y,tile);
                         }
                         String at = probeColumn(tile, qx, qz).biome();
                         if (hit.biome == null || !layer) hit.biome = at;
@@ -2042,6 +2071,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     if(lighting==null && (result[index]&SKY_MASK)<(cell&SKY_MASK))
                         cell=(cell&~SKY_MASK)|(result[index]&SKY_MASK);
                     result[index]=cell;
+                    if(trace!=null){trace.winner(columnIndex,y,tile);trace.write(columnIndex,y,state,cell);}
                     if(step>1)scratch.authored.set(index);
                     if(lighting!=null) lighting.opacity[index]=opacity;
                 }
@@ -2058,6 +2088,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             var state = hit.snowState != null && hit.snow >= hit.top ? hit.snowState : hit.state;
             if (state == null) continue;
             result[index] = cachedMapper.map(state, hit.biome);
+            if(trace!=null)trace.write(index%area,index/area,state,result[index]);
             if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
         }
         // The exposed terrain voxel shows what its probe column shows on top: a crown or a layer at or
@@ -2096,6 +2127,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (lighting == null && (result[index] & SKY_MASK) < (cell & SKY_MASK))
                 cell = (cell & ~SKY_MASK) | (result[index] & SKY_MASK);
             result[index] = cell;
+            if(trace!=null)trace.write(i,y,state,cell);
             if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
         }
         // Ancestors cover much larger squares than the requested circle. Clip
@@ -2105,6 +2137,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 int index=outputIndex(width,face,x,y,z);result[index]=mapper.hasSkyLight()?15L<<56:0;
                 if(lighting!=null)lighting.opacity[index]=0;
             }
+        if(trace!=null)trace.finish(canopyLog,bx,by,bz,step,width,result,air,
+                owners,templateOwners,featureOwners,snapshot,scratch.probes);
         } finally {scratch.clear();}
     }
     public void close() {

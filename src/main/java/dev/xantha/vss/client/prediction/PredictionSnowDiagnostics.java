@@ -50,6 +50,212 @@ final class PredictionSnowDiagnostics {
         return result;
     }
 
+    private static List<Point> canopyPoints() {
+        var c = VSSClientConfig.CONFIG;
+        return c != null && c.farDiagnostics ? points() : List.of();
+    }
+
+    // Keep only the latest observation of each watched layer, never a tile or sampler.
+    static final class CanopyLog {
+        private final Map<String,String> lastLine = new java.util.HashMap<>();
+        private String selection;
+        synchronized void changed(String layer, String line) {
+            String text = VSSClientConfig.CONFIG.snowDiagnosticPoints;
+            if (!java.util.Objects.equals(selection, text)) {
+                lastLine.clear();
+                selection = text;
+            }
+            if (!line.equals(lastLine.put(layer,line))) VSSLogger.warn("VSS canopy " + line);
+        }
+    }
+
+    static final class PlantingTrace {
+        final CanopyLog log;
+        final String label;
+        final StringBuilder line;
+        private String pending;
+        private BlockState lastSoil;
+        PlantingTrace(CanopyLog log, String label, StringBuilder line) {
+            this.log=log; this.label=label; this.line=line;
+        }
+        void candidate(int x, int y, int z) {
+            flush();
+            line.append(" root=").append(x).append(',').append(y).append(',').append(z);
+            pending = "placement-filter";
+            lastSoil = null;
+        }
+        void observed(BlockState soil, String outcome) {
+            if (pending != null) {
+                if (soil != null && soil != lastSoil) {
+                    lastSoil = soil;
+                    line.append(" soil=").append(id(soil));
+                }
+                pending=outcome;
+            }
+        }
+        void species(PlacedFeature branch) {
+            line.append(" species=").append(FeatureEvidence.name(branch));
+        }
+        void flush() {
+            if (pending != null) line.append(" result=").append(pending);
+            pending=null;
+        }
+        void finish() {
+            flush();
+            log.changed(label,line.toString());
+        }
+    }
+
+    static PlantingTrace planting(CanopyLog log, PredictionFarDecoration session,
+            PredictionVoxySource.Tile tile, PredictionFarPlanting.Plan rule, int x, int z) {
+        if (tile == null) return null;
+        var watched = canopyPoints();
+        if (watched.isEmpty()) return null;
+        for (var p : watched) {
+            if (!p.in(x,z,16)) continue;
+            var branches=session.branchChoices(rule.feature());
+            if (branches == null) return null;
+            var label = key(tile) + " chunk=" + (x>>4) + "," + (z>>4) + " index=" + rule.index();
+            var line=new StringBuilder("roots ").append(label).append(p.label()).append(" step=").append(tile.step()).append(" variants=");
+            for (var b : branches) {
+                var models = session.templates.get(b.feature().feature().value());
+                line.append(FeatureEvidence.name(b.feature())).append('=').append(models == null ? -1 : models.size()).append(';');
+            }
+            return new PlantingTrace(log,label,line);
+        }
+        return null;
+    }
+
+    // A selector that failed during capture never reaches the planting loop.
+    static void unavailable(CanopyLog log, PredictionFarDecoration session, PredictionVoxySource.Tile tile) {
+        if (tile==null) return;
+        for (var p:canopyPoints()) if (p.in(tile.baseX(),tile.baseZ(),tile.span())) {
+            int i=(p.z-tile.baseZ())/tile.step()*tile.axis()+(p.x-tile.baseX())/tile.step();
+            var biome=tile.columns()[i].biome();
+            var index=session.context.cacheBiomeIndices().get(biome);
+            if (index==null) continue;
+            var holder=session.context.cacheBiomeHolder(index);
+            if (holder==null) continue;
+            var lists=session.context.generatorContext().getBiomeGenerationSettings(holder).features();
+            if (lists.size()<=9) continue;
+            for (var entry:lists.get(9)) {
+                var feature=entry.value();
+                var choices=session.parsed.get(feature);
+                if (choices==null || !choices.isEmpty()) continue;
+                var branches=PredictionFarPlanting.branches(feature.feature().value().config());
+                if (branches==null) continue;
+                String label=key(tile)+p.label()+" feature="+FeatureEvidence.name(feature);
+                var line=new StringBuilder("unavailable ").append(label).append(" step=").append(tile.step());
+                for (var b:branches) {
+                    var models=session.templates.get(b.feature().feature().value());
+                    line.append(' ').append(FeatureEvidence.name(b.feature())).append('=')
+                            .append(models==null ? "not-captured" : models.size());
+                }
+                log.changed(label,line.toString());
+            }
+        }
+    }
+
+    private static String id(BlockState state) {
+        return net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+    }
+    private static String key(PredictionVoxySource.Tile t) {
+        if (t == null) return "none";
+        var k=t.key();
+        return k.dimension().location()+"/"+k.tileX()+"/"+k.tileZ()+"/"+k.lod();
+    }
+    private static String owner(PredictionVoxySource.Tile t) {
+        return t == null ? "none" : key(t) + "@" + t.step() + " decorationStep=" + t.decorationStep()
+                + " stage=" + (t.approximateDecorations() ? t.surfaceComplete() ? "mixed" : "preview"
+                : t.surfaceComplete() ? "exact" : t.hasVegetation() ? "partial" : "terrain");
+    }
+
+    static final class Draw {
+        final Point point;
+        final int column;
+        final BlockState[] states;
+        final long[] mapped;
+        final PredictionVoxySource.Tile[] winners;
+        final Draw next;
+        Draw(Point p, int column, int width, Draw next) {
+            point=p; this.column=column; this.next=next;
+            states=new BlockState[width]; mapped=new long[width]; winners=new PredictionVoxySource.Tile[width];
+        }
+
+        void winner(int col, int y, PredictionVoxySource.Tile tile) {
+            for (Draw d=this; d!=null; d=d.next) if (col==d.column) d.winners[y]=tile;
+        }
+
+        void write(int col, int y, BlockState state, long value) {
+            for (Draw d=this; d!=null; d=d.next) if (col==d.column) {
+                d.states[y]=state;
+                d.mapped[y]=value;
+            }
+        }
+
+        void finish(CanopyLog log, int bx, int by, int bz, int step, int width, long[] result, long air,
+                    PredictionVoxySource.Tile[] ground, PredictionVoxySource.Tile[] templates,
+                    PredictionVoxySource.Tile[] formal, List<PredictionVoxySource.Tile> snapshot, int[] probes) {
+            for (Draw d=this; d!=null; d=d.next) {
+                int i=d.column, probe=step==1 ? 0 : probes[i];
+                int x=bx+i%width*step+(probe&65535), z=bz+i/width*step+(probe>>>16);
+                int high=by+width*step;
+                String after="none";
+                for (int y=width-1;y>=0;y--) {
+                    long word=result[y*width*width+i];
+                    if (d.states[y]!=null && d.states[y].is(net.minecraft.tags.BlockTags.LEAVES)
+                            && word!=air && word==d.mapped[y]) {
+                        after=id(d.states[y])+"@"+(by+(y+1)*step-1)+" source="+key(d.winners[y]);
+                        break;
+                    }
+                }
+                var before=new StringBuilder();
+                var hits=new it.unimi.dsi.fastutil.ints.IntArrayList();
+                for (var tile:snapshot) {
+                    int u=d.point.x-tile.baseX(),v=d.point.z-tile.baseZ();
+                    if (u<0 || v<0 || u>=tile.span() || v>=tile.span()) continue;
+                    hits.clear();
+                    tile.featureIndex().intersect(u,by,v,u+1,high,v+1,hits);
+                    int top=Integer.MIN_VALUE, templateTop=Integer.MIN_VALUE;
+                    BlockState leaf=null, templateLeaf=null;
+                    for (int n=0;n<hits.size();n++) {
+                        int at=hits.getInt(n);
+                        var box=tile.boxes();
+                        if (!box.state(at).is(net.minecraft.tags.BlockTags.LEAVES)) continue;
+                        if (tile.template(at)) {
+                            if (box.coordinate(at,4)>templateTop) {
+                                templateLeaf=box.state(at); templateTop=box.coordinate(at,4);
+                            }
+                        } else if (box.coordinate(at,4)>top) {
+                            leaf=box.state(at); top=box.coordinate(at,4);
+                        }
+                    }
+                    if (templateLeaf!=null) before.append(key(tile)).append("/template=").append(id(templateLeaf)).append('@').append(templateTop-1).append(';');
+                    if (leaf!=null) before.append(key(tile)).append('=').append(id(leaf)).append('@').append(top-1).append(';');
+                }
+                var t=ground[i];
+                if (before.isEmpty() && after.equals("none")) {
+                    if (t==null) continue;
+                    int top=PredictionFarDecoration.solidTop(t.columns()[Math.clamp((z-t.baseZ())/t.step(),0,t.axis()-1)*t.axis()
+                            +Math.clamp((x-t.baseX())/t.step(),0,t.axis()-1)]);
+                    if (top<by || top>=high) continue;
+                }
+                var label=d.point.label()+" mesh="+step+" by="+by;
+                log.changed(label,"draw"+label+" probe="+x+","+z+" terrain="+owner(t)
+                        +" template="+owner(templates[i])+" formal="+owner(formal[i])
+                        +" before="+(before.isEmpty()?"none":before)+" after="+after);
+            }
+        }
+    }
+
+    static Draw draw(int bx, int bz, int step, int width) {
+        Draw head=null;
+        for (var p:canopyPoints()) if (p.in(bx,bz,width*step)) {
+            int column=(p.z-bz)/step*width+(p.x-bx)/step;
+            head=new Draw(p,column,width,head);
+        }
+        return head;
+    }
     // Match the write window, not just the chunk containing the target. A tree
     // anywhere in that source can fail and undo an earlier crown at the target.
     static String featureSource(int cx, int cz) {
