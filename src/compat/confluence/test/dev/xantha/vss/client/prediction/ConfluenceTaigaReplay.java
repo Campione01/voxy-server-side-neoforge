@@ -90,7 +90,7 @@ class ConfluenceTaigaReplay {
         replay(before, selector(registries, !before, null), index, ground, BitSet.valueOf(truth));
     }
 
-    private static PlacedFeature selector(JsonObject registries, boolean woven, ClassLoader nature) throws Exception {
+    static PlacedFeature selector(JsonObject registries, boolean woven, ClassLoader nature) throws Exception {
         var placed = registries.getAsJsonObject("placed_features");
         var configured = registries.getAsJsonObject("configured_features");
         var outer = placed.getAsJsonObject(TREES);

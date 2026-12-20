@@ -177,6 +177,8 @@ final class PredictionSnowCover {
         int[] support = new int[span * span];
         var blocked = new java.util.BitSet();
         var existingSnow = new java.util.BitSet();
+        var lowerSnow = new java.util.BitSet();
+        int placementStart = tile.cityFeatures() + tile.templateFeatures();
         for (int i = 0; i < boxes.size(); i++) {
             var state = boxes.state(i);
             if (!state.blocksMotion() && state.getFluidState().isEmpty()) continue;
@@ -193,6 +195,8 @@ final class PredictionSnowCover {
         for (int i = 0; i < boxes.size(); i++) {
             var state = boxes.state(i);
             if (state.isAir() || state.blocksMotion() || !state.getFluidState().isEmpty()) continue;
+            boolean placedLayer = step > 1 && i >= placementStart && state.is(Blocks.SNOW)
+                    && state.getValue(BlockStateProperties.LAYERS) == 1 && boxes.coordinate(i,4) == boxes.coordinate(i,1)+1;
             for (int z = boxes.coordinate(i, 2); z < boxes.coordinate(i, 5); z++)
                 for (int x = boxes.coordinate(i, 0); x < boxes.coordinate(i, 3); x++) {
                     int at = z * span + x;
@@ -201,6 +205,10 @@ final class PredictionSnowCover {
                     if (boxes.coordinate(i, 1) <= h && h < boxes.coordinate(i, 4)) {
                         blocked.set(at);
                         if (state.is(Blocks.SNOW)) existingSnow.set(at);
+                    } else if (placedLayer && boxes.coordinate(i,1) < h && (x % step != 0 || z % step != 0)) {
+                        // The coarse sample belongs to another XZ. This column's
+                        // actual freeze layer can be below even a low overhang.
+                        lowerSnow.set(at);
                     }
                 }
         }
@@ -236,8 +244,11 @@ final class PredictionSnowCover {
                         boolean leaf = state.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock
                                 || state.is(net.minecraft.tags.BlockTags.LEAVES);
                         boolean tree = leaf || state.is(net.minecraft.tags.BlockTags.LOGS);
-                        boolean raised = leaf && verified(sample) && h > sample.surfaceY();
-                        if (h > ground && (!verified(sample) || raised) && (sample == null || (!sample.captured() || tree)
+                        boolean checked = verified(sample);
+                        boolean localGround = checked && !sample.captured() && lowerSnow.get(at);
+                        boolean raised = leaf && checked && (localGround || h > sample.surfaceY());
+                        if ((h > ground || localGround) && (!checked || raised)
+                                && (sample == null || (!sample.captured() || tree)
                                 && !sample.cityGround() && (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0)) {
                             if (existingSnow.get(at)) {
                                 if (raised && !sample.captured()) displaced.set(at);
@@ -279,7 +290,7 @@ final class PredictionSnowCover {
             columns[cell] = bare;
             bytes += 184L + 8L * bare.runs().size();
         }
-        var output = withoutBuriedSnow(tile, samples, displaced);
+        var output = withoutBuriedSnow(tile, samples, displaced, support);
         if (output == null && covered.isEmpty() && columns == tile.columns()) return tile;
         if (output == null && !covered.isEmpty()) {
             output = new PredictionVoxyBoxes.Builder();
@@ -307,7 +318,7 @@ final class PredictionSnowCover {
     // Only predicted freeze boxes may move. Preserve the city/template prefix and
     // split a packed snow rectangle around the individual overhanging columns.
     private static PredictionVoxyBoxes.Builder withoutBuriedSnow(Tile tile, ClientColumnSample[] samples,
-                                                                  java.util.BitSet displaced) {
+                                                                  java.util.BitSet displaced, int[] support) {
         if (displaced.isEmpty()) return null;
         var boxes = tile.boxes();
         PredictionVoxyBoxes.Builder result = null;
@@ -321,8 +332,14 @@ final class PredictionSnowCover {
             for (int z = z0; z < z1; z++) {
                 int left = x0;
                 for (int x = x0; x < x1; x++) {
-                    if (!displaced.get(z * tile.span()+x)
-                            || y != samples[z/step * (tile.axis()+1) + x/step].surfaceY()) continue;
+                    int at = z * tile.span() + x;
+                    if (!displaced.get(at)) continue;
+                    // At the sample itself only the verified height is delegated.
+                    // Elsewhere the one-layer placement has its own exact Y.
+                    if (x % step == 0 && z % step == 0) {
+                        if (y != samples[z/step * (tile.axis()+1) + x/step].surfaceY()) continue;
+                    } else if (y >= boxes.coordinate(support[at]-1,4)
+                            || boxes.state(i).getValue(BlockStateProperties.LAYERS) != 1) continue;
                     if (result == null) result = new PredictionVoxyBoxes.Builder();
                     if (start <= i) {
                         result.addRange(boxes,start,i);
