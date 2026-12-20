@@ -464,6 +464,7 @@ final class PredictionVegetation {
     /** The freeze feature checks the whole 16x16 footprint even when it finds no snow.
      * A filtered placement with no terminal, or an offset footprint, cannot prove that. */
     private boolean placeWeather(PlacedFeature feature, PredictionDecorationLevel level, WorldgenRandom random, BlockPos origin) {
+        level.beginFreeze();
         var generator = context.generatorContext();
         if (!PredictionPlacementExecutor.available() && !PredictionConfiguredFeaturePlacement.requiresVirtualPlacement(level)) {
             var trace = PredictionSnowDiagnostics.beforeFreeze(level, origin);
