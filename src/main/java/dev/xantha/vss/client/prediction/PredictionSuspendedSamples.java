@@ -35,9 +35,23 @@ final class PredictionSuspendedSamples {
         }
     }
 
+    private final java.util.Map<String,Long> denied = new LinkedHashMap<>();
+    private synchronized Hold rejected(String reason) {
+        var config=dev.xantha.vss.config.VSSClientConfig.CONFIG;
+        if (config!=null && config.farDiagnostics) denied.put(reason,denied.getOrDefault(reason,0L)+1);
+        return null;
+    }
+
+    synchronized String drainCapacity() {
+        String counts=denied.toString();
+        denied.clear();
+        return counts;
+    }
+
     Hold reserveGrid(PredictionCpuBudget cpu, PredictionMemoryBudget memory,
                      ClientColumnSample[] samples, boolean far) {
-        if (!cpu.reserveGrid(far)) return null;
+        String reason=cpu.reserveGridResult(far);
+        if (reason!=null) return rejected(reason);
         // Charge the whole array conservatively before relinquishing the column.
         long weight = 512L + 112L*samples.length + PredictionSampleCompaction.volumeBytes(samples);
         synchronized (this) {
@@ -50,10 +64,11 @@ final class PredictionSuspendedSamples {
                     }
                     charge.close();
                 }
-            }
+                reason="heapBytes";
+            } else reason="sampleBytes";
         }
         cpu.releaseGrid(far);
-        return null;
+        return rejected(reason);
     }
 
     record Identity(long revision, long capture, int axis, boolean basicSurface) { }

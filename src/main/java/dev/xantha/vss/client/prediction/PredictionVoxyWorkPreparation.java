@@ -145,6 +145,11 @@ final class PredictionVoxyWorkPreparation {
         private PredictionTileKey promoted, displaced;
 
         private List<PredictionTileKey> parents = List.of();
+        // Missing terrain below an already drawable, bare ancestor. Unlike the
+        // three exchange paths these candidates do not need a matching donor.
+        record GridGap(PredictionTileKey key, int open, int edges) {}
+        final List<GridGap> grids = new ArrayList<>();
+
         List<PredictionTileKey> parents() { return parents; }
         private java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank;
 
@@ -207,6 +212,7 @@ final class PredictionVoxyWorkPreparation {
             rotation = new PreviewRotation();
             mediumDue = false;
             mediumGaps.clear();
+            grids.clear();
             Arrays.fill(owed,null);
             promoted=displaced=null;
         }
@@ -372,7 +378,7 @@ final class PredictionVoxyWorkPreparation {
             var k=entry.getKey();
             double distance=PredictionWorkOrder.distanceSquared(k,in.layout(),in.x(),in.z());
             int extent = Math.min(2048,in.layout().maxDistanceBlocks());
-            if (distance<=PredictionFarPolicy.DIRECT_BLOCKS*PredictionFarPolicy.DIRECT_BLOCKS || distance>extent*extent
+            if (distance>extent*extent
                     || in.residents().voxyOwned().contains(k)
                     || PredictionWorkOrder.scoped(k,in.layout(),in.focus())
                     || in.range()!=null && !in.range().allows(k.tileX()*512,k.tileZ()*512,512)) continue;
@@ -380,20 +386,32 @@ final class PredictionVoxyWorkPreparation {
             // Keep a still-demanded bare coarse parent ranked through a capture.
             // Only its terrain can run until a current publication clears dirty.
             if (in.dirty().contains(k) && (tile==null || tile.spacingBlocks()<=16)) continue;
-            if (tile!=null && (tile.scopeOnly() || !PredictionFarPolicy.preview(tile.data().voxyTile,
-                    in.x(),in.z(),in.farRadius(),false) || tile.data().voxyTile.approximateDecorations()
-                    || tile.data().voxyTile.hasVegetation())) continue;
+            var raw=tile==null ? null : tile.data().voxyTile;
+            if (tile!=null && (tile.scopeOnly() || raw==null || raw.surfaceComplete()
+                    || raw.approximateDecorations() || raw.hasVegetation())) continue;
+            // A near parent edge or an already refined grid can rule out a
+            // parent template, but its far-side child may still lack terrain.
+            boolean parentPreview=distance>PredictionFarPolicy.DIRECT_BLOCKS*PredictionFarPolicy.DIRECT_BLOCKS
+                    && (tile==null || PredictionFarPolicy.preview(raw,in.x(),in.z(),in.farRadius(),false));
             int missing=0, edges=0;
             for (int i=0;i<4;i++) {
                 var part=child(k,i);
                 double dx=part.tileX()*256D+128-in.x(), dz=part.tileZ()*256D+128-in.z();
                 if (dx*dx+dz*dz<512*512 || in.band(part)!=PredictionWorkView.VISIBLE || covered(in,part)) continue;
                 missing++;
-                if (tile!=null) {
-                    if (connected(in,part.tileX()+((i&1)==0?-1:1),part.tileZ())) edges++;
-                    if (connected(in,part.tileX(),part.tileZ()+((i&2)==0?-1:1))) edges++;
-                }
+                int adjacent=0;
+                if (connected(in,part.tileX()+((i&1)==0?-1:1),part.tileZ())) adjacent++;
+                if (connected(in,part.tileX(),part.tileZ()+((i&2)==0?-1:1))) adjacent++;
+                edges+=adjacent;
+                if ((tile!=null || in.targets().contains(part))
+                        && !in.dirty().contains(k) && !in.residents().tiles().containsKey(part)
+                        && !in.dirty().contains(part) && !PredictionWorkOrder.scoped(part,in.layout(),in.focus())
+                        && (in.range()==null || in.range().allows(part.tileX()*256,part.tileZ()*256,256)))
+                    previews.grids.add(new Previews.GridGap(part,1,adjacent));
             }
+            if (missing>0 && tile==null && in.band(k)==PredictionWorkView.VISIBLE)
+                previews.grids.add(new Previews.GridGap(k,missing,edges));
+            if (!parentPreview) continue;
             if (tile!=null && !in.dirty().contains(k)) {
                 long since=tile.generatedAtNanos();
                 Long requested=in.rendererDemand().get(detail(k));

@@ -223,6 +223,8 @@ final class PredictionMemoryBudget {
         return out.append('}').toString();
     }
 
+    synchronized long workspaceMiB() { return workingBytes / MIB; }
+
     synchronized int activeBuildCount() {
         return activeBuilders;
     }

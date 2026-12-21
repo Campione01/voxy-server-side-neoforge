@@ -165,4 +165,59 @@ class PredictionSeamInFlightTest {
             }
         }
     }
+
+    @Test void coldBaseWinsNextFreeSlotAndFirstPublicationRearmsTheEdge() throws Exception {
+        try (var m=manager(4)) {
+            // Native detail is classified from the live frustum, not viewBands.
+            var warm=resident(m,-1,2);
+            var cold=resident(m,0,2);
+            var ready=(Map<PredictionTileKey,PredictionTile>)get(m,"ready");
+            var first=ready.remove(cold);
+            ((Set<PredictionTileKey>)get(m,"voxyDetailTargets")).add(cold);
+            set(m,"loadingDisplayProgress",new PredictionLoadingProgress(10,9,0,0));
+            set(m,"seamCandidates",List.of(warm,cold));
+            var budget=(PredictionCpuBudget)get(m,"cpuBudget");
+            var held=new java.util.ArrayList<PredictionCpuBudget.Lease>();
+            for(int i=0;i<8;i++) held.add(budget.tryAcquire(true));
+            try {
+                // Probe across bounded batches, with every old worker occupied.
+                String result="DEFERRED";
+                for(int i=0;i<16 && result.equals("DEFERRED");i++) result=admit(m,0);
+                assertEquals("CPU_BUSY",result);
+                assertTrue(((Set<?>)get(m,"pending")).isEmpty());
+                assertTrue(PredictionWorkOrder.intersectsSeam(cold,m.layout(),8,8,128));
+                held.removeLast().close();
+                assertEquals("QUEUED",admit(m,0));
+                assertEquals(cold,get(m,"seamInFlight"));
+                assertNotNull(ready.get(warm));
+                set(m,"seamPreviewDue",false);
+                var raw=first.data().voxyTile;
+                first.data().voxyTile=raw.withVegetation(PredictionVegetation.Tile.EMPTY,null,false);
+                PredictionTeleportSchedulingTest.invoke(m,"wakeSeamBase",first);
+                assertEquals(true,get(m,"seamPreviewDue"));
+                assertTrue(((java.util.Deque<?>)get(m,"seamFresh")).contains(cold));
+                moveSeam(m,48,0);
+                moveSeam(m,96,0);
+                assertTrue(((java.util.Deque<?>)get(m,"seamFresh")).isEmpty());
+                assertNull(get(m,"seamRetry"));
+            } finally { for(var lease:held) lease.close(); }
+        }
+    }
+
+    @Test void realCoverageAndCompletedSurfaceLeaveTheWarmTurnAlone() throws Exception {
+        try (var m=manager(4)) {
+            var warm=resident(m,0,2);
+            var real=resident(m,0,-2);
+            ((Map<?,?>)get(m,"ready")).remove(real);
+            set(m,"voxyOwnedTiles",Set.of(real));
+            set(m,"loadingDisplayProgress",new PredictionLoadingProgress(10,9,0,0));
+            set(m,"seamCandidates",List.of(real,warm));
+            PredictionTeleportSchedulingTest.invoke(m,"wakeSeamBase",PredictionVoxelCacheTest.tile(real,64,true));
+            assertTrue(((java.util.Deque<?>)get(m,"seamFresh")).isEmpty());
+            String result="DEFERRED";
+            for(int i=0;i<16 && result.equals("DEFERRED");i++) result=admit(m,0);
+            assertEquals("QUEUED",result);
+            assertEquals(warm,get(m,"seamInFlight"));
+        }
+    }
 }
