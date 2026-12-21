@@ -141,7 +141,15 @@ public final class PredictionTerrainHints {
                 else missing.put(b, new Sent(prior.expires, remaining));
             }
         }
-        for (var entry : recent.entrySet()) {
+        invalidatePages(recent, cx, cz);
+        invalidatePages(queued, cx, cz);
+        if (queued.size() <= 2) gridBusy = false;
+    }
+
+    private static void invalidatePages(LinkedHashMap<Batch, Sent> pages, int cx, int cz) {
+        if (pages.isEmpty()) return;
+        for (var it = pages.entrySet().iterator(); it.hasNext();) {
+            var entry = it.next();
             var b = entry.getKey();
             var request = entry.getValue();
             if (request.remaining == 0 || cx < (b.x >> 4) || cx > ((b.x + 7*b.step) >> 4)
@@ -152,7 +160,15 @@ public final class PredictionTerrainHints {
                 if (((b.x + (i & 7)*b.step) >> 4) == cx && ((b.z + (i >> 3)*b.step) >> 4) == cz)
                     mask &= ~(1L << i);
             }
-            entry.setValue(new Sent(request.expires, mask, request.ticket));
+            if (mask == request.remaining) continue;
+            if (mask != 0) {
+                entry.setValue(new Sent(request.expires, mask, request.ticket));
+            } else {
+                if (request.ticket != null) request.ticket.pages--;
+                // Keep the retry window for sent pages, but detach the ticket before late replies.
+                if (pages == queued) it.remove();
+                else entry.setValue(new Sent(request.expires, 0));
+            }
         }
     }
 

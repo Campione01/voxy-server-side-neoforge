@@ -136,6 +136,58 @@ class PredictionTerrainHintsTest {
     private final List<TerrainDemandC2SPayload> sent = new ArrayList<>();
     private void tick(long now) { PredictionTerrainHints.tick(DIM, 0, 0, 512, now, sent::add); }
 
+    @Test void invalidatingLastSentBitReleasesGridOnceBeforeDeadline() {
+        tick(0);
+        var ticket = PredictionTerrainHints.anticipateGrid(DIM, 516, 516, 4, 8, 1);
+        assertNotNull(ticket);
+        tick(2);
+        tick(3);
+        assertEquals(4, sent.size());
+        for (var packet : sent.subList(1, 4))
+            PredictionTerrainHints.accept(DIM, packet.x(), packet.z(), 4, List.of(), 4);
+
+        // The first page spans four chunks. Keep waiting while one still has requested points.
+        PredictionTerrainHints.invalidate(PositionUtil.packPosition(32, 32));
+        PredictionTerrainHints.invalidate(PositionUtil.packPosition(33, 32));
+        PredictionTerrainHints.invalidate(PositionUtil.packPosition(32, 33));
+        assertTrue(ticket.outstanding(5));
+        PredictionTerrainHints.invalidate(PositionUtil.packPosition(33, 33));
+        assertTrue(ticket.complete());
+        assertFalse(ticket.outstanding(6));
+
+        PredictionTerrainHints.invalidate(PositionUtil.packPosition(33, 33));
+        var first = sent.getFirst();
+        PredictionTerrainHints.accept(DIM, first.x(), first.z(), 4, List.of(point(63)), 7);
+        PredictionTerrainHints.accept(DIM, first.x(), first.z(), 4, List.of(), 8);
+        assertNull(PredictionTerrainHints.lookup(DIM, 540, 540, 9));
+        assertTrue(ticket.complete(), "late replies must not release the same page twice");
+        assertNull(PredictionTerrainHints.anticipateGrid(DIM, 516, 516, 4, 8, 10));
+    }
+
+    @Test void invalidationPrunesQueuedPointsAndSettlesEmptyPagesBeforeSend() {
+        tick(0);
+        var ticket = PredictionTerrainHints.anticipateGrid(DIM, 516, 516, 4, 8, 1);
+        assertNotNull(ticket);
+        assertTrue(PredictionTerrainHints.gridBusy());
+        // Real coverage takes the right edge and one quadrant of the first page.
+        for (int z = 32; z <= 34; z++) PredictionTerrainHints.invalidate(PositionUtil.packPosition(34, z));
+        PredictionTerrainHints.invalidate(PositionUtil.packPosition(33, 33));
+        assertEquals(2, PredictionTerrainHints.metrics().get("queued"));
+        assertFalse(PredictionTerrainHints.gridBusy());
+        tick(2);
+        assertEquals(2, sent.size());
+        var first = sent.getFirst();
+        assertEquals(~0xf0f0_f0f0_0000_0000L, first.mask());
+        var bottom = sent.getLast();
+        assertEquals(0xffff_0000_0000_0000L, bottom.mask());
+        PredictionTerrainHints.accept(DIM, first.x(), first.z(), 4, List.of(point(0), point(63)), 3);
+        assertEquals(point(0), PredictionTerrainHints.lookup(DIM, 512, 512, 4));
+        assertNull(PredictionTerrainHints.lookup(DIM, 540, 540, 4));
+        assertTrue(ticket.outstanding(4));
+        PredictionTerrainHints.accept(DIM, bottom.x(), bottom.z(), 4, List.of(), 5);
+        assertTrue(ticket.complete());
+    }
+
     @Test void demandEnabledTracksAnchorWindowNotCachedHints() {
         PredictionTerrainHints.clear();
         assertFalse(PredictionTerrainHints.demandEnabled());
