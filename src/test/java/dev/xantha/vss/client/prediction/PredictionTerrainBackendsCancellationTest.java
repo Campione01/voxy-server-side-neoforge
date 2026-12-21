@@ -20,13 +20,43 @@ class PredictionTerrainBackendsCancellationTest {
     private final DimensionProfile profile = new DimensionProfile(null, 42L, -64, 384, FIRST, "test", 7L);
 
     private void register(String name, Supplier<ClientTerrainSampler> open) {
+        register(() -> name, open);
+    }
+
+    private void register(Supplier<String> name, Supplier<ClientTerrainSampler> open) {
         PredictionTerrainBackends.register(new PredictionTerrainBackend() {
-            public String id() { return name; }
+            public String id() { return name.get(); }
             public int priority() { return Integer.MAX_VALUE; }
             public Optional<ClientTerrainSampler> open(DimensionProfile input, long seed, RegistryAccess access) {
                 return input == profile ? Optional.of(open.get()) : Optional.empty();
             }
         });
+    }
+
+    @Test void optionalProviderIdFailuresDoNotBlockTheNextBackend() {
+        assertIdFailureIsIsolated(() -> { throw new IllegalStateException("provider unavailable"); });
+        assertIdFailureIsIsolated(() -> { throw new NoClassDefFoundError("missing provider dependency"); });
+    }
+
+    private void assertIdFailureIsIsolated(Runnable failure) {
+        var armed = new AtomicBoolean();
+        try {
+            register(() -> {
+                if (armed.compareAndSet(true, false)) failure.run();
+                return FIRST;
+            }, () -> fail("A provider with a failed id lookup must not be opened"));
+            register(SECOND, () -> new ClientTerrainSampler(42, profile));
+            // Registration also looks up ids. Fail only during backend selection.
+            armed.set(true);
+            try (var sampler = PredictionTerrainBackends.open(profile, 42, null, null, null, () -> true).orElseThrow()) {
+                assertFalse(armed.get(), "The first provider's id was not queried");
+                assertEquals(SECOND, sampler.terrainBackendOverride());
+            }
+        } finally {
+            armed.set(false);
+            PredictionTerrainBackends.unregister(FIRST);
+            PredictionTerrainBackends.unregister(SECOND);
+        }
     }
 
     @Test void onlyAnActiveSessionMayContinueAfterAnOptionalProviderCancels() {
