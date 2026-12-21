@@ -114,50 +114,6 @@ final class PredictionPreviewGround {
         return sample == null || sample.biomeIndex() < 0 || sample.captured() ? fallback : sample.biomeIndex();
     }
 
-    // The interpolated height belongs to the whole cell, but the soil at
-    // the north-west corner can be on the other side of a biome boundary.
-    // Use only existing samples: a root may not trigger a new terrain job.
-    int plantingBlock(int x, int z, ClientColumnSample ground, PredictionFarPlanting planting) {
-        int original = ground.topBlockIndex(), step = tile.step();
-        if (anchors == null || step <= 16 || ground.hasFluid() || !ground.hasSurface()) return original;
-        int dx = x - tile.baseX(), dz = z - tile.baseZ();
-        if (dx < 0 || dz < 0 || dx >= tile.span() || dz >= tile.span()) return original;
-        int stride = tile.axis() + 1, at = (dz / step) * stride + dx / step;
-        var origin = anchors[at];
-        if (!natural(origin) || origin.topBlockIndex() != original) return original;
-        int biome = origin.biomeIndex();
-        if (!different(anchors[at+1],biome) && !different(anchors[at+stride],biome)
-                && !different(anchors[at+stride+1],biome)) return original;
-        int local = planting.biomeAt(x,z,ground);
-        if (local == biome || local < 0) return original;
-
-        int best = Integer.MAX_VALUE, block = original;
-        // Equal distances prefer the northern, then western corner.
-        for (int i = 1; i < 4; i++) {
-            int east = i & 1, south = i >> 1;
-            var candidate = anchors[at + east + south*stride];
-            if (!natural(candidate) || candidate.biomeIndex() != local) continue;
-            int u = dx % step - east*step, v = dz % step - south*step;
-            int distance = u*u + v*v;
-            if (distance < best) {
-                best = distance;
-                block = candidate.topBlockIndex();
-            }
-        }
-        return block;
-    }
-
-    private static boolean natural(ClientColumnSample s) {
-        return s != null && s.hasSurface() && !s.hasFluid() && !s.cityGround() && !s.captured()
-                && (s.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) == 0
-                && s.topBlockIndex() != ClientColumnSample.NO_BLOCK
-                && BuiltInRegistries.BLOCK.byId(s.topBlockIndex()) != Blocks.SNOW;
-    }
-
-    private static boolean different(ClientColumnSample s, int biome) {
-        return s != null && s.biomeIndex() != biome;
-    }
-
     private int index(int x, int z) {
         // Only the canopy halo extends outside this tile. Its boxes are clipped at the tile edge.
         int cx = Math.max(0,Math.min(tile.axis()-1,(x-tile.baseX())/tile.step()));
