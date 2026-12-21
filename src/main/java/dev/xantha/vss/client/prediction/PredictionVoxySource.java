@@ -18,6 +18,17 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     record Run(int bottom, int top, BlockState state) { }
     record Column(List<Run> runs, String biome, Column sampledSnow) {
         Column(List<Run> runs, String biome) { this(runs, biome, null); }
+
+        // A lower span may follow the exterior. At equal heights the later
+        // run supplies the sampled material over the generic rock profile.
+        Run exposed() {
+            Run highest = null;
+            for (int i = 0; i < runs.size(); i++) {
+                var run = runs.get(i);
+                if ((highest == null || run.top() >= highest.top()) && !run.state().isAir()) highest = run;
+            }
+            return highest;
+        }
     }
     record Box(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, BlockState state) { }
     record Tile(PredictionTileKey key, int baseX, int baseZ, int span, int axis, int step,
@@ -112,14 +123,6 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     && step <= 16 && step < old.step && old.levels != null && old.levels.refresh() != null;
         }
 
-        // The lower span of a split column is appended after the exterior.
-        private static Run exposed(Column column) {
-            Run highest = null;
-            for (var run : column.runs())
-                if (!run.state().isAir() && (highest == null || run.top() >= highest.top())) highest = run;
-            return highest;
-        }
-
         // A changed capture invalidates placement across the dependency halo. Only edited
         // chunks are authoritative. Keep the template prefix and both independent mesh views
         // as a preview, never as evidence that the new placement pass has finished.
@@ -138,8 +141,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 // together. A slope survives only on a compatible terrain grid.
                 var a = probeColumn(old, x+8, z+8);
                 var b = probeColumn(this, x+8, z+8);
-                var from = exposed(a);
-                var to = exposed(b);
+                var from = a.exposed();
+                var to = b.exposed();
                 if (from == null || to == null) continue;
                 if (!from.state().getFluidState().isEmpty() || !to.state().getFluidState().isEmpty()) continue;
                 before[i] = from.top() - 1;
@@ -2243,8 +2246,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int probe = scratch.probes[i];
             int wx = bx + x * step + (probe & 0xffff), wz = bz + z * step + (probe >>> 16);
             var column = probeColumn(ground, wx - ground.baseX(), wz - ground.baseZ());
-            if (column.runs().isEmpty()) continue;
-            var run = column.runs().getLast();
+            var run = column.exposed();
+            if (run == null) continue;
             BlockState state;
             String biome;
             int surfaceTop = run.top() + ground.previewOffset(column, wx, wz, step);

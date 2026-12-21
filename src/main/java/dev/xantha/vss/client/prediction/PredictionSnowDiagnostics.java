@@ -453,7 +453,9 @@ final class PredictionSnowDiagnostics {
         int cx = x / step, cz = z / step, cell = cz * tile.axis() + cx;
         var s = samples == null ? null : samples[cz * (tile.axis()+1) + cx];
         var column = tile.columns()[cell];
-        int y = s != null ? s.surfaceY() : column.runs().isEmpty() ? 0 : column.runs().getLast().top();
+        var groundTop = column.exposed();
+        var shownTop = shown.columns()[cell].exposed();
+        int y = s != null ? s.surfaceY() : groundTop == null ? 0 : groundTop.top();
         int id = sampler.cacheBiomeIndices().getOrDefault(column.biome(), -1);
         var at = new BlockPos(tile.baseX()+cx*step, y, tile.baseZ()+cz*step);
         String details = PREFIX + "display" + p.label() + " tile=" + tile.key() + " step=" + step
@@ -462,8 +464,8 @@ final class PredictionSnowDiagnostics {
                 + " captured=" + (s != null && s.captured()) + " verified=" + PredictionSnowCover.verified(s)
                 + " city=" + (s != null && s.cityGround()) + " captureMip=" + (s != null && (s.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0)
                 + " groundY=" + y + " sample=" + at + " columnBiome=" + column.biome()
-                + " groundTop=" + (column.runs().isEmpty() ? "empty" : column.runs().getLast().state())
-                + " shownTop=" + (shown.columns()[cell].runs().isEmpty() ? "empty" : shown.columns()[cell].runs().getLast().state())
+                + " groundTop=" + (groundTop == null ? "empty" : groundTop.state())
+                + " shownTop=" + (shownTop == null ? "empty" : shownTop.state())
                 + climate(sampler.cacheBiomeHolder(id),at,sampler.seaLevel());
         var boxes = shown.boxes();
         int support = -1, snow = Integer.MIN_VALUE, h = Integer.MIN_VALUE;
