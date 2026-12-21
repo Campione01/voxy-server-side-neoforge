@@ -194,6 +194,88 @@ class PredictionVisibleParentTest {
         take(small);
     }
 
+    private void approximate(PredictionTileKey key) throws Exception {
+        var parent=PredictionVoxelCacheTest.tile(key,8,true);
+        var raw=parent.data().voxyTile;
+        parent.data().voxyTile=new PredictionVoxySource.Tile(key,raw.baseX(),raw.baseZ(),raw.span(),8,raw.step(),
+                raw.columns(),raw.features(),raw.terrainBytes(),true,1,null,true,raw.step(),1);
+        residents(manager).put(key,parent);
+    }
+
+    private PredictionTileKey gridTurn() throws Exception {
+        set(manager,"ordinaryTurns",get(manager,"nextGridTurn"));
+        var result=invoke(manager,"admitBareGrid",0,0,Long.MAX_VALUE);
+        if (!"QUEUED".equals(result.toString())) return null;
+        var key=(PredictionTileKey)get(pool.getQueue().element(),"key");
+        take(key);
+        put(key);
+        return key;
+    }
+
+    @Test void visibleOrderWithBareAndTemplateParents() throws Exception {
+        var bare=at(-1,2,3);
+        var child=at(0,4,2);
+        var coarse=at(0,2,3);
+        put(at(-1,1,4));
+        approximate(coarse);
+        plan(Set.of(bare,child));
+        var first=gridTurn();
+        var second=gridTurn();
+        System.out.println("GRID-ORDER "+first+" then "+second);
+        assertEquals(bare,first);
+        assertEquals(child,second,"complete approximation is not formal cover");
+        assertEquals(8L,get(manager,"nextGridTurn"));
+    }
+
+    @Test void uniqueCoverageBeatsBorrowedGridEvenBeyondQueuePrefix() throws Exception {
+        var hole=at(-1,3,3);
+        put(at(0,1,4));
+        approximate(at(0,2,3));
+        var child=at(0,4,2);
+        plan(Set.of(child,hole));
+        // The admission queue is moving independently of the snapshot.
+        ((Deque<?>)get(manager,"voxyDetailWork")).clear();
+        assertEquals(hole,gridTurn());
+        assertEquals(child,gridTurn());
+    }
+
+    @Test void movingDemandCannotStarveAnOlderPartlyCoveredChild() throws Exception {
+        var old=at(0,4,2);
+        approximate(at(0,2,3));
+        approximate(at(-1,2,3));
+        residents(manager).put(at(0,8,1),PredictionVoxelCacheTest.tile(at(0,8,1),8,true));
+        plan(Set.of(old));
+        var previous=get(((Map<?,?>)get(manager,"bareGrids")).get(old),"since");
+        var fresh=at(-1,4,2);
+        view=PredictionWorkView.of(16,80,8,0,0,1,70,1.6);
+        manager.setWorkView(view);
+        plan(Set.of(old,fresh));
+        assertEquals(fresh,gridTurn(),"area turn goes to the larger gap");
+        view=PredictionWorkView.of(24,80,8,0,0,1,70,1.6);
+        manager.setWorkView(view);
+        plan(Set.of(old,at(-2,4,2)));
+        assertEquals(previous,get(((Map<?,?>)get(manager,"bareGrids")).get(old),"since"));
+        assertEquals(old,gridTurn(),"age turn survives a moving queue");
+    }
+
+    @Test void missingGridUnderDirtyTerrainNeedsItsOwnDemand() throws Exception {
+        var parent=at(0,2,3);
+        var wanted=at(0,4,2);
+        put(parent);
+        keys(manager,"dirtyTiles").add(parent);
+        var pipeline=new PredictionPlanningPipeline(Runnable::run,(dimension,now)->null);
+        set(manager,"planning",pipeline);
+        keys(manager,"voxyDetailTargets").add(wanted);
+        var in=input(Set.of(wanted),Set.of());
+        assertTrue(pipeline.details.request(new PredictionVoxyWorkPreparation.Input(in.layout(),null,view,
+                8,80,8,1000,-64,384,768,0,0,in.targets(),Set.of(),Set.of(),Set.of(parent),in.residents(),
+                Map.of(),1024,true,Map.of(),Map.of(),Set.of(),range,Set.of(),Set.of())));
+        invoke(manager,"publishVoxyWork");
+        assertEquals(Set.of(wanted),((Map<?,?>)get(manager,"bareGrids")).keySet());
+        assertEquals(wanted,gridTurn());
+        assertTrue(keys(manager,"dirtyTiles").contains(parent));
+    }
+
     @Test void bareGridEndsOnFormalCoverOrViewWithdrawal() throws Exception {
         var parent=at(0,1,4);
         var key=at(0,2,3);

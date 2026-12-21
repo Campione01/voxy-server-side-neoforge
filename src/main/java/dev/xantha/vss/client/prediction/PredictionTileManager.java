@@ -335,6 +335,7 @@ public final class PredictionTileManager implements AutoCloseable {
         parentSince.remove(key);
         detailTraces.remove(key);
         if (!ordinaryTargets.containsKey(key) && !fallbackKeys.contains(key)) desiredKeys.remove(key);
+        withdrawFirstDemand(key);
     }
 
     private void addVoxyTarget(PredictionTileKey key, List<PredictionTileKey> added) {
@@ -435,38 +436,46 @@ public final class PredictionTileManager implements AutoCloseable {
     // paths, not the resident snapshot or a second set of generation queues.
     private record ParentDemand(PredictionWorkView view, long until, long navigation, long revision,
                                 List<PredictionTileKey> parents, Set<PredictionTileKey> path) { }
-    private record BareGrid(PredictionTileKey key, int open, int edges, long since,
-                            long epoch) implements Comparable<BareGrid> {
-        public int compareTo(BareGrid other) {
-            int c=Integer.compare(other.open,open);
-            if (c==0) c=Long.compare(since,other.since);
-            if (c==0) c=Integer.compare(other.edges,edges);
-            if (c==0) c=Integer.compare(other.key.lod(),key.lod());
-            if (c==0) c=Integer.compare(key.tileX(),other.key.tileX());
-            return c!=0 ? c : Integer.compare(key.tileZ(),other.key.tileZ());
-        }
-    }
+    private enum GridCover { NONE, BARE, APPROXIMATE }
+    private record BareGrid(PredictionTileKey key, int open, int edges, long since, long epoch, GridCover cover) {}
     private final Map<PredictionTileKey,BareGrid> bareGrids = new java.util.HashMap<>();
     private final ArrayList<BareGrid> gridOrder = new ArrayList<>();
     private PredictionTileKey ordinaryWinner;
     private long ordinaryTurns, nextGridTurn;
     private int gridCursor;
     private long gridNavigation, gridRevision;
+    private GridCover dueGrid = GridCover.BARE;
+    private boolean oldestBare, oldestApproximate;
 
-    // Check the live hierarchy too: a formal empty result ends the wait.
-    private boolean bareAncestor(PredictionTileKey key) {
-        boolean found=false;
+    // Both kinds share the same one-in-four ordinary turn. Alternate when
+    // contended; within each kind repay age after an area-first admission.
+    private int compareGrid(BareGrid a, BareGrid b) {
+        if (a.cover()!=b.cover()) return a.cover()==dueGrid ? -1 : 1;
+        boolean oldest=a.cover()==GridCover.BARE ? oldestBare : oldestApproximate;
+        int c=oldest ? Long.compare(a.since(),b.since()) : 0;
+        if (c==0) c=Integer.compare(b.open(),a.open());
+        if (c==0) c=Long.compare(a.since(),b.since());
+        if (c==0) c=Integer.compare(b.edges(),a.edges());
+        if (c==0) c=Integer.compare(b.key().lod(),a.key().lod());
+        if (c==0) c=Integer.compare(a.key().tileX(),b.key().tileX());
+        return c!=0 ? c : Integer.compare(a.key().tileZ(),b.key().tileZ());
+    }
+
+    // A complete template is still approximate; a formal empty result is final.
+    private GridCover gridCover(PredictionTileKey key) {
+        GridCover cover=GridCover.NONE;
         for (int lod=key.lod()+1; lod<layout.levelCount(); lod++) {
             key = new PredictionTileKey(dimension,key.tileX()>>1,key.tileZ()>>1,lod);
-            if (voxyOwnedTiles.contains(key)) return false;
+            if (voxyOwnedTiles.contains(key)) return GridCover.NONE;
             var tile=ready.get(key);
             if (tile==null || tile.scopeOnly()) continue;
             var raw=tile.data().voxyTile;
-            if (raw==null || raw.surfaceComplete() || raw.approximateDecorations() || raw.hasVegetation())
-                return false;
-            found=true;
+            if (raw==null) return GridCover.NONE;
+            if (raw.approximateDecorations()) cover=GridCover.APPROXIMATE;
+            else if (raw.surfaceComplete() || raw.hasVegetation()) return GridCover.NONE;
+            else if (cover==GridCover.NONE) cover=GridCover.BARE;
         }
-        return found;
+        return cover;
     }
 
     private void updateBareGrids(PredictionVoxyWorkPreparation.Result plan) {
@@ -476,21 +485,26 @@ public final class PredictionTileManager implements AutoCloseable {
         gridNavigation=navigationGeneration;
         gridRevision=meshRevision.get();
         gridOrder.clear();
-        if (view!=null && plan.input().view()!=null && !view.changedFrom(plan.input().view())) {
+        // The mailbox already validated navigation, layout and mesh. Retain
+        // the age of the overlap across moving snapshots, checking visibility live.
+        if (view!=null && plan.input().view()!=null) {
             for (var gap:plan.previews().grids) {
                 var key=gap.key();
                 if (voxyOwnedTiles.contains(key) || ready.containsKey(key) || dirtyTiles.contains(key)
-                        || scheduledOccluded.contains(key) || !bareAncestor(key)
+                        || scheduledOccluded.contains(key)
                         || classifyView(key)!=PredictionWorkView.VISIBLE || occludedWork(key)) continue;
+                var cover=gridCover(key);
+                if (cover==GridCover.NONE || cover==GridCover.APPROXIMATE
+                        && !voxyDetail(key) && !desiredKeys.contains(key)) continue;
                 long epoch=captureEpochs.getOrDefault(key,0L);
                 var old=bareGrids.get(key);
                 gridOrder.add(new BareGrid(key,gap.open(),gap.edges(),
-                        old!=null && old.epoch()==epoch ? old.since() : now,epoch));
+                        old!=null && old.epoch()==epoch ? old.since() : now,epoch,cover));
             }
         }
         bareGrids.clear();
         for (var gap:gridOrder) bareGrids.put(gap.key(),gap);
-        gridOrder.sort(null);
+        gridOrder.sort(this::compareGrid);
         if (!watchedTiles.isEmpty() && VSSClientConfig.CONFIG.farDiagnostics) {
             for (var entry:watchedTiles.entrySet()) {
                 var key=entry.getKey();
@@ -500,7 +514,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (gridWait!=null && gridWait.parked.containsKey(key)) continue;
                 if (gap!=null) {
                     watchDemand(key,now);
-                    watch.rank(java.util.Collections.binarySearch(gridOrder,gap)+1,now);
+                    watch.rank(java.util.Collections.binarySearch(gridOrder,gap,this::compareGrid)+1,now);
                 } else if (watch.demand!=0) {
                     watch.rank(-1,now);
                     if (!effectivelyDesired(key) || voxyOwnedTiles.contains(key)
@@ -517,6 +531,16 @@ public final class PredictionTileManager implements AutoCloseable {
         if (gridNavigation!=navigationGeneration || gridRevision!=meshRevision.get()
                 || ordinaryTurns<nextGridTurn || gridOrder.isEmpty() || !generationReady || startupCacheActive()
                 || buildFocus!=null || workView==null) return Admission.DEFERRED;
+        // No borrowed turn ahead of an uncovered demand. The planner found
+        // these across the whole snapshot, not just the first few queue entries.
+        for (var hole:canopyWork.uncovered) {
+            if (System.nanoTime()>=until) return Admission.DEFERRED;
+            long before=generationEnqueues;
+            var admission=uncoveredBeforeWide(hole,cx,cz);
+            if (admission==Admission.DEFERRED) continue;
+            if (generationEnqueues!=before) chargeOrdinary();
+            return admission;
+        }
         int size=gridOrder.size();
         for (int n=0; n<Math.min(size,12) && System.nanoTime()<until; n++) {
             int rank=gridCursor;
@@ -527,7 +551,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     || voxyOwnedTiles.contains(key) || !effectivelyDesired(key)
                     || gap.epoch()!=captureEpochs.getOrDefault(key,0L)
                     || scheduledOccluded.contains(key) || classifyView(key)!=PredictionWorkView.VISIBLE
-                    || occludedWork(key) || !bareAncestor(key)) {
+                    || occludedWork(key) || gridCover(key)!=gap.cover()
+                    || gap.cover()==GridCover.APPROXIMATE && !voxyDetail(key) && !desiredKeys.contains(key)) {
                 bareGrids.remove(key);
                 continue;
             }
@@ -543,6 +568,14 @@ public final class PredictionTileManager implements AutoCloseable {
                 gridCursor=0;
                 if (generationEnqueues!=before) {
                     nextGridTurn=ordinaryTurns+4;
+                    if (gap.cover()==GridCover.BARE) {
+                        oldestBare=!oldestBare;
+                        dueGrid=GridCover.APPROXIMATE;
+                    } else {
+                        oldestApproximate=!oldestApproximate;
+                        dueGrid=GridCover.BARE;
+                    }
+                    gridOrder.sort(this::compareGrid);
                     if (observed!=null && observed.clock.borrowedAt==0) observed.clock.borrowedAt=System.nanoTime();
                     chargeOrdinary();
                 }
@@ -563,6 +596,9 @@ public final class PredictionTileManager implements AutoCloseable {
             if (counts != null) counts.checkExpiry(previous, System.nanoTime());
         }
         parentDemand = next;
+        if (previous != null && firstWaits != null) synchronized (this) {
+            for (var key : previous.path()) withdrawFirstDemand(key);
+        }
     }
 
     private boolean currentParents(ParentDemand demand) {
@@ -757,11 +793,15 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void resetPreviews() {
+        firstWaits = null;
         bareGrids.clear();
         gridOrder.clear();
         replaceParentDemand(null);
-        largeOwner=mediumOwner=null;
+        dueGrid=GridCover.BARE;
+        oldestBare=oldestApproximate=false;
+        largeOwner=mediumOwner=interruptedMedium=null;
         largeSlices=mediumArea=0;
+        closingMediumPair=false;
         previewGeneration++;
         while (!parkedPreviews.isEmpty()) discardPreview(parkedPreviews.firstEntry().getKey(), "generation-reset");
     }
@@ -1628,6 +1668,52 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private volatile Map<PredictionTileKey, WatchedTile> watchedTiles=Map.of();
     private long watchOrigin;
+
+    private volatile PredictionFirstWaits firstWaits;
+
+    private void firstDemand(PredictionTileKey key, long now) {
+        if (firstWaits == null || firstWaits.tracking(key) || key.lod() < 0 || key.lod() >= layout.levelCount()
+                || voxyOwnedTiles.contains(key)) return;
+        var tile = ready.get(key);
+        boolean resident = tile != null && !tile.scopeOnly() && !dirtyTiles.contains(key) && !captureHandoff.blocked(key);
+        firstWaits.demand(key, now, resident, !resident && drawableAncestor(key) != null);
+        // A late observer can confirm current state, never an earlier enqueue.
+        if (resident && firstWaits.tracking(key)) {
+            firstWaits.goal(tile, displayGoals.get(key), captureEpochs.getOrDefault(key, 0L), meshRevision.get(), now);
+            var raw = tile.data().displayTerrain();
+            var range = decorationRange;
+            if (raw != null)
+                firstWaits.accepted(tile, raw, captureEpochs.getOrDefault(key, 0L), meshRevision.get(), now,
+                        range.contains(raw.baseX(), raw.baseZ(), raw.span()));
+        }
+    }
+
+    private boolean observedUpload(PredictionTileKey key, long revision, long capture, long mesh) {
+        var tile=ready.get(key);
+        if (tile==null || tile.revision()!=revision || captureEpochs.getOrDefault(key,0L)!=capture
+                || meshRevision.get()!=mesh || dirtyTiles.contains(key) || !sourceCurrent(tile)
+                || voxyOwnedTiles.contains(key) || scheduledOccluded.contains(key)
+                || workView==null || classifyView(key)!=PredictionWorkView.VISIBLE) return false;
+        // Same non-empty, quiet mesh and node coverage evidence as previewUploaded.
+        int x=tile.baseBlockX(), z=tile.baseBlockZ(), end=tile.spanBlocks()-1;
+        return dev.xantha.vss.compat.StrictLodVisibility.overlayUploaded(dimension,
+                x>>4,tile.depthBound().minY(),z>>4,(x+end)>>4,tile.depthBound().maxY(),(z+end)>>4);
+    }
+
+    private void firstDemands(long now) {
+        var loan = parentDemand;
+        Set<PredictionTileKey> path = currentParents(loan) ? loan.path() : Set.of();
+        firstWaits.retain(desiredKeys, surfaceDesired, path, voxyOwnedTiles);
+        for (var key : desiredKeys) firstDemand(key, now);
+        for (var key : surfaceDesired) firstDemand(key, now);
+        for (var key : path) firstDemand(key, now);
+    }
+
+    private void withdrawFirstDemand(PredictionTileKey key) {
+        if (firstWaits != null && !desiredKeys.contains(key) && !surfaceDesired.contains(key) && !borrowed(key))
+            firstWaits.withdraw(key);
+    }
+
     private int watchedLevels;
 
     private WatchedTile watched(PredictionTileKey key) {
@@ -1635,6 +1721,7 @@ public final class PredictionTileManager implements AutoCloseable {
         return config!=null && config.farDiagnostics ? watchedTiles.get(key) : null;
     }
     private void watchDemand(PredictionTileKey key,long now) {
+        firstDemand(key, now);
         var watch=watched(key);
         if (watch==null) return;
         boolean first=watch.demand==0;
@@ -1647,6 +1734,7 @@ public final class PredictionTileManager implements AutoCloseable {
         watch.residentAtDemand=resident;
     }
     private void watchQueued(PredictionTileKey key,boolean cache,long now) {
+        if (firstWaits != null && !cache) firstWaits.queued(key, now);
         var watch=watched(key);
         if (watch==null) return;
         if (!ready.containsKey(key)) watch.waiting(cache?"CACHE":"QUEUE",now);
@@ -1947,6 +2035,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!VSSClientConfig.CONFIG.farDiagnostics) {
             schedulingCounts = null;
             previewTimeline=null;
+            firstWaits = null;
             if (watchedText!=null) {
                 dev.xantha.vss.compat.VoxyPredictionBridge.watchNotifications(voxySource,null,0);
                 watchedTiles=Map.of();
@@ -1958,6 +2047,11 @@ public final class PredictionTileManager implements AutoCloseable {
             return;
         }
         if (previewTimeline==null) previewTimeline=new PreviewTimeline();
+        if (unifiedVoxy && firstWaits == null) {
+            firstWaits = new PredictionFirstWaits(layout);
+            firstDemands(now);
+        }
+        if (firstWaits != null) firstWaits.observe(this::observedUpload, now);
         refreshWatches(now);
         dev.xantha.vss.compat.VoxyPredictionBridge.watchNotifications(voxySource,unifiedVoxy ? watchedPoints : null,watchOrigin);
         for (var key:watchedTiles.keySet()) if (desiredKeys.contains(key) || surfaceDesired.contains(key)) watchDemand(key,now);
@@ -1983,6 +2077,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ", " + memoryBudget.budgetSummary() + ", " + voxelWriteSummary()
                 + (diskCache==null?"":diskCache.writeTotals()) + residentSummary(scan)
                 + (counts == null ? "" : counts.drain(parentDemand, now))
+                + (firstWaits == null ? "" : firstWaits.drain())
                 + previewTimeline.drain(now,canopyWork,pending,parkedPreviews.keySet()) + watchedSummary(now)
                 + dev.xantha.vss.compat.VoxyPredictionBridge.notificationSummary(voxySource));
     }
@@ -2419,6 +2514,7 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean connected = dev.xantha.vss.compat.VoxyPredictionBridge.attach(dimension, voxySource);
         if (connected != unifiedVoxy) {
             unifiedVoxy = connected;
+            firstWaits = null;
             if (!connected) dev.xantha.vss.compat.VoxyPredictionBridge.detach(voxySource);
             // Renderer availability does not change the sampled voxels. Keep resident
             // tiles and valid builds so a replacement renderer can read them directly.
@@ -2437,12 +2533,14 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean canopyTurn;
 
     // Owned by the manager, independent of asynchronous hint replacement.
-    private PredictionTileKey largeOwner, mediumOwner;
+    private PredictionTileKey largeOwner, mediumOwner, interruptedMedium;
     private int largeSlices, mediumArea;
+    private boolean closingMediumPair;
 
     private void forgetWideTurn(PredictionTileKey key) {
         if (key.equals(largeOwner)) { largeOwner=null; largeSlices=0; }
-        if (key.equals(mediumOwner)) { mediumOwner=null; mediumArea=0; }
+        if (key.equals(mediumOwner)) { mediumOwner=null; mediumArea=0; closingMediumPair=false; }
+        if (key.equals(interruptedMedium)) interruptedMedium=null;
     }
 
     private void paidWideSlice(PredictionTileKey key, int area, boolean more) {
@@ -2451,14 +2549,24 @@ public final class PredictionTileManager implements AutoCloseable {
             largeOwner=key;
             largeSlices=Math.min(PredictionFarPolicy.LARGE_BURST,largeSlices+1);
         } else if (key.lod()==3) {
-            // A new L3 owes the next fresh round to the parked L4, even
-            // if the L3 is invalidated before it can finish all four parts.
+            // A segment is a turn. Once a peer has borrowed one, finish
+            // the interrupted footprint before opening any further L3.
             largeSlices=0;
-            if (!key.equals(mediumOwner)) mediumArea=0;
-            mediumOwner=key;
             var watch=watched(key);
-            if (watch!=null) watch.paidMedium(mediumArea);
-            mediumArea+=area;
+            if (key.equals(interruptedMedium)) {
+                if (watch!=null) watch.paidMedium(area);
+            } else {
+                if (!key.equals(mediumOwner)) {
+                    // A borrower cannot lend in turn: a stream of new
+                    // neighbours must still hand back the parked L4.
+                    closingMediumPair=mediumOwner!=null && parkedPreviews.containsKey(mediumOwner);
+                    if (closingMediumPair) interruptedMedium=mediumOwner;
+                    mediumArea=0;
+                }
+                mediumOwner=key;
+                if (watch!=null) watch.paidMedium(mediumArea);
+                mediumArea+=area;
+            }
         }
         if (!more) forgetWideTurn(key);
     }
@@ -2489,11 +2597,24 @@ public final class PredictionTileManager implements AutoCloseable {
     // admission. Neither a queue miss nor a CPU refusal advances the clock.
     private PredictionTileKey wideContinuation() {
         if (parkedPreviews.isEmpty()) return null;
-        if (mediumOwner!=null && mediumArea<PredictionFarPolicy.MEDIUM_AREA
-                && parkedPreviews.containsKey(mediumOwner) && resumableWide(mediumOwner)) return mediumOwner;
+        if (interruptedMedium!=null && parkedPreviews.containsKey(interruptedMedium)
+                && resumableWide(interruptedMedium)) return interruptedMedium;
+        boolean lend=coverageEstablished() && workView!=null && roomForWideStart() && !startupCacheActive();
+        if (mediumOwner!=null && parkedPreviews.containsKey(mediumOwner) && resumableWide(mediumOwner)) {
+            int ring=firstPreviewRing(mediumOwner);
+            if (lend && !closingMediumPair
+                    && (interruptedMedium==null || !parkedPreviews.containsKey(interruptedMedium))) {
+                var peer=canopyWork.closestMedium(this::readyMedium,watchedTiles.isEmpty()?null:this::watchMedium);
+                if (peer!=null && (reclaimAdmissionTarget==null || peer.equals(reclaimAdmissionTarget))) {
+                    int next=firstPreviewRing(peer);
+                    if (ring==0 || next<ring || next==ring && mediumArea>=PredictionFarPolicy.MEDIUM_AREA/2)
+                        return peer;
+                }
+            }
+            return mediumOwner;
+        }
         if (largeOwner!=null && parkedPreviews.containsKey(largeOwner) && resumableWide(largeOwner)) {
-            if (largeSlices>=PredictionFarPolicy.LARGE_BURST && coverageEstablished() && workView!=null
-                    && roomForWideStart() && !startupCacheActive()) {
+            if (lend && (largeSlices>=PredictionFarPolicy.LARGE_BURST || firstPreviewRing(largeOwner)==0)) {
                 var medium=canopyWork.closestMedium(this::readyMedium,watchedTiles.isEmpty()?null:this::watchMedium);
                 if (medium!=null && (reclaimAdmissionTarget==null || medium.equals(reclaimAdmissionTarget))) return medium;
             }
@@ -2558,7 +2679,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     var peer=canopyWork.mediumInRing(ring,this::readyMedium,watchedTiles.isEmpty()?null:this::watchMedium);
                     if (peer!=null) {
                         key=peer;
-                        protectedTurn=canopyWork.protectedMedium(key,ring);
+                        protectedTurn=!reserved || canopyWork.protectedMedium(key,ring);
                     }
                 }
                 canopyWork.remove(key);
@@ -3216,6 +3337,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     /** Navigation invalidates demand, never resident geometry or its content revision. */
     private synchronized void abandonOldViewWork() {
+        firstWaits = null;
         horizonRepairs.clear(); coarseRepairs.clear(); repairing = null;
         flight.reset(); flightWork=List.of(); nextFlightTurn=generationEnqueues;
         previewDemand.clear(); previewRetry.clear(); previewLeases.clear(); previewCursor = flightCursor = 0; nextPreviewDemand = 0;
@@ -3354,6 +3476,7 @@ public final class PredictionTileManager implements AutoCloseable {
         mediumCoverage = result.medium(); refreshMediumCoveragePending();
         idleTargets = result.idleTargets();
         scheduledPlan = result.plan(); scheduledLeaves = result.leaves();
+        if (firstWaits != null) firstDemands(now);
         // A plan is visible before the async scheduler publishes its admission queue.
         // Start transport here, not only when a worker is about to consume the tile.
         if (!scheduledPlan.isEmpty()) anticipatePreviews(now);
@@ -3586,6 +3709,14 @@ public final class PredictionTileManager implements AutoCloseable {
         loadingReadinessCommits++;
         loadingDisplayCurrent = true;
         if (VSSClientConfig.CONFIG.farDiagnostics) {
+            if (firstWaits != null && result.goals() != displayGoals) {
+                for (var entry : result.goals().entrySet()) {
+                    var key = entry.getKey();
+                    if (entry.getValue().uploaded() && !dirtyTiles.contains(key) && !captureHandoff.blocked(key))
+                        firstWaits.goal(ready.get(key), entry.getValue(), captureEpochs.getOrDefault(key, 0L),
+                                meshRevision.get(), now);
+                }
+            }
             for (var entry : watchedTiles.entrySet()) {
                 var key = entry.getKey();
                 var old = displayGoals.get(key);
@@ -4280,7 +4411,8 @@ public final class PredictionTileManager implements AutoCloseable {
         var projected = window.display(tile.data().displayTerrain());
         var canonical=voxySource.put(projected, () -> sourceCurrent(tile) && decorationRange == window);
         if (canonical == null && sourceCurrent(tile)) queueDecorationUpdate(tile);
-        if (canonical != null && !sameDisplay) sourceAccepted(tile);
+        if (canonical != null && (!sameDisplay || firstWaits!=null))
+            sourceAccepted(tile, projected, !sameDisplay);
         if (canonical!=null && watch!=null) watchDisplay(projected);
         if (canonical!=null && timeline!=null) previewPublished(tile,raw);
         if(canonical!=null && projected == raw) synchronized(this) {
@@ -4333,6 +4465,14 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // A burst of restores can invalidate several consecutive loading observations.
     // Cover the interval from source acceptance to the next exact observation.
+    private synchronized void sourceAccepted(PredictionTile tile, PredictionVoxySource.Tile projected,
+                                             boolean changed) {
+        if (firstWaits != null && !tile.scopeOnly() && sourceCurrent(tile) && !dirtyTiles.contains(tile.key()))
+            firstWaits.accepted(tile, projected, captureEpochs.getOrDefault(tile.key(),0L),
+                    meshRevision.get(), System.nanoTime(), true);
+        if (changed) sourceAccepted(tile);
+    }
+
     private synchronized void sourceAccepted(PredictionTile tile) {
         var key = tile.key();
         if (!unifiedVoxy || workView == null || !sourceCurrent(tile) || tile.scopeOnly()
@@ -4776,7 +4916,7 @@ public final class PredictionTileManager implements AutoCloseable {
             var window = decorationRange;
             var projected = window.display(tile.data().displayTerrain());
             if (voxySource.put(projected, () -> sourceCurrent(tile) && decorationRange == window) != null) {
-                sourceAccepted(tile);
+                sourceAccepted(tile, projected, true);
                 watchDisplay(projected);
                 previewPublished(tile,tile.data().voxyTile);
             } else if (sourceCurrent(tile)) queueDecorationUpdate(tile);

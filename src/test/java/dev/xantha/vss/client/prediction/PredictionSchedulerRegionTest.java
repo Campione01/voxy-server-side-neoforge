@@ -200,6 +200,79 @@ class PredictionSchedulerRegionTest {
         }
     }
 
+    @Test void twoPaidSlicesLetAFreshPeerStartThenRepayTheParkedOwner() throws Exception {
+        turn();
+        var peer=new PredictionTileKey(Level.OVERWORLD,-1,2,3);
+        var raw=new PredictionVoxySource.Tile(peer,-512,1024,512,8,64,base.data().voxyTile.columns(),List.of(),1024);
+        var tile=new PredictionTile(peer,base.heights(),base.groundHeights(),base.samples(),
+                PredictionVoxelData.forVoxy(raw),base.depthBound(),0,12,8,64);
+        var ready=(Map<PredictionTileKey,PredictionTile>)get(manager,"ready");
+        ready.put(peer,tile);
+        ((Set<PredictionTileKey>)get(manager,"desiredKeys")).add(peer);
+        ((Set<PredictionTileKey>)get(manager,"voxyDetailTargets")).add(peer);
+        var hint=PredictionTileManager.class.getDeclaredMethod("queueSurfaceCompletion",PredictionTileKey.class);
+        hint.setAccessible(true);
+        hint.invoke(manager,peer);
+        turn();
+        var original=parked().get(KEY);
+        assertNotNull(original);
+        set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+        turn(peer,false);
+        assertSame(original,parked().get(KEY));
+        var second=parked().get(peer);
+        assertNotNull(second);
+        turn();
+        assertSame(second,parked().get(peer));
+        turn();
+        assertTrue(ready.get(KEY).data().voxyTile.hasVegetation());
+        for (int i=0;i<3;i++) {
+            set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+            turn(peer,false);
+        }
+        assertTrue(ready.get(peer).data().voxyTile.hasVegetation());
+        assertTrue(parked().isEmpty());
+        assertEquals(8L,get(manager,"canopyAdmissions"));
+        assertEquals(0L,get(manager,"parkedPreviewBytes"));
+    }
+
+    private PredictionTileKey demandRegion(int x,int lod) throws Exception {
+        var key=new PredictionTileKey(Level.OVERWORLD,x,2,lod);
+        int span=64<<lod;
+        var raw=new PredictionVoxySource.Tile(key,x*span,2*span,span,8,span/8,
+                base.data().voxyTile.columns(),List.of(),1024);
+        var tile=new PredictionTile(key,base.heights(),base.groundHeights(),base.samples(),
+                PredictionVoxelData.forVoxy(raw),base.depthBound(),0,12,8,span/8);
+        ((Map<PredictionTileKey,PredictionTile>)get(manager,"ready")).put(key,tile);
+        ((Set<PredictionTileKey>)get(manager,"desiredKeys")).add(key);
+        ((Set<PredictionTileKey>)get(manager,"voxyDetailTargets")).add(key);
+        var hint=PredictionTileManager.class.getDeclaredMethod("queueSurfaceCompletion",PredictionTileKey.class);
+        hint.setAccessible(true);
+        hint.invoke(manager,key);
+        return key;
+    }
+
+    @Test void aThirdFreshMediumCannotChainLoansAheadOfTheParkedLarge() throws Exception {
+        set(manager,"cameraBlockZ",256D);
+        manager.setWorkView(PredictionWorkView.of(8,80,256,0,0,1,70,1.6));
+        var large=demandRegion(0,4);
+        turn(large,false);
+        set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+        turn(large,false);
+        turn();
+        var peer=demandRegion(-1,3);
+        turn();
+        set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+        turn(peer,false);
+        // A third tile in the same ring arrives while both are parked.
+        var third=demandRegion(1,3);
+        for (var next:List.of(KEY,KEY,peer,peer,peer,large)) {
+            set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+            turn(next,false);
+        }
+        assertTrue(parked().containsKey(large));
+        assertFalse(parked().containsKey(third));
+    }
+
     @Test void wideResumeSurvivesHintReplacementAndReopensFromV13() throws Exception {
         var key=new PredictionTileKey(Level.OVERWORLD,0,2,4);
         var raw=new PredictionVoxySource.Tile(key,0,2048,1024,8,128,base.data().voxyTile.columns(),List.of(),1024);

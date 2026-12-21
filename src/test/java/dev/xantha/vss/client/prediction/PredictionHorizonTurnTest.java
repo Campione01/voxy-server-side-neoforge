@@ -34,6 +34,23 @@ class PredictionHorizonTurnTest {
         assertEquals(another,next.firstInRing(2));
     }
 
+    @Test void ordinaryFirstLayerPrecedesCloserRefinementAndFartherFirstRing() {
+        var nearer=at(2,3);
+        var farther=at(3,4);
+        var refined=at(3,2);
+        var next=new PredictionVoxyWorkPreparation.Previews(k -> new PredictionSurfaceQueue.Priority(
+                PredictionWorkView.VISIBLE, k.lod()==4 ? 3000D*3000 : k.lod()==3 ? 800D*800 : 600D*600));
+        var layout=VssLodLayout.of(8192,6,true,false);
+        next.add(farther,tile(layout,farther,8).data().voxyTile,false);
+        next.add(nearer,tile(layout,nearer,8).data().voxyTile,false);
+        next.add(refined,PredictionVoxelCacheTest.tile(refined,8,false).data().voxyTile,false);
+        assertEquals(nearer,next.peekFirst());
+        next.remove(nearer);
+        assertEquals(farther,next.peekFirst());
+        next.remove(farther);
+        assertEquals(refined,next.peekFirst());
+    }
+
     @Test void refinedRidgeCanReplaceItsCoarseTemplatesBeforeFormalPlacement() {
         var key=at(3,2);
         var raw=PredictionVoxelCacheTest.tile(key,64,false).data().voxyTile;
