@@ -60,7 +60,8 @@ class PredictionEndColumnsTest {
             try (var manager = new PredictionTileManager(Level.END, end,
                     new PredictionMemoryBudget(256L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1), null)) {
                 var field = PredictionTileManager.class.getDeclaredField("surfaceSettings"); field.setAccessible(true);
-                assertEquals(repairedSettings, field.getInt(manager), "Final voxel reads must use the new End identity too");
+                assertEquals(repairedSettings | PredictionVoxelCache.SURFACE_PREVIEW_VERSION,
+                        field.getInt(manager), "Voxel reads include both staged surface and End revisions");
             }
             var affected = PredictionDiskCache.affected(it.unimi.dsi.fastutil.longs.LongSets.singleton(0));
             assertTrue(affected.contains(PredictionDiskCache.Key.surface(0, 0, repairedSettings | 28)));
@@ -239,7 +240,12 @@ class PredictionEndColumnsTest {
     @Test void finishedEndVoxelCachesInvalidateWithoutChangingOtherDimensionsOrCachePaths(@TempDir Path directory) throws Exception {
         var end=terrain(true);var overworld=terrain(false);
         assertFalse(Arrays.equals(legacyVoxelIdentity(end),PredictionVoxelCache.identity(end)),"Reject old filled End geometry");
-        assertArrayEquals(legacyVoxelIdentity(overworld),PredictionVoxelCache.identity(overworld));
+        // The framing change applies to every dimension. A fresh equivalent
+        // Overworld must still match; the old unframed digest must not.
+        var current = PredictionVoxelCache.identity(overworld);
+        assertFalse(Arrays.equals(legacyVoxelIdentity(overworld),current));
+        assertArrayEquals(current,PredictionVoxelCache.identity(terrain(false)));
+        assertFalse(Arrays.equals(current,PredictionVoxelCache.identity(end)));
         var storage=new PredictionCacheStorage(directory,null);
         assertTrue(storage.directory(end).endsWith(Path.of("minecraft/the_end/seed-2a")));
     }

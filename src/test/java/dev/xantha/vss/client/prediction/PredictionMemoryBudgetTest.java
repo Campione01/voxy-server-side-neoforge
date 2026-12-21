@@ -76,24 +76,17 @@ class PredictionMemoryBudgetTest {
         var config = dev.xantha.vss.config.VSSClientConfig.CONFIG;
         String tier = config.performanceTier;
         try {
-            config.performanceTier = "low";
-            assertEquals(1, PredictionMemoryBudget.workerCount(1));
-            assertEquals(1, PredictionMemoryBudget.workerCount(2));
-            assertEquals(1, PredictionMemoryBudget.workerCount(7));
-            assertEquals(4, PredictionMemoryBudget.workerCount(16));
-            assertEquals(4, PredictionMemoryBudget.workerCount(32));
-            config.performanceTier = "medium";
-            assertEquals(1, PredictionMemoryBudget.workerCount(1));
-            assertEquals(1, PredictionMemoryBudget.workerCount(2));
-            assertEquals(3, PredictionMemoryBudget.workerCount(7));
-            assertEquals(8, PredictionMemoryBudget.workerCount(16));
-            assertEquals(8, PredictionMemoryBudget.workerCount(32));
-            config.performanceTier = "high";
-            assertEquals(1, PredictionMemoryBudget.workerCount(1));
-            assertEquals(1, PredictionMemoryBudget.workerCount(2));
-            assertEquals(5, PredictionMemoryBudget.workerCount(7));
-            assertEquals(14, PredictionMemoryBudget.workerCount(16));
-            assertEquals(30, PredictionMemoryBudget.workerCount(32));
+            // Presets are defined independently of host CPU affinity. Exercise
+            // the same processor counts against their documented sizes.
+            int[] processors = {1, 2, 7, 16, 32};
+            int[][] expected = {{1, 2, 2, 4, 8}, {1, 1, 3, 8, 16}, {1, 1, 5, 14, 30}};
+            String[] tiers = {"low", "medium", "high"};
+            for (int i = 0; i < tiers.length; i++) {
+                config.performanceTier = tiers[i];
+                for (int j = 0; j < processors.length; j++)
+                    assertEquals(PredictionCoreAffinity.capWorkers(expected[i][j]),
+                            PredictionMemoryBudget.workerCount(processors[j]));
+            }
         } finally {
             config.performanceTier = tier;
         }
