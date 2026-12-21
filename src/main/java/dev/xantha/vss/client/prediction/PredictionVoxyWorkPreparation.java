@@ -179,10 +179,11 @@ final class PredictionVoxyWorkPreparation {
         private PredictionTileKey promoted, displaced;
 
         private List<PredictionTileKey> parents = List.of();
-        // Missing terrain below an already drawable, bare ancestor. Unlike the
-        // three exchange paths these candidates do not need a matching donor.
+        // Missing terrain below a drawable ancestor. Count open 128-block
+        // quadrants so that clipped/partly covered L2s have distinct weights.
         record GridGap(PredictionTileKey key, int open, int edges) {}
         final List<GridGap> grids = new ArrayList<>();
+        final List<PredictionTileKey> uncovered = new ArrayList<>();
 
         List<PredictionTileKey> parents() { return parents; }
         private java.util.function.Function<PredictionTileKey, PredictionSurfaceQueue.Priority> rank;
@@ -247,6 +248,7 @@ final class PredictionVoxyWorkPreparation {
             mediumDue = false;
             mediumGaps.clear();
             grids.clear();
+            uncovered.clear();
             Arrays.fill(owed,null);
             promoted=displaced=null;
         }
@@ -337,15 +339,22 @@ final class PredictionVoxyWorkPreparation {
             }
             return selected == 0 ? null : queues.get(selected).peekFirst();
         }
+        // The reserved far turn still rotates rings by paid area. On an
+        // ordinary turn, serve visible first layers from the inside out.
+        PredictionTileKey closestFirst() {
+            for (int ring=1; ring<=3; ring++) {
+                var medium=queues.get(PreviewRotation.bucket(ring,1)).peekFirst();
+                if (medium!=null) return medium;
+                var smallHead=queues.get(PreviewRotation.bucket(ring,0)).peekFirst();
+                if (smallHead!=null) return smallHead;
+                var large=queues.get(PreviewRotation.bucket(ring,2)).peekFirst();
+                if (large!=null) return large;
+            }
+            return null;
+        }
         PredictionTileKey peekFirst() {
-            var ordinary = queues.get(0).peekFirst();
-            var far = firstInRing(1);
-            if (ordinary == null) return far;
-            if (far == null || rank == null) return ordinary;
-            var nearRank = rank.apply(ordinary);
-            var farRank = rank.apply(far);
-            return nearRank.band() < farRank.band() || nearRank.band() == farRank.band()
-                    && nearRank.distance() <= farRank.distance() ? ordinary : far;
+            var first=closestFirst();
+            return first!=null ? first : queues.get(0).peekFirst();
         }
     }
 
@@ -417,17 +426,20 @@ final class PredictionVoxyWorkPreparation {
                     || PredictionWorkOrder.scoped(k,in.layout(),in.focus())
                     || in.range()!=null && !in.range().allows(k.tileX()*512,k.tileZ()*512,512)) continue;
             var tile=in.residents().tiles().get(k);
-            // Keep a still-demanded bare coarse parent ranked through a capture.
-            // Only its terrain can run until a current publication clears dirty.
-            if (in.dirty().contains(k) && (tile==null || tile.spacingBlocks()<=16)) continue;
             var raw=tile==null ? null : tile.data().voxyTile;
-            if (tile!=null && (tile.scopeOnly() || raw==null || raw.surfaceComplete()
-                    || raw.approximateDecorations() || raw.hasVegetation())) continue;
+            if (tile!=null && (tile.scopeOnly() || raw==null || !raw.approximateDecorations()
+                    && (raw.surfaceComplete() || raw.hasVegetation()))) continue;
+            // A coarse preview (even template-only complete) or a retained
+            // dirty display can still cover a missing, independently requested grid.
+            boolean childOnly=tile!=null && (raw.approximateDecorations() || in.dirty().contains(k));
+            if (tile==null && in.dirty().contains(k)) continue;
             // A near parent edge or an already refined grid can rule out a
             // parent template, but its far-side child may still lack terrain.
-            boolean parentPreview=distance>PredictionFarPolicy.DIRECT_BLOCKS*PredictionFarPolicy.DIRECT_BLOCKS
+            boolean parentPreview=(tile==null || !raw.approximateDecorations())
+                    && (!in.dirty().contains(k) || tile.spacingBlocks()>16)
+                    && distance>PredictionFarPolicy.DIRECT_BLOCKS*PredictionFarPolicy.DIRECT_BLOCKS
                     && (tile==null || PredictionFarPolicy.preview(raw,in.x(),in.z(),in.farRadius(),false));
-            int missing=0, edges=0;
+            int missing=0, edges=0, area=0;
             for (int i=0;i<4;i++) {
                 var part=child(k,i);
                 double dx=part.tileX()*256D+128-in.x(), dz=part.tileZ()*256D+128-in.z();
@@ -437,14 +449,21 @@ final class PredictionVoxyWorkPreparation {
                 if (connected(in,part.tileX()+((i&1)==0?-1:1),part.tileZ())) adjacent++;
                 if (connected(in,part.tileX(),part.tileZ()+((i&2)==0?-1:1))) adjacent++;
                 edges+=adjacent;
-                if ((tile!=null || in.targets().contains(part))
-                        && !in.dirty().contains(k) && !in.residents().tiles().containsKey(part)
+                int open=0;
+                for (int j=0; j<4; j++) {
+                    var quadrant=child(part,j);
+                    if (in.band(quadrant)==PredictionWorkView.VISIBLE && !covered(in,quadrant)) open++;
+                }
+                area+=open;
+                if (open>0 && (tile!=null || in.targets().contains(part))
+                        && (!childOnly || in.targets().contains(part) || in.ordinary().contains(part))
+                        && !in.residents().tiles().containsKey(part)
                         && !in.dirty().contains(part) && !PredictionWorkOrder.scoped(part,in.layout(),in.focus())
                         && (in.range()==null || in.range().allows(part.tileX()*256,part.tileZ()*256,256)))
-                    previews.grids.add(new Previews.GridGap(part,1,adjacent));
+                    previews.grids.add(new Previews.GridGap(part,open,adjacent));
             }
-            if (missing>0 && tile==null && in.band(k)==PredictionWorkView.VISIBLE)
-                previews.grids.add(new Previews.GridGap(k,missing,edges));
+            if (area>0 && tile==null && in.band(k)==PredictionWorkView.VISIBLE)
+                previews.grids.add(new Previews.GridGap(k,area,edges));
             if (!parentPreview) continue;
             if (tile!=null && !in.dirty().contains(k)) {
                 long since=tile.generatedAtNanos();
@@ -479,6 +498,11 @@ final class PredictionVoxyWorkPreparation {
             var tile=input.residents().tiles().get(key);
             boolean dirty=input.dirty().contains(key), detail=group==0;
             var raw=tile==null ? null : tile.data().voxyTile;
+            // Protect all visible holes, including those outside the admission scan window.
+            if (tile==null && !previews.grids.isEmpty() && (detail || group==3)
+                    && input.band(key)==PredictionWorkView.VISIBLE
+                    && !PredictionTileResidencyPolicy.coveredByAncestor(input.residents().tiles().keySet(),input.layout(),key))
+                previews.uncovered.add(key);
             boolean previewOnly = input.preload().covers(key, input.layout());
             boolean pending = input.pending().contains(key);
             boolean allowed=!previewOnly && raw!=null && (input.range()==null || input.range().allows(raw.baseX(),raw.baseZ(),raw.span()));
