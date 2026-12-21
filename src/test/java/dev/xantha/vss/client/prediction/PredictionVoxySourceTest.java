@@ -134,7 +134,10 @@ class PredictionVoxySourceTest {
             long pos = VoxyPredictionBridge.position(2,-1,0,-1);
             var actual = shared.section(pos,MAPPER);
             assertArrayEquals(distinct.section(pos,MAPPER),actual);
-            assertEquals(3L<<27,actual[3*1024+1] & (0xfffffL<<27));
+            // The mixed footprint retains the dirt peak below the cap. Only
+            // the cap samples the representative column (x=3, stone).
+            assertEquals(3L<<27,actual[2*1024+1] & (0xfffffL<<27));
+            assertEquals(1L<<27,actual[3*1024+1] & (0xfffffL<<27));
             assertEquals(0,actual[3*1024+2] & (0xfffffL<<27));
             assertEquals(1006L,shared.diagnostics().get("uniformColumnReuses"));
             assertEquals(0L,distinct.diagnostics().get("uniformColumnReuses"));
