@@ -18,9 +18,13 @@ final class FreeTerraForgedCells implements AutoCloseable {
     }
 
     private Object readStorage(int x, int z) throws Throwable {
-        if (!PredictionPerformanceMonitor.active()) return (Object) provide.invokeExact(x >> 4, z >> 4);
-        long started = System.nanoTime();
-        try { return (Object) provide.invokeExact(x >> 4, z >> 4); }
+        boolean timed = PredictionPerformanceMonitor.active();
+        long started = timed ? System.nanoTime() : 0L;
+        // At this point the filtered read is mandatory. A handoff exits before
+        // lookup and is not a completed storage read. Never provide twice.
+        Object supplied = tiled ? PredictionGridWait.read(cache, x, z) : null;
+        if (!timed) return supplied != null ? supplied : (Object) provide.invokeExact(x >> 4, z >> 4);
+        try { return supplied != null ? supplied : (Object) provide.invokeExact(x >> 4, z >> 4); }
         finally {
             storageReads.increment();
             storageNanos.add(System.nanoTime() - started);

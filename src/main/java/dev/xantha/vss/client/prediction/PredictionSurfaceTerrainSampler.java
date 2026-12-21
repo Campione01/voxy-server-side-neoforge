@@ -28,14 +28,26 @@ final class PredictionSurfaceTerrainSampler extends ClientTerrainSampler {
             boolean preview,java.util.function.BooleanSupplier valid) {
         // Protect completed surface/capture samples from being marked pending again.
         var before=target.clone();
-        boolean handled=source.sampleLodGridRequest(x,z,step,size,target,preview,valid);
+        boolean handled;
+        try { handled=source.sampleLodGridRequest(x,z,step,size,target,preview,valid); }
+        catch (PredictionGridWait.Yield handoff) {
+            // A later slice skips these non-null columns. Mark them now so
+            // preview terrain cannot masquerade as a completed surface.
+            markBasic(target,before,0,size,size,size);
+            throw handoff;
+        }
         markBasic(target,before,0,size,size,size);
         return handled;
     }
     @Override boolean sampleLodGrid(int x,int z,int step,int width,int height,ClientColumnSample[] target,
             int offset,int stride,boolean preview) {
         var before=target.clone();
-        boolean handled=source.sampleLodGrid(x,z,step,width,height,target,offset,stride,preview);
+        boolean handled;
+        try { handled=source.sampleLodGrid(x,z,step,width,height,target,offset,stride,preview); }
+        catch (PredictionGridWait.Yield handoff) {
+            markBasic(target,before,offset,stride,width,height);
+            throw handoff;
+        }
         markBasic(target,before,offset,stride,width,height);
         return handled;
     }
