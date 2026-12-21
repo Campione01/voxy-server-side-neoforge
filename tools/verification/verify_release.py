@@ -133,7 +133,17 @@ def verify_far_decoration_phases(prefix, manager, decorations, scatter):
     preview = follow(worker, service, "previewRegion", decorations)
     region = follow(preview, generator, "generateRegion", scatter)
     completion = follow(worker, service, "build", decorations)
-    for phase in (region, completion):
+    phases = [region]
+    if any(name == "templatesOnly" for name, _ in decorations):
+        # Both public entry points must lead to the actual shared builder.
+        # Follow each caller independently; a valid template path must never
+        # hide a broken completion path (or the reverse).
+        templates = follow(worker, service, "templatesOnly", decorations)
+        phases.extend(follow(path, service, "build", decorations)
+                      for path in (completion, templates))
+    else:
+        phases.append(completion)
+    for phase in phases:
         mesh = follow(phase, generator, "generateForMesh", scatter)
         generate = follow(mesh, generator, "generate", scatter)
         follow(generate, generator, "select", scatter)
@@ -326,7 +336,12 @@ def verify(jar, platform, build_id, source):
         check_class("client/prediction/PredictionBiomeCache", "LookupFailure", "sample")
         check_class("client/prediction/PredictionBiomeCache$Points", "xs", "ys", "zs", "values")
         check_class("client/prediction/PredictionBiomeCache$Local", "PredictionBiomeCache$Points")
-        check_class("client/prediction/PredictionBiomeCache$Stripe", "referenced", "next", "get", "put")
+        stripe = check_class("client/prediction/PredictionBiomeCache$Stripe", "referenced", "get", "put")
+        # The shared cache replaced the byte cursor with a per-bucket clock.
+        require(any(owner == prefix + "PredictionBiomeCache$Stripe"
+                    and (field, desc) in {("clock", "[J"), ("next", "[B")}
+                    for (method, _), calls in class_references(stripe).items() if method == "put"
+                    for owner, field, desc in calls), "Missing biome cache replacement cursor in Stripe.put")
         check_class("compat/VoxySurfaceHeights", "NATIVE_INSET_ALIAS", "LEGACY_FLUID_INSET")
         check_class("compat/VoxyPendingSections", "poll", "promote", "priority", "view")
         check_class("compat/VoxyPredictionBridge", "newSingleThreadScheduledExecutor", "updateBatches", "emptyWithdrawals")
@@ -500,7 +515,17 @@ def verify(jar, platform, build_id, source):
         check_class("compat/VoxyPredictionBridge$Context", "VoxyNotificationScratch")
         check_class("client/prediction/PredictionVoxyBoxes", "retainVegetation", "geometryHash", "sameGeometry")
         check_class("client/prediction/PredictionVoxyLighting", "propagate")
-        check_class("client/prediction/PredictionVoxelCache", ":floating-columns-r1")
+        voxel_cache = check_class("client/prediction/PredictionVoxelCache", "floatingTerrain")
+        # ce1f450 frames the floating flag as a JSON boolean instead of a
+        # suffix. Check instructions in identity itself, not constant-pool names.
+        if b":floating-columns-r1" not in voxel_cache:
+            identity_calls = class_references(voxel_cache).get(
+                ("identity", "(L" + prefix + "ClientTerrainSampler;)[B"), set())
+            for ref in ((prefix + "ClientTerrainSampler", "floatingTerrain", "()Z"),
+                        ("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;"),
+                        ("com/google/gson/JsonArray", "add", "(Ljava/lang/Boolean;)V"),
+                        ("dev/xantha/vss/common/worldgen/WorldgenJson", "bytes", "(Lcom/google/gson/JsonElement;)[B")):
+                require(ref in identity_calls, "Missing framed voxel identity call: " + str(ref))
         check_class("client/prediction/PredictionExteriorColumns", "enrichFloating")
         check_class("compat/VoxySubdivisionWaiters", "needsSamples")
         check_class("client/prediction/PredictionInputSnapshots$TrackedSet", "changed", "shards", "ShardSet")
