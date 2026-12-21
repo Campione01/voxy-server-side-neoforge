@@ -118,4 +118,46 @@ class PredictionWatchedTileDiagnosticsTest {
             PredictionCacheTestFiles.awaitBackgroundClose();
         }
     }
+
+    @Test void lateWatchTimesOnlyTheMissingGridAndReportsOnlyChanges() throws Exception {
+        var saved=VSSClientConfig.CONFIG;
+        var config=new VSSClientConfig();
+        config.farDiagnostics=true;
+        config.snowDiagnosticPoints="0,0";
+        VSSClientConfig.CONFIG=config;
+        try (var m=PredictionTeleportSchedulingTest.manager(null,new java.util.concurrent.atomic.AtomicInteger())) {
+            var key=new PredictionTileKey(Level.OVERWORLD,0,0,0);
+            var ready=PredictionTeleportSchedulingTest.residents(m);
+            ready.put(key,PredictionVoxelCacheTest.tile(key,8,true));
+            PredictionTeleportSchedulingTest.keys(m,"desiredKeys").add(key);
+            long start=1_000_000L, minute=TimeUnit.MINUTES.toNanos(1);
+            PredictionTeleportSchedulingTest.invoke(m,"refreshWatches",start);
+            PredictionTeleportSchedulingTest.invoke(m,"watchDemand",key,start);
+            String first=summary(m,start+minute);
+            assertTrue(first.contains("demandMs=0 ") && first.contains("gridWaitMs={} gridState=- "),first);
+            assertTrue(first.contains("terrainPublishedMs=-1 ") && first.contains("publishedMs=-1 "),first);
+            assertEquals("",summary(m,start+2*minute));
+
+            ready.remove(key);
+            long missing=start+3*minute;
+            PredictionTeleportSchedulingTest.invoke(m,"watchDemand",key,missing);
+            String waiting=summary(m,missing+minute);
+            assertTrue(waiting.contains("demandMs=0 ") && waiting.contains("gridWaitMs={NOT_SELECTED=60000}"),waiting);
+            PredictionTeleportSchedulingTest.invoke(m,"watchDemand",key,missing+2*minute);
+            assertEquals("",summary(m,missing+2*minute));
+            var trace=((Map<?,?>)get(m,"watchedTiles")).get(key);
+            PredictionTeleportSchedulingTest.invoke(trace,"published",missing+3*minute);
+            String done=summary(m,missing+4*minute);
+            assertTrue(done.contains("gridWaitMs={NOT_SELECTED=180000} gridState=- ") &&
+                    done.contains("publishedMs=360000 "),done);
+            assertEquals("",summary(m,missing+5*minute));
+        } finally {
+            VSSClientConfig.CONFIG=saved;
+            PredictionCacheTestFiles.awaitBackgroundClose();
+        }
+    }
+
+    private static String summary(PredictionTileManager m,long now) throws Exception {
+        return (String)PredictionTeleportSchedulingTest.invoke(m,"watchedSummary",now);
+    }
 }
