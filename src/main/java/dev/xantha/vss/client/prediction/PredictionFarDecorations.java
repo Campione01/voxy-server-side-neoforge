@@ -102,7 +102,7 @@ final class PredictionFarDecorations {
             var fallback=complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
                     : PredictionVegetation.Tile.EMPTY;
             if (trees && regenerate && (templatesOnly || !complete))
-                previewGround(session, base, ground, templatesOnly);
+                previewGround(session, base, ground);
             var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
             var levels = complete && !templatesOnly ? session.levels : refreshable(base, captured, session.levels);
             return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels,
@@ -113,11 +113,13 @@ final class PredictionFarDecorations {
         }
     }
     private void previewGround(PredictionFarDecoration session, PredictionVoxySource.Tile base,
-                               ClientColumnSample[] ground, boolean templatesOnly) {
-        // Mixed previews at steps 4..16 must keep the same world anchors as exact completion.
-        if (templatesOnly || base.step() > 16) session.usePreviewGround(ground);
+                               ClientColumnSample[] ground) {
+        // Completion policy must not change the ground or seed of a preview root.
+        if (base.step() > 16) session.usePreviewGround(ground);
         else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
             session.useAnchorGrid(rust, ground);
+        else if (terrain.supportsLodGrid() && !(terrain instanceof RustTerrainSampler))
+            session.useResidentAnchors(ground);
     }
 
     private Completion assemble(PredictionVoxySource.Tile base,
@@ -305,7 +307,7 @@ final class PredictionFarDecorations {
             if (trees && regenerate) {
                 if (session == null) session = models(current).session();
                 try (var scope = session.enter(current, captured, base)) {
-                    previewGround(session, base, ground, templatesOnly);
+                    previewGround(session, base, ground);
                     scattered = session.generateRegion(work);
                 }
             } else work.cursor++;

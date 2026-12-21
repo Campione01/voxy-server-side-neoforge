@@ -43,6 +43,11 @@ final class PredictionFarDecoration {
     void usePreviewGround(ClientColumnSample[] grid) {
         previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid);
     }
+    // Filtered terrain can synchronously load a whole RTF tile on a point miss.
+    // Borrow only completed world anchors, never insert a tile-specific answer.
+    void useResidentAnchors(ClientColumnSample[] grid) {
+        previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid, sampler, currentBuild);
+    }
     void checkCurrent() {
         if (Thread.currentThread().isInterrupted() || (previewGround==null || (previewChecks++ & 63)==0) && !currentBuild.getAsBoolean())
             throw new java.util.concurrent.CancellationException("far decoration changed");
@@ -77,7 +82,9 @@ final class PredictionFarDecoration {
     private PlacementContext slopeContext;
     private Map<PlacementModifier, Long2IntOpenHashMap> slopeCounts;
     // A cropped edge page must never satisfy a larger footprint, even at another LOD.
-    private record SelectionKey(long page, long mask) {}
+    private record SelectionKey(long page, long mask, boolean refined) {
+        SelectionKey(long page, long mask) { this(page, mask, false); }
+    }
     final PredictionSharedCache<SelectionKey,SelectionPage> selections;
     final PredictionSharedCache<RotationKey,List<Span>> rotations;
     final PredictionFarProjection projections;
@@ -685,6 +692,15 @@ final class PredictionFarDecoration {
         return selections.get(new SelectionKey(key,requested),()->selectPage(gx,gz,requested),this::checkCurrent);
     }
 
+    private SelectionPage residentSelection(long key, int gx, int gz, long mask) {
+        var id = new SelectionKey(key, -1L, true);
+        var page = selections.peek(id);
+        if (page != null) return page;
+        var built = selectPage(gx, gz, mask);
+        if (mask != -1L || previewGround.tileDependent()) return built;
+        return selections.get(id, () -> built, this::checkCurrent);
+    }
+
     private SelectionPage selectPage(int gx,int gz,long mask) {
         var cells=new SelectionCell[64];long bytes=64+64*40;
         var buffer=new SelectionBuffer();
@@ -737,7 +753,7 @@ final class PredictionFarDecoration {
         var ground = supplied != null ? supplied : anchorGrid != null ? anchorGrid.get(anchorX,anchorZ)
                 : previewGround==null ? anchorGround.at(cx,cz,this::checkCurrent) : previewGround.sample(anchorX,anchorZ);
         if (previewGround==null) anchorSamples++;
-        int biome = previewGround == null ? ground.biomeIndex()
+        int biome = previewGround == null || !previewGround.interpolated(anchorX,anchorZ,ground) ? ground.biomeIndex()
                 : previewGround.biomeAt(anchorX, anchorZ, ground.biomeIndex());
         int chosen=0;
         if (planting == null && (gridTrees || !plantingCatalog.plans.isEmpty()))
@@ -760,7 +776,7 @@ final class PredictionFarDecoration {
                 int z=candidate==0?anchorZ:cz*5+(int)Long.remainderUnsigned(mix(hash^17),5)-2;
                 var support=candidate==0?ground:previewGround==null ? anchorGround.sample(x,z,this::checkCurrent) : previewGround.sample(x,z);
                 if(candidate!=0 && previewGround==null)anchorSamples++;
-                int localBiome = previewGround == null ? support.biomeIndex()
+                int localBiome = previewGround == null || !previewGround.interpolated(x,z,support) ? support.biomeIndex()
                         : previewGround.biomeAt(x, z, support.biomeIndex());
                 if (gridTrees && support.hasSurface())
                     localBiome = candidate==0 ? biome : planting.biomeAt(x,z,support);
@@ -775,11 +791,13 @@ final class PredictionFarDecoration {
                 int y = support.surfaceY();
                 if (!model.soils.isEmpty()) {
                     var surface = BuiltInRegistries.BLOCK.byId(support.topBlockIndex()).defaultBlockState();
-                    var soil = previewSoil(x, z, y, surface);
+                    var soil = previewGround != null && !previewGround.interpolated(x,z,support)
+                            ? surface : previewSoil(x, z, y, surface);
                     if (!supportsSoil(model, soil)) continue;
                     if (soil != surface) y--;
                 }
-                if (previewGround != null && model.woody) y = previewGround.anchorY(x, z, y);
+                if (previewGround != null && model.woody && previewGround.interpolated(x,z,support))
+                    y = previewGround.anchorY(x, z, y);
                 buffer.sites.add(new Anchor(x,y,z,hash,model));
             }
         }
@@ -834,7 +852,7 @@ final class PredictionFarDecoration {
                             boolean auditSites, boolean meshLevels) {
         reset();
         levels = null;
-        var previewSites=previewGround!=null && !auditSites ? new SelectionBuffer() : null;
+        var previewSites=previewGround!=null && !previewGround.residentOnly() && !auditSites ? new SelectionBuffer() : null;
         var projection = coarse && reuseProjection && PredictionFarProjection.aligned(bx, bz, span, step)
                 ? projections.new Build(bx, bz, span, step, displayGround, captured, this::checkCurrent) : null;
         var boxes=new PredictionVoxyBoxes.Builder();
@@ -881,7 +899,9 @@ final class PredictionFarDecoration {
                     long mask = PredictionAnchorGrid.mask(px*8,pz*8,minX,minZ,maxX,maxZ);
                     // Display heights can be interpolated. Keep tile-dependent choices local.
                     long key = ((long) px << 32) | (pz & 0xffffffffL);
-                    page = previewGround!=null || anchorGrid!=null ? selectPage(px*8,pz*8,mask)
+                    page = previewGround!=null && previewGround.residentOnly()
+                            ? residentSelection(key,px*8,pz*8,mask)
+                            : previewGround!=null || anchorGrid!=null ? selectPage(px*8,pz*8,mask)
                             : sharedSelection(key,px*8,pz*8,mask);
                     strip[index] = page;
                 }

@@ -14,12 +14,33 @@ final class PredictionPreviewGround {
     private final ClientColumnSample[] samples;
     private final Surface surface;
     private final ClientColumnSample[] anchors;
+    private final ClientTerrainSampler resident;
+    private final java.util.function.BooleanSupplier current;
+    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ClientColumnSample[]> chunks;
+    private static final ClientColumnSample[] MISSING = new ClientColumnSample[0];
+    // A source chunk can contribute to more than one page. Once placement has
+    // read a tile-local answer its dependent pages must stay in this session.
+    private boolean tileDependent;
+
+    boolean residentOnly() { return resident != null; }
+    boolean tileDependent() { return tileDependent; }
+    boolean interpolated(int x, int z, ClientColumnSample s) {
+        return resident == null || samples[index(x,z)] == s;
+    }
 
     PredictionPreviewGround(PredictionVoxySource.Tile tile, List<String> names) {
         this(tile, names, null);
     }
 
     PredictionPreviewGround(PredictionVoxySource.Tile tile, List<String> names, ClientColumnSample[] grid) {
+        this(tile, names, grid, null, null);
+    }
+
+    PredictionPreviewGround(PredictionVoxySource.Tile tile, List<String> names, ClientColumnSample[] grid,
+                            ClientTerrainSampler resident, java.util.function.BooleanSupplier current) {
+        this.resident = resident;
+        this.current = current;
+        chunks = resident == null ? null : new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
         this.tile = tile;
         surface = grid != null && grid.length == (tile.axis() + 1) * (tile.axis() + 1)
                 ? new Surface(tile, grid) : null;
@@ -131,7 +152,35 @@ final class PredictionPreviewGround {
         return Blocks.AIR.defaultBlockState();
     }
 
+    // reuseSurfaceGrid reads completed, biome-resolved columns only. Its grid
+    // origin excludes the leading sample margin. Never start a chunk for a root.
+    private ClientColumnSample ready(int x, int z) {
+        long key = (long)(x >> 4) << 32 | (z >> 4) & 0xffffffffL;
+        var chunk = chunks.get(key);
+        if (chunk == null) {
+            chunk = new ClientColumnSample[256];
+            int margin = VssLodLayout.SAMPLE_MARGIN;
+            resident.reuseSurfaceGrid((x & ~15) + margin, (z & ~15) + margin, 1, 16, chunk, current);
+            boolean empty = true;
+            for (var column : chunk) if (column != null) { empty = false; break; }
+            if (empty) chunk = MISSING;
+            chunks.put(key, chunk);
+        }
+        return chunk == MISSING ? null : chunk[(z & 15) * 16 + (x & 15)];
+    }
+
     ClientColumnSample sample(int x, int z) {
+        if (resident != null) {
+            var column = ready(x,z);
+            if (column != null) return column;
+            tileDependent = true;
+            int dx = x - tile.baseX(), dz = z - tile.baseZ(), step = tile.step();
+            if (anchors != null && dx >= 0 && dz >= 0 && dx <= tile.span() && dz <= tile.span()
+                    && dx % step == 0 && dz % step == 0) {
+                var local = anchors[dz / step * (tile.axis() + 1) + dx / step];
+                if (local != null && local.reusableFor(false) && !local.terrainHint()) return local;
+            }
+        }
         int index = index(x,z);
         if (samples[index]!=null) return samples[index];
         var column = tile.columns()[index];
