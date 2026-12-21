@@ -42,7 +42,8 @@ class PredictionHorizonRestoreTest {
         int planting = 3 << 27;
         int settings = 3 | PredictionVoxelCache.SURFACE_PREVIEW_VERSION
                 | PredictionVegetation.runtimeSettings(Level.OVERWORLD.location());
-        assertEquals(0, settings & (3 << 27));
+        int header = settings | PredictionVoxelCache.SPLIT_SAMPLE_FLAGS;
+        assertEquals(0, settings & ((3 << 27) | PredictionVoxelCache.SPLIT_SAMPLE_FLAGS));
         var id = new byte[32];
         try (var disk = new PredictionDiskCache(directory, 77)) {
             var bare = PredictionVoxelCache.Data.snapshot(preview(false)).terrainOnly();
@@ -54,23 +55,100 @@ class PredictionHorizonRestoreTest {
                 var current = bytes.toByteArray();
                 var legacy = current.clone();
                 // V13 starts with axis and settings. Only the planting revision differs.
-                java.nio.ByteBuffer.wrap(legacy).putInt(4, settings);
+                java.nio.ByteBuffer.wrap(legacy).putInt(4, header);
                 if (data.voxels().approximateDecorations()) {
                     for (int revision : new int[]{0, 1, 2}) {
-                        java.nio.ByteBuffer.wrap(legacy).putInt(4, settings | (revision << 27));
+                        java.nio.ByteBuffer.wrap(legacy).putInt(4, header | (revision << 27));
                         try (var stage = PredictionVoxelCache.staged(key, ignored -> fail("published stale terrain"))) {
                             var rejected = assertThrows(IOException.class, () -> decode(legacy, settings, id, disk));
                             assertEquals("voxel settings changed", rejected.getMessage());
                         }
                     }
-                    assertEquals(settings | planting, java.nio.ByteBuffer.wrap(current).getInt(4));
+                    assertEquals(header | planting, java.nio.ByteBuffer.wrap(current).getInt(4));
                 } else {
-                    assertArrayEquals(current, legacy, "terrain and exact placements keep the old header");
+                    assertArrayEquals(current, legacy, "terrain and exact placements do not set planting bits");
                 }
                 var restored = decode(current, settings, id, disk);
                 assertEquals(PredictionVoxelCache.stage(data.voxels()), PredictionVoxelCache.stage(restored.voxels()));
                 assertEquals(data.voxels().features(), restored.voxels().features());
                 assertArrayEquals(PredictionVoxelCache.contentIdentity(data, 0, new byte[32], null, disk),
+                        restored.cacheIdentity());
+            }
+        }
+    }
+
+    private byte[] record(PredictionTile tile, PredictionDiskCache disk, boolean legacy) throws Exception {
+        var bytes = new ByteArrayOutputStream();
+        PredictionVoxelCache.write(new DataOutputStream(bytes), PredictionVoxelCache.Data.snapshot(tile),
+                3, new byte[32], null, disk);
+        var buffer = java.nio.ByteBuffer.wrap(bytes.toByteArray());
+        assertNotEquals(0, buffer.getInt(4) & (1 << 29));
+        if (legacy) buffer.putInt(4, buffer.getInt(4) & ~(1 << 29));
+        return buffer.array();
+    }
+
+    private static ClientColumnSample flagged(ClientColumnSample s, int flags) {
+        return new ClientColumnSample(s.surfaceY(),s.fluidY(),s.biomeIndex(),s.topBlockIndex(),
+                s.structureIndex(),s.treeKind(),s.treeDensity(),s.treeHeight(),s.fluid(),s.flags() | flags,
+                s.groundFeatureKind(),s.underBlockIndex(),s.deepBlockIndex(),s.surfaceBottom(),s.lowerTop(),
+                s.lowerBottom(),s.spanFloor(),s.volume());
+    }
+
+    @Test void oldWeatherDowngradesOnlyPlacementAndNeverPublishesTheOldPreview() throws Exception {
+        try (var disk = new PredictionDiskCache(directory,77);
+             var stage = PredictionVoxelCache.staged(key, ignored -> fail("unvalidated early handoff"))) {
+            for (var tile : List.of(preview(true), PredictionVoxelCacheTest.tile(key,8,true))) {
+                var original = tile.samples()[0];
+                tile.samples()[0] = flagged(original, (1 << 17) | (1 << 21));
+                var restored = decode(record(tile,disk,true),3,new byte[32],disk);
+                assertEquals(original,restored.samples()[0]);
+                assertArrayEquals(tile.heights(),restored.heights());
+                assertArrayEquals(tile.data().voxyTile.columns(),restored.voxels().columns());
+                assertEquals(0,PredictionVoxelCache.stage(restored.voxels()));
+                assertEquals(tile.data().voxyTile.features().subList(0,1),restored.voxels().features());
+                assertNull(restored.voxels().levels());
+                assertNull(restored.cacheIdentity());
+            }
+            var bytes = record(preview(false),disk,true);
+            java.nio.ByteBuffer.wrap(bytes).putInt(4,3 | (2 << 27));
+            assertEquals(0,PredictionVoxelCache.stage(decode(bytes,3,new byte[32],disk).voxels()));
+            assertThrows(IOException.class,()->decode(bytes,4,new byte[32],disk));
+            var other = new byte[32]; other[0]=1;
+            assertThrows(IOException.class,()->decode(bytes,3,other,disk));
+        }
+    }
+
+    @Test void oldProfileAndWeatherCollisionRejectsBodyOrHaloBeforeHandoff() throws Exception {
+        try (var disk = new PredictionDiskCache(directory,77);
+             var stage = PredictionVoxelCache.staged(key, ignored -> fail("ambiguous early handoff"))) {
+            for (boolean halo:new boolean[]{false,true}) for(int step:new int[]{1,2,4}) {
+                var tile = preview(false);
+                var grid = tile.samples();
+                if (halo) {
+                    grid = new ClientColumnSample[100];
+                    Arrays.fill(grid,tile.samples()[0]);
+                    tile.data().surfaceRefinement=grid;
+                }
+                grid[0] = flagged(PredictionExteriorColumns.withProfile(grid[0],null,32,step),1 << 17);
+                var bytes = record(tile,disk,true);
+                var failure = assertThrows(IOException.class,()->decode(bytes,3,new byte[32],disk));
+                assertEquals("voxel settings changed",failure.getMessage());
+            }
+        }
+    }
+
+    @Test void compatibleOldColumnsAndNewSplitFlagsPreserveTheWholeTile() throws Exception {
+        try (var disk = new PredictionDiskCache(directory,77)) {
+            for (boolean legacy:new boolean[]{true,false}) {
+                var tile = preview(true);
+                var profile = PredictionExteriorColumns.withProfile(tile.samples()[0],null,32,2);
+                tile.samples()[0]=legacy ? profile : flagged(profile,(1 << 17) | (1 << 15));
+                var restored=decode(record(tile,disk,legacy),3,new byte[32],disk);
+                assertEquals(2,PredictionExteriorColumns.spacing(restored.samples()[0]));
+                assertEquals(tile.samples()[0].flags(),restored.samples()[0].flags());
+                assertEquals(2,PredictionVoxelCache.stage(restored.voxels()));
+                assertEquals(tile.data().voxyTile.features(),restored.voxels().features());
+                assertArrayEquals(PredictionVoxelCache.contentIdentity(restored,0,new byte[32],null,disk),
                         restored.cacheIdentity());
             }
         }

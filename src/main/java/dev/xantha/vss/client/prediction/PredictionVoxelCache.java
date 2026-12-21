@@ -19,6 +19,9 @@ final class PredictionVoxelCache {
     static final int VERSION = 13;
     static final int STAGES = 4;
     static final int SURFACE_PREVIEW_VERSION = 1 << 21;
+    // V13 voxel header only. Old weather evidence used the low spacing bit.
+    // This is independent of the terrain/placement caches and the planting revision.
+    static final int SPLIT_SAMPLE_FLAGS = 1 << 29;
     // Only stage 1/2 records embed preview planting decisions. Revision 1 used bit 27 alone.
     private static final int PLANTING_MASK = 3 << 27;
     private static final int PLANTING_VERSION = 3 << 27;
@@ -358,7 +361,7 @@ final class PredictionVoxelCache {
     }
 
     private static int recordSettings(PredictionVoxySource.Tile tile, int settings) {
-        return tile.approximateDecorations() ? settings | PLANTING_VERSION : settings;
+        return settings | SPLIT_SAMPLE_FLAGS | (tile.approximateDecorations() ? PLANTING_VERSION : 0);
     }
 
     static void write(DataOutputStream out, Data data, int settings, byte[] identity, byte[] catalog,
@@ -566,7 +569,8 @@ final class PredictionVoxelCache {
         if (axis == 0 || (axis & (axis-1)) != 0) throw new IOException("voxel axis invalid");
         int header = in.readInt();
         int planting = header & PLANTING_MASK;
-        int storedSettings = header & ~PLANTING_MASK;
+        boolean legacyFlags = version == VERSION && (header & SPLIT_SAMPLE_FLAGS) == 0;
+        int storedSettings = header & ~(PLANTING_MASK | SPLIT_SAMPLE_FLAGS);
         boolean legacyPreview = storedSettings != settings && (storedSettings | SURFACE_PREVIEW_VERSION) == settings;
         if (storedSettings != settings && !legacyPreview) {
             mismatch(disk, key, "settings");
@@ -588,15 +592,16 @@ final class PredictionVoxelCache {
         MessageDigest digest;
         try { digest = MessageDigest.getInstance("SHA-256"); }
         catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
-        digest.update(ByteBuffer.allocate(41).putInt(axis).putInt(planting).array());
+        digest.update(ByteBuffer.allocate(41).putInt(axis).putInt(planting | SPLIT_SAMPLE_FLAGS).array());
         in = new DataInputStream(new BufferedInputStream(new java.security.DigestInputStream(in, digest),32*1024));
         int span = in.readInt(), expected = VssLodLayout.BASE_TILE_BLOCKS << key.lod();
         if (span != expected || span % axis != 0) throw new IOException("voxel layout changed");
         boolean complete = in.readBoolean(); int cities = in.readInt();
         boolean approximate = version == VERSION && cities < 0;
-        // Reject before any staged terrain callback. Reusing even the bare
-        // stage of a mismatched record would retain its old upgrade hint.
-        if (planting != (approximate ? PLANTING_VERSION : 0)) {
+        // Only known pre-split previews can be salvaged across planting revisions.
+        // Never pass their former quality to the early terrain callback.
+        boolean terrainOnly = legacyFlags && approximate && planting != PLANTING_VERSION;
+        if (!terrainOnly && planting != (approximate ? PLANTING_VERSION : 0)) {
             mismatch(disk, key, "settings");
             throw new IOException("voxel settings changed");
         }
@@ -661,6 +666,11 @@ final class PredictionVoxelCache {
                 throw new IOException("voxel refinement version invalid");
             refinement = disk.decodeTerrain(in,refinementVersion,(axis+2)*(axis+2)).samples();
         }
+        // Validate the cropped grid AND its refinement halo before any publication.
+        if (legacyFlags) {
+            terrainOnly |= stripLegacyWeather(samples, disk, key);
+            if (refinement != null) terrainOnly |= stripLegacyWeather(refinement, disk, key);
+        }
         // Only an unfinished staged surface can contain the old four-block height preview.
         if (legacyPreview && PredictionSurfaceRefinement.pending(refinement == null ? samples : refinement))
             throw new IOException("staged surface preview changed");
@@ -683,6 +693,15 @@ final class PredictionVoxelCache {
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
         }
         if (in.read() != -1) throw new IOException("voxel record has trailing data");
+        if (terrainOnly) {
+            // Keep the structure prefix, terrain and refinement progress. No staged
+            // preview, placement proof or digest of the discarded body may escape.
+            var structures = new PredictionVoxyBoxes.Builder();
+            structures.addRange(boxes.build(), 0, cities);
+            var base = new PredictionVoxySource.Tile(key, key.tileX()*span, key.tileZ()*span,
+                    span, axis, step, columns, structures.build(), palette.bytes(), false, cities);
+            return new Data(base, heights, ground, samples, bounds, null, refinement);
+        }
         if (deferred!=null) {
             var structures=boxes.build();
             var base=new PredictionVoxySource.Tile(key,key.tileX()*span,key.tileZ()*span,span,axis,step,
@@ -705,6 +724,27 @@ final class PredictionVoxelCache {
         byte[] content = version >= 12 && sampleVersion == canonicalSampleVersion ? digest.digest()
                 : contentIdentity(data, 0, new byte[32], null, disk);
         return new Data(tile,heights,ground,samples,bounds,content,refinement);
+    }
+
+    private static boolean stripLegacyWeather(ClientColumnSample[] samples, PredictionDiskCache disk,
+                                               PredictionTileKey key) throws IOException {
+        boolean stripped = false;
+        for (int i=0; i<samples.length; i++) {
+            var sample = samples[i];
+            if (sample == null) continue;
+            boolean verified = PredictionSnowCover.verified(sample);
+            // A freeze could set OR clear bit 21. On a profiled column neither
+            // value tells us the original spacing; don't guess it from the LOD.
+            if (sample.terrainHint() || verified && (sample.flags() & PredictionExteriorColumns.CHECKED) != 0) {
+                mismatch(disk, key, "settings");
+                throw new IOException("voxel settings changed");
+            }
+            if (verified) {
+                samples[i] = PredictionSnowCover.legacyTerrainSample(sample);
+                stripped = true;
+            }
+        }
+        return stripped;
     }
 
     private static int count(int value, int max) throws IOException {

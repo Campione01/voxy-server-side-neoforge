@@ -25,6 +25,11 @@ final class PredictionSnowCover {
         return verified(sample) ? weather(sample, 0) : sample;
     }
 
+    // Only for pre-split, verified samples without an exterior profile.
+    static ClientColumnSample legacyTerrainSample(ClientColumnSample sample) {
+        return weather(sample, 0, WEATHER_MASK | (1 << 21));
+    }
+
     static boolean verified(ClientColumnSample sample) {
         return sample != null && (sample.flags() & WEATHER_VERIFIED) != 0;
     }
@@ -34,9 +39,13 @@ final class PredictionSnowCover {
     }
 
     private static ClientColumnSample weather(ClientColumnSample s, int bits) {
+        return weather(s, bits, WEATHER_MASK);
+    }
+
+    private static ClientColumnSample weather(ClientColumnSample s, int bits, int mask) {
         return new ClientColumnSample(s.surfaceY(), s.fluidY(), s.biomeIndex(), s.topBlockIndex(),
                 s.structureIndex(), s.treeKind(), s.treeDensity(), s.treeHeight(), s.fluid(),
-                (s.flags() & ~WEATHER_MASK) | bits, s.groundFeatureKind(), s.underBlockIndex(), s.deepBlockIndex(),
+                (s.flags() & ~mask) | bits, s.groundFeatureKind(), s.underBlockIndex(), s.deepBlockIndex(),
                 s.surfaceBottom(), s.lowerTop(), s.lowerBottom(), s.spanFloor(), s.volume());
     }
 

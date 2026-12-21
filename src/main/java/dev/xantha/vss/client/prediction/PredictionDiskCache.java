@@ -1277,7 +1277,10 @@ final class PredictionDiskCache implements AutoCloseable {
             if (in.readInt() != MAGIC || in.readInt() != 13 || in.readLong() != fingerprint
                     || in.readInt() != key.kind || in.readInt() != key.x || in.readInt() != key.z
                     || in.readInt() != key.detail || in.readInt() != axis) return -1;
-            in.skipNBytes(4 + 32);
+            // Old previews may lose their placement on decode. Don't rank them
+            // as confirmed wide covers before inspecting both sample arrays.
+            if ((in.readInt() & PredictionVoxelCache.SPLIT_SAMPLE_FLAGS) == 0) return -1;
+            in.skipNBytes(32);
             if (in.readBoolean()) in.skipNBytes(32);
             if (in.readInt() != VssLodLayout.BASE_TILE_BLOCKS << key.detail) return -1;
             boolean complete = in.readBoolean();
