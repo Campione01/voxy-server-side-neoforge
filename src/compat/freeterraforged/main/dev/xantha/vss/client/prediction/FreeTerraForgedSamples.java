@@ -6,6 +6,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** World-owned immutable columns, shared by LODs. A cancelled query never becomes a cached answer. */
@@ -20,16 +21,40 @@ final class FreeTerraForgedSamples implements AutoCloseable {
 
     FreeTerraForgedSamples(int capacity) { this.capacity = capacity; }
 
+    // A synchronous reader that has joined must receive the original result
+    // (or error). A reader that loses the race retries against the new owner.
+    private final class Flight extends CompletableFuture<ClientColumnSample> implements BooleanSupplier {
+        private final long key;
+        private boolean shared, withdrawn;
+
+        Flight(long key) { this.key = key; }
+
+        synchronized boolean share() {
+            if (withdrawn) return false;
+            shared = true;
+            return true;
+        }
+
+        @Override public synchronized boolean getAsBoolean() {
+            if (shared || withdrawn || isDone() || !pending.remove(key, this)) return false;
+            withdrawn = true;
+            return true;
+        }
+    }
+
     ClientColumnSample get(int x, int z, Supplier<ClientColumnSample> query) {
         long key = (long) x << 32 | z & 0xffffffffL;
-        synchronized (answers) {
-            check();
-            var cached = answers.getAndMoveToLast(key);
-            if (cached != null) { hits.increment(); return cached; }
-        }
-        var future = new CompletableFuture<ClientColumnSample>();
-        var previous = pending.putIfAbsent(key, future);
-        if (previous != null) {
+        CompletableFuture<ClientColumnSample> future;
+        while (true) {
+            synchronized (answers) {
+                check();
+                var cached = answers.getAndMoveToLast(key);
+                if (cached != null) { hits.increment(); return cached; }
+            }
+            future = PredictionGridWait.accepts(x, z) ? new Flight(key) : new CompletableFuture<>();
+            var previous = pending.putIfAbsent(key, future);
+            if (previous == null) break;
+            if (previous instanceof Flight flight && !flight.share()) continue;
             waits.increment();
             long started = System.nanoTime();
             try { return previous.join(); }
@@ -45,8 +70,12 @@ final class FreeTerraForgedSamples implements AutoCloseable {
             synchronized (answers) { check(); result = answers.getAndMoveToLast(key); }
             if (result == null) {
                 long started = System.nanoTime();
+                if (future instanceof Flight flight) PredictionGridWait.owner(flight);
                 try { result = query.get(); loads.increment(); }
-                finally { loadNanos.add(System.nanoTime() - started); }
+                finally {
+                    if (future instanceof Flight) PredictionGridWait.owner(null);
+                    loadNanos.add(System.nanoTime() - started);
+                }
             } else hits.increment();
             synchronized (answers) {
                 check(); answers.putAndMoveToLast(key, result);
@@ -54,6 +83,13 @@ final class FreeTerraForgedSamples implements AutoCloseable {
             }
             future.complete(result);
             return result;
+        } catch (PredictionGridWait.Yield handoff) {
+            // Only a withdrawn flight can yield. The old finally must not
+            // remove a replacement flight for the same coordinates.
+            if (future instanceof Flight flight && flight.withdrawn) throw handoff;
+            var failure = new IllegalStateException("Unowned column handoff", handoff);
+            future.completeExceptionally(failure);
+            throw failure;
         } catch (RuntimeException | Error failure) {
             failures.increment();
             future.completeExceptionally(failure); throw failure;

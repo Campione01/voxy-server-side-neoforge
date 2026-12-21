@@ -40,6 +40,27 @@ public final class PredictionCpuBudget {
                 System::nanoTime);
     }
 
+    // Shared across dimensions just like the worker limit. The key is opaque
+    // until subscribe returns, so reserve each far reader as a distinct key.
+    private int waitingGrids, farGrids;
+
+    synchronized boolean reserveGrid(boolean far) {
+        int cap = Math.min(8, limit());
+        if (waitingGrids >= cap || far && farGrids >= Math.min(2, cap/2)) return false;
+        waitingGrids++;
+        if (far) farGrids++;
+        return true;
+    }
+
+    synchronized boolean allowColdTransfer(boolean far) {
+        return !generationWaiting() && (!far || localGeneration() < detailLimit());
+    }
+
+    synchronized void releaseGrid(boolean far) {
+        waitingGrids--;
+        if (far) farGrids--;
+    }
+
     private int limit() { return Math.max(1, configuredLimit.getAsInt()); }
 
     private int detailLimit() {
@@ -162,6 +183,8 @@ public final class PredictionCpuBudget {
 
     /** A bounded executor queue slot, released on start or cancellation. */
     final class Reservation implements AutoCloseable {
+        int gridPriority;
+        boolean rendererGrid, gridResume;
         private final boolean queuedOnly;
         private boolean released;
         private Reservation(boolean queuedOnly) { this.queuedOnly = queuedOnly; }
