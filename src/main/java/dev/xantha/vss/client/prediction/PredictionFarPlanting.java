@@ -208,7 +208,15 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         this.session = session;
         this.catalog = catalog;
         this.preview = preview;
-        climate = new BiomeManager(session.context::noiseBiome, BiomeManager.obfuscateSeed(getSeed()));
+        climate = new BiomeManager(preview != null && preview.residentOnly()
+                ? this::residentBiome : session.context::noiseBiome, BiomeManager.obfuscateSeed(getSeed()));
+    }
+
+    // Filtered noiseBiome can load another tile. Keep the seeded quart lookup
+    // but read that quart's available surface biome without opening a request.
+    private Holder<Biome> residentBiome(int qx, int qy, int qz) {
+        int index = preview.sample(qx << 2, qz << 2).biomeIndex();
+        return index < 0 ? null : session.context.cacheBiomeHolder(index);
     }
 
     // The five-block grid remains a spatial index only. Roots can cross a
@@ -231,12 +239,13 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         Arrays.fill(terrain,null);
         // This union only schedules attempts. BiomeFilter makes the final
         // decision at each root. Reuse the display pages on fine terrain.
-        if (preview == null) {
+        if (preview == null || preview.residentOnly()) {
             var g = session.anchorGround;
             for (int gz=Math.floorDiv(z+2,5); gz<=Math.floorDiv(z+17,5); gz++)
                 for (int gx=Math.floorDiv(x+2,5); gx<=Math.floorDiv(x+17,5); gx++) {
                     long hash = g.root(gx,gz);
-                    gather(g.x(gx,hash),g.z(gz,hash),g.at(gx,gz,session::checkCurrent));
+                    int ax = g.x(gx,hash), az = g.z(gz,hash);
+                    gather(ax,az,preview == null ? g.at(gx,gz,session::checkCurrent) : preview.sample(ax,az));
                 }
         } else {
             // A 32-block terrain sample can miss a forest narrower than a
@@ -414,7 +423,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     }
 
     private int fallback(int x, int z, ClientColumnSample ground) {
-        return preview == null ? ground.biomeIndex() : preview.biomeAt(x,z,ground.biomeIndex());
+        return preview == null || !preview.interpolated(x,z,ground) ? ground.biomeIndex() : preview.biomeAt(x,z,ground.biomeIndex());
     }
 
     private ClientColumnSample sample(int x, int z) {
@@ -439,7 +448,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
 
     private int floor(int x, int z, ClientColumnSample s) {
         if (!s.hasSurface()) return getMinBuildHeight();
-        if (preview==null) return s.surfaceY();
+        if (preview==null || !preview.interpolated(x,z,s)) return s.surfaceY();
         // Resolve the slope before clearance and heightmap updates, not just
         // when drawing. Otherwise a wide trunk can pass through the uphill bank.
         var block=BuiltInRegistries.BLOCK.byId(s.topBlockIndex());
@@ -468,7 +477,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         if (y>=surface) return s.hasFluid() && y<s.fluidY() ? Blocks.WATER.defaultBlockState() : Blocks.AIR.defaultBlockState();
         if (y<surface-1) {
             int depth=surface-1-y;
-            if (preview!=null) {
+            if (preview!=null && preview.interpolated(x,z,s)) {
                 // Undo the interpolated offset and skip the display snow layer.
                 int top=s.surfaceY();
                 if (BuiltInRegistries.BLOCK.byId(s.topBlockIndex())==Blocks.SNOW) top--;
@@ -480,8 +489,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         }
         // The sampled surface already includes the generator's preview rules.
         // Pending chunk refinement does not invalidate the supplied planting soil.
-        return session.previewSoil(x,z,s.surfaceY(),
-                BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState());
+        var soil = BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState();
+        return preview != null && !preview.interpolated(x,z,s) ? soil : session.previewSoil(x,z,s.surfaceY(),soil);
     }
 
     @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> predicate) {
