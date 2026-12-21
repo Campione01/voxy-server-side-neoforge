@@ -200,6 +200,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
     private void markDirty(PredictionTileKey key) { markDirty(key,"settings-or-refresh"); }
     private void markDirty(PredictionTileKey key,String reason) {
+        bareGrids.remove(key);
         if (gridWait != null) gridWait.cancel(key);
         discardPreview(key, reason);
         derivedRefresh.remove(key);
@@ -401,6 +402,100 @@ public final class PredictionTileManager implements AutoCloseable {
     // paths, not the resident snapshot or a second set of generation queues.
     private record ParentDemand(PredictionWorkView view, long until, long navigation, long revision,
                                 List<PredictionTileKey> parents, Set<PredictionTileKey> path) { }
+    private record BareGrid(PredictionTileKey key, int open, int edges, long since,
+                            long epoch) implements Comparable<BareGrid> {
+        public int compareTo(BareGrid other) {
+            int c=Integer.compare(other.open,open);
+            if (c==0) c=Long.compare(since,other.since);
+            if (c==0) c=Integer.compare(other.edges,edges);
+            if (c==0) c=Integer.compare(other.key.lod(),key.lod());
+            if (c==0) c=Integer.compare(key.tileX(),other.key.tileX());
+            return c!=0 ? c : Integer.compare(key.tileZ(),other.key.tileZ());
+        }
+    }
+    private final Map<PredictionTileKey,BareGrid> bareGrids = new java.util.HashMap<>();
+    private final ArrayList<BareGrid> gridOrder = new ArrayList<>();
+    private long ordinaryTurns, nextGridTurn;
+    private int gridCursor;
+    private long gridNavigation, gridRevision;
+
+    // Check the live hierarchy too: a formal empty result ends the wait.
+    private boolean bareAncestor(PredictionTileKey key) {
+        boolean found=false;
+        for (int lod=key.lod()+1; lod<layout.levelCount(); lod++) {
+            key = new PredictionTileKey(dimension,key.tileX()>>1,key.tileZ()>>1,lod);
+            if (voxyOwnedTiles.contains(key)) return false;
+            var tile=ready.get(key);
+            if (tile==null || tile.scopeOnly()) continue;
+            var raw=tile.data().voxyTile;
+            if (raw==null || raw.surfaceComplete() || raw.approximateDecorations() || raw.hasVegetation())
+                return false;
+            found=true;
+        }
+        return found;
+    }
+
+    private void updateBareGrids(PredictionVoxyWorkPreparation.Result plan) {
+        long now=System.nanoTime();
+        var view=workView;
+        if (gridNavigation!=navigationGeneration || gridRevision!=meshRevision.get()) bareGrids.clear();
+        gridNavigation=navigationGeneration;
+        gridRevision=meshRevision.get();
+        gridOrder.clear();
+        if (view!=null && plan.input().view()!=null && !view.changedFrom(plan.input().view())) {
+            for (var gap:plan.previews().grids) {
+                var key=gap.key();
+                if (voxyOwnedTiles.contains(key) || ready.containsKey(key) || dirtyTiles.contains(key)
+                        || scheduledOccluded.contains(key) || !bareAncestor(key)
+                        || classifyView(key)!=PredictionWorkView.VISIBLE || occludedWork(key)) continue;
+                long epoch=captureEpochs.getOrDefault(key,0L);
+                var old=bareGrids.get(key);
+                gridOrder.add(new BareGrid(key,gap.open(),gap.edges(),
+                        old!=null && old.epoch()==epoch ? old.since() : now,epoch));
+            }
+        }
+        bareGrids.clear();
+        for (var gap:gridOrder) bareGrids.put(gap.key(),gap);
+        gridOrder.sort(null);
+        gridCursor=0;
+    }
+
+    private Admission admitBareGrid(int cx,int cz,long until) {
+        if (gridNavigation!=navigationGeneration || gridRevision!=meshRevision.get()
+                || ordinaryTurns<nextGridTurn || gridOrder.isEmpty() || !generationReady || startupCacheActive()
+                || buildFocus!=null || workView==null) return Admission.DEFERRED;
+        int size=gridOrder.size();
+        for (int n=0; n<Math.min(size,12) && System.nanoTime()<until; n++) {
+            int rank=gridCursor;
+            gridCursor=(rank+1)%size;
+            var gap=gridOrder.get(rank);
+            var key=gap.key();
+            if (bareGrids.get(key)!=gap || ready.containsKey(key) || dirtyTiles.contains(key)
+                    || voxyOwnedTiles.contains(key) || !effectivelyDesired(key)
+                    || gap.epoch()!=captureEpochs.getOrDefault(key,0L)
+                    || scheduledOccluded.contains(key) || classifyView(key)!=PredictionWorkView.VISIBLE
+                    || occludedWork(key) || !bareAncestor(key)) {
+                bareGrids.remove(key);
+                continue;
+            }
+            if (pending.contains(key) || !terrainParentReady(key) || !retryReady(key)
+                    || captureHandoff.blocked(key)) continue;
+            long before=generationEnqueues;
+            var result=enqueue(key,cx,cz,false,false);
+            if (result==Admission.DEFERRED) continue;
+            if (result==Admission.CPU_BUSY) gridCursor=rank;
+            else {
+                gridCursor=0;
+                if (generationEnqueues!=before) {
+                    nextGridTurn=ordinaryTurns+4;
+                    chargeOrdinary();
+                }
+            }
+            return result;
+        }
+        return Admission.DEFERRED;
+    }
+
     private volatile ParentDemand parentDemand;
     private int ordinaryParentTurns;
     private boolean ordinaryPreviewTurn;
@@ -427,6 +522,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void acceptParentDemand(PredictionVoxyWorkPreparation.Result prepared) {
+        updateBareGrids(prepared);
         var selected = prepared.previews().parents();
         var view = workView;
         if (selected.isEmpty() || view==null || view.changedFrom(prepared.input().view())) {
@@ -599,6 +695,8 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void resetPreviews() {
+        bareGrids.clear();
+        gridOrder.clear();
         replaceParentDemand(null);
         largeOwner=mediumOwner=null;
         largeSlices=mediumArea=0;
@@ -1847,7 +1945,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (admission==Admission.QUEUED) {
                     if (generationEnqueues!=before) {
                         nextSmallTurn=generationEnqueues+NEAR_WORK_BURST;
-                        nearGenerationAdmissions++;
+                        chargeOrdinary();
                         if (surface) preferMiddle=lane!=0;
                     }
                     smallCursor[lane]=0;
@@ -1856,6 +1954,11 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         return Admission.DEFERRED;
+    }
+
+    private void chargeOrdinary() {
+        nearGenerationAdmissions++;
+        ordinaryTurns++;
     }
 
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
@@ -1887,6 +1990,8 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!fair && coverage && System.nanoTime()<until) {
             var repair = repairHorizon(cx,cz);
             if (repair != Admission.DEFERRED) return repair == Admission.QUEUED;
+            var grid=admitBareGrid(cx,cz,until);
+            if (grid!=Admission.DEFERRED) return grid==Admission.QUEUED;
             if (!reserved && generationReady && !startupCacheActive() && workView!=null
                     && buildFocus==null && generationEnqueues>=nextSmallTurn) {
                 var small = admitSmall(cx,cz,until);
@@ -1908,7 +2013,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 near = serviceNearTerrainGoals(cx, cz, until);
             if (near == Admission.CPU_BUSY) return false;
             if (near == Admission.QUEUED) {
-                if (generationEnqueues != generationBefore) nearGenerationAdmissions++;
+                if (generationEnqueues != generationBefore) chargeOrdinary();
                 return true;
             }
         }
@@ -1940,8 +2045,10 @@ public final class PredictionTileManager implements AutoCloseable {
                 // A surface request can progress through the independent cache lane.
                 // Rotate its fair lane too, without spending a generation burst turn.
                 if (fair) fairGenerationLane=(lane+1)%3;
-                if (generationEnqueues != before)
-                    nearGenerationAdmissions = fair ? 0 : nearGenerationAdmissions+1;
+                if (generationEnqueues != before) {
+                    if (fair) nearGenerationAdmissions=0;
+                    else chargeOrdinary();
+                }
                 return true;
             }
         }

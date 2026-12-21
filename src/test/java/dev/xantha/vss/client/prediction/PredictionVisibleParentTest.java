@@ -162,4 +162,77 @@ class PredictionVisibleParentTest {
         take(edge);
         assertTrue((boolean)invoke(manager,"surfaceBuildReady",wide));
     }
+
+    @Test void bareGridNeedsNoDonorAndSharesOrdinaryTurns() throws Exception {
+        var large=at(0,2,3);
+        var small=at(-2,4,2);
+        put(at(0,1,4));
+        put(at(-1,2,3));
+        plan(Set.of(large,small));
+        var memory=(PredictionMemoryBudget)get(manager,"memoryBudget");
+        var grids=(Map<?,?>)get(manager,"bareGrids");
+        var age=get(grids.get(large),"since");
+        try(var hold=memory.tryReserve(400L*PredictionMemoryBudget.MIB)) {
+            assertNotNull(hold);
+            for(int i=0;i<2;i++) {
+                assertEquals("DEFERRED",invoke(manager,"admitBareGrid",0,0,Long.MAX_VALUE).toString());
+                invoke(get(manager,"waits"),"nextTurn");
+                plan(Set.of(large,small));
+                assertEquals(age,get(grids.get(large),"since"));
+            }
+        }
+        // The other resident L3 has a reserved canopy turn. Compare the
+        // two missing grids only on the ordinary turn that follows it.
+        assertEquals("QUEUED",invoke(manager,"admitBareGrid",0,0,Long.MAX_VALUE).toString());
+        take(large);
+        assertEquals(1L,get(manager,"ordinaryTurns"));
+        put(large);
+        set(manager,"ordinaryTurns",3L);
+        assertEquals("DEFERRED",invoke(manager,"admitBareGrid",0,0,Long.MAX_VALUE).toString());
+        set(manager,"ordinaryTurns",4L);
+        assertEquals("QUEUED",invoke(manager,"admitBareGrid",0,0,Long.MAX_VALUE).toString());
+        take(small);
+    }
+
+    @Test void bareGridEndsOnFormalCoverOrViewWithdrawal() throws Exception {
+        var parent=at(0,1,4);
+        var key=at(0,2,3);
+        put(parent);
+        plan(Set.of(key));
+        assertFalse(((Map<?,?>)get(manager,"bareGrids")).isEmpty());
+        residents(manager).put(parent,PredictionVoxelCacheTest.tile(parent,8,true));
+        assertEquals("DEFERRED",invoke(manager,"admitBareGrid",0,0,Long.MAX_VALUE).toString());
+        assertTrue(((Map<?,?>)get(manager,"bareGrids")).isEmpty());
+        put(parent);
+        plan(Set.of(key));
+        manager.setWorkView(PredictionWorkView.of(8,80,8,0,0,-1,70,1.6));
+        assertEquals("DEFERRED",invoke(manager,"admitBareGrid",0,0,Long.MAX_VALUE).toString());
+        assertTrue(((Map<?,?>)get(manager,"bareGrids")).isEmpty());
+    }
+
+    @Test void ordinaryAdmissionCanBuildTheBareParentWithoutAnL3Donor() throws Exception {
+        var parent=at(0,2,3);
+        put(at(0,1,4));
+        plan(Set.of(at(0,4,2)));
+        assertEquals(true,invoke(manager,"serviceGenerationTurn",0,0,Long.MAX_VALUE));
+        take(parent);
+    }
+
+    @Test void farChildBehindDirectEdgeUsesGridTurnWithoutChangingTemplateRange() throws Exception {
+        var parent=at(0,1,3);
+        var child=at(0,3,2);
+        view=PredictionWorkView.of(8,80,192,0,0,1,70,1.6);
+        manager.setWorkView(view);
+        set(manager,"cameraBlockZ",192D);
+        residents(manager).put(parent,tile(manager.layout(),parent,32));
+        var source=new PredictionVoxyWorkPreparation.Input(manager.layout(),null,view,8,80,192,1000,-64,384,768,0,0,
+                Set.of(child),Set.of(),Set.of(),Set.of(),new RenderSnapshot(Level.OVERWORLD,manager.layout(),
+                Map.copyOf(residents(manager)),Map.of()),Map.of(),1024,true,Map.of(),Map.of(),Set.of(),range,Set.of(),Set.of());
+        var result=PredictionVoxyWorkPreparation.build(source);
+        assertFalse(result.previews().parents().contains(parent));
+        keys(manager,"voxyDetailTargets").add(child);
+        invoke(manager,"acceptParentDemand",result);
+        assertEquals(true,invoke(manager,"serviceGenerationTurn",0,12,Long.MAX_VALUE));
+        take(child);
+    }
 }
