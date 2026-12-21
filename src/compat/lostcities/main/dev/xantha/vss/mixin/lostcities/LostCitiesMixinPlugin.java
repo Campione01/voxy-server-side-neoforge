@@ -14,7 +14,6 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
-import org.spongepowered.asm.service.MixinService;
 
 /** Leaves absent mods and the newer ConcurrentMap/pinned-value caches untouched. */
 public final class LostCitiesMixinPlugin implements IMixinConfigPlugin {
@@ -82,17 +81,9 @@ public final class LostCitiesMixinPlugin implements IMixinConfigPlugin {
     }
 
     @Override public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        if (!CACHE.equals(targetClassName)) return false;
-        try {
-            ClassNode target = MixinService.getService().getBytecodeProvider().getClassNode(targetClassName, true);
-            return target != null && legacyCache(target);
-        } catch (ClassNotFoundException absent) {
-            return false;
-        } catch (Throwable failure) {
-            VSSLogger.warn("[vss] hook unavailable: lostcities-legacy-cache -> "
-                    + "mcjty/lostcities/varia/TimedCache (class bytes unavailable)", failure);
-            return false;
-        }
+        // @Pseudo handles an absent target. Inspect the cache layout in postApply,
+        // where Mixin already supplies the target ClassNode.
+        return CACHE.equals(targetClassName);
     }
 
     @Override public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo info) {

@@ -10,7 +10,7 @@ final class FreeTerraForgedGrid {
                           ClientColumnSample[] target, int offset, int stride,
                           BooleanSupplier valid, Query query) {
         if (step <= 0) throw new IllegalArgumentException("FTF grid step must be positive");
-        boolean transferable = PredictionGridWait.active();
+        boolean transferable = LegacyGridWait.active();
         for (int rz = 0; rz < height;) {
             int endZ = end(z, rz, step, height);
             for (int rx = 0; rx < width;) {
@@ -24,9 +24,9 @@ final class FreeTerraForgedGrid {
                         target[i] = query.sample(bx, bz);
                         continue;
                     }
-                    PredictionGridWait.beginColumn(i, bx, bz);
+                    LegacyGridWait.beginColumn(i, bx, bz);
                     try { target[i] = query.sample(bx, bz); }
-                    finally { PredictionGridWait.endColumn(); }
+                    finally { LegacyGridWait.endColumn(); }
                 }
                 rx = endX;
             }

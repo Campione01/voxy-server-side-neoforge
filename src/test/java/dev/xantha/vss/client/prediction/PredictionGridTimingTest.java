@@ -2,7 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import dev.xantha.vss.client.prediction.PredictionGridWait.*;
+import dev.xantha.vss.client.prediction.LegacyGridWait.*;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import dev.xantha.vss.config.VSSClientConfig;
 import java.util.ArrayList;
@@ -29,7 +29,7 @@ class PredictionGridTimingTest {
         final ArrayList<String> lines = new ArrayList<>();
         long now = 10;
         int reads;
-        final PredictionGridWait waits = new PredictionGridWait(this,() -> { reads++; return now; },lines::add);
+        final LegacyGridWait waits = new LegacyGridWait(this,() -> { reads++; return now; },lines::add);
         boolean early;
 
         public AutoCloseable open(Object cache,boolean transfer) { return () -> {}; }

@@ -18,7 +18,7 @@ final class PredictionSnowCover {
     // Preserve the sampler's FLAG_SNOW. The second bit records whether the
     // verified result differs, so returning to raw terrain is lossless.
     private static final int WEATHER_VERIFIED = 1 << 17;
-    private static final int WEATHER_DIFFERS = 1 << 21;
+    private static final int WEATHER_DIFFERS = 1 << 15;
     private static final int WEATHER_MASK = WEATHER_VERIFIED | WEATHER_DIFFERS;
 
     static ClientColumnSample terrainSample(ClientColumnSample sample) {

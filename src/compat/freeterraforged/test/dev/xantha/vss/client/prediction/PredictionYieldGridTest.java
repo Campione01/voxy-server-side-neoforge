@@ -88,21 +88,21 @@ public class PredictionYieldGridTest {
         var consumed = new HashSet<Integer>();
         try (var cache = new FreeTerraForgedSamples(32); var backend = backend(context,cache)) {
             cache.get(START,START,() -> PredictionVoxelFixtures.sample(77));
-            PredictionGridWait.Reader reader = (storage, x, z, index, surrender) -> {
+            LegacyGridWait.Reader reader = (storage, x, z, index, surrender) -> {
                 assertSame(context.cache, storage);
                 assertEquals(START + (index%SIZE)*STEP, x);
                 assertEquals(START + (index/SIZE)*STEP, z);
                 assertTrue(index >= 4, "no transfer on a cache hit, filled cell or non-loading probe");
                 if (transferred.add(index)) {
                     assertTrue(surrender.getAsBoolean());
-                    throw new PredictionGridWait.Yield();
+                    throw new LegacyGridWait.Yield();
                 }
                 assertTrue(consumed.add(index), "a completed cell must not be read again");
                 return new Tile(x >> 7, z >> 7);
             };
             for (int i=4; i<target.length; i++) {
-                try (var scope = PredictionGridWait.install(reader)) {
-                    assertThrows(PredictionGridWait.Yield.class, () ->
+                try (var scope = LegacyGridWait.install(reader)) {
+                    assertThrows(LegacyGridWait.Yield.class, () ->
                             backend.sampleLodGridRequest(START,START,STEP,SIZE,target,true,()->true));
                 }
                 assertTrue(transferred.contains(i));
@@ -114,7 +114,7 @@ public class PredictionYieldGridTest {
                 // A real capture supersedes the first pending coordinate.
                 if (i == 4) target[i] = captured;
             }
-            try (var scope = PredictionGridWait.install(reader)) {
+            try (var scope = LegacyGridWait.install(reader)) {
                 assertFalse(backend.sampleLodGridRequest(START,START,STEP,SIZE,target,true,()->false));
                 assertNull(target[target.length-1]);
                 assertTrue(backend.sampleLodGridRequest(START,START,STEP,SIZE,target,true,()->true));
@@ -137,7 +137,7 @@ public class PredictionYieldGridTest {
         var grid = new ClientColumnSample[1];
         try (var cache = new FreeTerraForgedSamples(2); var backend = backend(context,cache);
              var executor = Executors.newSingleThreadExecutor();
-             var scope = PredictionGridWait.install((storage, x, z, index, surrender) -> {
+             var scope = LegacyGridWait.install((storage, x, z, index, surrender) -> {
                  follower.set(executor.submit(() -> cache.get(x,z,()->fail("duplicate owner"))));
                  long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                  while (cache.performanceSnapshot().get("waits") == 0 && System.nanoTime() < deadline)

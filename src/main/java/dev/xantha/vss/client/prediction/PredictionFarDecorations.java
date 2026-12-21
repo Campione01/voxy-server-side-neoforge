@@ -63,40 +63,68 @@ final class PredictionFarDecorations {
             LongPredicate captured,BooleanSupplier current) {
         return build(base,cities,trees,captured,current,false,ground).tile();
     }
+    PredictionVoxySource.Tile templatesOnly(PredictionVoxySource.Tile base,
+            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, boolean trees,
+            LongPredicate captured, BooleanSupplier current) {
+        return templatesOnly(base,null,cities,trees,captured,current);
+    }
+    PredictionVoxySource.Tile templatesOnly(PredictionVoxySource.Tile base, ClientColumnSample[] ground,
+            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, boolean trees,
+            LongPredicate captured, BooleanSupplier current) {
+        return build(base,cities,trees,captured,current,true,ground,true).tile();
+    }
+
+    // A template-only completion has no proof of mixed placement. Reuse its geometry and index.
+    static PredictionVoxySource.Tile asPreview(PredictionVoxySource.Tile tile) {
+        if (!tile.surfaceComplete()) return tile;
+        return new PredictionVoxySource.Tile(tile.key(), tile.baseX(), tile.baseZ(), tile.span(), tile.axis(),
+                tile.step(), tile.columns(), tile.features(), tile.terrainBytes(), false, tile.cityFeatures(),
+                tile.featureIndex(), tile.approximateDecorations(), tile.decorationStep(), tile.templateFeatures(),
+                tile.levels());
+    }
     Completion build(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
             LongPredicate captured,BooleanSupplier current,boolean complete,ClientColumnSample[] ground) {
+        return build(base,cities,trees,captured,current,complete,ground,false);
+    }
+    private Completion build(PredictionVoxySource.Tile base,
+            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
+            LongPredicate captured,BooleanSupplier current,boolean complete,ClientColumnSample[] ground,boolean templatesOnly) {
         long start=System.nanoTime();
         var session=models(current).session();
         try(var scope=session.enter(current,captured,base)) {
             boolean regenerate=!base.approximateDecorations() || base.needsDecorationRefinement()
                     // Recheck the live capture mask at completion. Shared world-space
                     // selection pages keep anchors stable across the two projections.
-                    || complete && !base.surfaceComplete() && base.decorationStep() >= 4
+                    || complete && !base.surfaceComplete() && (templatesOnly || base.decorationStep() >= 4)
                     || PredictionDecorationRange.partial(base);
             // A busy neighbouring chunk can defer the entire build. Resolve it before projecting crowns.
-            var fallback=complete && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
+            var fallback=complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
                     : PredictionVegetation.Tile.EMPTY;
-            // Only grids coarser than the far-completion limit are preview-only.
-            // At steps 4..16 both passes must sample the same world anchor, not a
-            // cell corner for preview and a different height/soil/biome on completion.
-            if (trees && regenerate && !complete) {
-                if (base.step() > 16) session.usePreviewGround(ground);
-                else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
-                    session.useAnchorGrid(rust, ground);
-            }
+            if (trees && regenerate && (templatesOnly || !complete))
+                previewGround(session, base, ground, templatesOnly);
             var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
-            var levels = complete ? session.levels : refreshable(base, captured, session.levels);
-            return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels);
+            var levels = complete && !templatesOnly ? session.levels : refreshable(base, captured, session.levels);
+            return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels,
+                    templatesOnly ? captured : null);
         } finally {
             long elapsed=System.nanoTime()-start;
             if(complete)nanos.add(elapsed);else previewNanos.add(elapsed);
         }
     }
+    private void previewGround(PredictionFarDecoration session, PredictionVoxySource.Tile base,
+                               ClientColumnSample[] ground, boolean templatesOnly) {
+        // Mixed previews at steps 4..16 must keep the same world anchors as exact completion.
+        if (templatesOnly || base.step() > 16) session.usePreviewGround(ground);
+        else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
+            session.useAnchorGrid(rust, ground);
+    }
+
     private Completion assemble(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, BooleanSupplier current,
             boolean complete, boolean regenerate, PredictionVegetation.Tile fallback,
-            PredictionFarDecoration.Result scattered, long woody, PredictionFarProjection.Levels levels) {
+            PredictionFarDecoration.Result scattered, long woody, PredictionFarProjection.Levels levels,
+            LongPredicate templateExclusions) {
         var retained=base.withVegetation(fallback,cities,complete);
         if(scattered!=null) {
             woodyAnchors.add(woody);
@@ -110,7 +138,8 @@ final class PredictionFarDecorations {
         } else if(!regenerate) boxes.addRange(base.features(),base.cityFeatures(),base.cityFeatures()+base.templateFeatures());
         int templateFeatures=boxes.size()-retained.cityFeatures();
         // A geometric upgrade replaces templates; completed fallback placement stays immutable.
-        if(base.approximateDecorations() && (base.surfaceComplete() || !complete))
+        if (templateExclusions != null) retainPlacements(base, boxes, templateExclusions);
+        else if(base.approximateDecorations() && (base.surfaceComplete() || !complete))
             boxes.addRange(base.features(),base.cityFeatures()+base.templateFeatures(),base.features().size());
         else if(!complete)boxes.addRange(base.features(),base.cityFeatures(),base.features().size());
         else boxes.addRange(retained.features(),retained.cityFeatures(),retained.features().size());
@@ -121,6 +150,25 @@ final class PredictionFarDecorations {
                 regenerate?base.step():base.decorationStep(),templateFeatures,
                 regenerate ? levels : base.levels());
         return new Completion(tile, fallback);
+    }
+
+    // A template-only pass never runs the graph that would replace partial exact placement.
+    private static void retainPlacements(PredictionVoxySource.Tile base, PredictionVoxyBoxes.Builder boxes,
+                                         LongPredicate captured) {
+        var source = base.boxes();
+        int start = base.cityFeatures() + base.templateFeatures();
+        long last = Long.MIN_VALUE;
+        boolean excluded = false;
+        for (int i = start; i < source.size(); i++) {
+            int cx = (base.baseX() + source.coordinate(i,0)) >> 4;
+            int cz = (base.baseZ() + source.coordinate(i,2)) >> 4;
+            long chunk = ((long)cx << 32) | (cz & 0xffffffffL);
+            if (last != chunk) { last = chunk; excluded = captured.test(chunk); }
+            if (!excluded) continue;
+            boxes.addRange(source, start, i);
+            start = i + 1;
+        }
+        boxes.addRange(source, start, source.size());
     }
 
     // The first coarse preview may be the only planting pass a wide parent gets.
@@ -170,7 +218,12 @@ final class PredictionFarDecorations {
     }
 
     /** Caller epochs cover the view, terrain (including halo/cities), edited chunks and settings. */
-    record PreviewVersion(long viewGeneration, long baseVersion, long captureGeneration, int settings) { }
+    record PreviewVersion(long viewGeneration, long baseVersion, long captureGeneration, int settings,
+                          boolean templatesOnly) {
+        PreviewVersion(long viewGeneration, long baseVersion, long captureGeneration, int settings) {
+            this(viewGeneration, baseVersion, captureGeneration, settings, false);
+        }
+    }
     record PreviewSegment(int area, long elapsedNanos, long retainedBytes, PreviewState next,
                           PredictionVoxySource.Tile tile) { }
 
@@ -233,7 +286,9 @@ final class PredictionFarDecorations {
                 : resume.take(previewOwner, base, trees, version);
         checkPreview(current);
         int area = 0, side = PredictionFarProjection.Regions.SIDE;
+        boolean templatesOnly = version.templatesOnly();
         boolean regenerate = !base.approximateDecorations() || base.needsDecorationRefinement()
+                || templatesOnly && !base.surfaceComplete()
                 || PredictionDecorationRange.partial(base);
         PredictionFarDecoration session = null;
         PredictionFarDecoration.Result scattered = null;
@@ -244,15 +299,13 @@ final class PredictionFarDecorations {
                 checkPreview(current);
                 var next = new PreviewState(previewOwner, base, trees, version, work);
                 long elapsed = System.nanoTime()-start;
-                previewNanos.add(elapsed);
+                if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);
                 return new PreviewSegment(area, elapsed, 160L + work.retainedBytes(), next, null);
             }
             if (trees && regenerate) {
                 if (session == null) session = models(current).session();
                 try (var scope = session.enter(current, captured, base)) {
-                    if (base.step() > 16) session.usePreviewGround(ground);
-                    else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
-                        session.useAnchorGrid(rust, ground);
+                    previewGround(session, base, ground, templatesOnly);
                     scattered = session.generateRegion(work);
                 }
             } else work.cursor++;
@@ -265,18 +318,18 @@ final class PredictionFarDecorations {
             // There is no city prefix or exact suffix to splice. Keep the
             // just-packed pages instead of copying every fine box again.
             tile = new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),
-                    base.step(),base.columns(),scattered.boxes(),base.terrainBytes(),base.surfaceComplete(),0,
+                    base.step(),base.columns(),scattered.boxes(),base.terrainBytes(),templatesOnly || base.surfaceComplete(),0,
                     null,true,base.step(),scattered.boxes().size(),session.levels);
             checkPreview(current);
             woodyAnchors.add(work.woody);
             scatteredBoxes.add(scattered.boxes().size());
-            previews.increment();
+            if (templatesOnly) builds.increment(); else previews.increment();
         } else {
-            tile = assemble(base,cities,current,false,regenerate,PredictionVegetation.Tile.EMPTY,
-                    scattered,work.woody,session == null ? null : session.levels).tile();
+            tile = assemble(base,cities,current,templatesOnly,regenerate,PredictionVegetation.Tile.EMPTY,
+                    scattered,work.woody,session == null ? null : session.levels,templatesOnly ? captured : null).tile();
         }
         long elapsed = System.nanoTime()-start;
-        previewNanos.add(elapsed);
+        if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);
         return new PreviewSegment(area, elapsed, tile.bytes(), null, tile);
     }
 

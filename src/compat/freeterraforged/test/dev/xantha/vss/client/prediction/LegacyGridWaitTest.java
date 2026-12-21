@@ -3,7 +3,7 @@ package dev.xantha.vss.client.prediction;
 import static dev.xantha.vss.client.prediction.PredictionTeleportSchedulingTest.*;
 import static org.junit.jupiter.api.Assertions.*;
 
-import dev.xantha.vss.client.prediction.PredictionGridWait.*;
+import dev.xantha.vss.client.prediction.LegacyGridWait.*;
 import dev.xantha.vss.client.prediction.PredictionTileManager.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -12,7 +12,7 @@ import java.util.function.*;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
 
-class PredictionGridWaitTest {
+class LegacyGridWaitTest {
     @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
 
     private static final class Fake implements Producer {
@@ -58,7 +58,7 @@ class PredictionGridWaitTest {
         final Fake fake = new Fake();
         final PredictionCpuBudget cpu = PredictionCpuBudget.fixed(1);
         final PredictionMemoryBudget memory = new PredictionMemoryBudget(768L << 20,0,()->Long.MAX_VALUE,System::nanoTime,1);
-        final PredictionGridWait waits = new PredictionGridWait(fake);
+        final LegacyGridWait waits = new LegacyGridWait(fake);
         final PredictionTileManager manager;
         final PredictionTileKey key;
         final AtomicInteger synchronous = new AtomicInteger();
@@ -75,7 +75,7 @@ class PredictionGridWaitTest {
                     return FreeTerraForgedGrid.sample(x,z,step,size,size,samples,0,size,valid,
                             (bx,bz) -> cache.get(bx,bz,()-> {
                                 try {
-                                    var answer = PredictionGridWait.read(fake,bx,bz);
+                                    var answer = LegacyGridWait.read(fake,bx,bz);
                                     if (answer == null) synchronous.incrementAndGet();
                                     else assertSame(fake.tile,answer);
                                 } catch (RuntimeException | Error e) { throw e; }

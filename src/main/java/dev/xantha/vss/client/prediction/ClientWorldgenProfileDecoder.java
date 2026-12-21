@@ -78,6 +78,8 @@ final class ClientWorldgenProfileDecoder {
         ClientWorldgenRegistries registries;
         try {
             registries = ClientWorldgenRegistries.decodeForWorld(registryRoot, clientRegistries, payload.seed());
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
         } catch (RuntimeException exception) {
             VSSLogger.warn("VSS worldgen registry snapshot could not be reconstructed; "
                     + "prediction disabled; real Voxy LOD remains available", exception);
@@ -203,10 +205,9 @@ final class ClientWorldgenProfileDecoder {
                             var cacheSampler = new PredictionCacheSampler(profile, biomeSource, registries.templates());
                             try {
                                 publish(profile, cacheSampler, generatorRoot, registryRoot, legacyIdentity, active, cacheReady);
-                            } catch (java.util.concurrent.CancellationException cancelled) {
-                                checkActive(active);
-                                warn(dimension, "early-cache", "cache display cancelled; continuing full initialization", cancelled);
                             } catch (RuntimeException failure) {
+                                // A cancelled cache probe is optional; a cancelled session is not.
+                                checkActive(active);
                                 warn(dimension, "early-cache", "cache display unavailable; continuing full initialization", failure);
                             }
                             dimensionTiming.mark("cacheContext");
@@ -218,64 +219,48 @@ final class ClientWorldgenProfileDecoder {
                     } catch (RuntimeException exception) {
                         warn(dimension, "java-context", "could not create biome and feature context", exception);
                     }
-                    dimensionTiming.mark("javaContext");
-                    try {
+                    if (javaSampler == null) {
                         checkActive(active);
-                    } catch (java.util.concurrent.CancellationException cancelled) {
-                        if (javaSampler != null) PredictionResources.releaseSampler(javaSampler);
-                        throw cancelled;
-                    }
-                    // BetterEnd-New-Dawn keeps the vanilla NoiseBasedChunkGenerator
-                    // codec but replaces NoiseChunk.fillSlice with its PAULEVS
-                    // island SDF.  The native density graph cannot see that mixin,
-                    // so install the optional adapter before considering native
-                    // sampling.  The adapter preserves the decoded biome/feature
-                    // context and only replaces surfaceY.
-                    ClientTerrainSampler betterEndSampler = javaSampler == null ? null
-                            : BetterEndCompat.wrap(profile, javaSampler);
-                    if (betterEndSampler != null) {
-                        publish(profile, betterEndSampler, generatorRoot, registryRoot, legacyIdentity, active, ready);
-                        dimensionTiming.finish();
+                        VSSLogger.warn("VSS prediction unavailable for " + profile.dimension()
+                                + ": Java biome/feature context initialization failed; see preceding exception");
                         continue;
                     }
-                    // Keep Java registry/structure context for codecs which a
-                    // terrain or feature extension implements outside vanilla.
-                    String nativeRejection;
-                    ClientTerrainSampler rustSampler;
+                    ClientTerrainSampler selected;
+                    String nativeRejection = null;
+                    boolean javaFallback = false;
                     try {
-                        backend = "rust";
-                        nativeRejection = PredictionWorldgenCapabilities.nativeTerrainRejection(generatorRoot, registryRoot);
-                        rustSampler = javaSampler != null && nativeRejection == null
-                                ? RustTerrainSampler.open(profile, generatorRoot, registryRoot, javaSampler, shared) : null;
+                        dimensionTiming.mark("javaContext");
+                        checkActive(active);
+                        // BetterEnd replaces the vanilla density pass despite retaining its codec.
+                        selected = BetterEndCompat.wrap(profile, javaSampler);
+                        if (selected == null) {
+                            backend = "rust";
+                            nativeRejection = PredictionWorldgenCapabilities.nativeTerrainRejection(generatorRoot, registryRoot);
+                            checkActive(active);
+                            if (nativeRejection == null)
+                                selected = RustTerrainSampler.open(profile, generatorRoot, registryRoot, javaSampler, shared);
+                        }
+                        if (selected == null) {
+                            checkActive(active);
+                            backend = "java";
+                            javaFallback = true;
+                            selected = PredictionExecutionPlan.resolve(generatorRoot, registryRoot)
+                                    .javaSampler(javaSampler, generatorRoot);
+                        }
                     } catch (RuntimeException | Error failure) {
-                        // open() transfers context ownership only when it returns a sampler.
-                        // Cancellation during native construction still leaves this Java context here.
-                        if (javaSampler != null) PredictionResources.releaseSampler(javaSampler);
+                        // Until a wrapper returns, the decoder still owns the Java context.
+                        PredictionResources.releaseSampler(javaSampler);
                         throw failure;
                     }
-                    if (rustSampler != null) {
-                        publish(profile, rustSampler, generatorRoot, registryRoot, legacyIdentity, active, ready);
-                        dimensionTiming.mark("nativeAndPublish");
-                        dimensionTiming.finish();
-                        continue;
+                    // publish owns the selected sampler, including on cancellation or callback failure.
+                    publish(profile, selected, generatorRoot, registryRoot, legacyIdentity, active, ready);
+                    if (selected instanceof RustTerrainSampler) dimensionTiming.mark("nativeAndPublish");
+                    dimensionTiming.finish();
+                    if (javaFallback && dev.xantha.vss.config.VSSClientConfig.CONFIG.debugLogging) {
+                        VSSLogger.debug("VSS prediction backend: dimension=" + profile.dimension()
+                                + ", terrain=java, decoration=java, reason="
+                                + (nativeRejection != null ? nativeRejection : "native library/graph unavailable"));
                     }
-                    if (javaSampler != null) {
-                        backend = "java";
-                        try {
-                            javaSampler = PredictionExecutionPlan.resolve(generatorRoot, registryRoot).javaSampler(javaSampler, generatorRoot);
-                        } catch (RuntimeException | Error failure) {
-                            PredictionResources.releaseSampler(javaSampler);
-                            throw failure;
-                        }
-                        publish(profile, javaSampler, generatorRoot, registryRoot, legacyIdentity, active, ready);
-                        dimensionTiming.finish();
-                        if (dev.xantha.vss.config.VSSClientConfig.CONFIG.debugLogging) {
-                            VSSLogger.debug("VSS prediction backend: dimension=" + profile.dimension()
-                                    + ", terrain=java, decoration=java, reason="
-                                    + (nativeRejection != null ? nativeRejection : "native library/graph unavailable"));
-                        }
-                    }
-                    // Failure to construct the required Java context has already been reported above.
                 } catch (java.util.concurrent.CancellationException cancelled) {
                     throw cancelled;
                 } catch (RuntimeException exception) {
@@ -285,7 +270,12 @@ final class ClientWorldgenProfileDecoder {
                 }
             }
         }
-        @Override public void close() { closed = true; legacyRegistryHash = null; if (ownsInputs) shared.close(); }
+        @Override public void close() {
+            if (closed) return;
+            closed = true;
+            legacyRegistryHash = null;
+            if (ownsInputs) shared.close();
+        }
     }
 
     static java.util.List<DimensionProfile> orderedDimensions(java.util.List<DimensionProfile> dimensions,
@@ -295,7 +285,7 @@ final class ClientWorldgenProfileDecoder {
         return ordered;
     }
 
-    private static void checkActive(java.util.function.BooleanSupplier active) {
+    static void checkActive(java.util.function.BooleanSupplier active) {
         if (!active.getAsBoolean() || Thread.currentThread().isInterrupted())
             throw new java.util.concurrent.CancellationException("Prediction profile superseded");
     }
@@ -313,8 +303,8 @@ final class ClientWorldgenProfileDecoder {
             PredictionBackendSelection.bind(sampler, generatorRoot, registryRoot);
             VSSLogger.info("VSS terrain plan: dimension=" + profile.dimension() + ',' + sampler.predictionBackendDiagnostics());
             sampler.legacyCacheIdentity(legacyIdentity);
+            checkActive(active);
             ready.accept(profile.levelKey(), sampler);
-            ClientWorldgenBiomeDiagnostics.sampler("live", sampler, generatorRoot);
         } catch (RuntimeException failure) {
             PredictionResources.releaseSampler(sampler);
             throw failure;
@@ -322,6 +312,7 @@ final class ClientWorldgenProfileDecoder {
             PredictionResources.releaseSampler(sampler);
             throw PredictionFailureState.withBackend(PredictionFailureState.backend(sampler), failure);
         } finally { sampler.legacyCacheIdentity(null); }
+        ClientWorldgenBiomeDiagnostics.sampler("live", sampler, generatorRoot);
     }
 
     static ClientTerrainSampler decodeJavaSampler(DimensionProfile profile,

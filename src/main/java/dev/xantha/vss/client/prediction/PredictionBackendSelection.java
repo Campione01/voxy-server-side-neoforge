@@ -3,6 +3,7 @@ package dev.xantha.vss.client.prediction;
 import com.google.gson.JsonObject;
 import dev.xantha.vss.common.worldgen.TerrainPredictionPlan;
 import dev.xantha.vss.common.worldgen.WorldgenJson;
+import dev.xantha.vss.common.worldgen.WorldgenRegistryTags;
 
 /** Publication-time diagnostics and algorithm isolation; no work on frame or sample paths. */
 final class PredictionBackendSelection {
@@ -14,13 +15,15 @@ final class PredictionBackendSelection {
         }
         // The biome-chain adapter already canonicalizes both snapshots and must see
         // the exact host digest suffix when replacing them with its effective inputs.
-        if (generator == null || !generator.has("vss_biome_chain")) registries = stableTags(registries);
+        String override = sampler.terrainBackendOverride();
+        if (generator != null && !generator.has("vss_biome_chain")
+                && (override == null || override.equals("terrablender")))
+            registries = WorldgenRegistryTags.cacheView(registries);
         TerrainPredictionPlan plan = generator == null ? TerrainPredictionPlan.noise("vss:legacy", 1, false)
                 : TerrainPredictionPlan.read(generator);
         String executor = sampler instanceof PredictionCacheSampler ? "cache" : sampler instanceof RustTerrainSampler ? "rust"
                 : sampler instanceof PredictionFlatTerrainSampler ? "constant-layers" : "java";
         String identity = null;
-        String override = sampler.terrainBackendOverride();
         // New algorithm projections cannot
         // restore another provider's finished meshes, even when both describe the same world seed.
         if (generator != null && (plan.kind() == TerrainPredictionPlan.Kind.FLAT_LAYERS
@@ -61,35 +64,6 @@ final class PredictionBackendSelection {
                 + ",revision=" + plan.revision() + ",executor=" + executor
                 + (execution == null ? "" : "," + execution.diagnostics())
                 + (plan.reason().isEmpty() ? "" : ",reason=" + plan.reason()), cacheIdentity(identity));
-    }
-
-    // Only holder sets are unordered. Never sort feature pipelines, climate regions or
-    // density arrays. Work on a shallow view, leaving the replay inputs untouched.
-    private static JsonObject stableTags(JsonObject registries) {
-        if (registries == null || !(registries.get("registry_tags") instanceof JsonObject groups)) return registries;
-        var tags = new JsonObject();
-        for (var entry : groups.entrySet()) {
-            if (!(entry.getValue() instanceof JsonObject values)) {
-                tags.add(entry.getKey(),entry.getValue());
-                continue;
-            }
-            var sorted = new JsonObject();
-            for (var tag : values.entrySet()) {
-                if (tag.getValue() instanceof com.google.gson.JsonArray members) {
-                    var copy = new com.google.gson.JsonArray();
-                    copy.addAll(members);
-                    if (copy.asList().stream().allMatch(member -> member.isJsonPrimitive()
-                            && member.getAsJsonPrimitive().isString()))
-                        copy.asList().sort(java.util.Comparator.comparing(com.google.gson.JsonElement::getAsString));
-                    sorted.add(tag.getKey(),copy);
-                } else sorted.add(tag.getKey(),tag.getValue());
-            }
-            tags.add(entry.getKey(),sorted);
-        }
-        var view = new JsonObject();
-        registries.entrySet().forEach(entry -> view.add(entry.getKey(),entry.getValue()));
-        view.add("registry_tags",tags);
-        return view;
     }
 
     private static String cacheIdentity(String backend) {

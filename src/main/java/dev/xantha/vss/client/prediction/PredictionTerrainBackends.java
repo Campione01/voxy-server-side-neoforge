@@ -36,31 +36,54 @@ public final class PredictionTerrainBackends {
     }
     static Optional<ClientTerrainSampler> open(DimensionProfile profile, long seed,
             RegistryAccess registries, ClientWorldgenRegistries worldgen, RustWorldgenDocument.SharedInputs inputs) {
-        return open(profile, seed, registries, worldgen, inputs, () -> false);
+        // Direct callers have no session token: cancellation must propagate.
+        return open(profile, seed, registries, worldgen, inputs, null);
     }
 
     static Optional<ClientTerrainSampler> open(DimensionProfile profile, long seed, RegistryAccess registries,
-            ClientWorldgenRegistries worldgen, RustWorldgenDocument.SharedInputs inputs, BooleanSupplier active) {
+            ClientWorldgenRegistries worldgen, RustWorldgenDocument.SharedInputs inputs,
+            BooleanSupplier active) {
+        LinkageError unavailable = null;
+        String unavailableId = null;
         for (PredictionTerrainBackend backend : BACKENDS) {
+            if (active != null) ClientWorldgenProfileDecoder.checkActive(active);
+            String id = backend.getClass().getName();
+            ClientTerrainSampler sampler;
             try {
-                Optional<ClientTerrainSampler> result = backend.open(profile, seed, registries, worldgen, inputs);
-                if (result.isPresent()) {
-                    result.get().terrainBackendOverride(backend.id());
-                    return result;
-                }
+                id = backend.id();
+                sampler = backend.open(profile, seed, registries, worldgen, inputs).orElse(null);
             } catch (java.util.concurrent.CancellationException cancelled) {
-                if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw cancelled;
-                // A backend may abandon its own attempt while the dimension still needs a sampler.
-                // The profile decoder's fallback still enforces required biome routing.
+                if (active == null || Thread.currentThread().isInterrupted() || !active.getAsBoolean()) throw cancelled;
                 ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open",
-                        backend.id() + " cancelled its attempt while the profile was current", cancelled);
-            } catch (RuntimeException failure) {
-                ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open",
-                        backend.id() + " could not open", failure);
+                        id + " cancelled its attempt while the profile was current", cancelled);
+                continue;
+            } catch (RuntimeException | LinkageError failure) {
+                // Try all providers before reporting a terminal error for a profile with no Java snapshot.
+                if (failure instanceof LinkageError linkage && active != null && profile.generatorRawSize() == 0
+                        && unavailable == null) {
+                    unavailable = linkage;
+                    unavailableId = id;
+                } else {
+                    ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open", id + " could not open", failure);
+                }
+                continue;
             } catch (Error failure) {
-                throw PredictionFailureState.withBackend(backend.id(), failure);
+                throw PredictionFailureState.withBackend(id, failure);
+            }
+            if (sampler == null) continue;
+            try {
+                if (active != null) ClientWorldgenProfileDecoder.checkActive(active);
+                if (unavailable != null)
+                    ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open", unavailableId + " could not open", unavailable);
+                sampler.terrainBackendOverride(id);
+                return Optional.of(sampler);
+            } catch (RuntimeException | Error failure) {
+                PredictionResources.releaseSampler(sampler);
+                throw failure;
             }
         }
+        if (active != null) ClientWorldgenProfileDecoder.checkActive(active);
+        if (unavailable != null) throw PredictionFailureState.withBackend(unavailableId, unavailable);
         return Optional.empty();
     }
 

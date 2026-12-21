@@ -519,6 +519,14 @@ final class PredictionDiskCache implements AutoCloseable {
         return open != null && open.owner != null;
     }
 
+    static boolean backendInUseUnder(Path parent) {
+        Path directory = parent.toAbsolutePath().normalize();
+        for (var entry : ROOTS.entrySet()) {
+            if (entry.getValue().owner != null && entry.getKey().startsWith(directory)) return true;
+        }
+        return false;
+    }
+
     void retireUnusedBackends(BooleanSupplier current) {
         COMPACTIONS.execute(() -> {
             try {

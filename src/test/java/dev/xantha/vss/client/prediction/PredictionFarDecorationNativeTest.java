@@ -2,6 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
 import com.google.gson.*;
+import dev.xantha.vss.compat.VoxyPredictionBridge;
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
 import java.util.*;
 import java.util.concurrent.*;
@@ -85,6 +86,43 @@ class PredictionFarDecorationNativeTest {
         }
     }
 
+    private static void assertPreviewStem(PredictionVoxySource.Tile preview, boolean bamboo) {
+        assertEquals(4,preview.decorationStep());
+        VoxyPredictionBridge.Mapper mapper=(state,biome)->state.isAir()?0:((long)net.minecraft.world.level.block.Block.getId(state)+1)<<27;
+        // Pick a stem covering both heights of an exposed LOD1 cell at its real probe.
+        // The first box in storage may belong to a different column of the footprint.
+        for(var stem:preview.features()) {
+            if(!(bamboo ? stem.state().is(net.minecraft.world.level.block.Blocks.BAMBOO)
+                    : stem.state().is(net.minecraft.tags.BlockTags.LOGS))) continue;
+            int y=(stem.maxY() & -2)-1;
+            if(y-1<stem.minY()) continue;
+            int gx=(preview.baseX()+stem.minX())>>1,gz=(preview.baseZ()+stem.minZ())>>1;
+            int probe=PredictionFarDecoration.probe(gx,gz,2);
+            int x=gx*2+(probe & 65535),z=gz*2+(probe>>>16);
+            int dx=x-preview.baseX(),dz=z-preview.baseZ();
+            if(dx<stem.minX() || dx>=stem.maxX() || dz<stem.minZ() || dz>=stem.maxZ()) continue;
+            // Distinguish the stem from a neighbouring bamboo state in the same voxel.
+            if (bamboo && preview.featureIndex().intersect(dx & -2,y-1,dz & -2,
+                    (dx & -2)+2,y+1,(dz & -2)+2).length != 1) continue;
+            var column=preview.columns()[dz/preview.step()*preview.axis()+dx/preview.step()];
+            if(column.runs().stream().anyMatch(r->r.top()>y-1)) continue;
+            try(var source=new PredictionVoxySource()) {
+                source.put(preview);
+                for(int lod:new int[]{1,0}) {
+                    int vx=x>>lod,vy=y>>lod,vz=z>>lod;
+                    var data=source.section(VoxyPredictionBridge.position(lod,vx>>5,vy>>5,vz>>5),mapper);
+                    assertNotNull(data);
+                    long voxel=data[(vy&31)<<10|(vz&31)<<5|(vx&31)];
+                    // Compact wood can bridge refinement. Bamboo is not a log or leaf patch.
+                    long expected=lod==0 && bamboo ? 0 : mapper.map(stem.state(),column.biome());
+                    assertEquals(expected,voxel & (0xfffffL<<27),"lod="+lod+", stem="+stem);
+                }
+            }
+            return;
+        }
+        fail("No exposed LOD1 probe for "+(bamboo ? "bamboo" : "logs"));
+    }
+
     @Test void completeProductionPathIsStableAndActuallyReplacesFeatures()throws Exception {
         try(var sampler=sampler()) {
             var models=new PredictionFarDecoration(sampler,true,8);
@@ -106,33 +144,38 @@ class PredictionFarDecorationNativeTest {
                     base.columns(),List.of(cachedBox),base.terrainBytes(),false,0);
             var previewWithCache=service.preview(knownPartial,null,true,p->false,()->true);
             assertTrue(previewWithCache.features().contains(cachedBox),"First templates retain known disk-cache fallback");
+            var onlyWithCache=service.templatesOnly(previewWithCache,null,true,p->false,()->true);
+            assertTrue(onlyWithCache.surfaceComplete());
+            assertEquals(cachedBox,onlyWithCache.features().get(onlyWithCache.cityFeatures()+onlyWithCache.templateFeatures()),
+                    "Template-only completion must preserve the known fallback tail");
             var finerGround=ground(sampler,8192,-8192,128,2).retainFeatures(previewWithCache);
             var refinedPartial=service.preview(finerGround,null,true,p->false,()->true);
             assertTrue(refinedPartial.features().contains(cachedBox),"Partial geometric refinement retains fallback too");
             assertFalse(refinedPartial.surfaceComplete());assertEquals(2,refinedPartial.decorationStep());
             assertNull(fallbackField.get(service),"Geometry and cache handoff never run the fallback placement graph");
             // Read actual Voxy voxels while fallback has not even been initialized.
-            var trunk=preview.features().stream().filter(b->b.state().is(net.minecraft.tags.BlockTags.LOGS)).findFirst().orElseThrow();
-            int wx=preview.baseX()+trunk.minX(),wz=preview.baseZ()+trunk.minZ(),wy=trunk.maxY()-1;
-            dev.xantha.vss.compat.VoxyPredictionBridge.Mapper mapper=(state,biome)->state.isAir()?0:((long)net.minecraft.world.level.block.Block.getId(state)+1)<<27;
-            try(var source=new PredictionVoxySource()) {
-                source.put(preview);
-                var voxels=source.section(dev.xantha.vss.compat.VoxyPredictionBridge.position(0,
-                        Math.floorDiv(wx,32),Math.floorDiv(wy,32),Math.floorDiv(wz,32)),mapper);
-                assertNotNull(voxels);
-                assertEquals(mapper.map(trunk.state(),"minecraft:forest"),voxels[(wy&31)<<10|(wz&31)<<5|(wx&31)] & ~31L,
-                        "Partial template trees must reach the Voxy section before fallback completes");
-            }
+            assertPreviewStem(preview,false);
             long firstVisible=System.nanoTime();
             var first=service.build(preview,null,true,p->false,()->true);
             long completed=System.nanoTime();
             System.out.printf(Locale.ROOT,"FAR_FIRST_VISIBLE span=128 previewMs=%.3f completionAfterPreviewMs=%.3f totalMs=%.3f%n",
                     (firstVisible-previewStarted)/1e6,(completed-firstVisible)/1e6,(completed-previewStarted)/1e6);
-            assertTrue(first.features().containsAll(preview.features()),"Fallback must retain every preview template box");
+            assertTrue(first.features().subList(first.cityFeatures(),first.cityFeatures()+first.templateFeatures()).stream()
+                    .anyMatch(box->box.state().is(net.minecraft.tags.BlockTags.LOGS)),"Regenerated forest templates must contain logs");
+            // Mixed previews use world anchors at step 4. Compare both pure builds on resident ground.
+            var templatesOnly=service.templatesOnly(preview,null,true,p->false,()->true);
+            var fromGround=service.templatesOnly(base,null,true,p->false,()->true);
+            assertTrue(templatesOnly.surfaceComplete());
+            assertTrue(templatesOnly.approximateDecorations());
+            assertSame(preview.columns(),templatesOnly.columns());
+            assertTrue(templatesOnly.templateFeatures()>0);
+            assertEquals(fromGround.templateFeatures(),templatesOnly.templateFeatures());
+            assertEquals(fromGround.features(),templatesOnly.features(),"Same-ground completion must preserve template order");
             var repeat=service.build(base,null,true,p->false,()->true);
             assertTrue(first.approximateDecorations());assertTrue(first.surfaceComplete());
             assertSame(base.columns(),first.columns());assertFalse(first.features().isEmpty());
-            assertEquals(first.features(),repeat.features(),"Standing still cannot change distant decoration");
+            assertEquals(repeat.templateFeatures(),first.templateFeatures());
+            assertEquals(repeat.features(),first.features(),"Preview completion must match a full build from bare ground");
             var pool=Executors.newFixedThreadPool(2);
             try {
                 var futures=pool.invokeAll(List.<Callable<PredictionVoxySource.Tile>>of(
@@ -264,16 +307,24 @@ class PredictionFarDecorationNativeTest {
             }
             var service=new PredictionFarDecorations(terrain);
             var preview=service.preview(base,null,true,p->false,()->true);
-            var stem=preview.features().stream().filter(v->v.state().is(net.minecraft.world.level.block.Blocks.BAMBOO)).findFirst().orElseThrow();
-            int x=base.baseX()+stem.minX(),z=base.baseZ()+stem.minZ(),y=stem.maxY()-1;
-            dev.xantha.vss.compat.VoxyPredictionBridge.Mapper mapper=(state,biome)->state.isAir()?0:((long)net.minecraft.world.level.block.Block.getId(state)+1)<<27;
-            try(var source=new PredictionVoxySource()) {
-                source.put(preview);
-                var data=source.section(dev.xantha.vss.compat.VoxyPredictionBridge.position(0,Math.floorDiv(x,32),Math.floorDiv(y,32),Math.floorDiv(z,32)),mapper);
-                assertNotNull(data);assertEquals(mapper.map(stem.state(),"minecraft:bamboo_jungle"),data[(y&31)<<10|(z&31)<<5|(x&31)] & ~31L);
-            }
+            assertPreviewStem(preview,true);
             var completed=service.build(preview,null,true,p->false,()->true);
-            assertTrue(completed.features().containsAll(preview.features()),"Completing the retained decoration cannot drop template bamboo");
+            assertTrue(completed.surfaceComplete());assertTrue(completed.approximateDecorations());
+            assertSame(base.columns(),completed.columns());
+            assertTrue(completed.features().subList(completed.cityFeatures(),completed.cityFeatures()+completed.templateFeatures()).stream()
+                    .anyMatch(box->box.state().is(net.minecraft.world.level.block.Blocks.BAMBOO)),"Regenerated bamboo templates must contain stems");
+            var direct=new PredictionFarDecorations(terrain).build(base,null,true,p->false,()->true);
+            assertEquals(direct.templateFeatures(),completed.templateFeatures());
+            assertEquals(direct.features(),completed.features(),"Preview completion must match a full build from bare ground");
+            // Mixed previews use world anchors at step 4. Compare both pure builds on resident ground.
+            var templatesOnly=service.templatesOnly(preview,null,true,p->false,()->true);
+            var fromGround=service.templatesOnly(base,null,true,p->false,()->true);
+            assertTrue(templatesOnly.surfaceComplete());
+            assertTrue(templatesOnly.approximateDecorations());
+            assertSame(preview.columns(),templatesOnly.columns());
+            assertTrue(templatesOnly.templateFeatures()>0);
+            assertEquals(fromGround.templateFeatures(),templatesOnly.templateFeatures());
+            assertEquals(fromGround.features(),templatesOnly.features(),"Same-ground completion must preserve template order");
         }
     }
 

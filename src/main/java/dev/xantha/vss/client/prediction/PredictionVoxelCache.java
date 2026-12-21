@@ -27,11 +27,22 @@ final class PredictionVoxelCache {
     private static long tagGeneration = -1;
     private static byte[] tags;
 
-    // These host policies bind both complete digests. Read the actual binding after
-    // adapters have substituted the effective generator, routing and registry closure.
-    private static final Pattern CONTENT = Pattern.compile(
-            "^session-block-mappings-r1:[^|]*(?:staged-worldgen-r4|worldgen-compat-r2):"
-                    + "([0-9a-f]{64}):([0-9a-f]{64})(?:[|].*)?$");
+    // Only built-in routes binding both full content digests can replace a transport fingerprint.
+    private static final String DIGEST = "[0-9a-f]{64}";
+    private static final Pattern CONTENT_ROUTE = Pattern.compile(
+            "session-block-mappings-r1:(?:aquifer-material-r1:density-preview-height-r1:)?"
+            + "(?:ftf-runtime-surface-r1:)?(?:terrain-surface-context-r2:)?"
+            + "(?:worldgen-compat-r2|staged-worldgen-r4):(" + DIGEST + "):(" + DIGEST + ")"
+            // Active biome chains repeat the effective generator and registry digests from the host route.
+            + "(?:[|]vss-biome-chain-cache-128-r2:\\1:\\2"
+            + "[|]vss-rtf-biome-chain-140-r1:java-point-fallback-r1:active:(" + DIGEST + "))?"
+            + "(?:[|]effective-surface-v2-biome-zoom:(" + DIGEST + "))?"
+            + "(?:[|]prediction-detail-r1:(?:low|high|extreme))?(?:[|]prediction-supersample-r1)?"
+            + "(?:[|]sparse-surface-r2:(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)"
+            + "(?:,(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)){0,3})?"
+            + "(?:[|]preview-height-r2:p1)?(?:[|]transition-preview-only-r1)?"
+            + "(?:[|]far-height-sampling-r1:(?:precise_low_cost|corner|full))?"
+            + "(?:[|]vss-rtf-terrain-identity-r[12])?");
     private static final String[] PARTS = {"world", "generatorOrRouting", "registries", "blockTags"};
     private static final short STAMP = (short) 0x5653;
     private static final int PART_BYTES = 3;
@@ -41,45 +52,61 @@ final class PredictionVoxelCache {
         try {
             var p = sampler.profile();
             String namespace = sampler.predictionCacheNamespace();
-            var match = CONTENT.matcher(namespace == null ? "" : namespace);
-            if (match.matches() && !namespace.contains(":initialization-fallback")) {
-                // The profile fingerprint is computed from compressed registry bytes. Mixing it
-                // or the compressed generator back in would undo the canonicalization above.
-                String registry = match.group(2);
-                String routing = namespace.substring(0, match.start(2)) + "<registries>"
-                        + namespace.substring(match.end(2)).replace(":" + registry, ":<registries>");
-                var world = new com.google.gson.JsonArray();
-                world.add(p.seed()); world.add(p.dimension().toString());
-                world.add(p.minY()); world.add(p.height()); world.add(p.generatorType());
-                world.add(p.generatorSettings()); world.add(sampler.floatingTerrain());
-                return stamp(WorldgenJson.bytes(world), routing.getBytes(StandardCharsets.UTF_8),
-                        HexFormat.of().parseHex(registry), tagIdentity());
-            }
-
-            // Legacy and opaque backends may not bind all inputs. Keep their profile
-            // discriminator and the actual generator, including failed chain snapshots.
-            var hash = MessageDigest.getInstance("SHA-256");
-            hash.update((p.seed()+":"+p.dimension()+":"+p.minY()+":"+p.height()+":"
-                    +p.generatorType()+":"+p.generatorSettings()+":"+p.fingerprint())
-                    .getBytes(StandardCharsets.UTF_8));
-            byte[] generator=p.generatorData();
-            if (generator.length>0) {
-                try {
-                    var raw=dev.xantha.vss.common.processing.LodByteCompression.decompress(generator,
-                            p.generatorCompression(),p.generatorRawSize(),
-                            dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
-                    var json=com.google.gson.JsonParser.parseString(new String(raw,StandardCharsets.UTF_8));
-                    hash.update(WorldgenJson.cacheSha256(json).getBytes(StandardCharsets.UTF_8));
-                } catch (IOException | com.google.gson.JsonParseException invalid) {
-                    throw new IllegalArgumentException("Invalid generator cache identity",invalid);
+            var route = CONTENT_ROUTE.matcher(namespace == null ? "" : namespace);
+            var fields = new com.google.gson.JsonArray();
+            fields.add(p.seed()); fields.add(p.dimension().toString());
+            fields.add(p.minY()); fields.add(p.height());
+            fields.add(p.generatorType()); fields.add(p.generatorSettings()); fields.add(sampler.floatingTerrain());
+            String generator = null;
+            byte[] data = p.generatorData();
+            if (data.length != 0) {
+                byte[] raw = dev.xantha.vss.common.processing.LodByteCompression.decompress(data,
+                        p.generatorCompression(), p.generatorRawSize(),
+                        dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
+                var json = com.google.gson.JsonParser.parseString(new String(raw, StandardCharsets.UTF_8));
+                generator = WorldgenJson.cacheSha256(json);
+                if (json.isJsonObject() && route.matches()
+                        && contentBound(sampler, json.getAsJsonObject(), generator, route)) {
+                    String registry = route.group(2);
+                    var routing = new com.google.gson.JsonArray();
+                    routing.add(sampler.terrainBackendOverride());
+                    routing.add(namespace.substring(0, route.start(2)) + "<registries>"
+                            + namespace.substring(route.end(2)).replace(":" + registry, ":<registries>"));
+                    return stamp(WorldgenJson.bytes(fields), WorldgenJson.bytes(routing),
+                            HexFormat.of().parseHex(registry), tagIdentity());
                 }
+                // Opaque backends may depend on the exact payload. FTF records bind runtime content.
+                if (!(json.isJsonObject() && json.getAsJsonObject().has("vss_freeterraforged_runtime")))
+                    generator = PredictionCacheStorage.digest(data);
             }
+            fields.add(namespace); fields.add(sampler.terrainBackendOverride());
+            fields.add(generator); fields.add(p.fingerprint());
+            var hash = MessageDigest.getInstance("SHA-256");
+            hash.update(WorldgenJson.bytes(fields));
             hash.update(tagIdentity());
-            // Preserve the legacy world digest. The record header rejects pre-V13 files,
-            // and the earlier V13 draft appended its version byte to this digest.
-            if (sampler.floatingTerrain()) hash.update(":floating-columns-r1".getBytes(StandardCharsets.UTF_8));
             return hash.digest();
+        } catch (IOException | com.google.gson.JsonParseException invalid) {
+            throw new IllegalArgumentException("Invalid generator cache identity", invalid);
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    private static boolean contentBound(ClientTerrainSampler sampler, com.google.gson.JsonObject root,
+                                        String generator, java.util.regex.Matcher route) {
+        String override = sampler.terrainBackendOverride();
+        if (sampler instanceof PredictionLodSampler || override != null && !override.equals("terrablender"))
+            return false;
+        // The separate catalog check covers modern templates, never the old inline format.
+        var templates = sampler.decorationContext().structureTemplates();
+        if (templates != null && templates.size() != 0 && !templates.has("_vss_catalog")) return false;
+        boolean chain = route.group(3) != null;
+        if (chain != root.has("vss_biome_chain")) return false;
+        String surface = route.group(4);
+        if (surface != null && (!(root.get("settings") instanceof com.google.gson.JsonObject settings)
+                || !settings.has("surface_rule") || !WorldgenJson.sha256(settings.get("surface_rule")).equals(surface)))
+            return false;
+        // A chain replaces the wire generator with the canonical generator and its active replay digest.
+        // Other host routes must still bind the actual generator.
+        return chain || generator.equals(route.group(1));
     }
 
     // Keep the 32-byte field, including its offset in the retirement reader. Short
@@ -127,7 +154,7 @@ final class PredictionVoxelCache {
             // Sort names, never registry IDs. This runs once per tag reload on a worker.
             BuiltInRegistries.BLOCK.getTags().sorted(Comparator.comparing(p -> p.getFirst().location().toString()))
                     .forEach(pair -> {
-                        hash.update(("#"+pair.getFirst().location()+"\n").getBytes(StandardCharsets.UTF_8));
+                        hash.update(("#" + pair.getFirst().location()+"\n").getBytes(StandardCharsets.UTF_8));
                         pair.getSecond().stream().map(h -> BuiltInRegistries.BLOCK.getKey(h.value()).toString())
                                 .sorted().forEach(name -> hash.update((name+"\n").getBytes(StandardCharsets.UTF_8)));
                     });
@@ -174,7 +201,11 @@ final class PredictionVoxelCache {
         var data = tile.data();
         var voxels = data.voxyTile;
         if (persistablePreview(voxels) && window.contains(voxels.baseX(), voxels.baseZ(), voxels.span())
-                && !PredictionDecorationRange.partial(voxels) && reproducibleSlope(voxels, tile.samples())) return tile;
+                && !PredictionDecorationRange.partial(voxels) && reproducibleSlope(voxels, tile.samples())) {
+            if (!data.templatesOnly || !voxels.surfaceComplete()) return tile;
+            // Restoring a template-only result must not suppress the mixed placement pass.
+            return forStorage(tile, PredictionFarDecorations.asPreview(voxels));
+        }
         if (!voxels.approximateDecorations() && (!(voxels.surfaceComplete() || voxels.hasVegetation())
                 || window.contains(voxels.baseX(), voxels.baseZ(), voxels.span()))) return tile;
 
@@ -185,8 +216,14 @@ final class PredictionVoxelCache {
         var terrain = new PredictionVoxySource.Tile(voxels.key(), voxels.baseX(), voxels.baseZ(),
                 voxels.span(), voxels.axis(), voxels.step(), voxels.columns(), structures.build(),
                 voxels.terrainBytes(), false, voxels.cityFeatures());
-        // Keep the terrain-only digest separate from the live decorated tile's identity.
+        return forStorage(tile, terrain);
+    }
+
+    // A downgraded record must not publish its digest on the original live tile.
+    private static PredictionTile forStorage(PredictionTile tile, PredictionVoxySource.Tile terrain) {
+        var data = tile.data();
         var payload = PredictionVoxelData.forVoxy(terrain);
+        payload.hintedTerrain = data.hintedTerrain;
         payload.surfaceRefinement = data.surfaceRefinement;
         payload.retainedSampleObjects = data.retainedSampleObjects;
         payload.retainedVolumeBytes = data.retainedVolumeBytes;
@@ -258,6 +295,11 @@ final class PredictionVoxelCache {
                     PredictionSnowCover.withWeather(samples, result, PredictionVegetation.Tile.EMPTY, previous);
             var payload = PredictionVoxelData.forVoxy(result);
             if(result==voxels)payload.cacheContentIdentity=cacheIdentity;
+            else {
+                // The saved grid is clean, but its retained plants may still depend on a hint.
+                payload.hintedTerrain = previous.data().hintedTerrain;
+                payload.templatesOnly = result.approximateDecorations() && previous.data().templatesOnly;
+            }
             payload.surfaceRefinement = refinement;
             // Retained plants claim complete placement, but new grid points have no weather result.
             payload.weatherPending = result != voxels && result.surfaceComplete() && !result.approximateDecorations()

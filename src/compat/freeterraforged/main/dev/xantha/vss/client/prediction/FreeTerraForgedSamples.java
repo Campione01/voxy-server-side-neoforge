@@ -26,18 +26,29 @@ final class FreeTerraForgedSamples implements AutoCloseable {
     private final class Flight extends CompletableFuture<ClientColumnSample> implements BooleanSupplier {
         private final long key;
         private boolean shared, withdrawn;
+        private volatile CompletableFuture<Void> progress;
 
         Flight(long key) { this.key = key; }
 
-        synchronized boolean share() {
+        synchronized boolean yieldOrShare() {
             if (withdrawn) return false;
+            // Publish the signal before testing completion. A grid follower must
+            // recheck the owner on wake and must not prevent a cold handoff.
+            if (progress == null) progress = new CompletableFuture<>();
+            if (!isDone()) PredictionGridWait.yieldIfPending(progress);
             shared = true;
             return true;
+        }
+
+        void signalProgress() {
+            var signal = progress;
+            if (signal != null) signal.complete(null);
         }
 
         @Override public synchronized boolean getAsBoolean() {
             if (shared || withdrawn || isDone() || !pending.remove(key, this)) return false;
             withdrawn = true;
+            signalProgress();
             return true;
         }
     }
@@ -51,10 +62,12 @@ final class FreeTerraForgedSamples implements AutoCloseable {
                 var cached = answers.getAndMoveToLast(key);
                 if (cached != null) { hits.increment(); return cached; }
             }
-            future = PredictionGridWait.accepts(x, z) ? new Flight(key) : new CompletableFuture<>();
+            future = LegacyGridWait.accepts(x, z) ? new Flight(key) : new CompletableFuture<>();
             var previous = pending.putIfAbsent(key, future);
             if (previous == null) break;
-            if (previous instanceof Flight flight && !flight.share()) continue;
+            if (previous instanceof Flight flight) {
+                if (!flight.yieldOrShare()) continue;
+            } else PredictionGridWait.yieldIfPending(previous);
             waits.increment();
             long started = System.nanoTime();
             try { return previous.join(); }
@@ -70,10 +83,10 @@ final class FreeTerraForgedSamples implements AutoCloseable {
             synchronized (answers) { check(); result = answers.getAndMoveToLast(key); }
             if (result == null) {
                 long started = System.nanoTime();
-                if (future instanceof Flight flight) PredictionGridWait.owner(flight);
+                if (future instanceof Flight flight) LegacyGridWait.owner(flight);
                 try { result = query.get(); loads.increment(); }
                 finally {
-                    if (future instanceof Flight) PredictionGridWait.owner(null);
+                    if (future instanceof Flight) LegacyGridWait.owner(null);
                     loadNanos.add(System.nanoTime() - started);
                 }
             } else hits.increment();
@@ -83,7 +96,7 @@ final class FreeTerraForgedSamples implements AutoCloseable {
             }
             future.complete(result);
             return result;
-        } catch (PredictionGridWait.Yield handoff) {
+        } catch (LegacyGridWait.Yield handoff) {
             // Only a withdrawn flight can yield. The old finally must not
             // remove a replacement flight for the same coordinates.
             if (future instanceof Flight flight && flight.withdrawn) throw handoff;
@@ -93,7 +106,10 @@ final class FreeTerraForgedSamples implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             failures.increment();
             future.completeExceptionally(failure); throw failure;
-        } finally { pending.remove(key, future); }
+        } finally {
+            pending.remove(key, future);
+            if (future instanceof Flight flight) flight.signalProgress();
+        }
     }
 
     private void check() {
@@ -116,6 +132,9 @@ final class FreeTerraForgedSamples implements AutoCloseable {
     }
     @Override public void close() {
         synchronized (answers) { closed = true; answers.clear(); }
-        pending.forEach((key, future) -> future.completeExceptionally(new CancellationException("FTF sampler closed")));
+        pending.forEach((key, future) -> {
+            future.completeExceptionally(new CancellationException("FTF sampler closed"));
+            if (future instanceof Flight flight) flight.signalProgress();
+        });
     }
 }

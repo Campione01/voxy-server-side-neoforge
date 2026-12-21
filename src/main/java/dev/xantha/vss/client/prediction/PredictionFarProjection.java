@@ -125,7 +125,7 @@ final class PredictionFarProjection {
 
     /** A 4x4x4 cell has exactly 64 fine positions. Store ownership per material
      * so both coarsening and finer subdivision use the original voxel union. */
-    private static final class FineCell {
+    static final class FineCell {
         long occupied;
         long logs;
         int logState;
@@ -142,12 +142,31 @@ final class PredictionFarProjection {
         }
 
         void overlay(FineCell source) {
+            // Even fully hidden wood contributes support without changing voxel ownership.
             if (source.logs != 0) log(source.logState, source.logs);
-            if (source.otherLogs != null) for (var e : source.otherLogs.int2LongEntrySet())
-                log(e.getIntKey(), e.getLongValue());
+            if (source.otherLogs != null) {
+                var entries = source.otherLogs.int2LongEntrySet().fastIterator();
+                while (entries.hasNext()) {
+                    var e = entries.next();
+                    log(e.getIntKey(), e.getLongValue());
+                }
+            }
+            if ((source.occupied & ~occupied) == 0) return;
+            if (occupied == 0) {
+                occupied = source.occupied;
+                firstState = source.firstState;
+                firstMask = source.firstMask;
+                // Stencils are shared; later overlays must not mutate their material masks.
+                if (source.otherMasks != null) otherMasks = source.otherMasks.clone();
+                return;
+            }
             merge(source.firstState, source.firstMask);
-            if (source.otherMasks != null) for (var e : source.otherMasks.int2LongEntrySet())
+            if (source.otherMasks == null || (source.occupied & ~occupied) == 0) return;
+            var entries = source.otherMasks.int2LongEntrySet().fastIterator();
+            while (entries.hasNext()) {
+                var e = entries.next();
                 merge(e.getIntKey(), e.getLongValue());
+            }
         }
 
         // Keep support even when an earlier overlapping leaf owns the same bit.
@@ -168,7 +187,8 @@ final class PredictionFarProjection {
             if (state == firstState) firstMask |= mask;
             else {
                 if (otherMasks == null) otherMasks = new Int2LongOpenHashMap(2);
-                otherMasks.put(state, otherMasks.get(state) | mask);
+                // Clearing occupied above makes addition carry-free, equivalent to OR.
+                otherMasks.addTo(state, mask);
             }
             occupied |= mask;
         }

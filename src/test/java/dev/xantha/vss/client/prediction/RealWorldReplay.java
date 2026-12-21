@@ -1580,7 +1580,16 @@ class RealWorldReplay {
 
     // ------------------------------------------------------------------ snow trace
 
+    // Replay also runs against earlier builds with a different weather layout or no weather proof.
+    private static int weatherFlag(String name) throws ReflectiveOperationException {
+        if (!hasWeather()) return 0;
+        var field = PredictionSnowCover.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.getInt(null);
+    }
+
     void traceSnow(List<String> trace, Published p, Map<Integer, Lod> truth, Map<Integer, Lod> lods) throws Exception {
+        int verified = weatherFlag("WEATHER_VERIFIED"), differs = weatherFlag("WEATHER_DIFFERS");
         var raw = p.raw();
         int axis = raw.axis(), step = raw.step(), stride = axis + 1;
         var hill = AREAS.getFirst();
@@ -1620,7 +1629,7 @@ class RealWorldReplay {
                     Integer.toString(world.ground[i]), Boolean.toString(world.groundSnow[i] || classify(world.state(world.top[i])) == SNOW),
                     CLASS_NAMES[truth.get(1).cls()[truth.get(1).index(bx, bz)]], Integer.toString(y), Boolean.toString(s.snow()),
                     world.biomes.get(s.biomeIndex()), Boolean.toString(snowAt(climates, s.biomeIndex(), new BlockPos(bx, y, bz))),
-                    Boolean.toString((s.flags() & (1 << 17)) != 0), Boolean.toString((s.flags() & (1 << 21)) != 0),
+                    Boolean.toString((s.flags() & verified) != 0), Boolean.toString((s.flags() & differs) != 0),
                     Boolean.toString(snowRun(raw.columns()[cell], y)), Boolean.toString(snowRun(column, y)),
                     formal == null ? "-" : formal, Boolean.toString(matching),
                     offsetOf(offset, raw, raw.columns()[cell], bx, bz),
