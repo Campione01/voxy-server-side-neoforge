@@ -230,6 +230,11 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         boolean templateFits(int voxelStep) {
             return !approximateDecorations || Math.min(16, decorationStep) <= 2 * voxelStep;
         }
+        // Fine previews store their main boxes without precomputed levels.
+        // A coarse display read must still use the same native reduction.
+        boolean nativeCanopy() {
+            return levels != null || approximateDecorations && templateFeatures > 0 && decorationStep < 4;
+        }
         boolean template(int index) { return approximateDecorations && index>=cityFeatures && index<cityFeatures+templateFeatures; }
         boolean hasVegetation() { return features.size() > cityFeatures || levels != null && levels.count() > 0; }
 
@@ -425,6 +430,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     private static final class ProbeHit {
         int top = Integer.MIN_VALUE, snow = Integer.MIN_VALUE;
         BlockState state, snowState;
+        boolean nativeState, nativeSnow;
         String biome;
     }
 
@@ -436,7 +442,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         int[] capTop=new int[1024],probes=new int[1024],probeTop=new int[1024],probeVoxel=new int[1024];
         BlockState[] probeState=new BlockState[1024];
         String[] probeBiome=new String[1024];
-        final BitSet authored=new BitSet(), woodCaps=new BitSet();
+        final BitSet authored=new BitSet(), nativeTargets=new BitSet();
         final ArrayList<Tile> featureTiles=new ArrayList<>(),templateTiles=new ArrayList<>();
         final PredictionVoxyMaterials materials=new PredictionVoxyMaterials();
         final it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<Column> mappedColumns=
@@ -459,7 +465,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         void clear() {
             int columns=mappedColumns.size();
             Arrays.fill(owners,null);Arrays.fill(featureOwners,null);Arrays.fill(templateOwners,null);featureTiles.clear();templateTiles.clear();mappedColumns.clear();featureContributors.clear();columnPages.clear();
-            canopy.clear();authored.clear();woodCaps.clear();Arrays.fill(probeState,null);Arrays.fill(probeBiome,null);
+            canopy.clear();authored.clear();nativeTargets.clear();Arrays.fill(probeState,null);Arrays.fill(probeBiome,null);
             materials.clear();mappedRunCount=0;
             if(mappedRuns.length>65536)mappedRuns=new long[4096];
             if(columns>4096)mappedColumns.trim(4096);
@@ -1867,7 +1873,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         int stride=x1-x0, level=Integer.numberOfTrailingZeros(step);
         PredictionFarProjection.NativeMip mip=null;
         for (Tile tile:scratch.templateTiles) {
-            if (tile.levels()==null || tile.features().isEmpty()) continue;
+            if (!tile.nativeCanopy() || tile.features().isEmpty()) continue;
             int left=Math.max(tile.baseX(),bx+x0*step), right=Math.min(tile.baseX()+tile.span(),bx+x1*step);
             int near=Math.max(tile.baseZ(),bz+z0*step), far=Math.min(tile.baseZ()+tile.span(),bz+z1*step);
             if (left>=right || near>=far) continue;
@@ -1903,7 +1909,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         int i=(z-z0)*stride+x-x0;
                         if (scratch.templateOwners[i]!=tile) continue;
                         int index=outputIndex(width,face,x,y,z);
-                        if (result[index]!=air && !scratch.woodCaps.get(index)) continue;
+                        if (result[index]!=air && !scratch.nativeTargets.get(index)) continue;
                         long word=page.values()[n];
                         result[index]=word;
                         if (lighting!=null) lighting.opacity[index]=lighting.opacity(mip.state(word));
@@ -2163,11 +2169,13 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                             if (fy <= hit.snow) continue;
                             hit.snow = fy;
                             hit.snowState = state;
+                            hit.nativeSnow = tile == templateOwners[columnIndex];
                         } else {
                             if (top < hit.top || top == hit.top && hit.state != null
                                     && Block.getId(hit.state) <= Block.getId(state)) continue;
                             hit.top = top;
                             hit.state = state;
+                            hit.nativeState = tile == templateOwners[columnIndex];
                             if(trace!=null)trace.winner(columnIndex,y,tile);
                         }
                         String at = probeColumn(tile, qx, qz).biome();
@@ -2200,12 +2208,17 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int index = entry.getIntKey();
             if (result[index] != air) continue;
             var hit = entry.getValue();
-            var state = hit.snowState != null && hit.snow >= hit.top ? hit.snowState : hit.state;
+            boolean layer = hit.snowState != null && hit.snow >= hit.top;
+            var state = layer ? hit.snowState : hit.state;
             if (state == null) continue;
             if (nativeMapper!=null && woody(state)) {
                 Tile owner=templateOwners[index%area];
-                if (owner!=null && owner.levels()!=null) continue;
+                if (owner!=null && owner.nativeCanopy()) continue;
             }
+            // A snow sample from this same preview has already participated
+            // in the fine reduction. Only use it if the mip has no winner.
+            if (nativeMapper!=null && state.is(Blocks.SNOW) && (layer ? hit.nativeSnow : hit.nativeState))
+                scratch.nativeTargets.set(index);
             result[index] = cachedMapper.map(state, hit.biome);
             if(trace!=null)trace.write(index%area,index/area,state,result[index]);
             if (lighting != null) lighting.opacity[index] = lighting.opacity(state);
@@ -2220,6 +2233,11 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int index = outputIndex(width, face, x, y, z);
             // Liquid cells keep their surface encoding.
             if (result[index] == air || (result[index] & 16) != 0 || scratch.authored.get(index)) continue;
+            // Ground and canopy were reduced together. The old cap must
+            // neither veto the winner nor introduce a second, sampled tree.
+            // A different terrain owner has not been through that reduction.
+            boolean nativeCap = nativeMapper!=null && ground==templateOwners[i] && ground.nativeCanopy();
+            if (nativeCap) scratch.nativeTargets.set(index);
             int top = scratch.probeTop[i];
             if (step <= 16 && top != Integer.MIN_VALUE && scratch.probeVoxel[i] > scratch.capTop[i] - 1) continue;
             int probe = scratch.probes[i];
@@ -2234,7 +2252,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             // Match that order on the sampled column, without exposing buried wood.
             boolean occupiedSnow = top == surfaceTop && run.state().is(Blocks.SNOW)
                     && scratch.probeState[i] != null && !scratch.probeState[i].blocksMotion();
-            if (top != Integer.MIN_VALUE && (top > surfaceTop || occupiedSnow)) {
+            boolean useProbe = top != Integer.MIN_VALUE && (top > surfaceTop || occupiedSnow);
+            if (useProbe) {
                 state = scratch.probeState[i];
                 biome = scratch.probeBiome[i];
             } else {
@@ -2242,10 +2261,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 biome = column.biome();
             }
             if (state.isAir() || !state.getFluidState().isEmpty()) continue;
-            // The terrain cap is a surface colour, not an extra canopy voxel.
-            // Preserve it if the native reduction returns no wood above it.
-            if(nativeMapper!=null && templateOwners[i]!=null && templateOwners[i].levels()!=null && woody(state))
-                scratch.woodCaps.set(index);
+            if (nativeCap && useProbe) {
+                var hit = scratch.canopy.get(index);
+                boolean own = hit != null && (state == hit.state && hit.nativeState
+                        || state == hit.snowState && hit.nativeSnow);
+                if (own && woody(state)) continue;
+                // Keep other placements, including snow from another source.
+                if (!own || !state.is(Blocks.SNOW)) scratch.nativeTargets.clear(index);
+            } else if (nativeMapper!=null && templateOwners[i]!=null && templateOwners[i].nativeCanopy() && woody(state)) {
+                scratch.nativeTargets.set(index);
+            }
             long cell = cachedMapper.map(state, biome);
             if (lighting == null && (result[index] & SKY_MASK) < (cell & SKY_MASK))
                 cell = (cell & ~SKY_MASK) | (result[index] & SKY_MASK);
