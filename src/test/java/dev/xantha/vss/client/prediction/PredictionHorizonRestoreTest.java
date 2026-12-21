@@ -39,7 +39,7 @@ class PredictionHorizonRestoreTest {
     }
 
     @Test void plantingRevisionRejectsOldPreviewLayersBeforeHandoffOnly() throws Exception {
-        int planting = 2 << 27;
+        int planting = 3 << 27;
         int settings = 3 | PredictionVoxelCache.SURFACE_PREVIEW_VERSION
                 | PredictionVegetation.runtimeSettings(Level.OVERWORLD.location());
         assertEquals(0, settings & (3 << 27));
@@ -56,7 +56,7 @@ class PredictionHorizonRestoreTest {
                 // V13 starts with axis and settings. Only the planting revision differs.
                 java.nio.ByteBuffer.wrap(legacy).putInt(4, settings);
                 if (data.voxels().approximateDecorations()) {
-                    for (int revision : new int[]{0, 1, 3}) {
+                    for (int revision : new int[]{0, 1, 2}) {
                         java.nio.ByteBuffer.wrap(legacy).putInt(4, settings | (revision << 27));
                         try (var stage = PredictionVoxelCache.staged(key, ignored -> fail("published stale terrain"))) {
                             var rejected = assertThrows(IOException.class, () -> decode(legacy, settings, id, disk));
