@@ -3756,11 +3756,32 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
+    // Recheck content, not camera demand, inside snow loops. A wide preview
+    // may still finish its current segment after the camera turns.
+    private final class SnowCheck implements java.util.function.BooleanSupplier {
+        private final PredictionTile tile;
+        private final long epoch, revision;
+        private final boolean restored;
+
+        SnowCheck(PredictionTile tile, long epoch, long revision, boolean restored) {
+            this.tile = tile;
+            this.epoch = epoch;
+            this.revision = revision;
+            this.restored = restored;
+        }
+
+        @Override public boolean getAsBoolean() {
+            var key = tile.key();
+            return captureContentCurrent(key, epoch, revision)
+                    && (!restored || generationReady && ready.get(key) == tile && !dirtyTiles.contains(key));
+        }
+    }
+
     private void runRestoredSnow() {
         PredictionTile tile = null;
         long revision, epoch;
         synchronized (this) {
-            if (closed || paused || !generationReady) return;
+            if (closed || paused || !generationReady || Thread.currentThread().isInterrupted()) return;
             int left = Math.min(32,restoredSnow.size());
             while (left-- > 0) {
                 var candidate = restoredSnow.removeFirst();
@@ -3779,8 +3800,9 @@ public final class PredictionTileManager implements AutoCloseable {
             epoch = captureEpochs.getOrDefault(tile.key(),0L);
         }
         var key = tile.key();
-        try (var request = sampler.terrainRequest()) {
-            if (!captureCurrent(key,epoch,revision) || ready.get(key)!=tile) return;
+        var current = new SnowCheck(tile, epoch, revision, true);
+        if (!current.getAsBoolean() || !effectivelyDesired(key)) return;
+        try (var request = sampler.terrainRequest(); var scope = new PredictionSnowCover.Scope(current)) {
             var raw = tile.data().voxyTile;
             var display = PredictionSnowCover.preview(raw,tile.samples(),sampler);
             synchronized (this) {
@@ -3819,9 +3841,14 @@ public final class PredictionTileManager implements AutoCloseable {
         var watch=watched(tile.key());
         WatchedTile timing;
         boolean sameDisplay;
+        var current = new SnowCheck(tile, captureEpoch, revision, false);
         for (;;) {
             PredictionTile observed;
             synchronized (this) {
+                if (!current.getAsBoolean()) return false;
+                var turn = surface ? runningPreviews.get(tile.key()) : null;
+                if (turn != null) turn.check();
+                else if (!effectivelyDesired(tile.key())) return false;
                 observed = ready.get(tile.key());
                 timing = watch!=null && surface && runningPreviews.containsKey(tile.key()) ? watch : null;
             }
@@ -3835,9 +3862,15 @@ public final class PredictionTileManager implements AutoCloseable {
                     && java.util.Arrays.equals(tile.groundHeights(), observed.groundHeights());
             sameDisplay = sameTerrain && canonical == observed.data().voxyTile;
             if (timing!=null) timing.startPhase();
-            var prepared = sameDisplay || restoring ? canonical : PredictionSnowCover.preview(canonical, tile.samples(), sampler);
+            var prepared = canonical;
+            if (!sameDisplay && !restoring) {
+                try (var scope = new PredictionSnowCover.Scope(current)) {
+                    prepared = PredictionSnowCover.preview(canonical, tile.samples(), sampler);
+                }
+            }
             if (timing!=null) timing.endSnow();
             synchronized (this) {
+                if (!current.getAsBoolean()) return false;
                 if (ready.get(tile.key()) != observed) continue;
                 var turn=surface ? runningPreviews.get(tile.key()) : null;
                 if (turn!=null) turn.check();

@@ -6,6 +6,8 @@ import dev.xantha.vss.client.prediction.PredictionVoxySource.Tile;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.Blocks;
@@ -90,10 +92,36 @@ final class PredictionSnowCover {
         return verified(old) && old.surfaceY() == y ? old : null;
     }
 
+    // Keep the existing preview call sites and descriptors for weather hooks.
+    // A nested publication must restore the outer worker's validity check.
+    private static final ThreadLocal<BooleanSupplier> CURRENT = new ThreadLocal<>();
+    private static final int BOX_BATCH = 256;
+
+    static final class Scope implements AutoCloseable {
+        private final BooleanSupplier previous = CURRENT.get();
+
+        Scope(BooleanSupplier current) { CURRENT.set(current); }
+
+        @Override public void close() {
+            if (previous == null) CURRENT.remove();
+            else CURRENT.set(previous);
+        }
+    }
+
+    private static void check() {
+        var current = CURRENT.get();
+        if (current == null ? Thread.currentThread().isInterrupted() : !current.getAsBoolean())
+            throw new CancellationException("snow preview expired");
+    }
+
     static Tile preview(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler) {
+        check();
         int axis = raw.axis(), stride = axis + 1;
-        if (samples == null || samples.length != stride * stride)
-            return PredictionSnowDiagnostics.display(raw, crownSnow(raw, sampler, null), sampler, null);
+        if (samples == null || samples.length != stride * stride) {
+            var display = crownSnow(raw, sampler, null);
+            check();
+            return PredictionSnowDiagnostics.display(raw, display, sampler, null);
+        }
         var pos = new BlockPos.MutableBlockPos();
         var indices = sampler.cacheBiomeIndices();
         Column[] columns = null;
@@ -105,6 +133,7 @@ final class PredictionSnowCover {
         String lastBiome = null;
         int index = -1;
         for (int z = 0; z < axis; z++) for (int x = 0; x < axis; x++) {
+            if (x == 0) check();
             var sample = samples[z * stride + x];
             if (sample == null || sample.captured() || sample.cityGround() || sample.hasFluid()
                     || !sample.hasSurface() || (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0) continue;
@@ -129,6 +158,7 @@ final class PredictionSnowCover {
                 // The terrain flag uses temperature alone. A cold, dry biome
                 // may still forbid precipitation at the sampled surface.
                 if (index < 0) continue;
+                check();
                 boolean snow = sampler.snowAt(index, pos.set(raw.baseX() + x * raw.step(), y, raw.baseZ() + z * raw.step()));
                 if (snow == sample.snow()) continue;
                 bare = !snow;
@@ -162,13 +192,16 @@ final class PredictionSnowCover {
         var display = columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
                 raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels());
-        return PredictionSnowDiagnostics.display(raw, crownSnow(display, sampler, samples), sampler, samples);
+        display = crownSnow(display, sampler, samples);
+        check();
+        return PredictionSnowDiagnostics.display(raw, display, sampler, samples);
     }
 
     // FREEZE_TOP_LAYER normally runs before the template and fallback are
     // composed. Emulate its snow pass on the display copy, never on cached
     // placement or on the verified ground-weather bits.
     static Tile crownSnow(Tile tile, ClientTerrainSampler sampler, ClientColumnSample[] samples) {
+        check();
         if (!tile.hasVegetation()) return tile;
         int span = tile.span(), axis = tile.axis(), step = tile.step();
         var boxes = tile.boxes();
@@ -180,24 +213,31 @@ final class PredictionSnowCover {
         var lowerSnow = new java.util.BitSet();
         int placementStart = tile.cityFeatures() + tile.templateFeatures();
         for (int i = 0; i < boxes.size(); i++) {
+            if (i % BOX_BATCH == 0) check();
             var state = boxes.state(i);
             if (!state.blocksMotion() && state.getFluidState().isEmpty()) continue;
             int top = boxes.coordinate(i, 4);
-            for (int z = boxes.coordinate(i, 2); z < boxes.coordinate(i, 5); z++)
+            int z0 = boxes.coordinate(i, 2);
+            for (int z = z0; z < boxes.coordinate(i, 5); z++) {
+                if (z != z0) check();
                 for (int x = boxes.coordinate(i, 0); x < boxes.coordinate(i, 3); x++) {
                     int at = z * span + x;
                     if (support[at] == 0 || top >= boxes.coordinate(support[at]-1, 4))
                         support[at] = i + 1;
                 }
+            }
         }
         // Check the target air block separately: snow already present or a
         // plant occupying that block prevents a second placement.
         for (int i = 0; i < boxes.size(); i++) {
+            if (i % BOX_BATCH == 0) check();
             var state = boxes.state(i);
             if (state.isAir() || state.blocksMotion() || !state.getFluidState().isEmpty()) continue;
             boolean placedLayer = step > 1 && i >= placementStart && state.is(Blocks.SNOW)
                     && state.getValue(BlockStateProperties.LAYERS) == 1 && boxes.coordinate(i,4) == boxes.coordinate(i,1)+1;
-            for (int z = boxes.coordinate(i, 2); z < boxes.coordinate(i, 5); z++)
+            int z0 = boxes.coordinate(i, 2);
+            for (int z = z0; z < boxes.coordinate(i, 5); z++) {
+                if (z != z0) check();
                 for (int x = boxes.coordinate(i, 0); x < boxes.coordinate(i, 3); x++) {
                     int at = z * span + x;
                     if (support[at] == 0) continue;
@@ -211,8 +251,11 @@ final class PredictionSnowCover {
                         lowerSnow.set(at);
                     }
                 }
+            }
         }
+        check();
         var indices = sampler.cacheBiomeIndices();
+        check();
         var context = sampler.decorationContext();
         // Match PredictionDecorationLevel.getBiome at the snow position. The
         // seeded block lookup may choose another quart on a 3D biome boundary.
@@ -224,6 +267,7 @@ final class PredictionSnowCover {
         var covered = new java.util.BitSet();
         var displaced = new java.util.BitSet();
         for (int z = 0; z < span; z++) {
+            check();
             for (int x = 0; x < span; x++) {
                 int at = z * span + x;
                 int box = support[at] - 1;
@@ -257,10 +301,12 @@ final class PredictionSnowCover {
                             int biome = indices.getOrDefault(column.biome(), -1);
                             pos.set(wx, h, wz);
                             if (biomes != null) {
+                                check();
                                 var holder = biomes.getBiome(pos);
                                 var key = holder == null ? null : holder.unwrapKey().orElse(null);
                                 if (key != null) biome = indices.getOrDefault(key.location().toString(), -1);
                             }
+                            check();
                             if (biome >= 0 && sampler.snowAt(biome, pos)) {
                                 covered.set(at);
                                 if (raised && !sample.captured()) displaced.set(at);
@@ -270,12 +316,15 @@ final class PredictionSnowCover {
                 }
             }
         }
+        check();
         Column[] columns = tile.columns();
+        int lastRow = -1;
         long bytes = tile.terrainBytes();
         // A stripped record may supply a ground run instead of a freeze box.
         // Hide that run only at its own sample point, and retain it for clipping.
         for (int at = displaced.nextSetBit(0); at >= 0; at = displaced.nextSetBit(at+1)) {
             int x = at % span, z = at / span;
+            if (z != lastRow) { check(); lastRow = z; }
             if (x % step != 0 || z % step != 0) continue;
             int cell = z/step * axis + x/step;
             var column = columns[cell];
@@ -294,15 +343,18 @@ final class PredictionSnowCover {
         if (output == null && covered.isEmpty() && columns == tile.columns()) return tile;
         if (output == null && !covered.isEmpty()) {
             output = new PredictionVoxyBoxes.Builder();
-            output.addAll(boxes);
+            copyBoxes(output, boxes, 0, boxes.size());
         }
+        lastRow = -1;
         for (int at = covered.nextSetBit(0); at >= 0; ) {
             int x = at % span, z = at / span, h = boxes.coordinate(support[at]-1, 4);
+            if (z != lastRow) { check(); lastRow = z; }
             int end = at + 1;
             while (end < (z+1)*span && covered.get(end) && boxes.coordinate(support[end]-1, 4) == h) end++;
             output.add(x, h, z, x+end-at, h+1, z+1, Blocks.SNOW.defaultBlockState());
             at = covered.nextSetBit(end);
         }
+        check();
         var levels = tile.levels();
         if (levels != null) {
             levels = new PredictionFarProjection.Levels(
@@ -315,6 +367,16 @@ final class PredictionSnowCover {
                 null, tile.approximateDecorations(), tile.decorationStep(), tile.templateFeatures(), levels);
     }
 
+    // Large template prefixes can take longer to repack than to sample.
+    private static void copyBoxes(PredictionVoxyBoxes.Builder target, PredictionVoxyBoxes boxes, int from, int to) {
+        while (from < to) {
+            check();
+            int end = Math.min(from + BOX_BATCH, to);
+            target.addRange(boxes, from, end);
+            from = end;
+        }
+    }
+
     // Only predicted freeze boxes may move. Preserve the city/template prefix and
     // split a packed snow rectangle around the individual overhanging columns.
     private static PredictionVoxyBoxes.Builder withoutBuriedSnow(Tile tile, ClientColumnSample[] samples,
@@ -324,12 +386,14 @@ final class PredictionSnowCover {
         PredictionVoxyBoxes.Builder result = null;
         int start = 0, step = tile.step();
         for (int i = tile.cityFeatures()+tile.templateFeatures(); i < boxes.size(); i++) {
+            if (i % BOX_BATCH == 0) check();
             if (!boxes.state(i).is(Blocks.SNOW)) continue;
             int x0 = boxes.coordinate(i,0), y = boxes.coordinate(i,1), z0 = boxes.coordinate(i,2);
             int x1 = boxes.coordinate(i,3), z1 = boxes.coordinate(i,5);
             if (boxes.coordinate(i,4) != y+1) continue;
             int firstRow = z0;
             for (int z = z0; z < z1; z++) {
+                if (z != z0) check();
                 int left = x0;
                 for (int x = x0; x < x1; x++) {
                     int at = z * tile.span() + x;
@@ -342,7 +406,7 @@ final class PredictionSnowCover {
                             || boxes.state(i).getValue(BlockStateProperties.LAYERS) != 1) continue;
                     if (result == null) result = new PredictionVoxyBoxes.Builder();
                     if (start <= i) {
-                        result.addRange(boxes,start,i);
+                        copyBoxes(result, boxes, start, i);
                         start = i+1;
                     }
                     if (firstRow < z) result.add(x0,y,firstRow,x1,y+1,z,boxes.state(i));
@@ -354,7 +418,7 @@ final class PredictionSnowCover {
             }
             if (firstRow > z0 && firstRow < z1) result.add(x0,y,firstRow,x1,y+1,z1,boxes.state(i));
         }
-        if (result != null) result.addRange(boxes,start,boxes.size());
+        if (result != null) copyBoxes(result, boxes, start, boxes.size());
         return result;
     }
 
@@ -365,6 +429,7 @@ final class PredictionSnowCover {
         PredictionVoxyBoxes.Builder result = null;
         int start = 0;
         for (int i = 0; i < layer.size(); i++) {
+            if (i % BOX_BATCH == 0) check();
             int x = layer.coordinate(i, 0), y = layer.coordinate(i, 1), z = layer.coordinate(i, 2);
             int probe = PredictionFarDecoration.probe(Math.floorDiv(tile.baseX() + x, step),
                     Math.floorDiv(tile.baseZ() + z, step), step);
@@ -373,12 +438,12 @@ final class PredictionSnowCover {
             int h = tile.boxes().coordinate(support[at]-1, 4);
             if (h <= y || h > y + step) continue;
             if (result == null) result = new PredictionVoxyBoxes.Builder();
-            result.addRange(layer, start, i);
+            copyBoxes(result, layer, start, i);
             result.add(x, y, z, x+step, y+step, z+step, Blocks.SNOW.defaultBlockState());
             start = i + 1;
         }
         if (result == null) return layer;
-        result.addRange(layer, start, layer.size());
+        copyBoxes(result, layer, start, layer.size());
         return result.build();
     }
 
@@ -389,12 +454,14 @@ final class PredictionSnowCover {
         var matches = new java.util.BitSet();
         int step = tile.step(), axis = tile.axis();
         for (int i = start; i < boxes.size(); i++) {
+            if (samples != null && (i - start) % BOX_BATCH == 0) check();
             if (!boxes.state(i).is(Blocks.SNOW)) continue;
             int x0 = Math.max(0, Math.ceilDiv(boxes.coordinate(i, 0), step));
             int z0 = Math.max(0, Math.ceilDiv(boxes.coordinate(i, 2), step));
             int x1 = Math.min(axis, Math.ceilDiv(boxes.coordinate(i, 3), step));
             int z1 = Math.min(axis, Math.ceilDiv(boxes.coordinate(i, 5), step));
             for (int z = z0; z < z1; z++) for (int x = x0; x < x1; x++) {
+                if (samples != null && x == x0 && z != z0) check();
                 int cell = z * axis + x;
                 int y;
                 if (samples != null) {
