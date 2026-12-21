@@ -979,6 +979,22 @@ public final class PredictionTileManager implements AutoCloseable {
     }
     private volatile SeamPosition seamPosition = SeamPosition.NONE;
     private List<PredictionTileKey> seamCandidates = List.of();
+    // One rotation per seam position. A CPU refusal retains the head, never a lease.
+    private final ArrayDeque<PredictionTileKey> seamBases = new ArrayDeque<>();
+    private final ArrayDeque<PredictionTileKey> seamFresh = new ArrayDeque<>();
+    private PredictionTileKey seamRetry;
+    private int seamBaseRemaining;
+
+    private void wakeSeamBase(PredictionTile tile) {
+        var key=tile.key();
+        var raw=tile.data().voxyTile;
+        if (key.lod()>1 || raw==null || raw.surfaceComplete() || raw.hasVegetation()
+                || raw.approximateDecorations() || !seamTarget(key) || !seamCandidates.contains(key)) return;
+        if (!seamFresh.contains(key)) seamFresh.addLast(key);
+        seamPreviewDue=true;
+        seamProbe=0;
+    }
+
     private int seamCursor;
     private long nextSeamTurn;
     private long seamPacedAt = -1;
@@ -1015,7 +1031,10 @@ public final class PredictionTileManager implements AutoCloseable {
         if (seam.radius() == radius && seam.chunkX() == cx && seam.chunkZ() == cz) return;
         seamPosition = new SeamPosition(cx, cz, radius);
         seamCursor = seamProbe = 0;
-        if (radius <= 0) { seamCandidates = List.of(); return; }
+        seamBases.clear();
+        seamFresh.clear();
+        seamRetry=null;
+        if (radius <= 0) { seamBaseRemaining=0; seamCandidates = List.of(); return; }
         var keys = new ArrayList<PredictionTileKey>();
         int x = cx * 16 + 8, z = cz * 16 + 8;
         for (int lod = 0; lod < layout.levelCount() && layout.tileBlocks(lod) <= PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS; lod++) {
@@ -1027,6 +1046,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 }
         }
         seamCandidates = List.copyOf(keys);
+        for (var key:keys) if (key.lod()<=1 && !ready.containsKey(key)) seamBases.addLast(key);
+        seamBaseRemaining=seamBases.size();
     }
 
     // Also queried by the pack's transition policy on a terrain worker.
@@ -1060,13 +1081,43 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         boolean covered = coverageEstablished();
         if (!covered && !sampler.stagedSurface()) return Admission.DEFERRED;
-        int count = Math.min(12, seamCandidates.size() - (previewOnly ? seamProbe : 0));
+        // Share the same probe and time budgets. Drain first grids before
+        // repeated refinements, then return immediately to the warm path.
+        int bases=covered && !startupCacheActive() ? seamBaseRemaining : 0;
+        int fresh=seamFresh.size();
+        int count = Math.min(12, bases+fresh+seamCandidates.size() - (previewOnly ? seamProbe : 0));
         long deadline = Math.min(until, System.nanoTime() + 100_000L);
         for (int i = 0; i < count && System.nanoTime() < deadline; i++) {
-            int candidate = previewOnly ? seamProbe++ : seamCursor;
-            var key = seamCandidates.get(candidate);
-            if (!previewOnly) seamCursor = (seamCursor + 1) % seamCandidates.size();
+            boolean retry=seamRetry!=null;
+            boolean base=!retry && bases>0;
+            boolean wake=!retry && !base && fresh>0;
+            int candidate=-1;
+            PredictionTileKey key;
+            if (retry) {
+                key=seamRetry;
+                seamRetry=null;
+            } else if (base) {
+                bases--;
+                seamBaseRemaining--;
+                key=seamBases.removeFirst();
+                if (ready.containsKey(key) || voxyOwnedTiles.contains(key)) continue;
+                // Keep pending and temporarily blocked requests in rotation.
+                seamBases.addLast(key);
+            } else if (wake) {
+                fresh--;
+                key=seamFresh.removeFirst();
+            } else {
+                seamBaseRemaining=seamBases.size();
+                if (previewOnly && seamProbe>=seamCandidates.size()) break;
+                candidate=previewOnly ? seamProbe++ : seamCursor;
+                key=seamCandidates.get(candidate);
+                if (!previewOnly) seamCursor=(seamCursor+1)%seamCandidates.size();
+            }
             var tile = ready.get(key);
+            if (wake && pending.contains(key)) {
+                seamFresh.addLast(key);
+                continue;
+            }
             if ((tile == null ? !desiredKeys.contains(key) && !voxyDetail(key) : tile.scopeOnly())
                     || pending.contains(key) || dirtyTiles.contains(key)
                     || !effectivelyDesired(key) || !seamTarget(key) || !retryReady(key) || idleWork(key)) continue;
@@ -1077,7 +1128,10 @@ public final class PredictionTileManager implements AutoCloseable {
                     && (covered || diskCache != null && restoreQueueEmpty() && cachePending.isEmpty()
                     && !new SurfaceCacheAttempt(captureEpochs.getOrDefault(key, 0L), meshRevision.get(), surfaceSettings)
                     .equals(surfaceCacheAttempts.get(key)));
-            if (previewOnly && !preview) continue;
+            if (previewOnly && !preview && !base && !(retry && tile==null)) {
+                if (wake && plants) seamCursor=Math.max(0,seamCandidates.indexOf(key));
+                continue;
+            }
             if (!plants && !preview && !terrainBuildNeeded(key)) continue;
             long before = generationEnqueues;
             Admission admission;
@@ -1098,9 +1152,12 @@ public final class PredictionTileManager implements AutoCloseable {
             if (admission == Admission.DEFERRED) continue;
             // Retry a CPU refusal at the same head. Keep each successive bounded
             // material slice and its vegetation handoff together until blocked or done.
-            if (previewOnly && admission == Admission.CPU_BUSY) seamProbe = candidate;
+            if (candidate<0) {
+                if (admission==Admission.CPU_BUSY) seamRetry=key;
+            } else if (previewOnly && admission == Admission.CPU_BUSY) seamProbe = candidate;
             else seamCursor = candidate;
             if (admission == Admission.QUEUED) {
+                seamBaseRemaining=seamBases.size();
                 seamInFlight = key;
                 if (!seamJobs.contains(key)) seamJobs.add(key);
                 // A cache-only probe owns the in-flight key but spends no generation turn.
@@ -3935,6 +3992,7 @@ public final class PredictionTileManager implements AutoCloseable {
         takePreview(tile.key(),null,null);
         if (gridWait != null) gridWait.cancel(tile.key());
         ready.put(tile.key(), tile);
+        if (current==null && !surface) wakeSeamBase(tile);
         var residentSurface = tile.data().voxyTile;
         if (residentSurface != null && (residentSurface.approximateDecorations() || tile.spacingBlocks() <= 16
                 && (!residentSurface.surfaceComplete() || residentSurface.needsDecorationRefinement())))
