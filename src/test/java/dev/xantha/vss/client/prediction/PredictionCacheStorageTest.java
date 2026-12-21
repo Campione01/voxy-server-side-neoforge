@@ -131,6 +131,8 @@ class PredictionCacheStorageTest {
         var key = PredictionDiskCache.Key.surface(0, 0, 1);
         var states = Map.of(new BlockPos(1, 72, 2), Blocks.BIRCH_LEAVES.defaultBlockState());
         try (var cache = storage.open(sampler); var lease = cache.lease(key)) { assertTrue(cache.writeSurface(lease, states)); }
+        // close() schedules handle release behind outstanding reads and commits.
+        PredictionCacheTestFiles.awaitBackgroundClose();
         Path moved = game.resolve("saves/世界 B");
         Files.move(save, moved);
         var renamed = PredictionCacheStorage.forWorld(game.resolve("another-game"), moved, null, null);

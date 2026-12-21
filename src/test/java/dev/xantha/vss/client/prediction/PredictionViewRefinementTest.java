@@ -74,10 +74,13 @@ class PredictionViewRefinementTest {
             f.keys("dirtyTiles").addAll(List.of(FRONT, REAR));
             assertEquals(residentAxis * 2, f.terrainAxis(FRONT, f.ready().get(FRONT)));
             assertEquals(16, f.terrainAxis(REAR, f.ready().get(REAR)));
-            f.enqueue(FRONT); f.awaitIdle();
-            // This fixture has one CPU slot; admit the rear repair after the
-            // foreground completion rather than testing a rejected reservation.
-            f.enqueue(REAR); f.awaitIdle();
+            f.enqueue(FRONT); f.awaitHandoffs();
+            // A foreground completion may still reserve the only slot after
+            // the worker is idle. Confirm admission before checking the repair.
+            var admission = invoke(f.manager, "enqueue",
+                    new Class<?>[]{PredictionTileKey.class, int.class, int.class, boolean.class}, REAR, 0, 0, false);
+            assertEquals("QUEUED", admission.toString());
+            f.awaitHandoffs();
             assertEquals(64, f.ready().get(FRONT).cellAxis());
             assertEquals(16, f.ready().get(REAR).cellAxis());
             assertFalse(f.keys("dirtyTiles").contains(FRONT));
@@ -507,6 +510,19 @@ class PredictionViewRefinementTest {
         PredictionLoadingProgress progress(List<PredictionTileKey> leaves) throws Exception {
             PredictionDemandTestSupport.loading(manager, leaves, 0D, 0D, System.nanoTime());
             return manager.loadingProgress();
+        }
+        void awaitHandoffs() throws Exception {
+            var executor = (ThreadPoolExecutor) get(manager, "executor");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (System.nanoTime() < deadline) {
+                if (manager.pendingCount() == 0 && executor.getActiveCount() == 0 && executor.getQueue().isEmpty()) {
+                    PredictionClientPreparation.WORKER.submit(() -> {}).get(10, TimeUnit.SECONDS);
+                    if (!manager.completionPending() && manager.pendingCount() == 0
+                            && executor.getActiveCount() == 0 && executor.getQueue().isEmpty()) return;
+                }
+                Thread.sleep(5);
+            }
+            fail("Terrain handoff did not finish: " + manager.surfaceDiagnostics());
         }
         void awaitIdle() throws Exception {
             var executor = (ThreadPoolExecutor) get(manager, "executor");

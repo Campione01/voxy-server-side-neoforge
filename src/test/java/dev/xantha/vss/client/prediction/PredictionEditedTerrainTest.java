@@ -230,9 +230,7 @@ class PredictionEditedTerrainTest {
         var entered = new CountDownLatch(1); var release = new CountDownLatch(1);
         try (var manager = manager(sampler(new AtomicInteger()))) {
             java.util.concurrent.ThreadPoolExecutor workers = field(manager, "executor");
-            var constructor = PredictionTileManager.PredictionTask.class.getDeclaredConstructor(int.class, long.class, Runnable.class);
-            constructor.setAccessible(true);
-            workers.execute(constructor.newInstance(Integer.MIN_VALUE, 0L, (Runnable) () -> {
+            workers.execute(new PredictionTileManager.PredictionTask(null, Integer.MIN_VALUE, 0D, () -> {
                 entered.countDown(); try { release.await(10, TimeUnit.SECONDS); }
                 catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
             }));
