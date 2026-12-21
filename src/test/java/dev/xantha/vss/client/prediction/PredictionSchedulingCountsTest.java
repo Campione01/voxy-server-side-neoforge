@@ -87,6 +87,7 @@ class PredictionSchedulingCountsTest {
                     + " denied[1024-2048]=0/0/2|0/0/0 denied[>=2048]=0/1/0|0/0/0"), first);
             assertTrue(first.contains("parentSwap(eligible/preferred/queued/continuationBlocked)=1/1/0/0"), first);
             assertTrue(first.contains("parentLoansExpired=1"), first);
+            assertTrue(first.contains("gate(buildSlot/bytes/cpu)=0/5/2"),first);
             var next = rings.getLast();
             assertEquals(4, next.split("=0/0/0[|]0/0/0", -1).length - 1, next);
             assertTrue(next.contains("parentSwap(eligible/preferred/queued/continuationBlocked)=0/0/0/0"), next);
@@ -98,5 +99,60 @@ class PredictionSchedulingCountsTest {
             VSSClientConfig.CONFIG = saved;
             PredictionCacheTestFiles.awaitBackgroundClose();
         }
+    }
+
+    @Test void elapsedWaitBelongsToExactlyOneGateUntilPublication() {
+        var clock=new PredictionTileManager.GridClock();
+        clock.candidate(2,1_000_000L);
+        clock.transition("BYTES",4_000_000L);
+        clock.transition("BYTES",5_000_000L);
+        clock.transition("CPU",9_000_000L);
+        clock.transition(null,11_000_000L);
+        clock.finish(20_000_000L);
+        clock.transition("QUEUE",23_000_000L);
+        String line=clock.summary(30_000_000L,0);
+        assertTrue(line.contains("gridWaitMs={TURN=3, BYTES=5, CPU=2}"),line);
+        assertTrue(line.contains("rank=2"),line);
+        assertTrue(line.contains("eligibleMs=1"),line);
+        assertTrue(line.contains("publishedMs=20"),line);
+    }
+
+    @Test void gridLimitAndByteFailuresAreSeparateAndOptIn() {
+        var saved=VSSClientConfig.CONFIG;
+        var config=new VSSClientConfig();
+        VSSClientConfig.CONFIG=config;
+        try {
+            var pool=new PredictionSuspendedSamples();
+            var cpu=PredictionCpuBudget.fixed(1);
+            var memory=new PredictionMemoryBudget(1,0,()->Long.MAX_VALUE,System::nanoTime);
+            var grid=new ClientColumnSample[1];
+            config.farDiagnostics=false;
+            assertNull(pool.reserveGrid(cpu,memory,grid,false));
+            assertEquals("{}",pool.drainCapacity());
+            config.farDiagnostics=true;
+            assertNull(pool.reserveGrid(cpu,memory,grid,false));
+            assertNull(pool.reserveGrid(cpu,memory,grid,true));
+            assertTrue(cpu.reserveGrid(false));
+            assertNull(pool.reserveGrid(cpu,memory,grid,false));
+            cpu.releaseGrid(false);
+            assertEquals("{heapBytes=1, farLimit=1, gridLimit=1}",pool.drainCapacity());
+            assertEquals("{}",pool.drainCapacity());
+        } finally { VSSClientConfig.CONFIG=saved; }
+    }
+
+    @Test void workerSlotRefusalHasItsOwnPressureSample() throws Exception {
+        var saved=VSSClientConfig.CONFIG;
+        var config=new VSSClientConfig();
+        config.farDiagnostics=true;
+        VSSClientConfig.CONFIG=config;
+        try (var m=manager(null,new AtomicInteger())) {
+            invoke(m,"budgetGate",key(0,3),m.layout(),Stage.TERRAIN,Wait.MEMORY,true);
+            var counts=get(m,"schedulingCounts");
+            var line=invoke(counts,"drain",null,System.nanoTime()).toString();
+            assertTrue(line.contains("gate(buildSlot/bytes/cpu)=1/0/0"),line);
+            assertTrue(line.contains("BUILD_SLOT"),line);
+            assertTrue(line.contains("workspaceMiB=") && line.contains("farWaiting=")
+                    && line.contains("gcTotalMs="),line);
+        } finally { VSSClientConfig.CONFIG=saved; }
     }
 }

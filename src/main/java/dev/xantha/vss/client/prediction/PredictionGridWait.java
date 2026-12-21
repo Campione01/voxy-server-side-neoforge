@@ -2,6 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.config.VSSClientConfig;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.*;
@@ -68,7 +69,10 @@ final class PredictionGridWait {
         return x == c.x && z == c.z ? c.reader.read(cache,x,z,c.index,c.surrender) : null;
     }
 
-    record Notice(Object raw, String status, long id, long context, long key, long generation) {
+    record Notice(Object raw, String status, long id, long context, long key, long generation, Long notifiedNanos) {
+        Notice(Object raw, String status, long id, long context, long key, long generation) {
+            this(raw,status,id,context,key,generation,null);
+        }
         boolean matches(Notice ticket) {
             return id == ticket.id && context == ticket.context && key == ticket.key
                     && generation == ticket.generation;
@@ -162,7 +166,19 @@ final class PredictionGridWait {
     final LongAdder yielded = new LongAdder(), resumed = new LongAdder(), timedOut = new LongAdder(),
             stale = new LongAdder(), failed = new LongAdder(), refused = new LongAdder();
     final AtomicBoolean notified = new AtomicBoolean();
-    PredictionGridWait(Producer producer) { this.producer = producer; }
+    private final LongSupplier clock;
+    private final Consumer<String> report;
+    PredictionGridWait(Producer producer) { this(producer,System::nanoTime,VSSLogger::warn); }
+    PredictionGridWait(Producer producer, LongSupplier clock, Consumer<String> report) {
+        this.producer = producer;
+        this.clock = clock;
+        this.report = report;
+    }
+
+    private static boolean diagnostics() {
+        var config = VSSClientConfig.CONFIG;
+        return config != null && config.farDiagnostics;
+    }
 
     record Stamp(PredictionTileKey key, ClientTerrainSampler sampler, VssLodLayout layout,
                  long navigation, long revision, long capture, int settings,
@@ -173,10 +189,25 @@ final class PredictionGridWait {
         final long id = IDS.incrementAndGet();
         final AtomicReference<Notice> terminal = new AtomicReference<>();
         private final AtomicBoolean notified;
-        Mailbox(AtomicBoolean notified) { this.notified = notified; }
-        @Override public void accept(Notice notice) {
-            if (notice != null && notice.id == id && terminal.compareAndSet(null, notice)) notified.set(true);
+        private final LongSupplier clock;
+        Mailbox(AtomicBoolean notified) { this(notified,null); }
+        Mailbox(AtomicBoolean notified, LongSupplier clock) {
+            this.notified = notified;
+            this.clock = clock;
         }
+        @Override public void accept(Notice notice) {
+            if (notice == null || notice.id != id) return;
+            // Publish the timestamp in the same CAS as the notice, including a callback inside subscribe.
+            if (clock != null && diagnostics()) notice = new Notice(notice.raw,notice.status,notice.id,
+                    notice.context,notice.key,notice.generation,clock.getAsLong());
+            if (terminal.compareAndSet(null, notice)) notified.set(true);
+        }
+    }
+
+    private static final class Timing {
+        final long submitted;
+        Long released, ready;
+        Timing(long submitted) { this.submitted = submitted; }
     }
 
     static final class Ticket {
@@ -188,6 +219,7 @@ final class PredictionGridWait {
         final ClientColumnSample[] samples;
         final PredictionSuspendedSamples.Hold hold;
         Notice subscription;
+        private Timing timing;
         boolean released, ready, fallback;
         Ticket(Stamp stamp, long enqueue, int priority, boolean renderer, int index, Ticket prior,
                ClientColumnSample[] samples, PredictionSuspendedSamples.Hold hold, Mailbox mailbox) {
@@ -241,6 +273,7 @@ final class PredictionGridWait {
     }
     void discard(Ticket t) {
         t.hold.close();
+        settle(t,false);
         if (!t.fallback) detach(t,false);
         stale.increment();
     }
@@ -248,6 +281,30 @@ final class PredictionGridWait {
         synchronized (this) { lost.clear(); }
         while (!parked.isEmpty()) cancel(parked.keySet().iterator().next());
         notified.set(false);
+    }
+
+    // The manager releases build resources even when the ticket is already obsolete.
+    void released(Ticket t) {
+        if (t.timing != null && diagnostics()) t.timing.released = clock.getAsLong();
+    }
+
+    // Only the manager settles a pending subscription. A synchronous claim never parks a grid.
+    private void settle(Ticket t, boolean taken) {
+        var timing = t.timing;
+        if (timing == null) return;
+        t.timing = null;
+        if (!diagnostics()) return;
+        var notice = t.fallback ? null : t.result();
+        long end = clock.getAsLong();
+        var key = t.stamp.key();
+        report.accept("VSS grid wait: ticketId=" + t.mailbox.id + " dimension=" + key.dimension().location()
+                + " key=" + key.tileX() + "/" + key.tileZ() + "/" + key.lod()
+                + " status=" + (t.fallback ? "TIMEOUT" : notice == null ? "PENDING" : notice.status)
+                + " submitNanos=" + timing.submitted + " releaseNanos=" + timing.released
+                + " notifyNanos=" + (notice == null ? null : notice.notifiedNanos)
+                + " readyNanos=" + timing.ready + " takeNanos=" + (taken ? end : null)
+                + " cancelNanos=" + (taken ? null : end)
+                + " readyQueueNanos=" + (timing.ready == null ? null : end - timing.ready));
     }
 
     // Owner sweep. RELEASED is set only after pending and every build resource have gone.
@@ -262,6 +319,8 @@ final class PredictionGridWait {
             detach(t,true);
         }
         t.ready = true;
+        if (t.timing != null && notice != null && "READY".equals(notice.status) && diagnostics())
+            t.timing.ready = clock.getAsLong();
         return true;
     }
 
@@ -274,6 +333,7 @@ final class PredictionGridWait {
         }
         parked.remove(stamp.key());
         t.hold.close();
+        settle(t,true);
         resumed.increment();
         return t;
     }
@@ -351,12 +411,14 @@ final class PredictionGridWait {
             var hold = pool.reserveGrid(cpu,memory,grid,far);
             if (hold == null) { refused.increment(); return null; }
             try {
-                var mailbox = new Mailbox(notified);
+                var mailbox = new Mailbox(notified,diagnostics() ? clock : null);
                 var ticket = new Ticket(stamp,enqueue,priority,renderer,index,prior,grid,hold,mailbox);
                 Object[] tile = new Object[1];
+                long submitted = mailbox.clock == null ? 0L : clock.getAsLong();
                 Notice result = producer.subscribe(request,mailbox.id,mailbox,surrender,value -> tile[0] = value);
                 switch (result.status) {
                     case "PENDING" -> {
+                        if (mailbox.clock != null) ticket.timing = new Timing(submitted);
                         ticket.subscription = result;
                         next = ticket;
                         throw new Yield();

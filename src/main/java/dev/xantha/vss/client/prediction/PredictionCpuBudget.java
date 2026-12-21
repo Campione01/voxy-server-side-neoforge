@@ -45,11 +45,20 @@ public final class PredictionCpuBudget {
     private int waitingGrids, farGrids;
 
     synchronized boolean reserveGrid(boolean far) {
+        return reserveGridResult(far)==null;
+    }
+
+    synchronized String reserveGridResult(boolean far) {
         int cap = Math.min(8, limit());
-        if (waitingGrids >= cap || far && farGrids >= Math.min(2, cap/2)) return false;
+        if (waitingGrids >= cap) return "gridLimit";
+        if (far && farGrids >= Math.min(2, cap/2)) return "farLimit";
         waitingGrids++;
         if (far) farGrids++;
-        return true;
+        return null;
+    }
+
+    synchronized int farWaiting() {
+        return farGrids;
     }
 
     synchronized boolean allowColdTransfer(boolean far) {

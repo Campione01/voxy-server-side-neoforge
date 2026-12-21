@@ -201,6 +201,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private void markDirty(PredictionTileKey key) { markDirty(key,"settings-or-refresh"); }
     private void markDirty(PredictionTileKey key,String reason) {
         bareGrids.remove(key);
+        var interrupted=watched(key);
+        if (interrupted!=null) interrupted.waiting("INVALIDATED",System.nanoTime());
         if (gridWait != null) gridWait.cancel(key);
         discardPreview(key, reason);
         derivedRefresh.remove(key);
@@ -357,6 +359,8 @@ public final class PredictionTileManager implements AutoCloseable {
         waits.defer(key, stage, reason);
         var watch = watched(key);
         if (watch != null) watch.deferred(reason);
+        if (watch!=null && stage==Stage.TERRAIN && reason!=Wait.MEMORY && reason!=Wait.CPU
+                && reason!=Wait.IN_FLIGHT) watch.waiting(reason.name(),System.nanoTime());
         return Admission.DEFERRED;
     }
 
@@ -415,6 +419,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
     private final Map<PredictionTileKey,BareGrid> bareGrids = new java.util.HashMap<>();
     private final ArrayList<BareGrid> gridOrder = new ArrayList<>();
+    private PredictionTileKey ordinaryWinner;
     private long ordinaryTurns, nextGridTurn;
     private int gridCursor;
     private long gridNavigation, gridRevision;
@@ -457,6 +462,25 @@ public final class PredictionTileManager implements AutoCloseable {
         bareGrids.clear();
         for (var gap:gridOrder) bareGrids.put(gap.key(),gap);
         gridOrder.sort(null);
+        if (!watchedTiles.isEmpty() && VSSClientConfig.CONFIG.farDiagnostics) {
+            for (var entry:watchedTiles.entrySet()) {
+                var key=entry.getKey();
+                if (pending.contains(key) || ready.containsKey(key)) continue;
+                var watch=entry.getValue();
+                var gap=bareGrids.get(key);
+                if (gridWait!=null && gridWait.parked.containsKey(key)) continue;
+                if (gap!=null) {
+                    watchDemand(key,now);
+                    watch.rank(java.util.Collections.binarySearch(gridOrder,gap)+1,now);
+                } else if (watch.demand!=0) {
+                    watch.rank(-1,now);
+                    if (!effectivelyDesired(key) || voxyOwnedTiles.contains(key)
+                            || classifyView(key)!=PredictionWorkView.VISIBLE) watch.waiting(null,now);
+                    else if (!terrainParentReady(key)) watch.waiting("PARENT",now);
+                    else if (scheduledOccluded.contains(key)) watch.waiting("OCCLUDED",now);
+                }
+            }
+        }
         gridCursor=0;
     }
 
@@ -480,6 +504,8 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             if (pending.contains(key) || !terrainParentReady(key) || !retryReady(key)
                     || captureHandoff.blocked(key)) continue;
+            var observed=watched(key);
+            if (observed!=null) observed.waiting("TURN",System.nanoTime());
             long before=generationEnqueues;
             var result=enqueue(key,cx,cz,false,false);
             if (result==Admission.DEFERRED) continue;
@@ -488,6 +514,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 gridCursor=0;
                 if (generationEnqueues!=before) {
                     nextGridTurn=ordinaryTurns+4;
+                    if (observed!=null && observed.clock.borrowedAt==0) observed.clock.borrowedAt=System.nanoTime();
                     chargeOrdinary();
                 }
             }
@@ -1403,7 +1430,59 @@ public final class PredictionTileManager implements AutoCloseable {
     }
     // Only point/LOD intersections are indexed. The manager owns demand and admission,
     // the pending key gives one worker exclusive use of the phase clock.
+    // Integrate the last observed admission state, never the number of retries.
+    // Active execution and time outside demand are not queue time.
+    static final class GridClock {
+        private final Map<String,Long> totals=new java.util.LinkedHashMap<>();
+        private long changed,eligible,exchanged,published,borrowedAt;
+        private String reason;
+        private int rank=-1;
+        private PredictionTileKey winner;
+        private long winnerTurn;
+
+        void transition(String next,long now) {
+            if (published!=0 || Objects.equals(next,reason)) return;
+            if (reason!=null) totals.put(reason,totals.getOrDefault(reason,0L)+Math.max(0,now-changed));
+            changed=now;
+            reason=next;
+        }
+
+        void candidate(int position,long now) {
+            rank=position;
+            if (eligible==0 && position>0) eligible=now;
+            transition(position>0?"TURN":"NOT_SELECTED",now);
+        }
+
+        void finish(long now) {
+            transition(null,now);
+            if (published==0) published=now;
+        }
+
+        String summary(long now,long origin) {
+            var elapsed=new java.util.LinkedHashMap<>(totals);
+            if (reason!=null) elapsed.put(reason,elapsed.getOrDefault(reason,0L)+Math.max(0,now-changed));
+            for (var entry:elapsed.entrySet()) entry.setValue(entry.getValue()/1_000_000);
+            return " gridWaitMs="+elapsed+" gridState="+(reason==null?"-":reason)
+                    +" rank="+rank+" turn="+winnerTurn+" winner="+(winner==null?"-":
+                    winner.tileX()+"/"+winner.tileZ()+"/"+winner.lod())
+                    +" eligibleMs="+WatchedTile.ms(eligible,origin)
+                    +" exchangeMs="+WatchedTile.ms(exchanged,origin)
+                    +" directMs="+WatchedTile.ms(borrowedAt,origin)
+                    +" publishedMs="+WatchedTile.ms(published,origin);
+        }
+    }
+
     private static final class WatchedTile {
+        final GridClock clock=new GridClock();
+        synchronized void waiting(String reason,long now) { clock.transition(reason,now); }
+        synchronized void published(long now) { clock.finish(now); }
+        synchronized void exchanged(long now) { if (clock.exchanged==0) clock.exchanged=now; }
+        synchronized void rank(int position,long now) { if (clock.published==0) clock.candidate(position,now); }
+        synchronized void won(PredictionTileKey winner,long turn) {
+            if (clock.published!=0 || clock.rank<1) return;
+            clock.winner=winner;
+            clock.winnerTurn=turn;
+        }
         private final int[] refusals = new int[Wait.values().length];
         private final StringBuilder areas = new StringBuilder();
         private long demand, cacheQueued, queued, terrainStarted, terrainPublished, started, lastStart, display, firstDecorated;
@@ -1436,7 +1515,11 @@ public final class PredictionTileManager implements AutoCloseable {
         private String previous, lastRegion="-/-", weather="-/-", snow="-/-", commit="-/-";
 
         void deferred(Wait reason) { refusals[reason.ordinal()]++; }
-        synchronized void startTerrain() { if (terrainStarted==0) terrainStarted=System.nanoTime(); }
+        synchronized void startTerrain() {
+            long now=System.nanoTime();
+            if (terrainStarted==0) terrainStarted=now;
+            clock.transition(null,now);
+        }
         private static long threadTime() {
             return CPU_TIMES.isCurrentThreadCpuTimeSupported() && CPU_TIMES.isThreadCpuTimeEnabled()
                     ? CPU_TIMES.getCurrentThreadCpuTime() : -1;
@@ -1491,6 +1574,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         +" bareSinceMs="+ms(since,origin)+" paidMs=";
                 for(int i=0;i<paid;i++) row+=(i==0?"":"/")+ms(paidAt[i],origin);
             }
+            row+=clock.summary(System.nanoTime(),origin);
             if (row.equals(previous)) return "";
             previous=row;
             String change=" {watch="+key.tileX()+"/"+key.tileZ()+"/"+key.lod()+row+" segmentAreas="+areas+"}";
@@ -1509,11 +1593,15 @@ public final class PredictionTileManager implements AutoCloseable {
     }
     private void watchDemand(PredictionTileKey key,long now) {
         var watch=watched(key);
-        if (watch!=null && watch.demand==0) watch.demand=now;
+        if (watch!=null && watch.demand==0) {
+            watch.demand=now;
+            watch.waiting("NOT_SELECTED",now);
+        }
     }
     private void watchQueued(PredictionTileKey key,boolean cache,long now) {
         var watch=watched(key);
         if (watch==null) return;
+        watch.waiting(cache?"CACHE":"QUEUE",now);
         if (cache && watch.cacheQueued==0) watch.cacheQueued=now;
         if (!cache && watch.queued==0) watch.queued=now;
     }
@@ -1646,6 +1734,29 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private final class SchedulingCounts {
+        private final List<java.lang.management.GarbageCollectorMXBean> collectors =
+                java.lang.management.ManagementFactory.getGarbageCollectorMXBeans();
+        private long slotDenials, byteDenials, cpuDenials;
+        private String lastPressure="none";
+        private long lastPressureAt;
+
+        synchronized void gate(boolean slot, Wait reason, PredictionTileKey key) {
+            if (reason==Wait.CPU) cpuDenials++;
+            else if (slot) slotDenials++;
+            else byteDenials++;
+            // Sample at a refusal, never per scan or per tile.
+            long now=System.nanoTime();
+            if (lastPressureAt!=0 && now-lastPressureAt<1_000_000_000L) return;
+            lastPressureAt=now;
+            long gcMillis=0;
+            for (var collector:collectors) gcMillis+=Math.max(0L,collector.getCollectionTime());
+            lastPressure=key.tileX()+"/"+key.tileZ()+"/"+key.lod()+"/"
+                    +(reason==Wait.CPU?"CPU":slot?"BUILD_SLOT":"BYTES")
+                    +" atNanos="+now+" "+memoryBudget.budgetSummary()
+                    +" workspaceMiB="+memoryBudget.workspaceMiB()+" farWaiting="+cpuBudget.farWaiting()
+                    +" gcTotalMs="+gcMillis;
+        }
+
         private final long[][] refusals = new long[4][6];
         private final java.util.LinkedHashMap<PredictionTileKey, DirtyInterval> dirtySince = new java.util.LinkedHashMap<>();
         private final Map<String, Integer> discards = new java.util.LinkedHashMap<>();
@@ -1741,6 +1852,12 @@ public final class PredictionTileManager implements AutoCloseable {
                             describe(first.getKey(), first.getValue(), activeAge))
                     .append("}, longestEnded={").append(longestEnded)
                     .append("}, previewDiscardReasons=").append(discards);
+            text.append(", gate(buildSlot/bytes/cpu)=").append(slotDenials).append('/')
+                    .append(byteDenials).append('/').append(cpuDenials)
+                    .append(" capacity=").append(suspendedSamples.drainCapacity())
+                    .append(" lastPressureSample={").append(lastPressure).append("}");
+            slotDenials=byteDenials=cpuDenials=lastPressureAt=0;
+            lastPressure="none";
             longestEnded = "none";
             discards.clear();
             eligible = preferred = exchanged = swapBlocked = slotBlocked = maxDirtyNanos = expired = 0;
@@ -1761,8 +1878,16 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void recordBudgetRefusal(PredictionTileKey key, VssLodLayout grid, Stage stage, Wait reason) {
+        budgetGate(key,grid,stage,reason,false);
+    }
+
+    private void budgetGate(PredictionTileKey key,VssLodLayout grid,Stage stage,Wait reason,boolean slot) {
         var counts = schedulingCounts();
-        if (counts != null) counts.refused(key, FarRings.ringIndex(key, grid, cameraBlockX, cameraBlockZ), stage, reason);
+        if (counts==null) return;
+        counts.refused(key, FarRings.ringIndex(key, grid, cameraBlockX, cameraBlockZ), stage, reason);
+        counts.gate(slot,reason,key);
+        var watch=watched(key);
+        if (watch!=null) watch.waiting(slot?"BUILD_SLOT":reason==Wait.CPU?"CPU":"BYTES",System.nanoTime());
     }
 
     private void recordContinuationBlock() {
@@ -2016,6 +2141,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private void chargeOrdinary() {
         nearGenerationAdmissions++;
         ordinaryTurns++;
+        if (ordinaryWinner!=null && !watchedTiles.isEmpty() && VSSClientConfig.CONFIG.farDiagnostics)
+            for (var watch:watchedTiles.values()) watch.won(ordinaryWinner,ordinaryTurns);
     }
 
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
@@ -3278,6 +3405,8 @@ public final class PredictionTileManager implements AutoCloseable {
             if (System.nanoTime() >= until) { gridWait.notified.set(true); break; }
             var key = ticket.stamp.key();
             if (!gridCurrent(ticket.stamp)) {
+                var expired=watched(key);
+                if (expired!=null) expired.waiting(null,System.nanoTime());
                 gridWait.cancel(key);
                 continue;
             }
@@ -3285,6 +3414,8 @@ public final class PredictionTileManager implements AutoCloseable {
             if (!ticket.fallback) {
                 var status = ticket.result().status();
                 if (!"READY".equals(status)) {
+                    var withdrawn=watched(key);
+                    if (withdrawn!=null) withdrawn.waiting(null,System.nanoTime());
                     gridWait.cancel(key);
                     if ("FAILED".equals(status)) {
                         gridWait.failed.increment();
@@ -3294,6 +3425,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     continue;
                 }
             }
+            var watch=watched(key);
+            if (watch!=null) watch.waiting("RESUME",System.nanoTime());
             // Return to the original terrain queues. Never grant a callback a
             // generation slot or turn a partial grid into a surface handoff.
             if (ticket.renderer && voxyDetail(key)) {
@@ -3310,10 +3443,14 @@ public final class PredictionTileManager implements AutoCloseable {
     private synchronized void releaseGrid(PredictionGridWait.Ticket ticket) {
         var key = ticket.stamp.key();
         gridWait.yielded.increment();
+        gridWait.released(ticket);
+        var watch=watched(key);
         if (!gridCurrent(ticket.stamp)) {
+            if (watch!=null) watch.waiting(null,System.nanoTime());
             gridWait.discard(ticket);
         } else {
             ticket.released = true;
+            if (watch!=null) watch.waiting("NOTIFY",System.nanoTime());
             gridWait.parked.put(key,ticket);
             gridWait.notified.set(true);
         }
@@ -3887,6 +4024,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 boolean invalidated = dirtyTiles.contains(tile.key());
                 if (!publishTileLocked(tile,reservation,revision,captureEpoch,surface,refreshAncestors,stored,error)) return false;
                 if (watch!=null && !surface && watch.terrainPublished==0) watch.terrainPublished=System.nanoTime();
+                if (watch!=null && !surface) watch.published(watch.terrainPublished);
                 if (turn!=null) canopyWork.published(turn.ring);
                 if (!sameDisplay) {
                     if (restoring) restoredSnow.add(tile.key());
@@ -5883,6 +6021,8 @@ public final class PredictionTileManager implements AutoCloseable {
             var result = enqueue(preferred,centerChunkX,centerChunkZ,surface,false);
             if (result==Admission.QUEUED) {
                 if (counts != null) counts.exchanged++;
+                var selected=watched(preferred);
+                if (selected!=null) selected.exchanged(System.nanoTime());
                 if (surface) {
                     ordinaryPreviewTurn=true;
                     queueCanopy(key);
@@ -6528,17 +6668,22 @@ public final class PredictionTileManager implements AutoCloseable {
                             key.tileZ() * span, span, 1,
                             () -> captureCurrent(key, captureEpoch, revision));
                 }
+                boolean noBuilder;
                 synchronized (this) {
                     // Tasks already queued must honor the same workspace handoff.
                     if (reclaimAdmissionTarget != null && !key.equals(reclaimAdmissionTarget)) return;
-                    reservation = cacheOnly ? memoryBudget.tryReserveRestore()
-                            : memoryBudget.tryReserveBuild(surface ? PredictionMemoryBudget.BuildKind.SURFACE
-                            : PredictionMemoryBudget.BuildKind.TERRAIN);
+                    synchronized (memoryBudget) {
+                        reservation = cacheOnly ? memoryBudget.tryReserveRestore()
+                                : memoryBudget.tryReserveBuild(surface ? PredictionMemoryBudget.BuildKind.SURFACE
+                                : PredictionMemoryBudget.BuildKind.TERRAIN);
+                        noBuilder = reservation==null && !cacheOnly && VSSClientConfig.CONFIG.farDiagnostics
+                                && memoryBudget.activeBuildCount()>=memoryBudget.buildLimit();
+                    }
                     if (reservation != null && key.equals(reclaimAdmissionTarget)) reclaimAdmissionTarget = null;
                 }
                 if (reservation == null) {
-                    recordBudgetRefusal(key, tileLayout, cacheOnly ? Stage.CACHE : surface ? Stage.SURFACE : Stage.TERRAIN,
-                            Wait.MEMORY);
+                    budgetGate(key, tileLayout, cacheOnly ? Stage.CACHE : surface ? Stage.SURFACE : Stage.TERRAIN,
+                            Wait.MEMORY,noBuilder);
                     detailEvent(key,"memory-budget");admissionReasons[ADMIT_NO_RESERVATION].increment();
                     return;
                 }
@@ -7063,6 +7208,8 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             }, cpuReservation, buildSlots, this));
             if (!surface && resume == null) watchQueued(key,cacheOnly,enqueueNanos);
+            if (!cacheOnly && resume==null && !watchedTiles.isEmpty() && VSSClientConfig.CONFIG.farDiagnostics)
+                ordinaryWinner=key;
             if (!cacheOnly && resume == null) generationEnqueues++;
             if (surface) {
                 surfaceHandoffs.remove(key);
