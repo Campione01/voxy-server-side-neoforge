@@ -119,6 +119,29 @@ class PredictionColumnVolumeTest {
         assertEquals(Integer.MAX_VALUE, edge.top(0));
     }
 
+    @Test void copiesAreEqualDistinctObjectsThatShareTheirArrays() throws Exception {
+        for (var volume : java.util.List.of(PredictionColumnVolume.empty(),
+                new PredictionColumnVolume(new int[]{-64,-32,1,0, -32,-20,2,1, 10,12,3,2}),
+                new PredictionColumnVolume(new int[]{-2048,-32,1,0, 10,4000,3,2}))) {
+            var copy = volume.copy();
+            assertNotSame(volume, copy);
+            assertEquals(volume, copy);
+            assertEquals(volume.hashCode(), copy.hashCode());
+            assertEquals(volume.size(), copy.size());
+            for (int i = 0; i < volume.size(); i++) {
+                assertEquals(volume.bottom(i), copy.bottom(i));
+                assertEquals(volume.top(i), copy.top(i));
+                assertEquals(volume.block(i), copy.block(i));
+                assertEquals(volume.fluid(i), copy.fluid(i));
+            }
+            for (String name : new String[]{"words", "blocks"}) {
+                var field = PredictionColumnVolume.class.getDeclaredField(name);
+                field.setAccessible(true);
+                assertSame(field.get(volume), field.get(copy));
+            }
+        }
+    }
+
     @Test void highestSolidPreservesCavitiesWaterAndEmptyColumns() {
         var empty = PredictionColumnVolume.empty();
         assertEquals(-1, empty.highestSolid());
