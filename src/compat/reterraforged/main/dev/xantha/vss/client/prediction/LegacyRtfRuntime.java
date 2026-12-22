@@ -93,8 +93,11 @@ final class LegacyRtfRuntime {
                 int batchCount = (int) invoke(config, read, "batchCount");
                 boolean queue = (int) invoke(load(loader, "concurrent.ThreadPools"), null, "availableProcessors") > 4;
                 Object context = generatorContext(load(loader, "world.worldgen.GeneratorContext"), preset, noises, (int) seed, tileSize, batchCount, queue);
+                String hydrology = hydrology(context, preset);
                 VSSLogger.info("Legacy RTF prediction context: seedInt=" + (int) seed + ", tileSize=" + tileSize
-                        + ", batchCount=" + batchCount + ", queue=" + queue);
+                        + ", batchCount=" + batchCount + ", queue=" + queue + ", hydrology=" + hydrology);
+                if (hydrology.equals(HYDROLOGY_WITHOUT_OVERLAY)) VSSLogger.warn("This world has RTF's REALISTIC hydrology, but no level of this game "
+                        + "process holds it (a remote server keeps it to itself): predicted terrain shows none of its rivers and lakes");
                 return context;
             }
         });
@@ -137,6 +140,25 @@ final class LegacyRtfRuntime {
             return factory.invoke(null, preset, noises, seed, tileSize, batchCount, queue);
         } catch (ReflectiveOperationException failure) {
             throw LegacyRtfInitialization.failure("RTF generator context could not be built: " + cause(failure));
+        }
+    }
+
+    static final String HYDROLOGY_WITHOUT_OVERLAY = "REALISTIC without overlay";
+
+    /** For the log: "none" before RTF 0.0.9, the preset's mode, or that RTF found no overlay for a REALISTIC preset. */
+    static String hydrology(Object context, Object preset) {
+        Method overlay;
+        try {
+            overlay = context.getClass().getMethod("fluvialOverlay");
+        } catch (NoSuchMethodException earlierRelease) {
+            return "none";
+        }
+        try {
+            Object rivers = preset.getClass().getMethod("rivers").invoke(preset);
+            String mode = String.valueOf(rivers.getClass().getField("hydrologyMode").get(rivers));
+            return mode.equals("REALISTIC") && overlay.invoke(context) == null ? HYDROLOGY_WITHOUT_OVERLAY : mode;
+        } catch (ReflectiveOperationException unreadable) {
+            return "unknown, " + cause(unreadable);
         }
     }
 

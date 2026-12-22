@@ -264,6 +264,24 @@ class LegacyRtfRuntimeTest {
         return new RegistryAccess.ImmutableRegistryAccess(List.of(presets, noises, density));
     }
 
+    private static void assertTheLogNamesTheHydrology(Object context, Object preset) throws Exception {
+        if (java.util.Arrays.stream(context.getClass().getMethods()).noneMatch(method -> method.getName().equals("fluvialOverlay"))) {
+            assertEquals("none", LegacyRtfRuntime.hydrology(context, preset), "a release before 0.0.9");
+            return;
+        }
+        assertEquals("FLAT", LegacyRtfRuntime.hydrology(context, preset));
+        Object rivers = preset.getClass().getMethod("rivers").invoke(preset);
+        var mode = rivers.getClass().getField("hydrologyMode");
+        Object flat = mode.get(rivers);
+        try {
+            mode.set(rivers, mode.getType().getField("REALISTIC").get(null));
+            assertEquals(LegacyRtfRuntime.HYDROLOGY_WITHOUT_OVERLAY, LegacyRtfRuntime.hydrology(context, preset),
+                    "no server level of this process registered an overlay");
+        } finally {
+            mode.set(rivers, flat);
+        }
+    }
+
     @Test
     @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
     void reTerraForgedStateInitializesFromSnapshotRegistriesAsItsOwnInitializerWould() throws Exception {
@@ -311,6 +329,7 @@ class LegacyRtfRuntimeTest {
             }
             assertTrue(generatorContext.isInstance(fallback));
             contexts.add(fallback);
+            assertTheLogNamesTheHydrology(context, preset);
             var predicted = FreeTerraForgedDensity.map(context, mapped.getFirst()).finalDensity();
             var reference = FreeTerraForgedDensity.map(own, mapped.getFirst()).finalDensity();
             var fromFallback = FreeTerraForgedDensity.map(fallback, mapped.getFirst()).finalDensity();
