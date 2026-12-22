@@ -1,0 +1,208 @@
+package dev.xantha.vss.client.prediction;
+
+import static dev.xantha.vss.client.prediction.PredictionPlanningTestSupport.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+import dev.xantha.vss.api.VoxelColumnData;
+import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
+import dev.xantha.vss.common.PositionUtil;
+import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.config.VSSClientConfig;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.util.*;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.Level;
+import org.junit.jupiter.api.*;
+
+/** Terrain input that is not decided yet, such as river hydrology, gives the worker back and costs no finished work. */
+@SuppressWarnings("unchecked")
+class PredictionInputDeferralTest {
+    private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
+
+    private interface Waits { Long nanos(int x, int z); }
+
+    private static final class Rivers extends ClientTerrainSampler {
+        final List<Long> gridReads = Collections.synchronizedList(new ArrayList<>());
+        /** Null where the input of a column is decided, else how long it has been outstanding. */
+        volatile Waits waits = (x, z) -> null;
+        volatile boolean snowWaits;
+
+        Rivers() { super(42, new DimensionProfile(Level.OVERWORLD.location(), 42, -64, 384, "noise", "overworld", 77)); }
+
+        private ClientColumnSample column(int x, int z) {
+            Long waited = waits.nanos(x, z);
+            if (waited != null) throw PredictionWorkDeferred.awaiting(waited);
+            return PredictionVoxelFixtures.sample(64);
+        }
+
+        @Override public ClientColumnSample sample(int x, int z) { return column(x, z); }
+        @Override public ClientColumnSample samplePreview(int x, int z, int step) { return column(x, z); }
+        @Override boolean supportsLodGrid() { return true; }
+        @Override boolean sampleLodGridRequest(int x, int z, int step, int size, ClientColumnSample[] target,
+                                               boolean preview, BooleanSupplier valid) {
+            return FreeTerraForgedGrid.sample(x, z, step, size, size, target, 0, size, valid, (bx, bz) -> {
+                gridReads.add(PositionUtil.packPosition(bx, bz));
+                return column(bx, bz);
+            });
+        }
+        @Override List<String> cacheBiomes() { return List.of("minecraft:snowy_plains"); }
+        @Override boolean snowAt(int index, BlockPos pos) {
+            if (snowWaits) throw PredictionWorkDeferred.awaiting(0);
+            return true;
+        }
+    }
+
+    private final PredictionCpuBudget cpu = PredictionCpuBudget.fixed(1);
+    private final PredictionMemoryBudget memory = new PredictionMemoryBudget(
+            512L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1);
+    private final Rivers rivers = new Rivers();
+    private VSSClientConfig saved;
+    private PredictionTileManager manager;
+
+    @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
+
+    @BeforeEach void setup() throws Exception {
+        saved = VSSClientConfig.CONFIG;
+        VSSClientConfig.CONFIG = new VSSClientConfig();
+        manager = new PredictionTileManager(Level.OVERWORLD, rivers, memory, null, cpu);
+        set(manager, "unifiedVoxy", true);
+    }
+
+    @AfterEach void cleanup() {
+        manager.close();
+        VSSClientConfig.CONFIG = saved;
+    }
+
+    private Object call(String name, Object... args) throws Exception {
+        var method = Arrays.stream(PredictionTileManager.class.getDeclaredMethods())
+                .filter(m -> m.getName().equals(name) && m.getParameterCount() == args.length).findFirst().orElseThrow();
+        method.setAccessible(true);
+        return method.invoke(manager, args);
+    }
+
+    private PredictionTileKey demand() throws Exception {
+        var key = new PredictionTileKey(Level.OVERWORLD, 0, 0, manager.layout().levelCount() - 1);
+        ((Set<PredictionTileKey>) get(manager, "desiredKeys")).add(key);
+        ((Set<PredictionTileKey>) get(manager, "terrainLeaves")).add(key);
+        set(manager, "terrainTargets", Map.of(key, 32));
+        set(manager, "ordinaryTargets", Map.of(key, 32));
+        return key;
+    }
+
+    private void awaitWorker() throws Exception {
+        var workers = (ThreadPoolExecutor) get(manager, "executor");
+        long deadline = System.nanoTime() + 15 * SECOND;
+        while ((manager.pendingCount() != 0 || workers.getActiveCount() != 0 || !workers.getQueue().isEmpty())
+                && System.nanoTime() < deadline) Thread.sleep(5);
+        assertEquals(0, manager.pendingCount(), manager.surfaceDiagnostics());
+        assertEquals(0, workers.getActiveCount(), "a waiting tile must not hold a worker");
+        assertEquals(0, manager.failedTileCount());
+        assertEquals(0, memory.activeBuildCount());
+        assertTrue(cpu.diagnostics().contains("active=0,"), cpu.diagnostics());
+    }
+
+    private long count(String name) throws Exception { return ((AtomicLong) get(manager, name)).get(); }
+
+    @Test void retriesFollowTheWaitBetweenAQuarterAndTenSeconds() {
+        assertEquals(SECOND / 4, PredictionWorkDeferred.awaiting(0).retryNanos);
+        assertEquals(3 * SECOND, PredictionWorkDeferred.awaiting(3 * SECOND).retryNanos);
+        assertEquals(10 * SECOND, PredictionWorkDeferred.awaiting(60 * SECOND).retryNanos);
+        assertEquals(SECOND / 10, new PredictionWorkDeferred().retryNanos, "shared chunk work keeps its short retry");
+    }
+
+    @Test void gridFinishesTheOtherRegionsAndAsksAgainOnlyForTheMissingPoints() throws Exception {
+        rivers.waits = (x, z) -> x >> 6 == 1 && z >> 6 == 2 ? Long.valueOf(0) : x >> 6 == 3 && z >> 6 == 0 ? 5 * SECOND : null;
+        var target = new ClientColumnSample[18 * 18];
+        // Points every 16 blocks from -16 to 256: a waiting region holds 16 of them.
+        try (var scope = LegacyGridWait.install((cache, x, z, index, surrender) -> null)) {
+            var deferred = assertThrows(PredictionWorkDeferred.class,
+                    () -> rivers.sampleLodGridRequest(-16, -16, 16, 18, target, false, () -> true));
+            assertEquals(5 * SECOND, deferred.retryNanos, "the tile is complete only after its longest wait");
+            assertTrue(LegacyGridWait.active(), "the waiting column must be closed");
+        }
+        assertEquals(18 * 18 - 32, Arrays.stream(target).filter(Objects::nonNull).count());
+        assertEquals(18 * 18 - 30, rivers.gridReads.size(), "one read is enough to learn that a region waits");
+        rivers.gridReads.clear();
+        rivers.waits = (x, z) -> null;
+        assertTrue(rivers.sampleLodGridRequest(-16, -16, 16, 18, target, false, () -> true));
+        assertEquals(32, rivers.gridReads.size());
+        for (var sample : target) assertNotNull(sample);
+    }
+
+    @Test void waitingTileGivesItsWorkerBackAndLaterReadsOnlyWhatWasMissing() throws Exception {
+        var key = demand();
+        int middle = manager.layout().tileBlocks(key.lod()) / 2;
+        rivers.waits = (x, z) -> x >= middle ? 3 * SECOND : null;
+        assertEquals("QUEUED", call("enqueue", key, 0, 0).toString());
+        awaitWorker();
+        assertFalse(manager.hasReadyTiles());
+        assertEquals(1, count("inputDeferrals"));
+        assertEquals(0, count("contentionDeferrals"));
+        var retries = (Map<PredictionTileKey, Long>) get(manager, "deferredUntil");
+        long left = retries.get(key) - System.nanoTime();
+        assertTrue(left > SECOND && left <= 3 * SECOND, "retry in " + left);
+
+        var finished = new HashSet<Long>();
+        for (long point : rivers.gridReads) if (PositionUtil.unpackX(point) < middle) assertTrue(finished.add(point));
+        assertFalse(finished.isEmpty());
+        rivers.gridReads.clear();
+        rivers.waits = (x, z) -> null;
+        assertEquals("DEFERRED", call("enqueue", key, 0, 0).toString(), "the retry is not due");
+        retries.clear();
+        assertEquals("QUEUED", call("enqueue", key, 0, 0).toString());
+        awaitWorker();
+        var tile = manager.readyTiles().iterator().next();
+        assertEquals(key, tile.key());
+        assertFalse(rivers.gridReads.isEmpty());
+        for (long point : rivers.gridReads) assertTrue(PositionUtil.unpackX(point) >= middle, "a finished point was read again");
+        int grid = tile.cellAxis() + VssLodLayout.SAMPLE_MARGIN * 2;
+        assertEquals(grid * grid, finished.size() + rivers.gridReads.size());
+    }
+
+    @Test void waitingCaptureIsKeptAndRetriedWithoutAReport() throws Exception {
+        rivers.waits = (x, z) -> 4 * SECOND;
+        long column = PositionUtil.packPosition(0, 0);
+        var kept = (Map<Long, VoxelColumnData>) get(manager, "latestCaptures");
+        var retries = (Map<Long, Long>) get(manager, "captureRetryAfter");
+        var data = new VoxelColumnData(new VoxelColumnData.SectionData[0], 1, true);
+        // The lane runs on this thread, where the static mock can see what it logs.
+        set(manager, "captureDrainQueued", true);
+        assertTrue(manager.captureExactColumn(0, 0, data));
+        try (var log = mockStatic(VSSLogger.class)) {
+            call("drainCaptures");
+            log.verify(() -> VSSLogger.warn(anyString(), any()), never());
+        }
+        assertSame(data, kept.get(column));
+        long left = retries.get(column) - System.nanoTime();
+        assertTrue(left > 2 * SECOND && left <= 4 * SECOND, "retry in " + left);
+        assertTrue(cpu.diagnostics().contains("active=0,"), cpu.diagnostics());
+
+        rivers.waits = (x, z) -> null;
+        retries.clear();
+        call("drainCaptures");
+        assertTrue(kept.isEmpty());
+        assertEquals(0L, get(manager, "pendingCaptureBytes"));
+        assertNotNull(((PredictionCapturedTerrain) get(manager, "capturedTerrain")).exact(0, 0));
+    }
+
+    @Test void terrainIsPublishedWhileItsSnowWaits() throws Exception {
+        rivers.snowWaits = true;
+        var key = demand();
+        call("enqueue", key, 0, 0);
+        awaitWorker();
+        var tile = manager.readyTiles().iterator().next();
+        assertEquals(key, tile.key());
+        assertSame(tile.data().voxyTile, tile.data().displayTerrain());
+        assertEquals(Set.of(key), get(manager, "restoredSnow"));
+        rivers.snowWaits = false;
+        call("runRestoredSnow");
+        assertEquals(Set.of(), get(manager, "restoredSnow"));
+        assertNotSame(tile.data().voxyTile, tile.data().displayTerrain());
+    }
+}
