@@ -78,12 +78,12 @@ class RtfPreviewNoiseTest {
         return writer.toByteArray();
     }
 
-    @Test void previewsWaitForNoTileAndKeepTheirSurface() throws Exception { inGame(false); }
+    @Test void previewsWaitForNoTileAndKeepTheirSurface() throws Exception { inGame(Scene.class, "run", false); }
 
-    @Test void previewsWaitForNoTileAndKeepTheirSurfaceWithC2me() throws Exception { inGame(true); }
+    @Test void previewsWaitForNoTileAndKeepTheirSurfaceWithC2me() throws Exception { inGame(Scene.class, "run", true); }
 
-    /** Runs the scene with Minecraft, VSS and RTF loaded once more around the mixed classes. */
-    private static void inGame(boolean c2me) throws Exception {
+    /** Runs a static method of the scene with Minecraft, VSS and RTF loaded once more around the mixed classes. */
+    static void inGame(Class<?> scene, String method, boolean c2me) throws Exception {
         var path = new ArrayList<URL>();
         path.add(Path.of(System.getProperty("vss.reTerraForgedJar")).toUri().toURL());
         for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) path.add(Path.of(entry).toUri().toURL());
@@ -100,7 +100,7 @@ class RtfPreviewNoiseTest {
             }
         }) {
             thread.setContextClassLoader(loader);
-            var run = loader.loadClass(Scene.class.getName()).getDeclaredMethod("run");
+            var run = loader.loadClass(scene.getName()).getDeclaredMethod(method);
             run.setAccessible(true);
             run.invoke(null);
         } catch (InvocationTargetException failure) {

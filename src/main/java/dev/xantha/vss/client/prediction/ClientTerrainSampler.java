@@ -249,6 +249,9 @@ public class ClientTerrainSampler implements AutoCloseable {
         return surfaceMaterials == null ? sample : surfaceMaterials.resolve(sample, x, z, terrain);
     }
 
+    /** Top faces, in blocks, of the solid ground and of the water above it. */
+    record WaterColumn(int groundY, int waterY) { }
+
     ClientColumnSample resolvePreviewSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         return surfaceMaterials == null ? sample : surfaceMaterials.resolvePreview(sample, x, z, terrain);
     }

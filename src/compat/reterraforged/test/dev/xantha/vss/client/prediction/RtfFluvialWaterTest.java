@@ -143,12 +143,18 @@ class RtfFluvialWaterTest {
                 return;
             }
             var own = resolver.getMethod("surfaceY", rtf.type("cell.Cell"), rtf.levels.getClass());
+            var floor = resolver.getMethod("floorY", rtf.type("cell.Cell"), rtf.levels.getClass());
+            var rills = new java.util.ArrayList<Integer>();
             for (var entry : columns(rtf).entrySet()) {
                 Object cell = entry.getValue().cell();
                 int top = (int) own.invoke(null, cell, rtf.levels);
                 assertEquals(entry.getValue().topWaterBlock(), top, "RTF's top water block, " + entry.getKey());
                 assertEquals(top == DRY ? DRY : top + 1, water.surfaceY(cell), "VSS's water surface, " + entry.getKey());
+                boolean rill = cell.getClass().getField("fluvialRill").get(cell) != null;
+                assertEquals(rill ? (int) floor.invoke(null, cell, rtf.levels) + 1 : DRY, water.rillGroundY(cell), "bed below the density's ground, " + entry.getKey());
+                if (rill) rills.add(water.rillGroundY(cell));
             }
+            assertEquals(List.of(97), rills);
         }
     }
 
@@ -161,6 +167,7 @@ class RtfFluvialWaterTest {
             for (var field : cell.getClass().getFields())
                 if (field.getName().equals("fluvialWaterLevel")) cell = rtf.channel(80, rtf.height(84));
             assertEquals(DRY, water.surfaceY(cell));
+            assertEquals(DRY, water.rillGroundY(cell));
         }
     }
 }

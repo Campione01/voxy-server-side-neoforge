@@ -8,6 +8,7 @@ import java.lang.reflect.Modifier;
 
 /** Surface water elevation from the same hydrology function as FreeTerraForged's surface pass. */
 final class FreeTerraForgedWater {
+    private static final String RILL = "fluvialRill";
     private final Object levels;
     private final Method scale, hydrology, river, lake, wetland;
     private final Field terrain, riverLevel, waterTable, continentScale, continentModifier;
@@ -17,6 +18,9 @@ final class FreeTerraForgedWater {
     /** RTF 0.0.9's WaterSurfaceResolver.surfaceY(Cell, Levels): the top water block, or noWater. Null in other releases. */
     private final Method overlaySurface;
     private final int noWater;
+    /** RTF 0.0.9's Cell.fluvialRill and WaterSurfaceResolver.floorY(Cell, Levels): the top block of a narrow rill's bed. Both or neither. */
+    private final Field rill;
+    private final Method rillFloor;
 
     FreeTerraForgedWater(Object context) throws ReflectiveOperationException {
         ClassLoader loader = context.getClass().getClassLoader();
@@ -32,6 +36,8 @@ final class FreeTerraForgedWater {
         overlaySurface = overlaySurface(variant, loader, cell, levels.getClass());
         noWater = overlaySurface == null ? Integer.MIN_VALUE
                 : overlaySurface.getDeclaringClass().getField("NO_WATER").getInt(null);
+        rillFloor = overlaySurface == null ? null : rillFloor(overlaySurface.getDeclaringClass(), cell, levels.getClass());
+        rill = rillFloor == null ? null : cell.getField(RILL);
         if (ultraLevel != null || overlaySurface != null) {
             riverLevel = waterTable = continentScale = continentModifier = null;
             river = lake = wetland = hydrology = null;
@@ -85,6 +91,27 @@ final class FreeTerraForgedWater {
         VSSLogger.warn("Rivers and lakes of RTF's REALISTIC hydrology are not predicted: " + resolver.getName()
                 + " lacks the static int surfaceY(Cell, Levels) or NO_WATER");
         return null;
+    }
+
+    private static Method rillFloor(Class<?> resolver, Class<?> cell, Class<?> levels) {
+        try {
+            Method floor = resolver.getMethod("floorY", cell, levels);
+            cell.getField(RILL);
+            if (Modifier.isStatic(floor.getModifiers()) && floor.getReturnType() == int.class) return floor;
+        } catch (NoSuchMethodException | NoSuchFieldException changed) {
+            // Same answer as a changed return type: only the narrow rills are left out.
+        }
+        VSSLogger.warn("Narrow rills of RTF's REALISTIC hydrology stay under the predicted ground: Cell." + RILL + " or the static int "
+                + resolver.getName() + ".floorY(Cell, Levels) is missing");
+        return null;
+    }
+
+    /**
+     * Top face of the bed RTF gives a narrow rill's column when it places the water; Integer.MIN_VALUE in every other column.
+     * The cell's height, and so the density, keeps the ground from before that cut.
+     */
+    int rillGroundY(Object cell) throws ReflectiveOperationException {
+        return rill == null || rill.get(cell) == null ? Integer.MIN_VALUE : (int) rillFloor.invoke(null, cell, levels) + 1;
     }
 
     int surfaceY(Object cell) throws ReflectiveOperationException {
