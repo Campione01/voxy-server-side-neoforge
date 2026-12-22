@@ -1,0 +1,66 @@
+package dev.xantha.vss.client.prediction;
+
+import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.WrongMethodTypeException;
+
+/**
+ * Single cells of RTF 0.0.9's REALISTIC hydrology for previews, which make no terrain tile and wait for no landmass. RTF
+ * answers from a tile when it has one and from its terrain function otherwise. Only a tile of the same column that is being
+ * made at that moment is waited for, as in the preview's own reads of that column's height and biome.
+ */
+final class LegacyRtfDecidedCells {
+    private final MethodHandle retain, ready, owns, cell, read;
+
+    /** Null without hydrology: an earlier release, another variant, FLAT, or a client whose server's landscape is not here. */
+    static LegacyRtfDecidedCells of(Object context) throws ReflectiveOperationException {
+        if (FreeTerraForgedVariant.fromClass(context.getClass()) != FreeTerraForgedVariant.LEGACY) return null;
+        java.lang.reflect.Method hydrology;
+        try { hydrology = context.getClass().getMethod("fluvialOverlay"); }
+        catch (NoSuchMethodException earlierRelease) { return null; }
+        Object overlay = hydrology.invoke(context);
+        if (overlay == null) return null;
+        try {
+            return new LegacyRtfDecidedCells(context, overlay, hydrology.getReturnType());
+        } catch (ReflectiveOperationException | WrongMethodTypeException changed) {
+            VSSLogger.warn("Previews show no river, lake or rill of RTF's REALISTIC hydrology until their surface is refined: " + changed);
+            return null;
+        }
+    }
+
+    private LegacyRtfDecidedCells(Object context, Object overlay, Class<?> overlayType) throws ReflectiveOperationException {
+        var handles = MethodHandles.publicLookup();
+        Class<?> cellType = context.getClass().getClassLoader().loadClass(FreeTerraForgedVariant.LEGACY.worldgenClass("cell.Cell"));
+        Object lookup = context.getClass().getField("lookup").get(context);
+        Class<?>[] area = {int.class, int.class, int.class, int.class};
+        retain = handles.unreflect(overlayType.getMethod("retainRange", area)).bindTo(overlay)
+                .asType(MethodType.methodType(AutoCloseable.class, area));
+        ready = handles.unreflect(overlayType.getMethod("ready", overlayType, int.class, int.class, int.class, int.class)).bindTo(overlay)
+                .asType(MethodType.methodType(boolean.class, area));
+        owns = handles.unreflect(overlayType.getMethod("owns", float.class, float.class)).bindTo(overlay)
+                .asType(MethodType.methodType(boolean.class, float.class, float.class));
+        cell = handles.unreflectConstructor(cellType.getConstructor()).asType(MethodType.methodType(Object.class));
+        var apply = handles.unreflect(lookup.getClass().getMethod("applyCell", cellType, int.class, int.class, boolean.class, boolean.class));
+        // Neither load a tile nor work out the climate.
+        read = MethodHandles.insertArguments(apply.bindTo(lookup), 3, false, false)
+                .asType(MethodType.methodType(void.class, Object.class, int.class, int.class));
+    }
+
+    /**
+     * The cell of a block column that a decided landmass owns, for this caller alone. Null elsewhere, where RTF places no
+     * water above the sea, and while anything that can affect the column is undecided.
+     */
+    Object cellAt(int x, int z) {
+        // The lease keeps what ready() saw in memory until the cell is read.
+        try (var lease = (AutoCloseable) retain.invokeExact(x, z, x, z)) {
+            if (!(boolean) ready.invokeExact(x, z, x, z) || !(boolean) owns.invokeExact((float) x, (float) z)) return null;
+            Object column = (Object) cell.invokeExact();
+            read.invokeExact(column, x, z);
+            return column;
+        } catch (RuntimeException | Error failure) { throw failure; }
+        catch (Throwable failure) { throw new IllegalStateException("RTF hydrology cell query failed", failure); }
+    }
+}

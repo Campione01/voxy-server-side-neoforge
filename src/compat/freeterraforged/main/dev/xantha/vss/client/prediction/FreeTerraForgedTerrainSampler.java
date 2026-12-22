@@ -14,6 +14,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private final FreeTerraForgedCells cells;
     private final AutoCloseable runtimeOwner;
     private final FreeTerraForgedWater water;
+    /** Null where previews show no water of the generator's own above the sea. */
+    private final LegacyRtfDecidedCells previewCells;
     private final FreeTerraForgedSurfaceRules previewRules;
     private final FreeTerraForgedSamples exactSamples = new FreeTerraForgedSamples(32768);
     // Neighbouring tiles and their refinement grids revisit these small, surface-only samples.
@@ -39,6 +41,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             cells = context == null ? null : new FreeTerraForgedCells(context);
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
+            previewCells = water != null && water.hydrology() ? LegacyRtfDecidedCells.of(context) : null;
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
             dev.xantha.vss.common.VSSLogger.info("VSS FreeTerraForged adapter ready: dimension="
@@ -176,6 +179,16 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         int rillY = water.rillGroundY(cell);
         if (rillY != Integer.MIN_VALUE) return new WaterColumn(rillY, waterY);
         return waterY > groundY && waterY > fluidY ? new WaterColumn(groundY, waterY) : null;
+    }
+
+    @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) {
+        Object cell = previewCells == null ? null : previewCells.cellAt(x, z);
+        if (cell == null) return null;
+        try {
+            return waterColumn(cell, Math.min(profile().minY() + profile().height(), water.surfaceY(cell)), groundY, fluidY);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("FreeTerraForged preview water sampling failed", failure);
+        }
     }
 
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {

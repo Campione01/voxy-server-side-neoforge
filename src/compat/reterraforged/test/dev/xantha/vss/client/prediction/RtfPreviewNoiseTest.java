@@ -55,6 +55,7 @@ class RtfPreviewNoiseTest {
 
     @BeforeAll
     static void applyRtfsMixins() throws Exception {
+        if (mixins != null) return; // Mixin allows one transformer per JVM; RtfFluvialColumnsTest uses these classes too.
         mixins = new VoxyMixinHarness(System.getProperty("vss.reTerraForgedJar"), """
                 {"required": true, "package": "raccoonman.reterraforged.mixin", "compatibilityLevel": "JAVA_17",
                  "mixins": ["MixinRandomState", "MixinNoiseChunk"], "injectors": {"defaultRequire": 1}}""");

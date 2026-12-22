@@ -114,6 +114,9 @@ final class FreeTerraForgedWater {
         return rill == null || rill.get(cell) == null ? Integer.MIN_VALUE : (int) rillFloor.invoke(null, cell, levels) + 1;
     }
 
+    /** Whether the water comes from RTF 0.0.9's hydrology cells. */
+    boolean hydrology() { return overlaySurface != null; }
+
     int surfaceY(Object cell) throws ReflectiveOperationException {
         if (overlaySurface != null) {
             // The rill, block-exact bed and sea rules have their own order there. VSS stores the water block's top face.

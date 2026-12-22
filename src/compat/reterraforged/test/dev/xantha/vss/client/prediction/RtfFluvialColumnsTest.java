@@ -10,6 +10,8 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.zip.ZipFile;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -55,6 +57,11 @@ class RtfFluvialColumnsTest {
         RtfPreviewNoiseTest.inGame(Scene.class, "exact", false);
     }
 
+    @Test void previewsShowTheWaterThatIsDecidedAndStartNothing() throws Exception {
+        Assumptions.assumeTrue(realistic(), "this release has no REALISTIC hydrology");
+        RtfPreviewNoiseTest.inGame(Scene.class, "preview", false);
+    }
+
     static final class Scene {
         private static final String WORLD = "raccoonman.reterraforged.world.worldgen.";
         private static final long SEED = 918273645123L;
@@ -93,9 +100,12 @@ class RtfFluvialColumnsTest {
 
         private static void set(Object target, String field, Object value) throws Exception { target.getClass().getField(field).set(target, value); }
 
-        /** A decided landscape that owns a square around the chunk and sets every height in it. */
+        /** A landscape that owns a square around the chunk and sets every height in it. */
         private static final class Landscape implements InvocationHandler {
             private final Object levels;
+            private volatile boolean decided = true;
+            /** Reads that would wait for an undecided landmass. */
+            private final AtomicInteger reads = new AtomicInteger();
             Landscape(Object levels) { this.levels = levels; }
 
             private float height(int block) throws Exception { return (float) levels.getClass().getMethod("scale", int.class).invoke(levels, block); }
@@ -105,7 +115,8 @@ class RtfFluvialColumnsTest {
                     case "hashCode": return System.identityHashCode(proxy);
                     case "equals": return proxy == arguments[0];
                     case "toString": return "test landscape";
-                    case "owns": return owns((float) arguments[0], (float) arguments[1]);
+                    case "ready": return decided;
+                    case "owns": reads.incrementAndGet(); return owns((float) arguments[0], (float) arguments[1]);
                     case "mark": mark(arguments[0], (float) arguments[1], (float) arguments[2]); return null;
                     case "compose": compose(arguments[0], (float) arguments[1], (float) arguments[2]); return true;
                     default: return InvocationHandler.invokeDefault(proxy, method, arguments);
@@ -148,7 +159,8 @@ class RtfFluvialColumnsTest {
             return new NoiseRouter(cell, cell, cell, cell, cell, cell, cell, cell, cell, cell, depth, depth, cell, cell, cell);
         }
 
-        private record World(FreeTerraForgedTerrainSampler sampler, Object context, Object overlay) { }
+        /** The overlay is held here because RTF's registry holds it weakly. */
+        private record World(Object context, Object overlay, Landscape landscape, Supplier<FreeTerraForgedTerrainSampler> samplers) { }
 
         private static World open() throws Exception {
             TerrainPredictionFixtures.bootstrap();
@@ -163,7 +175,8 @@ class RtfFluvialColumnsTest {
             assertEquals(SEA, properties.getClass().getField("seaLevel").getInt(properties));
             Object levels = type("cell.heightmap.Levels").getConstructor(int.class, int.class).newInstance(resolution, SEA);
             Class<?> overlayType = type("cell.fluvial.FluvialOverlay");
-            Object overlay = Proxy.newProxyInstance(loader, new Class<?>[]{overlayType, type("cell.fluvial.FluvialOverlay$Lazy")}, new Landscape(levels));
+            var landscape = new Landscape(levels);
+            Object overlay = Proxy.newProxyInstance(loader, new Class<?>[]{overlayType, type("cell.fluvial.FluvialOverlay$Lazy")}, landscape);
             Class<?> registry = type("cell.fluvial.FluvialOverlayRegistry");
             registry.getMethod("register", overlayType, long.class, String.class, preset.getClass(), Object.class)
                     .invoke(registry.getMethod("global").invoke(null), overlay, SEED, "minecraft:overworld", preset, null);
@@ -179,7 +192,8 @@ class RtfFluvialColumnsTest {
             assertSame(overlay, call(context.getClass(), context, "fluvialOverlay"), "VSS's context generates with the registered landscape");
             var generator = new NoiseBasedChunkGenerator(new FixedBiomeSource(plains()), Holder.direct(settings));
             var profile = new DimensionProfile(ResourceLocation.withDefaultNamespace("overworld"), MIN_Y, HEIGHT, "noise", "minecraft:overworld", SEED);
-            return new World(new FreeTerraForgedTerrainSampler(profile, generator, state, LevelHeightAccessor.create(MIN_Y, HEIGHT), null, vanilla), context, overlay);
+            return new World(context, overlay, landscape,
+                    () -> new FreeTerraForgedTerrainSampler(profile, generator, state, LevelHeightAccessor.create(MIN_Y, HEIGHT), null, vanilla));
         }
 
         private static Holder<net.minecraft.world.level.biome.Biome> plains() {
@@ -216,9 +230,49 @@ class RtfFluvialColumnsTest {
             return NONE;
         }
 
+        private static String column(ClientColumnSample sample) {
+            return (sample.surfaceY() - 1) + "/" + (sample.hasFluid() ? sample.fluidY() - 1 : NONE);
+        }
+
+        private static boolean tile(Object context, int x, int z) throws Exception {
+            Object cache = context.getClass().getField("cache").get(context);
+            return call(cache.getClass(), cache, "provideAtChunkIfPresent", x >> 4, z >> 4) != null;
+        }
+
+        static void preview() throws Exception {
+            var world = open();
+            var cells = LegacyRtfDecidedCells.of(world.context);
+            assertNotNull(cells);
+            var water = new FreeTerraForgedWater(world.context);
+            for (int dz : new int[]{CREEK, RIVER, LAKE}) {
+                Object cell = cells.cellAt(X0, Z0 + dz);
+                Site site = site(0, dz);
+                assertEquals(site.water + 1, water.surfaceY(cell), "water of row " + dz);
+                assertEquals(site.rillBed == NONE ? NONE : site.rillBed + 1, water.rillGroundY(cell), "rill bed of row " + dz);
+            }
+            assertNull(cells.cellAt(X0 + OWNED + 1, Z0 + CREEK), "land no landmass owns");
+            world.landscape.decided = false;
+            int reads = world.landscape.reads.get();
+            assertNull(cells.cellAt(X0, Z0 + CREEK), "an undecided landmass");
+            assertEquals(reads, world.landscape.reads.get(), "a read that would wait for the landmass");
+            assertFalse(tile(world.context, X0, Z0), "none of these reads made a terrain tile");
+
+            var undecided = world.samplers.get();
+            for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++)
+                assertEquals(site(dx, dz).ground + "/" + NONE, column(undecided.samplePreview(X0 + dx, Z0 + dz)), "undecided " + dx + "," + dz);
+            world.landscape.decided = true;
+            var sampler = world.samplers.get();
+            for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++) {
+                var preview = sampler.samplePreview(X0 + dx, Z0 + dz);
+                assertTrue(preview.approximate());
+                assertEquals(column(sampler.sampleSurface(X0 + dx, Z0 + dz)), column(preview), "preview and exact column " + dx + "," + dz);
+            }
+        }
+
         static void exact() throws Exception {
             var world = open();
             var chunk = placed(world.context);
+            var sampler = world.samplers.get();
             var differences = new TreeMap<String, String>();
             // RTF's grade at a plunge is the pool. Its settle hangs the sheet from the lip above, which no single cell knows.
             Site pool = site(PLUNGE, CREEK), lip = site(PLUNGE - 1, CREEK);
@@ -226,8 +280,8 @@ class RtfFluvialColumnsTest {
                     "VSS " + pool.rillBed + "/" + pool.water + " RTF " + pool.rillBed + "/" + lip.water));
             for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++) {
                 int x = X0 + dx, z = Z0 + dz;
-                var sample = world.sampler.sampleSurface(x, z);
-                String mine = (sample.surfaceY() - 1) + "/" + (sample.hasFluid() ? sample.fluidY() - 1 : NONE);
+                var sample = sampler.sampleSurface(x, z);
+                String mine = column(sample);
                 String rtf = top(chunk, x, z, false) + "/" + top(chunk, x, z, true);
                 if (!mine.equals(rtf)) differences.put(dx + "," + dz, "VSS " + mine + " RTF " + rtf);
             }

@@ -711,6 +711,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         int fluid = !empty && floor < seaLevel && !fluidState.getFluidState().isEmpty()
                 ? (lavaOcean ? 2 : 1) : 0;
         int fluidY = fluid == 0 ? floor : seaLevel;
+        var water = empty ? null : previewWater(x, z, floor, fluidY);
+        if (water != null) {
+            floor = water.groundY();
+            fluid = 1;
+            fluidY = water.waterY();
+        }
         var biome = previewBiome(x, floor - 1, z);
         boolean snow = biome.value().coldEnoughToSnow(new net.minecraft.core.BlockPos(x,
                 fluid == 0 ? floor : fluidY - 1, z));
@@ -724,6 +730,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         return empty || surfaceMaterials == null ? sample
                 : surfaceMaterials.resolvePreview(sample, x, z, this::previewSurfaceY);
     }
+
+    /**
+     * The generator's own water in a preview column whose density ends at groundY and whose sea, if any, ends at fluidY. Null
+     * leaves the column as it is, also when the answer would take a wait: a preview reads what is decided and starts nothing.
+     */
+    WaterColumn previewWater(int x, int z, int groundY, int fluidY) { return null; }
 
     int previewSurfaceY(int x, int z) {
         if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
