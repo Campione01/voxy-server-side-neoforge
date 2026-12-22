@@ -6997,7 +6997,8 @@ public final class PredictionTileManager implements AutoCloseable {
         if (surface && !decorationAllowed(key)) return Admission.DEFERRED;
         if (surface && !cacheOnly && key.equals(secondOwner) && !key.equals(secondRequest) && !pending.contains(key)) {
             // Other lanes must not install a refusal that hides the reserved continuation.
-            if (key.equals(reclaimAdmissionTarget) || !firstMedium(key)) secondOwner=null;
+            // Below the coverage gate admitSecond never resumes it, so ordinary rotation gets it back.
+            if (key.equals(reclaimAdmissionTarget) || !firstMedium(key) || !coverageEstablished()) secondOwner=null;
             else return Admission.DEFERRED;
         }
         Stage stage = cacheOnly ? (surface ? Stage.SURFACE_CACHE : Stage.CACHE)

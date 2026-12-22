@@ -420,6 +420,30 @@ class PredictionSchedulerRegionTest {
         } finally { held.releaseAdmission(); }
     }
 
+    @Test @Tag("paired") void lowCoverageReturnsTheSecondOwnerToRotation() throws Exception {
+        var held=primary();
+        try {
+            var other=demandRegion(-1,3);
+            second(other).run();
+            assertEquals(other,get(manager,"secondOwner"));
+            held.releaseAdmission();
+            set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(10,8,0,0));
+            // The finished segment offers the tile again. The primary seat then pays the remaining three.
+            PredictionTeleportSchedulingTest.invoke(manager,"queueSurfaceCompletion",other);
+            for (int n=1;n<4;n++) {
+                set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+                assertEquals(true,PredictionTeleportSchedulingTest.invoke(manager,"serviceGenerationTurn",0,0,Long.MAX_VALUE));
+                var task=(PredictionTask)executor.getQueue().remove();
+                assertEquals(other,get(task,"key"));
+                assertNull(get(manager,"secondOwner"));
+                assertEquals(0,((AtomicInteger)get(manager,"activeSecond")).get());
+                task.run();
+            }
+            assertTrue(parked().isEmpty());
+            assertTrue(((Map<PredictionTileKey,PredictionTile>)get(manager,"ready")).get(other).data().voxyTile.hasVegetation());
+        } finally { held.releaseAdmission(); }
+    }
+
     @Test @Tag("paired") void failedSecondSeatDoesNotKeepItsReservation() throws Exception {
         var held=primary();
         try {

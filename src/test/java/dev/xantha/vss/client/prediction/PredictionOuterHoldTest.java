@@ -116,7 +116,9 @@ class PredictionOuterHoldTest {
         var second=want(outer(4));
         for (var key:List.of(first,second)) assertEquals("DEFERRED",offer(key));
         quietFor(PredictionTileManager.COVERAGE_STALL_NANOS-MARGIN_NANOS);
+        var since=get(manager,"heldSinceNanos");
         assertEquals("DEFERRED",offer(first));
+        assertEquals(since,get(manager,"heldSinceNanos"),"another refusal does not restart the timer");
         assertEquals("DEFERRED",turn());
         assertEquals(List.of(first,second),List.copyOf(held()));
 
