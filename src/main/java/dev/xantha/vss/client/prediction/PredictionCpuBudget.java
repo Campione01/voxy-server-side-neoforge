@@ -177,8 +177,12 @@ public final class PredictionCpuBudget {
 
     final class Lease implements AutoCloseable {
         private final boolean detail;
+        final PredictionSeatTrace.Attempt trace;
         private boolean closed;
-        private Lease(boolean detail) { this.detail = detail; }
+        private Lease(boolean detail) {
+            this.detail = detail;
+            trace = PredictionSeatTrace.begin(detail);
+        }
         @Override public void close() {
             synchronized (PredictionCpuBudget.this) {
                 if (closed) return;
@@ -186,6 +190,7 @@ public final class PredictionCpuBudget {
                 active--;
                 if (detail) activeDetail--;
                 admissionDelayed[0] = admissionDelayed[1] = false;
+                if (trace != null) PredictionSeatTrace.end(trace);
             }
         }
     }
