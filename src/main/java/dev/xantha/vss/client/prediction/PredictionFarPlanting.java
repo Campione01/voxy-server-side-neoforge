@@ -116,7 +116,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     record Roots(BlockPredicate soil, int depth, List<BlockPos> starts) {
         boolean supported(WorldGenLevel level, BlockPos origin, int turn) {
             for (var offset : starts) {
-                var p = origin.offset(offset.rotate(net.minecraft.world.level.block.Rotation.values()[turn]));
+                var p = origin.offset(offset.rotate(PredictionFarDecoration.turn(turn)));
                 int d=0;
                 while (d<depth && !soil.test(level,p.below(d))) d++;
                 if (d==depth) return false;

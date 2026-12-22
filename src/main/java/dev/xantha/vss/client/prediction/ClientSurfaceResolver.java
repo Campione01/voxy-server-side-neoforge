@@ -38,6 +38,8 @@ final class ClientSurfaceResolver {
             ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
     private final ThreadLocal<java.util.LinkedHashMap<Long, Worker>> previewWorkers =
             ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
+    private final ThreadLocal<PreviewNoise> previewNoise = new ThreadLocal<>();
+    private final PredictionSurfaceProgram rules = new PredictionSurfaceProgram();
     private final ThreadLocal<Boolean> requestActive = new ThreadLocal<>();
 
     ClientTerrainSampler.SamplingScope request() {
@@ -48,6 +50,7 @@ final class ClientSurfaceResolver {
             // current prediction task, never in an idle worker across worlds.
             workers.remove();
             previewWorkers.remove();
+            previewNoise.remove();
             requestActive.remove();
         };
     }
@@ -161,8 +164,11 @@ final class ClientSurfaceResolver {
 
     private ClientColumnSample resolve(ClientColumnSample sample, int x, int z,
                                 ClientTerrainSampler.TerrainFunction terrain, boolean preview) {
+        PreviewNoise noise = preview ? previewNoise.get() : null;
+        Worker previous = noise == null ? null : noise.active;
         try {
             Worker worker = worker(x, z, terrain, preview);
+            if (preview) previewNoise.get().active = worker;
             Access.UPDATE_XZ.invokeExact(worker.context, x, z);
             int top = worker.material(sample, 0);
             int under = worker.material(sample, 1);
@@ -188,6 +194,27 @@ final class ClientSurfaceResolver {
             throw failure;
         } catch (Throwable failure) {
             throw new IllegalStateException("Minecraft surface rule evaluation failed", failure);
+        } finally {
+            if (preview) {
+                var current = previewNoise.get();
+                if (current != null) current.active = previous;
+            }
+        }
+    }
+
+    // The preview context uses NoiseChunk only for its preliminary height query.
+    // Its answer is the active column's 16-block anchor, independent of the noise
+    // router and the four corner arguments. Exact workers still construct per chunk.
+    private final class PreviewNoise extends NoiseChunk {
+        private Worker active;
+
+        PreviewNoise(ChunkPos position, NoiseGeneratorSettings settings, Aquifer.FluidStatus fluid) {
+            super(1, randomState, position.getMinBlockX(), position.getMinBlockZ(), settings.noiseSettings(),
+                    NO_STRUCTURES, settings, (bx, by, bz) -> fluid, Blender.empty());
+        }
+
+        @Override public int preliminarySurfaceLevel(int bx, int bz) {
+            return active.terrain.surfaceY(active.x & ~15, active.z & ~15);
         }
     }
 
@@ -212,7 +239,7 @@ final class ClientSurfaceResolver {
             this.zoom = bound == null ? null : preview ? bound.preview() : bound.ordinary();
             NoiseGeneratorSettings settings = generator.generatorSettings().value();
             // Modded rules may bind terrain cells during apply(context), before
-            // updateXZ. The chunk and NoiseChunk must share the queried position.
+            // updateXZ. Keep each rule context and its chunk at the queried position.
             ProtoChunk chunk = new ProtoChunk(position, UpgradeData.EMPTY, heights, biomes, null) {
                 @Override public int getHeight(Heightmap.Types type, int localX, int localZ) {
                     return preview ? terrain.surfaceY(x,z) - 1
@@ -220,24 +247,24 @@ final class ClientSurfaceResolver {
                 }
             };
             Aquifer.FluidStatus fluid = new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());
-            NoiseChunk noise = preview
-                    ? new NoiseChunk(1, randomState, position.getMinBlockX(), position.getMinBlockZ(), settings.noiseSettings(), NO_STRUCTURES,
-                            settings, (bx,by,bz) -> fluid, Blender.empty()) {
-                        @Override public int preliminarySurfaceLevel(int bx, int bz) {
-                            // One stable anchor per surface cell replaces four
-                            // preliminary columns. Context caches these four values
-                            // by 16x16 cell, so the anchor must not depend on point
-                            // order within that cell. Exact workers remain unchanged.
-                            return terrain.surfaceY(x & ~15,z & ~15);
-                        }
-                    }
-                    : FreeTerraForgedCompat.withSurfaceChunk(randomState, chunk,
+            NoiseChunk noise;
+            if (preview) {
+                PreviewNoise shared = previewNoise.get();
+                if (shared == null) {
+                    shared = new PreviewNoise(position, settings, fluid);
+                    previewNoise.set(shared);
+                }
+                shared.active = this;
+                noise = shared;
+            } else {
+                noise = FreeTerraForgedCompat.withSurfaceChunk(randomState, chunk,
                         () -> NoiseChunk.forChunk(chunk, randomState, NO_STRUCTURES,
                                 settings, (bx, by, bz) -> fluid, Blender.empty()));
+            }
             context = Access.CONSTRUCTOR.newInstance(randomState.surfaceSystem(), randomState, chunk, noise,
                     (Function<BlockPos, Holder<Biome>>) this::biomeAt, biomes,
                     new WorldGenerationContext(generator, heights));
-            rule = ((Function<Object, Object>) (Object) settings.surfaceRule()).apply(context);
+            rule = ((Function<Object, Object>) (Object) rules.prepare(settings.surfaceRule())).apply(context);
         }
 
         private Holder<Biome> biomeAt(BlockPos pos) {

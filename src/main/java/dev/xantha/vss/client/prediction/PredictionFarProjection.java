@@ -123,16 +123,79 @@ final class PredictionFarProjection {
     private record OccupancyKey(List<Placement> placements) { }
     private record Occupancy(long id, Long2ObjectOpenHashMap<FineCell> cells, long spans, long bytes) { }
 
+    // Keep the second state alone until a third occurs. Replay the first
+    // insertion into the same map so collisions, growth and ties are unchanged.
+    static final class Masks {
+        private final int second;
+        private long mask;
+        private Spill spill;
+
+        Masks(int second, long mask) {
+            this.second = second;
+            this.mask = mask;
+        }
+
+        // Read the map's occupied slots in fast-iterator order, without
+        // allocating an iterator and entry for each small palette.
+        private static final class Spill extends Int2LongOpenHashMap {
+            Spill() { super(2); }
+            int previous(int end) {
+                while (--end >= 0 && key[end] == 0) { }
+                return end;
+            }
+            int first() { return containsNullKey ? n : previous(n); }
+            int state(int i) { return key[i]; }
+            long bits(int i) { return value[i]; }
+        }
+
+        long get(int state) {
+            return spill != null ? spill.get(state) : state == second ? mask : 0;
+        }
+
+        // Wood support can overlap, even though ownership masks are disjoint.
+        void add(int state, long bits) {
+            if (spill == null) {
+                if (state == second) {
+                    mask |= bits;
+                    return;
+                }
+                spill = new Spill();
+                spill.put(second, mask);
+            }
+            spill.put(state, spill.get(state) | bits);
+        }
+
+        int size() { return spill == null ? 1 : spill.size(); }
+        int first() { return spill == null ? 0 : spill.first(); }
+        int previous(int end) { return spill == null ? -1 : spill.previous(end); }
+        int state(int slot) { return spill == null ? second : spill.state(slot); }
+        long bits(int slot) { return spill == null ? mask : spill.bits(slot); }
+
+        Masks copy() {
+            var copy = new Masks(second, mask);
+            if (spill != null) copy.spill = (Spill)spill.clone();
+            return copy;
+        }
+    }
+
     /** A 4x4x4 cell has exactly 64 fine positions. Store ownership per material
      * so both coarsening and finer subdivision use the original voxel union. */
-    static final class FineCell {
+    static class FineCell {
         long occupied;
         long logs;
         int logState;
-        Int2LongOpenHashMap otherLogs;
+        Masks otherLogs;
         int firstState;
         long firstMask;
-        Int2LongOpenHashMap otherMasks;
+        Masks otherMasks;
+        private boolean borrowed;
+
+        void reset() {
+            occupied = logs = firstMask = 0;
+            otherLogs = null;
+            otherMasks = null;
+            borrowed = false;
+        }
 
         void add(int state, boolean wood, int x, int z, int bottom, int top) {
             int bit = (z * FINE + x) * FINE + bottom;
@@ -144,29 +207,27 @@ final class PredictionFarProjection {
         void overlay(FineCell source) {
             // Even fully hidden wood contributes support without changing voxel ownership.
             if (source.logs != 0) log(source.logState, source.logs);
-            if (source.otherLogs != null) {
-                var entries = source.otherLogs.int2LongEntrySet().fastIterator();
-                while (entries.hasNext()) {
-                    var e = entries.next();
-                    log(e.getIntKey(), e.getLongValue());
-                }
-            }
+            var wood = source.otherLogs;
+            if (wood != null) for (int i = wood.first(); i >= 0; i = wood.previous(i))
+                log(wood.state(i), wood.bits(i));
             if ((source.occupied & ~occupied) == 0) return;
             if (occupied == 0) {
                 occupied = source.occupied;
                 firstState = source.firstState;
                 firstMask = source.firstMask;
-                // Stencils are shared; later overlays must not mutate their material masks.
-                if (source.otherMasks != null) otherMasks = source.otherMasks.clone();
+                // Stencil fragments are immutable after publication. Detach only
+                // when another placement adds to the secondary palette.
+                if (source.otherMasks != null) {
+                    borrowed = source instanceof Fragment;
+                    otherMasks = borrowed ? source.otherMasks : source.otherMasks.copy();
+                }
                 return;
             }
             merge(source.firstState, source.firstMask);
             if (source.otherMasks == null || (source.occupied & ~occupied) == 0) return;
-            var entries = source.otherMasks.int2LongEntrySet().fastIterator();
-            while (entries.hasNext()) {
-                var e = entries.next();
-                merge(e.getIntKey(), e.getLongValue());
-            }
+            var masks = source.otherMasks;
+            for (int i = masks.first(); i >= 0; i = masks.previous(i))
+                merge(masks.state(i), masks.bits(i));
         }
 
         // Keep support even when an earlier overlapping leaf owns the same bit.
@@ -174,10 +235,8 @@ final class PredictionFarProjection {
             // Adjacent subdivisions may contain different species or branch axes.
             if (logs == 0) logState = state;
             if (state == logState) logs |= mask;
-            else {
-                if (otherLogs == null) otherLogs = new Int2LongOpenHashMap(2);
-                otherLogs.put(state, otherLogs.get(state) | mask);
-            }
+            else if (otherLogs == null) otherLogs = new Masks(state, mask);
+            else otherLogs.add(state, mask);
         }
 
         void merge(int state, long mask) {
@@ -185,10 +244,13 @@ final class PredictionFarProjection {
             if (mask == 0) return;
             if (occupied == 0) firstState = state;
             if (state == firstState) firstMask |= mask;
+            else if (otherMasks == null) otherMasks = new Masks(state, mask);
             else {
-                if (otherMasks == null) otherMasks = new Int2LongOpenHashMap(2);
-                // Clearing occupied above makes addition carry-free, equivalent to OR.
-                otherMasks.addTo(state, mask);
+                if (borrowed) {
+                    otherMasks = otherMasks.copy();
+                    borrowed = false;
+                }
+                otherMasks.add(state, mask);
             }
             occupied |= mask;
         }
@@ -204,7 +266,8 @@ final class PredictionFarProjection {
 
         int logFootprint() {
             long bits = logs;
-            if (otherLogs != null) for (long mask : otherLogs.values()) bits |= mask;
+            var wood = otherLogs;
+            if (wood != null) for (int i = wood.first(); i >= 0; i = wood.previous(i)) bits |= wood.bits(i);
             return footprint(bits);
         }
 
@@ -217,22 +280,25 @@ final class PredictionFarProjection {
 
         void vote(PredictionFarDecoration.MaterialVotes votes, long mask, int offset, int patch) {
             if ((logs & mask) != 0) votes.log(logState, layers(logs & mask, offset), patch, footprint(logs & mask));
-            if (otherLogs != null) for (var entry : otherLogs.int2LongEntrySet()) {
-                long wood = entry.getLongValue() & mask;
-                if (wood != 0) votes.log(entry.getIntKey(), layers(wood, offset), patch, footprint(wood));
+            var support = otherLogs;
+            if (support != null) for (int i = support.first(); i >= 0; i = support.previous(i)) {
+                long wood = support.bits(i) & mask;
+                if (wood != 0) votes.log(support.state(i), layers(wood, offset), patch, footprint(wood));
             }
             long bits = firstMask & mask;
             votes.addStateWeight(firstState, Long.bitCount(bits), layers(bits, offset), patch, footprint(bits));
-            if (otherMasks != null) for (var entry : otherMasks.int2LongEntrySet()) {
-                bits = entry.getLongValue() & mask;
-                votes.addStateWeight(entry.getIntKey(), Long.bitCount(bits), layers(bits, offset), patch, footprint(bits));
+            var masks = otherMasks;
+            if (masks != null) for (int i = masks.first(); i >= 0; i = masks.previous(i)) {
+                bits = masks.bits(i) & mask;
+                votes.addStateWeight(masks.state(i), Long.bitCount(bits), layers(bits, offset), patch, footprint(bits));
             }
         }
 
         int singleState(long bit) {
             if ((firstMask & bit) != 0) return firstState;
-            for (var entry : otherMasks.int2LongEntrySet())
-                if ((entry.getLongValue() & bit) != 0) return entry.getIntKey();
+            var masks = otherMasks;
+            for (int i = masks.first(); i >= 0; i = masks.previous(i))
+                if ((masks.bits(i) & bit) != 0) return masks.state(i);
             throw new IllegalStateException("Missing occupied state");
         }
 
@@ -257,14 +323,52 @@ final class PredictionFarProjection {
     private record ReductionKey(long id, int step, int bx, int bz) { }
 
     private record Phase(TemplateKey template, int x, int y, int z) { }
-    private record Fragment(int x, int y, int z, FineCell cell, int spans) { }
+    private static final class Fragment extends FineCell {
+        final int x, y, z;
+        int spans;
+
+        Fragment(long pos) {
+            x = BlockPos.getX(pos);
+            y = BlockPos.getY(pos);
+            z = BlockPos.getZ(pos);
+        }
+    }
     private record Stencil(Fragment[] fragments, long bytes) { }
+
+    // One synchronous pass. Neither the reusable position tables nor mutable
+    // chunk cells may escape into a cached occupancy or a continuation.
+    private static final class Scratch {
+        final Map<Phase, Stencil> local = new HashMap<>();
+        Long2ObjectOpenHashMap<Fragment> fragments;
+        Long2ObjectOpenHashMap<FineCell> chunk;
+        final ArrayList<FineCell> pool = new ArrayList<>();
+        int used;
+
+        private static <T> Long2ObjectOpenHashMap<T> reset(Long2ObjectOpenHashMap<T> table) {
+            // A grown table iterates differently even after clear(). Replay
+            // the original growth history to preserve packed box ordering.
+            if (table == null || table.size() > 24) return new Long2ObjectOpenHashMap<>();
+            table.clear();
+            return table;
+        }
+
+        Long2ObjectOpenHashMap<FineCell> startChunk() {
+            used = 0;
+            return chunk = reset(chunk);
+        }
+
+        FineCell nextCell() {
+            if (used == pool.size()) pool.add(new FineCell());
+            var cell = pool.get(used++);
+            cell.reset();
+            return cell;
+        }
+    }
 
     // A 4-block grid divides every chunk. The 64 possible alignments preserve the fine
     // material masks used by all five LODs, even for overlapping trees and clipped crowns.
-    private static Stencil project(Phase phase, Geometry geometry, Runnable check) {
-        var cells = new Long2ObjectOpenHashMap<FineCell>();
-        var counts = new Long2IntOpenHashMap();
+    private static Stencil project(Phase phase, Geometry geometry, Runnable check, Scratch scratch) {
+        var cells = scratch.fragments = Scratch.reset(scratch.fragments);
         for (int i=0; i<geometry.spans.length; i++) {
             if ((i & 255)==0) check.run();
             var span = geometry.spans[i];
@@ -272,27 +376,25 @@ final class PredictionFarProjection {
             int bottom=phase.y+span.bottom(), top=phase.y+span.top();
             for (int y=bottom & -FINE; y<top; y+=FINE) {
                 long pos=BlockPos.asLong(x & -FINE,y,z & -FINE);
-                if (y<=bottom) counts.addTo(pos,1);
                 var cell=cells.get(pos);
-                if (cell==null) cells.put(pos,cell=new FineCell());
+                if (cell==null) cells.put(pos,cell=new Fragment(pos));
+                if (y<=bottom) cell.spans++;
                 cell.add(geometry.stateIds[i],geometry.wood[i],x & 3,z & 3,Math.max(y,bottom)-y,Math.min(y+FINE,top)-y);
             }
         }
         var fragments=new Fragment[cells.size()];
         int index=0;
         long bytes=96;
-        for (var entry : cells.long2ObjectEntrySet()) {
-            long pos=entry.getLongKey();
-            fragments[index++]=new Fragment(BlockPos.getX(pos), BlockPos.getY(pos), BlockPos.getZ(pos),
-                    entry.getValue(),counts.get(pos));
-            bytes+=48+entry.getValue().bytes();
+        for (var cell : cells.values()) {
+            fragments[index++]=cell;
+            bytes+=48+cell.bytes();
         }
         return new Stencil(fragments,bytes);
     }
 
     private Occupancy resolve(List<Placement> placements, Map<TemplateKey, Geometry> geometryByTemplate,
-                              Map<Phase, Stencil> local, Runnable check, boolean retain) {
-        var cells = new Long2ObjectOpenHashMap<FineCell>();
+                              Scratch scratch, Runnable check, boolean retain) {
+        var cells = retain ? new Long2ObjectOpenHashMap<FineCell>() : scratch.startChunk();
         long spans = 0, bytes = 96;
         for (var placement : placements) {
             check.run();
@@ -300,18 +402,18 @@ final class PredictionFarProjection {
             var geometry = geometryByTemplate.get(placement.template);
             if (placement.extensions == null && geometry.spans.length >= 8) {
                 var phase = new Phase(placement.template, placement.x & 3, placement.y & 3, placement.z & 3);
-                var stencil = local.get(phase);
+                var stencil = scratch.local.get(phase);
                 if (stencil == null) {
-                    stencil = stencils.get(phase, () -> project(phase, geometry, check), check);
-                    local.put(phase, stencil);
+                    stencil = stencils.get(phase, () -> project(phase, geometry, check, scratch), check);
+                    scratch.local.put(phase, stencil);
                 }
                 for (var fragment : stencil.fragments) {
                     int x=(placement.x & -FINE)+fragment.x, z=(placement.z & -FINE)+fragment.z;
                     if (x<0 || x>=CHUNK || z<0 || z>=CHUNK) continue;
                     long pos=BlockPos.asLong(x,(placement.y & -FINE)+fragment.y,z);
                     var cell=cells.get(pos);
-                    if (cell==null) cells.put(pos,cell=new FineCell());
-                    cell.overlay(fragment.cell);
+                    if (cell==null) cells.put(pos,cell=retain ? new FineCell() : scratch.nextCell());
+                    cell.overlay(fragment);
                     spans+=fragment.spans;
                 }
                 continue;
@@ -332,7 +434,7 @@ final class PredictionFarProjection {
                     long position = BlockPos.asLong(sx, y, sz);
                     var votes = cells.get(position);
                     if (votes == null) {
-                        votes = new FineCell();
+                        votes = retain ? new FineCell() : scratch.nextCell();
                         cells.put(position, votes);
                     }
                     votes.add(state, wood, x - sx, z - sz, Math.max(y, bottom) - y,
@@ -352,7 +454,9 @@ final class PredictionFarProjection {
         if (step < FINE) return subdivide(occupancy, step, bx, bz, check);
         var cells = new Long2ObjectOpenHashMap<PredictionFarDecoration.MaterialVotes>();
         int processed = 0;
-        for (var entry : occupancy.cells.long2ObjectEntrySet()) {
+        var entries = occupancy.cells.long2ObjectEntrySet().fastIterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
             if ((processed++ & 63) == 0) check.run();
             long pos = entry.getLongKey();
             int x = BlockPos.getX(pos), y = BlockPos.getY(pos), z = BlockPos.getZ(pos);
@@ -374,7 +478,9 @@ final class PredictionFarProjection {
         int axis = FINE / step;
         long[] masks = step == 1 ? MASKS_1 : MASKS_2;
         int processed = 0;
-        for (var entry : occupancy.cells.long2ObjectEntrySet()) {
+        var entries = occupancy.cells.long2ObjectEntrySet().fastIterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
             if ((processed++ & 63) == 0) check.run();
             long pos = entry.getLongKey();
             int x = BlockPos.getX(pos), y = BlockPos.getY(pos), z = BlockPos.getZ(pos);
@@ -494,7 +600,7 @@ final class PredictionFarProjection {
         long retainedBytes() { return bytes; }
 
         private void closeChunks(Build build) {
-            var local = new HashMap<Phase, Stencil>();
+            var local = new Scratch();
             var placements = new ArrayList<Placement>();
             var masks = new LongArrayList();
             for (var part : parts) {
@@ -508,13 +614,16 @@ final class PredictionFarProjection {
                 var occupancy = build.resolvePart(placements, geometry, local);
                 part.inputs = null;
                 masks.clear();
-                for (var e : occupancy.cells.long2ObjectEntrySet()) {
+                var entries = occupancy.cells.long2ObjectEntrySet().fastIterator();
+                while (entries.hasNext()) {
+                    var e = entries.next();
                     long p = e.getLongKey();
                     int pos = BlockPos.getY(p) << 8 | BlockPos.getZ(p) << 4 | BlockPos.getX(p);
                     var cell = e.getValue();
                     material(masks, pos, cell.firstState, cell.firstMask);
-                    if (cell.otherMasks != null) for (var m : cell.otherMasks.int2LongEntrySet())
-                        material(masks, pos, m.getIntKey(), m.getLongValue());
+                    var palette = cell.otherMasks;
+                    if (palette != null) for (int i = palette.first(); i >= 0; i = palette.previous(i))
+                        material(masks, pos, palette.state(i), palette.bits(i));
                 }
                 part.masks = masks.toLongArray();
                 bytes += 16 + part.masks.length * 8L - part.inputBytes;
@@ -607,7 +716,7 @@ final class PredictionFarProjection {
         }
 
         private Occupancy resolvePart(List<Placement> placements, Map<TemplateKey, Geometry> geometry,
-                                      Map<Phase, Stencil> local) {
+                                      Scratch local) {
             return resolve(placements, geometry, local, check, false);
         }
 
@@ -667,21 +776,24 @@ final class PredictionFarProjection {
                 }
                 return new Views(fine.build(), new Levels(middle.build(), far.build(), bottomY, topY, surface));
             }
-            var local = new HashMap<Phase, Stencil>();
+            var local = new Scratch();
             for (var entry : inputs.entrySet()) {
                 check.run();
                 int ox = entry.getKey() % chunks * CHUNK, oz = entry.getKey() / chunks * CHUNK;
                 var occupancy = resolve(entry.getValue(), localGeometry, local, check, false);
                 emitted += occupancy.spans;
-                for (var e : occupancy.cells.long2ObjectEntrySet()) {
+                var entries = occupancy.cells.long2ObjectEntrySet().fastIterator();
+                while (entries.hasNext()) {
+                    var e = entries.next();
                     long p = e.getLongKey();
                     int x = BlockPos.getX(p), y = BlockPos.getY(p), z = BlockPos.getZ(p);
                     var cell = e.getValue();
                     // Keep each material's real rows. Combining all horizontal
                     // footprints with all heights creates leaves in empty columns.
                     fineMaterial(fine, ox+x, y, oz+z, cell.firstState, cell.firstMask);
-                    if (cell.otherMasks != null) for (var e2 : cell.otherMasks.int2LongEntrySet())
-                        fineMaterial(fine, ox+x, y, oz+z, e2.getIntKey(), e2.getLongValue());
+                    var palette = cell.otherMasks;
+                    if (palette != null) for (int i = palette.first(); i >= 0; i = palette.previous(i))
+                        fineMaterial(fine, ox+x, y, oz+z, palette.state(i), palette.bits(i));
                     sample(cells8, cell, ox+x, y, oz+z, 8);
                     sample(cells16, cell, ox+x, y, oz+z, 16);
                 }
@@ -737,7 +849,9 @@ final class PredictionFarProjection {
 
         // V13 stores only the aligned origin and material of each level cell.
         private void emit(Long2LongOpenHashMap cells, PredictionVoxyBoxes.Builder output, int size) {
-            for (var e : cells.long2LongEntrySet()) {
+            var entries = cells.long2LongEntrySet().fastIterator();
+            while (entries.hasNext()) {
+                var e = entries.next();
                 long key = e.getLongKey();
                 int x = BlockPos.getX(key), y = BlockPos.getY(key), z = BlockPos.getZ(key);
                 bottomY = Math.min(bottomY, y);
@@ -750,7 +864,7 @@ final class PredictionFarProjection {
 
         PredictionVoxyBoxes finish() {
             var output = new ArrayList<PredictionVoxySource.Box>();
-            var local = new HashMap<Phase, Stencil>();
+            var local = new Scratch();
             for (var entry : inputs.entrySet()) {
                 check.run();
                 int x = entry.getKey() % chunks * CHUNK, z = entry.getKey() / chunks * CHUNK;

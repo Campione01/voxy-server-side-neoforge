@@ -27,7 +27,9 @@ final class PredictionFarGround {
         return page[Math.floorMod(gz, 8) * 8 + Math.floorMod(gx, 8)];
     }
     ClientColumnSample sample(int x, int z, Runnable check) {
-        long key = (long)x << 32 | z & 0xffffffffL;
+        // Long.hashCode folds x and z with XOR. Mix bijectively before indexing
+        // to keep nearby points out of the same tree bins without aliasing keys.
+        long key = PredictionFarDecoration.mix((long)x << 32 | z & 0xffffffffL);
         return points.get(key, () -> sampler.sampleDisplay(x, z), check);
     }
     ClientColumnSample[] edge(int gx, int gz, long mask, Runnable check) {

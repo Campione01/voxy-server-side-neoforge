@@ -380,6 +380,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
         biomeFallbacks.increment();
         return context.noiseBiome(x,y,z);
     }
+    private final PredictionSurfaceProgram surfaceProgram = new PredictionSurfaceProgram();
     private static final DensityFunctions.BeardifierOrMarker NO_STRUCTURES=new DensityFunctions.BeardifierOrMarker() {
         @Override public double compute(DensityFunction.FunctionContext position){return 0;}
         @Override public double minValue(){return 0;}
@@ -394,7 +395,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
         random.surfaceSystem().buildSurface(random, biomeManager,
                 context.decorationAccess().registryOrThrow(Registries.BIOME), settings.useLegacyRandomSource(),
                 new WorldGenerationContext(generator, heights), chunk, noise,
-                freeTerraForged == null ? settings.surfaceRule() : freeTerraForged.rules());
+                surfaceProgram.prepare(freeTerraForged == null ? settings.surfaceRule() : freeTerraForged.rules()));
         if (freeTerraForged != null) freeTerraForged.applyColumns(context, chunk, biomeManager);
     }
     long failures(){return failures.sum();}
