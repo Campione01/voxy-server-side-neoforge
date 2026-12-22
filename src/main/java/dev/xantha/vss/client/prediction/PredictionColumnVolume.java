@@ -1,20 +1,65 @@
 package dev.xantha.vss.client.prediction;
 
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.IntUnaryOperator;
 
 /** Immutable vertical runs. Air is implicit; each run stores bottom, top, block and fluid kind. */
 public final class PredictionColumnVolume {
     static final int MAX_RUNS = 4096;
     private static final int[] EMPTY_RUNS = new int[0];
+    private static final Palette PALETTE = new Palette();
     private static final PredictionColumnVolume EMPTY = new PredictionColumnVolume(EMPTY_RUNS);
     private static final ThreadLocal<RunBuffer> BUFFERS = ThreadLocal.withInitial(RunBuffer::new);
 
-    // Two signed world endpoints biased by 96, a registry id, and the fluid kind.
+    // Only numeric ids are interned. A code keeps its meaning for the lifetime
+    // of every volume, even if a later session assigns different registry ids.
+    private static final class Palette {
+        private static final int LIMIT = 1 << 12;
+        private static final int MASK = LIMIT - 1;
+        private static final int SLOTS = LIMIT * 2;
+        private static final int SHIFT = Integer.numberOfLeadingZeros(SLOTS - 1);
+        // A nonzero entry contains (id + 1) in the high bits and the code in
+        // the low bits. No removals, rehashing or torn key/value observations.
+        private final AtomicLongArray entries = new AtomicLongArray(SLOTS);
+        private final AtomicIntegerArray ids = new AtomicIntegerArray(LIMIT);
+        private volatile int size;
+
+        int encode(int id) {
+            long key = (id + 1L) << 12;
+            int slot = (id * 0x9e3779b9) >>> SHIFT;
+            // Observe saturation before probing, so a racing last insertion
+            // is either visible here or rechecked under the writer lock.
+            boolean full = size == LIMIT;
+            for (;;) {
+                long entry = entries.getAcquire(slot);
+                if (entry == 0) return full ? -1 : insert(slot, key, id);
+                if ((entry & ~((long) MASK)) == key) return (int) entry & MASK;
+                slot = (slot + 1) & (SLOTS - 1);
+            }
+        }
+
+        private synchronized int insert(int slot, long key, int id) {
+            long entry;
+            while ((entry = entries.get(slot)) != 0) {
+                if ((entry & ~((long) MASK)) == key) return (int) entry & MASK;
+                slot = (slot + 1) & (SLOTS - 1);
+            }
+            int code = size;
+            if (code == LIMIT) return -1;
+            ids.setRelease(code, id);
+            entries.setRelease(slot, key | code);
+            size = code + 1;
+            return code;
+        }
+    }
+
+    // Two signed world endpoints biased by 96, a palette code, and the fluid kind.
     // The storage form is canonical, including for negative heights and large mod ids.
     private static final int BIAS = 96;
     private final int[] runs;
-    // null: in-word ids; nonempty: parallel full ids; EMPTY_RUNS: original wide tuples.
+    // null: in-word codes; nonempty: parallel full ids; EMPTY_RUNS: original wide tuples.
     private final int[] blocks;
     private final int hash;
 
@@ -38,13 +83,12 @@ public final class PredictionColumnVolume {
     PredictionColumnVolume(int[] source, int length) {
         if (length < 0 || (length & 3) != 0 || length > MAX_RUNS * 4 || length > source.length)
             throw new IllegalArgumentException("Invalid column runs");
-        int previous = Integer.MIN_VALUE, ids = 0, h = 1;
+        int previous = Integer.MIN_VALUE, h = 1;
         for (int i = 0; i < length; i += 4) {
             int lo = source[i], hi = source[i+1], id = source[i+2], fluid = source[i+3];
             if (lo < previous || hi <= lo || id < 0 || fluid < 0 || fluid > 2)
                 throw new IllegalArgumentException("Invalid column interval");
             previous = hi;
-            ids |= id;
             h = (((h * 31 + lo) * 31 + hi) * 31 + id) * 31 + fluid;
         }
         hash = h;
@@ -54,13 +98,18 @@ public final class PredictionColumnVolume {
             return;
         }
         runs = new int[length / 4];
-        blocks = ids < 4096 ? null : new int[runs.length];
+        boolean overflow = false;
         for (int j = 0; j < runs.length; j++) {
             int i = j << 2;
+            int code = PALETTE.encode(source[i+2]);
+            if (code < 0) overflow = true;
             runs[j] = (source[i] + BIAS) | (source[i+1] + BIAS) << 9
-                    | (source[i+2] & 4095) << 18 | source[i+3] << 30;
-            if (blocks != null) blocks[j] = source[i+2];
+                    | (code & Palette.MASK) << 18 | source[i+3] << 30;
         }
+        // A miss is permanent only after saturation. Thus equal streams always
+        // choose the same representation, including a mixed hit/miss column.
+        blocks = overflow ? new int[runs.length] : null;
+        if (overflow) for (int j = 0; j < runs.length; j++) blocks[j] = source[4*j+2];
     }
 
     static PredictionColumnVolume sample(int minY, int height, IntUnaryOperator blockAt, IntUnaryOperator fluidOf) {
@@ -117,7 +166,8 @@ public final class PredictionColumnVolume {
     int bottom(int i) { return blocks == EMPTY_RUNS ? runs[i * 4] : (runs[i] & 511) - BIAS; }
     int top(int i) { return blocks == EMPTY_RUNS ? runs[i * 4 + 1] : ((runs[i] >>> 9) & 511) - BIAS; }
     int block(int i) {
-        return blocks == null ? (runs[i] >>> 18) & 4095 : blocks == EMPTY_RUNS ? runs[i * 4 + 2] : blocks[i];
+        if (blocks != null) return blocks == EMPTY_RUNS ? runs[i * 4 + 2] : blocks[i];
+        return PALETTE.ids.getAcquire((runs[i] >>> 18) & Palette.MASK);
     }
     int fluid(int i) { return blocks == EMPTY_RUNS ? runs[i * 4 + 3] : runs[i] >>> 30; }
     int minY() { return size() == 0 ? 0 : bottom(0); }
