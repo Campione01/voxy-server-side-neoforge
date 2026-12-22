@@ -58,7 +58,7 @@ public final class PredictionColumnVolume {
     // Two signed world endpoints biased by 96, a palette code, and the fluid kind.
     // The storage form is canonical, including for negative heights and large mod ids.
     private static final int BIAS = 96;
-    private final int[] runs;
+    private final int[] words;
     // null: in-word codes; nonempty: parallel full ids; EMPTY_RUNS: original wide tuples.
     private final int[] blocks;
     private final int hash;
@@ -72,12 +72,17 @@ public final class PredictionColumnVolume {
         this(runs, runs == null ? -1 : runs.length);
     }
 
-    static PredictionColumnVolume takeDecoded(int[] intervals) {
-        return intervals.length == 0 ? EMPTY : new PredictionColumnVolume(intervals);
-    }
-
     /** Public LOD integration factory; intervals are [bottom, top, block registry ID, fluid kind]. */
     public static PredictionColumnVolume ofRuns(int[] runs) { return new PredictionColumnVolume(runs); }
+
+    private PredictionColumnVolume(PredictionColumnVolume source) {
+        words = source.words;
+        blocks = source.blocks;
+        hash = source.hash;
+    }
+
+    /** Returns an equal volume with its own identity. Sharing is safe: no array is written or exposed after construction. */
+    public PredictionColumnVolume copy() { return new PredictionColumnVolume(this); }
 
     // Copy directly from the live prefix of a scratch buffer. No scratch storage escapes.
     PredictionColumnVolume(int[] source, int length) {
@@ -93,23 +98,23 @@ public final class PredictionColumnVolume {
         }
         hash = h;
         if (length != 0 && (source[0] < -BIAS || previous >= 512 - BIAS)) {
-            runs = Arrays.copyOf(source, length);
+            words = Arrays.copyOf(source, length);
             blocks = EMPTY_RUNS;
             return;
         }
-        runs = new int[length / 4];
+        words = new int[length / 4];
         boolean overflow = false;
-        for (int j = 0; j < runs.length; j++) {
+        for (int j = 0; j < words.length; j++) {
             int i = j << 2;
             int code = PALETTE.encode(source[i+2]);
             if (code < 0) overflow = true;
-            runs[j] = (source[i] + BIAS) | (source[i+1] + BIAS) << 9
+            words[j] = (source[i] + BIAS) | (source[i+1] + BIAS) << 9
                     | (code & Palette.MASK) << 18 | source[i+3] << 30;
         }
         // A miss is permanent only after saturation. Thus equal streams always
         // choose the same representation, including a mixed hit/miss column.
-        blocks = overflow ? new int[runs.length] : null;
-        if (overflow) for (int j = 0; j < runs.length; j++) blocks[j] = source[4*j+2];
+        blocks = overflow ? new int[words.length] : null;
+        if (overflow) for (int j = 0; j < words.length; j++) blocks[j] = source[4*j+2];
     }
 
     static PredictionColumnVolume sample(int minY, int height, IntUnaryOperator blockAt, IntUnaryOperator fluidOf) {
@@ -162,19 +167,20 @@ public final class PredictionColumnVolume {
         return true;
     }
 
-    int size() { return blocks == EMPTY_RUNS ? runs.length / 4 : runs.length; }
-    int bottom(int i) { return blocks == EMPTY_RUNS ? runs[i * 4] : (runs[i] & 511) - BIAS; }
-    int top(int i) { return blocks == EMPTY_RUNS ? runs[i * 4 + 1] : ((runs[i] >>> 9) & 511) - BIAS; }
+    int size() { return blocks == EMPTY_RUNS ? words.length / 4 : words.length; }
+    int bottom(int i) { return blocks == EMPTY_RUNS ? words[i * 4] : (words[i] & 511) - BIAS; }
+    int top(int i) { return blocks == EMPTY_RUNS ? words[i * 4 + 1] : ((words[i] >>> 9) & 511) - BIAS; }
     int block(int i) {
-        if (blocks != null) return blocks == EMPTY_RUNS ? runs[i * 4 + 2] : blocks[i];
-        return PALETTE.ids.getAcquire((runs[i] >>> 18) & Palette.MASK);
+        if (blocks != null) return blocks == EMPTY_RUNS ? words[i * 4 + 2] : blocks[i];
+        return PALETTE.ids.getAcquire((words[i] >>> 18) & Palette.MASK);
     }
-    int fluid(int i) { return blocks == EMPTY_RUNS ? runs[i * 4 + 3] : runs[i] >>> 30; }
+    int fluid(int i) { return blocks == EMPTY_RUNS ? words[i * 4 + 3] : words[i] >>> 30; }
     int minY() { return size() == 0 ? 0 : bottom(0); }
     int maxY() { return size() == 0 ? 0 : top(size() - 1); }
     long bytes() {
-        long array = 16L + 8L * ((runs.length + 1) / 2);
-        return 24L + array + (blocks != null && blocks != EMPTY_RUNS ? array : 0);
+        long array = 16L + 8L * ((words.length + 1) / 2);
+        // The object is 24 bytes alone and 32 once a compat mixin adds a field.
+        return 32L + array + (blocks != null && blocks != EMPTY_RUNS ? array : 0);
     }
 
     int blockAt(int y) {
@@ -212,7 +218,7 @@ public final class PredictionColumnVolume {
 
     @Override public boolean equals(Object other) {
         return this == other || other instanceof PredictionColumnVolume v && hash == v.hash
-                && Arrays.equals(runs, v.runs) && Arrays.equals(blocks, v.blocks);
+                && Arrays.equals(words, v.words) && Arrays.equals(blocks, v.blocks);
     }
     @Override public int hashCode() { return hash; }
 }

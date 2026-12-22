@@ -182,7 +182,7 @@ class PredictionVoxySourceTest {
         var rebuilt=PredictionVoxySource.build(key,samples,grid,step,sampler,PredictionVegetation.Tile.EMPTY,null);
         assertArrayEquals(rebuilt.columns(),reused.columns());
         assertEquals(rebuilt.bytes(),reused.bytes());
-        for(int i=0;i<axis*axis;i++)if(i!=axis+2)assertSame(before.columns()[i],reused.columns()[i]);
+        for(int i=0;i<axis*axis;i++)if(i!=axis+2)assertEquals(before.columns()[i],reused.columns()[i]);
         assertNotEquals(before.columns()[axis+2],reused.columns()[axis+2]);
     }
 

@@ -19,11 +19,12 @@ class PredictionVolumePaletteTest {
                 PredictionColumnVolume.class.getProtectionDomain().getCodeSource().getLocation(),
                 ClientColumnSample.class.getProtectionDomain().getCodeSource().getLocation()
         }, ClassLoader.getPlatformClassLoader());
-        final Method factory, block, bytes;
+        final Method factory, copy, block, bytes;
 
         Isolated() throws Exception {
             Class<?> type = loader.loadClass(PredictionColumnVolume.class.getName());
             factory = type.getMethod("ofRuns", int[].class);
+            copy = type.getMethod("copy");
             block = type.getDeclaredMethod("block", int.class);
             block.setAccessible(true);
             bytes = type.getDeclaredMethod("bytes");
@@ -44,23 +45,27 @@ class PredictionVolumePaletteTest {
     @Test void saturationKeepsOldCodesAndPreservesEveryIdInMixedColumns() throws Exception {
         try (var p = new Isolated()) {
             Object first = p.single(Integer.MAX_VALUE);
-            assertEquals(48L, p.bytes.invoke(first));
+            assertEquals(56L, p.bytes.invoke(first));
             for (int i = 0; i < 4095; i++) {
                 Object value = p.single(i);
-                assertEquals(48L, p.bytes.invoke(value));
+                assertEquals(56L, p.bytes.invoke(value));
                 assertEquals(i, p.block.invoke(value, 0));
             }
             var mixed = p.make(-96, -2, 0, 0, 0, 1, 30000, 1, 1, 415, Integer.MAX_VALUE, 2);
             assertEquals(0, p.block.invoke(mixed, 0));
             assertEquals(30000, p.block.invoke(mixed, 1));
             assertEquals(Integer.MAX_VALUE, p.block.invoke(mixed, 2));
-            assertEquals(88L, p.bytes.invoke(mixed));
+            assertEquals(96L, p.bytes.invoke(mixed));
             assertEquals(mixed, p.make(-96, -2, 0, 0, 0, 1, 30000, 1, 1, 415, Integer.MAX_VALUE, 2));
+            var copied = p.copy.invoke(mixed);
+            assertNotSame(mixed, copied);
+            assertEquals(mixed, copied);
+            assertEquals(30000, p.block.invoke(copied, 1));
             assertNotEquals(mixed, p.make(-96, -2, 0, 0, 0, 1, 30001, 1, 1, 415, Integer.MAX_VALUE, 2));
             assertEquals(Arrays.hashCode(new int[]{-96,415,Integer.MAX_VALUE,2}), first.hashCode());
             assertEquals(first, p.single(Integer.MAX_VALUE));
             assertEquals(Integer.MAX_VALUE, p.block.invoke(first, 0));
-            assertEquals(48L, p.bytes.invoke(p.single(4094)));
+            assertEquals(56L, p.bytes.invoke(p.single(4094)));
         }
     }
 
@@ -89,7 +94,7 @@ class PredictionVolumePaletteTest {
                 for (int i = 0; i < columns.length; i++) {
                     assertEquals(expected[i], columns[i]);
                     assertEquals(30000 + i*65537, p.block.invoke(columns[i], 0));
-                    assertEquals(48L, p.bytes.invoke(columns[i]));
+                    assertEquals(56L, p.bytes.invoke(columns[i]));
                 }
             }
         }

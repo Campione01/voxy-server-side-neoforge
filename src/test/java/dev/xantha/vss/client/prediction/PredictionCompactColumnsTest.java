@@ -30,7 +30,7 @@ class PredictionCompactColumnsTest {
                 assertEquals(words[4*i+2],volume.blockAt(words[4*i]));
             }
             assertEquals(PredictionColumnVolume.ofRuns(words),volume);
-            if(words.length==12) assertTrue(volume.bytes() < 64);
+            if(words.length==12) assertEquals(64,volume.bytes());
         }
     }
 
@@ -76,5 +76,31 @@ class PredictionCompactColumnsTest {
         assertEquals(18*4096,next.exposed().top());
         runs.clear();
         assertEquals(4096,next.runs().size());
+    }
+
+    private static Object dictionary(PredictionVoxySource.Column column) throws Exception {
+        var page = column.runs().getClass().getDeclaredField("page");
+        page.setAccessible(true);
+        var dictionary = page.getType().getDeclaredField("dictionary");
+        dictionary.setAccessible(true);
+        return dictionary.get(page.get(column.runs()));
+    }
+
+    @Test void retainedSnowColumnsMoveTheirSampledRunsIntoTheNewDictionary() throws Exception {
+        var stone = Blocks.STONE.defaultBlockState();
+        var dirt = Blocks.DIRT.defaultBlockState();
+        var ground = List.of(new Run(-64,60,stone),new Run(60,63,dirt),new Run(63,64,stone));
+        var sampled = new ArrayList<>(ground);
+        sampled.add(new Run(64,65,Blocks.SNOW.defaultBlockState()));
+        var snowy = new PredictionVoxyColumns().column(sampled,"test:a");
+        var bare = new PredictionVoxySource.Column(ground,"test:a",snowy);
+
+        var refreshed = new PredictionVoxyColumns();
+        var retained = refreshed.retain(bare);
+        assertEquals(bare,retained);
+        assertEquals(sampled,retained.sampledSnow().runs());
+        assertNotSame(dictionary(snowy),dictionary(retained.sampledSnow()));
+        assertSame(dictionary(refreshed.column(sampled,"test:b")),dictionary(retained.sampledSnow()));
+        assertSame(retained,refreshed.retain(bare));
     }
 }

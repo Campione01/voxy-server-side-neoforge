@@ -12,6 +12,9 @@ final class PredictionVoxyColumns {
 
     Column retain(Column column) {
         // Do not keep entire old dictionaries alive through an unchanged cell.
+        var snow = column.sampledSnow();
+        if (snow != null && snow.runs() instanceof Slice)
+            column = new Column(column.runs(), column.biome(), retain(snow));
         if (column.runs() instanceof Slice) return intern(column, column.runs());
         var previous = columns.putIfAbsent(column, column);
         if (previous != null) return previous;
