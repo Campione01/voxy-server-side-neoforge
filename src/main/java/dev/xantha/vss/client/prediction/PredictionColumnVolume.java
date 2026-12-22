@@ -7,11 +7,16 @@ import java.util.function.IntUnaryOperator;
 public final class PredictionColumnVolume {
     static final int MAX_RUNS = 4096;
     private static final int[] EMPTY_RUNS = new int[0];
-    private static final PredictionColumnVolume EMPTY = new PredictionColumnVolume(EMPTY_RUNS, true);
+    private static final PredictionColumnVolume EMPTY = new PredictionColumnVolume(EMPTY_RUNS);
     private static final ThreadLocal<RunBuffer> BUFFERS = ThreadLocal.withInitial(RunBuffer::new);
+
+    // Two signed world endpoints biased by 96, a registry id, and the fluid kind.
+    // The storage form is canonical, including for negative heights and large mod ids.
+    private static final int BIAS = 96;
     private final int[] runs;
-    // Immutable contents: racing readers may compute the same hash, never a different one.
-    private int cachedHash;
+    // null: in-word ids; nonempty: parallel full ids; EMPTY_RUNS: original wide tuples.
+    private final int[] blocks;
+    private final int hash;
 
     private static final class RunBuffer {
         int[] values = new int[64];
@@ -19,32 +24,42 @@ public final class PredictionColumnVolume {
     }
 
     PredictionColumnVolume(int[] runs) {
-        validate(runs);
-        this.runs = runs.clone();
+        this(runs, runs == null ? -1 : runs.length);
     }
 
-    /** Only for a fresh array whose writer relinquishes ownership. */
     static PredictionColumnVolume takeDecoded(int[] intervals) {
-        return intervals.length == 0 ? EMPTY : new PredictionColumnVolume(intervals, true);
+        return intervals.length == 0 ? EMPTY : new PredictionColumnVolume(intervals);
     }
 
     /** Public LOD integration factory; intervals are [bottom, top, block registry ID, fluid kind]. */
     public static PredictionColumnVolume ofRuns(int[] runs) { return new PredictionColumnVolume(runs); }
 
-    /** Takes ownership of an array built by the sampler; the array is never mutated afterwards. */
-    private PredictionColumnVolume(int[] runs, boolean owned) {
-        validate(runs);
-        this.runs = owned ? runs : runs.clone();
-    }
-
-    private static void validate(int[] runs) {
-        if (runs == null || runs.length % 4 != 0 || runs.length / 4 > MAX_RUNS)
+    // Copy directly from the live prefix of a scratch buffer. No scratch storage escapes.
+    PredictionColumnVolume(int[] source, int length) {
+        if (length < 0 || (length & 3) != 0 || length > MAX_RUNS * 4 || length > source.length)
             throw new IllegalArgumentException("Invalid column runs");
-        int previous = Integer.MIN_VALUE;
-        for (int i = 0; i < runs.length; i += 4) {
-            if (runs[i] < previous || runs[i + 1] <= runs[i] || runs[i + 2] < 0
-                    || runs[i + 3] < 0 || runs[i + 3] > 2) throw new IllegalArgumentException("Invalid column interval");
-            previous = runs[i + 1];
+        int previous = Integer.MIN_VALUE, ids = 0, h = 1;
+        for (int i = 0; i < length; i += 4) {
+            int lo = source[i], hi = source[i+1], id = source[i+2], fluid = source[i+3];
+            if (lo < previous || hi <= lo || id < 0 || fluid < 0 || fluid > 2)
+                throw new IllegalArgumentException("Invalid column interval");
+            previous = hi;
+            ids |= id;
+            h = (((h * 31 + lo) * 31 + hi) * 31 + id) * 31 + fluid;
+        }
+        hash = h;
+        if (length != 0 && (source[0] < -BIAS || previous >= 512 - BIAS)) {
+            runs = Arrays.copyOf(source, length);
+            blocks = EMPTY_RUNS;
+            return;
+        }
+        runs = new int[length / 4];
+        blocks = ids < 4096 ? null : new int[runs.length];
+        for (int j = 0; j < runs.length; j++) {
+            int i = j << 2;
+            runs[j] = (source[i] + BIAS) | (source[i+1] + BIAS) << 9
+                    | (source[i+2] & 4095) << 18 | source[i+3] << 30;
+            if (blocks != null) blocks[j] = source[i+2];
         }
     }
 
@@ -81,22 +96,36 @@ public final class PredictionColumnVolume {
             }
             if (size == 0) return EMPTY;
             // Compare the complete run stream, including caves, overhangs, materials and fluid kinds.
-            if (adjacent != null && adjacent.runs.length == size
-                    && Arrays.equals(result, 0, size, adjacent.runs, 0, size)) return adjacent;
-            return new PredictionColumnVolume(Arrays.copyOf(result, size), true);
+            if (adjacent != null && adjacent.matches(result, size)) return adjacent;
+            return new PredictionColumnVolume(result, size);
         } finally {
             buffer.inUse = false;
         }
     }
 
-    int size() { return runs.length / 4; }
-    int bottom(int i) { return runs[i * 4]; }
-    int top(int i) { return runs[i * 4 + 1]; }
-    int block(int i) { return runs[i * 4 + 2]; }
-    int fluid(int i) { return runs[i * 4 + 3]; }
+    private boolean matches(int[] source, int length) {
+        if (size() * 4 != length) return false;
+        for (int j = 0; j < length; j += 4) {
+            int i = j >> 2;
+            if (bottom(i) != source[j] || top(i) != source[j+1]
+                    || block(i) != source[j+2] || fluid(i) != source[j+3]) return false;
+        }
+        return true;
+    }
+
+    int size() { return blocks == EMPTY_RUNS ? runs.length / 4 : runs.length; }
+    int bottom(int i) { return blocks == EMPTY_RUNS ? runs[i * 4] : (runs[i] & 511) - BIAS; }
+    int top(int i) { return blocks == EMPTY_RUNS ? runs[i * 4 + 1] : ((runs[i] >>> 9) & 511) - BIAS; }
+    int block(int i) {
+        return blocks == null ? (runs[i] >>> 18) & 4095 : blocks == EMPTY_RUNS ? runs[i * 4 + 2] : blocks[i];
+    }
+    int fluid(int i) { return blocks == EMPTY_RUNS ? runs[i * 4 + 3] : runs[i] >>> 30; }
     int minY() { return size() == 0 ? 0 : bottom(0); }
     int maxY() { return size() == 0 ? 0 : top(size() - 1); }
-    long bytes() { return 40L + runs.length * 4L; }
+    long bytes() {
+        long array = 16L + 8L * ((runs.length + 1) / 2);
+        return 24L + array + (blocks != null && blocks != EMPTY_RUNS ? array : 0);
+    }
 
     int blockAt(int y) {
         for (int i = 0; i < size(); i++) {
@@ -132,11 +161,8 @@ public final class PredictionColumnVolume {
     }
 
     @Override public boolean equals(Object other) {
-        return other instanceof PredictionColumnVolume v && Arrays.equals(runs, v.runs);
+        return this == other || other instanceof PredictionColumnVolume v && hash == v.hash
+                && Arrays.equals(runs, v.runs) && Arrays.equals(blocks, v.blocks);
     }
-    @Override public int hashCode() {
-        int hash = cachedHash;
-        if (hash == 0) cachedHash = hash = Arrays.hashCode(runs);
-        return hash;
-    }
+    @Override public int hashCode() { return hash; }
 }
