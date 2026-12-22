@@ -240,7 +240,9 @@ public class ClientTerrainSampler implements AutoCloseable {
         this.ceilingY = heights.getMaxBuildHeight() - 1;
         this.customSurface = null;
         this.surfaceMaterials = access == null ? null : new ClientSurfaceResolver(generator, randomState,
-                heights, access.registryOrThrow(net.minecraft.core.registries.Registries.BIOME), biomeCache);
+                heights, access.registryOrThrow(net.minecraft.core.registries.Registries.BIOME), biomeCache,
+                registries != null ? registries.noiseLookup()
+                        : access.lookup(net.minecraft.core.registries.Registries.NOISE).orElse(null));
     }
 
     ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
