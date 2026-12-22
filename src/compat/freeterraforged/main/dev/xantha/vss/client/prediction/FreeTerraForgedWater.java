@@ -1,8 +1,10 @@
 package dev.xantha.vss.client.prediction;
 
+import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 /** Surface water elevation from the same hydrology function as FreeTerraForged's surface pass. */
 final class FreeTerraForgedWater {
@@ -12,6 +14,9 @@ final class FreeTerraForgedWater {
     private final float ocean;
     private final Field ultraLevel;
     private final int ultraSeaLevel;
+    /** RTF 0.0.9's WaterSurfaceResolver.surfaceY(Cell, Levels): the top water block, or noWater. Null in other releases. */
+    private final Method overlaySurface;
+    private final int noWater;
 
     FreeTerraForgedWater(Object context) throws ReflectiveOperationException {
         ClassLoader loader = context.getClass().getClassLoader();
@@ -24,7 +29,10 @@ final class FreeTerraForgedWater {
         terrain = cell.getField("terrain");
         ultraLevel = variant == FreeTerraForgedVariant.ULTRA ? cell.getField("waterLevel") : null;
         ultraSeaLevel = ultraLevel == null ? 0 : levels.getClass().getField("waterY").getInt(levels);
-        if (ultraLevel != null) {
+        overlaySurface = overlaySurface(variant, loader, cell, levels.getClass());
+        noWater = overlaySurface == null ? Integer.MIN_VALUE
+                : overlaySurface.getDeclaringClass().getField("NO_WATER").getInt(null);
+        if (ultraLevel != null || overlaySurface != null) {
             riverLevel = waterTable = continentScale = continentModifier = null;
             river = lake = wetland = hydrology = null;
             return;
@@ -58,7 +66,33 @@ final class FreeTerraForgedWater {
         continentModifier = hydrology.getParameterCount() == 3 ? cell.getField("continentSizeModifier") : null;
     }
 
+    private static Method overlaySurface(FreeTerraForgedVariant variant, ClassLoader loader, Class<?> cell, Class<?> levels) {
+        if (variant != FreeTerraForgedVariant.LEGACY) return null;
+        Class<?> resolver;
+        try {
+            resolver = loader.loadClass(variant.worldgenClass("surface.fluvial.WaterSurfaceResolver"));
+        } catch (ClassNotFoundException withoutHydrology) {
+            return null;
+        }
+        try {
+            Method surface = resolver.getMethod("surfaceY", cell, levels);
+            Field dry = resolver.getField("NO_WATER");
+            if (Modifier.isStatic(surface.getModifiers()) && surface.getReturnType() == int.class
+                    && Modifier.isStatic(dry.getModifiers()) && dry.getType() == int.class) return surface;
+        } catch (NoSuchMethodException | NoSuchFieldException changed) {
+            // Same answer as a changed return type: only the water is left out.
+        }
+        VSSLogger.warn("Rivers and lakes of RTF's REALISTIC hydrology are not predicted: " + resolver.getName()
+                + " lacks the static int surfaceY(Cell, Levels) or NO_WATER");
+        return null;
+    }
+
     int surfaceY(Object cell) throws ReflectiveOperationException {
+        if (overlaySurface != null) {
+            // The rill, block-exact bed and sea rules have their own order there. VSS stores the water block's top face.
+            int top = (int) overlaySurface.invoke(null, cell, levels);
+            return top == noWater ? Integer.MIN_VALUE : top + 1;
+        }
         if (ultraLevel != null) {
             float level = ultraLevel.getFloat(cell);
             if (level <= 0) return Integer.MIN_VALUE;
