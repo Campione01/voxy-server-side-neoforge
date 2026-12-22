@@ -15,10 +15,12 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.ticks.ProtoChunkTicks;
 
 /** Evaluates the synced Minecraft surface rules against predicted column geometry. */
 final class ClientSurfaceResolver {
@@ -39,7 +41,9 @@ final class ClientSurfaceResolver {
     private final ThreadLocal<java.util.LinkedHashMap<Long, Worker>> previewWorkers =
             ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
     private final ThreadLocal<PreviewNoise> previewNoise = new ThreadLocal<>();
-    private final PredictionSurfaceProgram rules = new PredictionSurfaceProgram();
+    private final PredictionSurfaceProgram rules = PredictionSurfaceProgram.whole();
+    /** Empty sections every worker chunk starts with. Read by all workers, written by none. */
+    private volatile LevelChunkSection[] emptySections;
     private final ThreadLocal<Boolean> requestActive = new ThreadLocal<>();
 
     ClientTerrainSampler.SamplingScope request() {
@@ -202,9 +206,14 @@ final class ClientSurfaceResolver {
         }
     }
 
-    // The preview context uses NoiseChunk only for its preliminary height query.
-    // Its answer is the active column's 16-block anchor, independent of the noise
-    // router and the four corner arguments. Exact workers still construct per chunk.
+    private LevelChunkSection[] newSections() {
+        var sections = new LevelChunkSection[heights.getSectionsCount()];
+        java.util.Arrays.setAll(sections, i -> new LevelChunkSection(biomes));
+        return sections;
+    }
+
+    // A preview context asks its NoiseChunk only for preliminary heights. Their answer is the active column's
+    // 16-block anchor, whatever the noise router and the four corners are, so one serves every worker of a request.
     private final class PreviewNoise extends NoiseChunk {
         private Worker active;
 
@@ -216,6 +225,12 @@ final class ClientSurfaceResolver {
         @Override public int preliminarySurfaceLevel(int bx, int bz) {
             return active.terrain.surfaceY(active.x & ~15, active.z & ~15);
         }
+
+        // A modded rule may wrap a density function while it is bound. The wrappers cache around the chunk they were
+        // made for, so such a rule gets a NoiseChunk at its own worker's position.
+        @Override protected DensityFunction wrap(DensityFunction function) {
+            return active == null || active.ownNoise == this ? super.wrap(function) : active.ownNoise().wrap(function);
+        }
     }
 
     private final class Worker {
@@ -226,12 +241,15 @@ final class ClientSurfaceResolver {
         private int z;
         private int columns;
         private final boolean preview;
+        private final ChunkPos position;
+        private PreviewNoise ownNoise;
         private final BiomeManager zoom;
 
         @SuppressWarnings("unchecked")
         private Worker(boolean preview, ChunkPos position, int blockX, int blockZ,
                        ClientTerrainSampler.TerrainFunction initialTerrain) throws ReflectiveOperationException {
             this.preview = preview;
+            this.position = position;
             this.x = blockX;
             this.z = blockZ;
             this.terrain = initialTerrain;
@@ -240,23 +258,37 @@ final class ClientSurfaceResolver {
             NoiseGeneratorSettings settings = generator.generatorSettings().value();
             // Modded rules may bind terrain cells during apply(context), before
             // updateXZ. Keep each rule context and its chunk at the queried position.
-            ProtoChunk chunk = new ProtoChunk(position, UpgradeData.EMPTY, heights, biomes, null) {
+            LevelChunkSection[] empty = emptySections;
+            if (empty == null) emptySections = empty = newSections();
+            ProtoChunk chunk = new ProtoChunk(position, UpgradeData.EMPTY, empty, new ProtoChunkTicks<>(),
+                    new ProtoChunkTicks<>(), heights, biomes, null) {
+                private boolean ownSections;
+
                 @Override public int getHeight(Heightmap.Types type, int localX, int localZ) {
                     return preview ? terrain.surfaceY(x,z) - 1
                             : terrain.surfaceY((x & ~15) + (localX & 15), (z & ~15) + (localZ & 15)) - 1;
                 }
+
+                // Whoever asks for the sections may write to them.
+                @Override public LevelChunkSection[] getSections() {
+                    if (!ownSections) {
+                        ownSections = true;
+                        System.arraycopy(newSections(), 0, sections, 0, sections.length);
+                    }
+                    return sections;
+                }
             };
-            Aquifer.FluidStatus fluid = new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());
             NoiseChunk noise;
             if (preview) {
                 PreviewNoise shared = previewNoise.get();
                 if (shared == null) {
-                    shared = new PreviewNoise(position, settings, fluid);
+                    shared = newPreviewNoise();
                     previewNoise.set(shared);
                 }
                 shared.active = this;
                 noise = shared;
             } else {
+                Aquifer.FluidStatus fluid = new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());
                 noise = FreeTerraForgedCompat.withSurfaceChunk(randomState, chunk,
                         () -> NoiseChunk.forChunk(chunk, randomState, NO_STRUCTURES,
                                 settings, (bx, by, bz) -> fluid, Blender.empty()));
@@ -265,6 +297,21 @@ final class ClientSurfaceResolver {
                     (Function<BlockPos, Holder<Biome>>) this::biomeAt, biomes,
                     new WorldGenerationContext(generator, heights));
             rule = ((Function<Object, Object>) (Object) rules.prepare(settings.surfaceRule())).apply(context);
+        }
+
+        private PreviewNoise newPreviewNoise() {
+            NoiseGeneratorSettings settings = generator.generatorSettings().value();
+            return new PreviewNoise(position, settings,
+                    new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid()));
+        }
+
+        private PreviewNoise ownNoise() {
+            if (ownNoise == null) {
+                PreviewNoise noise = newPreviewNoise();
+                noise.active = this;
+                ownNoise = noise;
+            }
+            return ownNoise;
         }
 
         private Holder<Biome> biomeAt(BlockPos pos) {

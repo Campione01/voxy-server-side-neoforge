@@ -6,10 +6,15 @@ import static org.mockito.Mockito.*;
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.function.Function;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.util.KeyDispatchDataCodec;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.levelgen.*;
 import org.junit.jupiter.api.*;
@@ -90,5 +95,99 @@ class ClientSurfaceResolverTest {
         }
         assertTrue(((java.util.Map<?,?>) ((ThreadLocal<?>) field.get(resolver)).get()).isEmpty(),
                 "task completion releases chunk-bound rules and upstream pooled tiles");
+    }
+
+    /** A rule that chooses its block from the rule context it is bound to. */
+    private static SurfaceRules.RuleSource rule(Function<Object, Function<BlockPos, BlockState>> bind) {
+        return mock(SurfaceRules.RuleSource.class, invocation -> {
+            if (!invocation.getMethod().getName().equals("apply")) return null;
+            var block = bind.apply(invocation.getArgument(0));
+            Class<?> rule = Class.forName("net.minecraft.world.level.levelgen.SurfaceRules$SurfaceRule");
+            return Proxy.newProxyInstance(rule.getClassLoader(), new Class<?>[]{rule}, (proxy, method, args) ->
+                    block.apply(new BlockPos((int) args[0], (int) args[1], (int) args[2])));
+        });
+    }
+
+    private static Object read(Object context, String name) {
+        try {
+            var field = context.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(context);
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static ClientSurfaceResolver resolver(SurfaceRules.RuleSource source) {
+        var base = TerrainPredictionFixtures.noise().generatorSettings().value();
+        var c = PredictionJavaExteriorTest.context(new NoiseGeneratorSettings(base.noiseSettings(), base.defaultBlock(),
+                base.defaultFluid(), base.noiseRouter(), source, base.spawnTarget(), base.seaLevel(),
+                base.disableMobGeneration(), base.isAquifersEnabled(), base.oreVeinsEnabled(), base.useLegacyRandomSource()));
+        return new ClientSurfaceResolver(c.generator(), c.random(), c.heights(),
+                TerrainPredictionFixtures.access().registryOrThrow(Registries.BIOME));
+    }
+
+    private static ClientColumnSample stone() {
+        int stone = BuiltInRegistries.BLOCK.getId(Blocks.STONE);
+        return PredictionColumnVolume.sample(60, 20, y -> stone, block -> 0).asSample();
+    }
+
+    private static Block top(ClientColumnSample sample) { return BuiltInRegistries.BLOCK.byId(sample.topBlockIndex()); }
+
+    @Test void blocksARuleWritesToItsChunkStayInThatChunk() {
+        var at = new BlockPos(0, 70, 0);
+        var resolver = resolver(rule(context -> {
+            var chunk = (ChunkAccess) read(context, "chunk");
+            var before = chunk.getBlockState(at);
+            if (chunk.getPos().x == 0) chunk.setBlockState(at, Blocks.GLASS.defaultBlockState(), false);
+            var after = chunk.getBlockState(at);
+            return pos -> before.isAir() ? after : Blocks.BARRIER.defaultBlockState();
+        }));
+        try (var request = resolver.request()) {
+            for (boolean preview : new boolean[]{false, true}) for (int x : new int[]{3, 19, 35, 3}) {
+                var result = preview ? resolver.resolvePreview(stone(), x, 3, (bx, bz) -> 80) : resolver.resolve(stone(), x, 3, (bx, bz) -> 80);
+                assertSame(x < 16 ? Blocks.GLASS : Blocks.AIR, top(result), x + " " + preview);
+            }
+        }
+    }
+
+    @Test void previewsOfOneRequestKeepTheirOwnPreliminaryHeightsAndDensityCaches() {
+        var surface = SurfaceRules.sequence(
+                SurfaceRules.ifTrue(SurfaceRules.abovePreliminarySurface(), SurfaceRules.state(Blocks.GRASS_BLOCK.defaultBlockState())),
+                SurfaceRules.state(Blocks.DIRT.defaultBlockState()));
+        // Every column is at y 80. Far below the preliminary surface of every second chunk, the rule leaves dirt.
+        ClientTerrainSampler.TerrainFunction terrain = (x, z) -> (x >> 4 & 1) == 0 ? 80 : 200;
+        var heights = resolver(surface);
+        try (var request = heights.request()) {
+            for (int x : new int[]{3, 19, 4, 35, 20, -13, -29, 51})
+                assertSame((x >> 4 & 1) == 0 ? Blocks.GRASS_BLOCK : Blocks.DIRT, top(heights.resolvePreview(stone(), x, 5, terrain)), "" + x);
+        }
+
+        // Lithostitched wraps a density function while its condition is bound: the flat cache answers for whole quarts of
+        // the chunk it belongs to and for single blocks elsewhere.
+        DensityFunction eastward = new DensityFunction.SimpleFunction() {
+            @Override public double compute(DensityFunction.FunctionContext at) { return at.blockX(); }
+            @Override public double minValue() { return -1e6; }
+            @Override public double maxValue() { return 1e6; }
+            @Override public KeyDispatchDataCodec<? extends DensityFunction> codec() { throw new UnsupportedOperationException(); }
+        };
+        var densities = resolver(rule(context -> {
+            DensityFunction wrapped;
+            try {
+                var wrap = NoiseChunk.class.getDeclaredMethod("wrap", DensityFunction.class);
+                wrap.setAccessible(true);
+                wrapped = (DensityFunction) wrap.invoke(read(context, "noiseChunk"), DensityFunctions.flatCache(eastward));
+            } catch (ReflectiveOperationException failure) {
+                throw new AssertionError(failure);
+            }
+            return pos -> (wrapped.compute(new DensityFunction.SinglePointContext(pos.getX(), pos.getY(), pos.getZ()))
+                    == (pos.getX() & ~3) ? Blocks.GRASS_BLOCK : Blocks.DIRT).defaultBlockState();
+        }));
+        try (var request = densities.request()) {
+            for (int x : new int[]{3, 21, 5, -13, 1639}) {
+                assertSame(Blocks.GRASS_BLOCK, top(densities.resolve(stone(), x, 3, terrain)), "exact " + x);
+                assertSame(Blocks.GRASS_BLOCK, top(densities.resolvePreview(stone(), x, 3, terrain)), "preview " + x);
+            }
+        }
     }
 }

@@ -345,10 +345,11 @@ final class PredictionFarProjection {
         int used;
 
         private static <T> Long2ObjectOpenHashMap<T> reset(Long2ObjectOpenHashMap<T> table) {
-            // A grown table iterates differently even after clear(). Replay
-            // the original growth history to preserve packed box ordering.
-            if (table == null || table.size() > 24) return new Long2ObjectOpenHashMap<>();
+            if (table == null) return new Long2ObjectOpenHashMap<>();
             table.clear();
+            // A grown table iterates differently even after clear(). Starting at the
+            // size of a new one preserves packed box ordering.
+            table.trim(it.unimi.dsi.fastutil.Hash.DEFAULT_INITIAL_SIZE);
             return table;
         }
 
