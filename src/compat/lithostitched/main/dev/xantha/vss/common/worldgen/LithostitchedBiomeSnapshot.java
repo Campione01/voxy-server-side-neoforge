@@ -4,25 +4,33 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.mojang.datafixers.util.Either;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.processing.LodByteCompression;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.KeyDispatchDataCodec;
 import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.PositionalRandomFactory;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -33,8 +41,10 @@ public final class LithostitchedBiomeSnapshot {
     public static final String MANAGER = "dev.worldgen.lithostitched.impl.worldgen.biomeinjector.internal.BiomeInjectorManager";
     private static final String ROOT = "dev.worldgen.lithostitched.";
     private static final String SOURCE = ROOT + "impl.worldgen.biomeinjector.internal.InjectorBiomeSource";
+    private static final String PARAMETERS = ROOT + "impl.worldgen.biomeinjector.internal.ParameterMap";
     private static final int MAX_ROUTING_BYTES = 32 * 1024 * 1024;
     private static final Map<BiomeSource, JsonObject> CAPTURED = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final AtomicBoolean UNPREPARED = new AtomicBoolean();
 
     private LithostitchedBiomeSnapshot() { }
 
@@ -123,8 +133,61 @@ public final class LithostitchedBiomeSnapshot {
                             Registries.DENSITY_FUNCTION, ResourceLocation.parse(snapshot.get("region_function").getAsString()))).value())
                     : Optional.empty();
             apply.invoke(source, injectors, regionFunction, regions, adapter);
+            prepareParameters(injectors.values());
         } catch (IOException | ReflectiveOperationException | LinkageError failure) {
             throw new IllegalStateException("Cannot restore Lithostitched biome routing", failure);
+        }
+    }
+
+    /**
+     * Lithostitched checks an injector's ranges one by one for every biome lookup until one fails, and keeps each density
+     * function's value for the lookup under the function itself, which hashes its whole tree. Here the climate ranges move
+     * to the front and equal functions become one object with its own identity; what the injectors answer stays the same.
+     * Only for injectors decoded above, before anything else can see them. Without the expected shape they stay as they are.
+     */
+    static void prepareParameters(Collection<?> injectors) {
+        record Prepared(Field field, Object owner, Map<Either<?, DensityFunction>, Object> ranges) { }
+        try {
+            var functions = new HashMap<DensityFunction, DensityFunction>();
+            var prepared = new ArrayList<Prepared>();
+            for (Object injector : injectors) {
+                var accessor = java.util.Arrays.stream(injector.getClass().getMethods())
+                        .filter(m -> m.getReturnType().getName().equals(PARAMETERS) && m.getParameterCount() == 0).findFirst();
+                if (accessor.isEmpty()) continue;
+                Object owner = accessor.get().invoke(injector);
+                Field field = owner.getClass().getDeclaredField("parameters");
+                field.setAccessible(true);
+                var ranges = new LinkedHashMap<Either<?, DensityFunction>, Object>();
+                var densities = new LinkedHashMap<Either<?, DensityFunction>, Object>();
+                for (var entry : ((Map<?, ?>) field.get(owner)).entrySet()) {
+                    var parameter = (Either<?, ?>) entry.getKey();
+                    if (parameter.right().isEmpty()) ranges.put(Either.left(parameter.left().orElseThrow()), entry.getValue());
+                    else densities.put(Either.right(functions.computeIfAbsent((DensityFunction) parameter.right().get(),
+                            ParameterFunction::new)), entry.getValue());
+                }
+                ranges.putAll(densities);
+                prepared.add(new Prepared(field, owner, ranges));
+            }
+            for (var change : prepared) change.field().set(change.owner(), change.ranges());
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unknown) {
+            if (UNPREPARED.compareAndSet(false, true))
+                VSSLogger.warn("Prediction does not know the shape of Lithostitched's biome parameters; its biome lookups cost more", unknown);
+        }
+    }
+
+    /** A density function that is its own map key. */
+    private static final class ParameterFunction implements DensityFunction {
+        private final DensityFunction function;
+
+        ParameterFunction(DensityFunction function) { this.function = function; }
+
+        @Override public double compute(FunctionContext context) { return function.compute(context); }
+        @Override public void fillArray(double[] values, ContextProvider contexts) { function.fillArray(values, contexts); }
+        @Override public DensityFunction mapAll(Visitor visitor) { return function.mapAll(visitor); }
+        @Override public double minValue() { return function.minValue(); }
+        @Override public double maxValue() { return function.maxValue(); }
+        @Override public KeyDispatchDataCodec<? extends DensityFunction> codec() {
+            throw new UnsupportedOperationException("A prediction client's biome parameters are never written");
         }
     }
 

@@ -9,6 +9,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.blending.Blender;
 import org.junit.jupiter.api.*;
 
 class PredictionChunkTerrainTest {
@@ -29,6 +30,13 @@ class PredictionChunkTerrainTest {
                     for(int y=context.heights().getMinBuildHeight();y<context.heights().getMaxBuildHeight();y++)
                         assertSame(original.getBlock(y),chunk.getBlockState(cursor.set(x,y,z)),dimension+" "+x+","+y+","+z);
                 }
+                // The surface rules read these heights, up to the next chunk's corner.
+                var filled=chunk.getOrCreateNoiseChunk(unfilled->fail("the terrain's noise chunk was not kept"));
+                var fluid=new Aquifer.FluidStatus(settings.seaLevel(),settings.defaultFluid());
+                var separate=NoiseChunk.forChunk(chunk,context.random(),NO_STRUCTURES,settings,(x,y,z)->fluid,Blender.empty());
+                for(int z=-20;z<=36;z+=2)for(int x=-20;x<=36;x+=2)
+                    assertEquals(separate.preliminarySurfaceLevel(pos.getMinBlockX()+x,pos.getMinBlockZ()+z),
+                            filled.preliminarySurfaceLevel(pos.getMinBlockX()+x,pos.getMinBlockZ()+z),dimension+" "+x+","+z);
             }
             assertTrue(fast.diagnostics().contains("mode=chunkBatch"));
             assertTrue(fast.diagnostics().contains("orderedColumns=0"));
@@ -39,5 +47,17 @@ class PredictionChunkTerrainTest {
         var context=PredictionJavaExteriorTest.context(PredictionJavaExteriorTest.synthetic(DensityFunctions.cache2d(y),false));
         var fast=new PredictionChunkTerrain(context.generator(),context.random(),context.heights());
         assertTrue(fast.diagnostics().contains("mode=orderedColumns"));
+        var pos=new ChunkPos(2,3);
+        var chunk=new ProtoChunk(pos,UpgradeData.EMPTY,context.heights(),
+                TerrainPredictionFixtures.access().registryOrThrow(Registries.BIOME),null);
+        fast.fill(pos,chunk);
+        var asked=new java.util.concurrent.atomic.AtomicBoolean();
+        chunk.getOrCreateNoiseChunk(unfilled->{ asked.set(true); return null; });
+        assertTrue(asked.get(),"columns leave no noise chunk behind");
     }
+    private static final DensityFunctions.BeardifierOrMarker NO_STRUCTURES=new DensityFunctions.BeardifierOrMarker() {
+        @Override public double compute(DensityFunction.FunctionContext point){return 0;}
+        @Override public double minValue(){return 0;}
+        @Override public double maxValue(){return 0;}
+    };
 }

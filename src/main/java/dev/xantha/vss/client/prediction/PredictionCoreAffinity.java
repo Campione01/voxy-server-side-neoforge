@@ -26,7 +26,7 @@ public final class PredictionCoreAffinity {
         int[] selected();
         void select(int[] ids);
     }
-    private record Policy(Mode mode, int reserve, Selection selection) { }
+    private record Policy(String name, Mode mode, int reserve, Selection selection) { }
     private static final AtomicBoolean WARNED = new AtomicBoolean();
     private static volatile Policy cached;
 
@@ -64,13 +64,15 @@ public final class PredictionCoreAffinity {
 
     private static Policy policy() {
         var config = VSSClientConfig.CONFIG;
-        Mode mode = Mode.fromName(config.predictionCoreMode);
+        // Every worker asks before each task, so the option is parsed only when it changes.
+        String name = config.predictionCoreMode;
         int reserve = Math.max(0, config.predictionReservedCores);
         Policy current = cached;
-        if (current != null && current.mode() == mode && current.reserve() == reserve) return current;
+        if (current != null && Objects.equals(current.name(), name) && current.reserve() == reserve) return current;
+        Mode mode = Mode.fromName(name);
         Access access = Platform.ACCESS;
         var cpus = access == null ? List.<Cpu>of() : access.cpus();
-        current = new Policy(mode, reserve, select(cpus, mode, reserve));
+        current = new Policy(name, mode, reserve, select(cpus, mode, reserve));
         cached = current;
         return current;
     }

@@ -804,6 +804,10 @@ final class PredictionFarDecoration {
         buffer.selected=chosen;
         return biome;
     }
+    private static final net.minecraft.world.level.block.Rotation[] ROTATIONS = net.minecraft.world.level.block.Rotation.values();
+
+    static net.minecraft.world.level.block.Rotation turn(int index) { return ROTATIONS[index]; }
+
     List<Span> rotated(Template model,int rotation) {
         if(rotation==0)return model.spans;
         return rotations.get(new RotationKey(model,rotation),()->{
@@ -811,7 +815,7 @@ final class PredictionFarDecoration {
             for(var s:model.spans) {
                 int x=s.x,z=s.z;
                 if(rotation==1){x=-s.z;z=s.x;}else if(rotation==2){x=-s.x;z=-s.z;}else{x=s.z;z=-s.x;}
-                result.add(new Span(x,z,s.bottom,s.top,s.state.rotate(net.minecraft.world.level.block.Rotation.values()[rotation])));
+                result.add(new Span(x,z,s.bottom,s.top,s.state.rotate(turn(rotation))));
             }
             return List.copyOf(result);
         },this::checkCurrent);
