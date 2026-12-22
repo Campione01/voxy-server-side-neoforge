@@ -20,6 +20,8 @@ final class PredictionCacheTestFiles {
         awaitQueue(PredictionResources.class, "DISPOSER");
         awaitQueue(PredictionDiskCache.class, "PROBES");
         awaitQueue(PredictionDiskCache.class, "COMMITS");
+        // Closing a cache is itself a commit. It queues the release of its files behind it.
+        awaitQueue(PredictionDiskCache.class, "COMMITS");
     }
 
     private static void awaitQueue(Class<?> owner, String name) throws Exception {

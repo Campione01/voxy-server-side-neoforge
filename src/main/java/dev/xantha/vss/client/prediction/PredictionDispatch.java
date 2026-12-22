@@ -106,6 +106,11 @@ final class PredictionDispatch<K> {
             // CPU refusal carries an urgent/fair return code; re-evaluate it in the requesting lane.
             return block != null && block.turn == turn && block.stage == stage && block.reason != Wait.CPU;
         }
+        /** Whether this turn already refused the key, for any reason. Unlike blocked, a CPU refusal counts. */
+        boolean refused(K key, Stage stage) {
+            var block = blocked.get(key);
+            return block != null && block.turn == turn && block.stage == stage;
+        }
         void defer(K key, Stage stage, Wait reason) {
             var previous = blocked.get(key);
             if (previous == null && blocked.size() >= limit) blocked.remove(blocked.keySet().iterator().next());

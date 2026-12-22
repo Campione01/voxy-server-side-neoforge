@@ -89,6 +89,70 @@ class PredictionVisibleParentTest {
         assertEquals(expected,actual);
     }
 
+    @Test void outerFullWaitsForNinetyPercentAndRepaysInAdmissionOrder() throws Exception {
+        var first=at(0,3,4);
+        var second=at(0,4,4);
+        var local=at(0,2,4); // 2040 from the near edge
+        var hole=at(1,5,4);
+        set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(234,210,0,0));
+        for (var key:List.of(first,second,local,hole)) {
+            keys(manager,"desiredKeys").add(key);
+            keys(manager,"voxyDetailTargets").add(key);
+            if (!key.equals(hole)) put(key);
+        }
+        VSSClientConfig.CONFIG.farDiagnostics=true;
+        PredictionSeatTrace.flush();
+        for (var key:List.of(first,second,first))
+            assertEquals("DEFERRED",invoke(manager,"enqueue",key,0,0,false,false).toString());
+        assertEquals(0,manager.pendingCount());
+        assertEquals(0L,get(manager,"generationEnqueues"));
+        assertTrue(PredictionSeatTrace.drain(1,true).contains("L4=3/0/0/0"));
+        for (var key:List.of(hole,local)) {
+            assertEquals("QUEUED",invoke(manager,"enqueue",key,0,0,false,false).toString());
+            take(key);
+        }
+        set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(234,211,0,0));
+        assertEquals("DEFERRED",invoke(manager,"enqueue",second,0,0,false,false).toString());
+        for (var key:List.of(first,second)) {
+            assertEquals("QUEUED",invoke(manager,"serviceVoxyDetails",0,0,Long.MAX_VALUE).toString());
+            take(key);
+        }
+        assertTrue(((Set<?>)get(manager,"outerUpgrades")).isEmpty());
+    }
+
+    @Test void queuedOuterUpgradeRechecksCoverageBeforeTakingItsFirstLease() throws Exception {
+        VSSClientConfig.CONFIG.farDiagnostics=true;
+        PredictionSeatTrace.flush();
+        ((PredictionDispatch<?>)get(manager,"dispatch")).close();
+        var key=at(0,3,4);
+        put(key);
+        keys(manager,"desiredKeys").add(key);
+        keys(manager,"voxyDetailTargets").add(key);
+        assertEquals("QUEUED",invoke(manager,"enqueue",key,0,0,false,false).toString());
+        set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(234,210,0,0));
+        var task=(PredictionTask)pool.getQueue().remove();
+        task.run();
+        assertEquals(0,manager.pendingCount());
+        assertTrue(((Set<?>)get(manager,"outerUpgrades")).contains(key));
+        var batch=PredictionSeatTrace.drain(1,true);
+        assertTrue(batch.contains("L4=1/0/0/0"),batch);
+        assertFalse(batch.contains("leaseStart("),batch);
+    }
+
+    @Test void partialOuterGridAndDirtySameAxisDoNotBecomeFullUpgrades() throws Exception {
+        var partial=at(0,4,4);
+        var repair=at(0,3,4);
+        set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(10,8,0,0));
+        set(manager,"terrainTargets",Map.of(partial,64));
+        put(partial);
+        residents(manager).put(repair,tile(manager.layout(),repair,64));
+        keys(manager,"dirtyTiles").add(repair);
+        for (var key:List.of(partial,repair)) {
+            keys(manager,"desiredKeys").add(key);
+            assertEquals(false,invoke(manager,"holdOuter",key));
+        }
+    }
+
     @Test void visibleGapBorrowsOnlyMatchingCoveredTurnsAndAlternates() throws Exception {
         var preferred=at(0,2,3);
         var second=at(-1,3,3);

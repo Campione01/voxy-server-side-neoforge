@@ -20,8 +20,8 @@ import org.junit.jupiter.api.*;
 class PredictionSchedulerRegionTest {
     private static final PredictionTileKey KEY=new PredictionTileKey(Level.OVERWORLD,0,2,3);
     private static final String FOREST="biomeswevegone:skyris_vale";
-    private final PredictionCpuBudget cpu=PredictionCpuBudget.fixed(1);
-    private final PredictionMemoryBudget memory=new PredictionMemoryBudget(512L<<20,0,()->Long.MAX_VALUE,System::nanoTime,1);
+    private PredictionCpuBudget cpu;
+    private PredictionMemoryBudget memory;
     private final CountDownLatch release=new CountDownLatch(1);
     private final AtomicInteger weather=new AtomicInteger();
     private PredictionTileManager manager;
@@ -38,9 +38,13 @@ class PredictionSchedulerRegionTest {
         return PredictionWorkView.of(x,80,8,0,0,1,70,1.6);
     }
 
-    @BeforeEach void setup() throws Exception {
+    @BeforeEach void setup(TestInfo test) throws Exception {
+        int workers=test.getTags().contains("paired") ? 4 : 1;
+        cpu=PredictionCpuBudget.fixed(workers);
+        memory=new PredictionMemoryBudget(512L<<20,0,()->Long.MAX_VALUE,System::nanoTime,workers);
         saved=VSSClientConfig.CONFIG;
         VSSClientConfig.CONFIG=new VSSClientConfig();
+        if (workers>1) VSSClientConfig.CONFIG.predictionRefinementWorkers=workers;
         VSSClientConfig.CONFIG.predictionDecorations=true;
         VSSClientConfig.CONFIG.predictionFarDecorations=true;
         VSSClientConfig.CONFIG.predictionExactDistanceBlocks=1024;
@@ -83,8 +87,8 @@ class PredictionSchedulerRegionTest {
         // keep its asynchronous wake from admitting the next job before assertions.
         ((PredictionDispatch<?>)get(manager,"dispatch")).close();
         executor=(ThreadPoolExecutor)get(manager,"executor");
-        var started=new CountDownLatch(1);
-        executor.execute(new PredictionTask(null,0,0,()->{
+        var started=new CountDownLatch(workers);
+        for(int i=0;i<workers;i++) executor.execute(new PredictionTask(null,0,0,()->{
             started.countDown();
             try { release.await(30,TimeUnit.SECONDS); }
             catch(InterruptedException interrupted) {Thread.currentThread().interrupt();}
@@ -271,6 +275,204 @@ class PredictionSchedulerRegionTest {
         }
         assertTrue(parked().containsKey(large));
         assertFalse(parked().containsKey(third));
+    }
+
+    @Test @Tag("paired") void secondSeatHonorsCoverageAndExistingBudget() throws Exception {
+        VSSClientConfig.CONFIG.farDiagnostics=true;
+        PredictionSeatTrace.flush();
+        demandRegion(0,4);
+        assertEquals("QUEUED",PredictionTeleportSchedulingTest.invoke(manager,"admitCanopy",0,0,Long.MAX_VALUE).toString());
+        var held=(PredictionTask)executor.getQueue().remove();
+        try {
+            var peer=demandRegion(-1,3);
+            set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(10,8,0,0));
+            assertEquals("DEFERRED",PredictionTeleportSchedulingTest.invoke(manager,"admitSecond",0,0,Long.MAX_VALUE).toString());
+            set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(10,9,0,0));
+            try(var bytes=memory.tryReserve(400L<<20)) {
+                assertNotNull(bytes);
+                assertEquals("DEFERRED",PredictionTeleportSchedulingTest.invoke(manager,"admitSecond",0,0,Long.MAX_VALUE).toString());
+            }
+            assertTrue(executor.getQueue().isEmpty());
+            assertFalse(((Set<?>)get(manager,"pending")).contains(peer));
+            assertNull(get(manager,"secondOwner"));
+            assertEquals(0,((AtomicInteger)get(manager,"activeSecond")).get());
+            assertTrue(PredictionSeatTrace.drain(1,true).contains("L3=0/0/0/1"));
+        } finally { held.releaseAdmission(); }
+    }
+
+    @Test @Tag("paired") void secondSeatParksAndPublishesWithoutStealingPrimaryTurns() throws Exception {
+        VSSClientConfig.CONFIG.farDiagnostics=true;
+        PredictionSeatTrace.flush();
+        var main=demandRegion(0,4);
+        assertEquals("QUEUED",PredictionTeleportSchedulingTest.invoke(manager,"admitCanopy",0,0,Long.MAX_VALUE).toString());
+        var held=(PredictionTask)executor.getQueue().remove();
+        assertEquals(main,get(held,"key"));
+        try {
+            var other=demandRegion(-1,3);
+            var third=demandRegion(1,3);
+            long due=(long)get(manager,"nextCanopyTurn");
+            for(int n=0;n<4;n++) {
+                if (n>0) set(manager,"generationEnqueues",get(manager,"nextSecondTurn"));
+                if (n==0)
+                    assertEquals(true,PredictionTeleportSchedulingTest.invoke(manager,"serviceGenerationTurn",0,0,Long.MAX_VALUE));
+                else
+                    assertEquals("QUEUED",PredictionTeleportSchedulingTest.invoke(manager,"admitSecond",0,0,Long.MAX_VALUE).toString());
+                var task=(PredictionTask)executor.getQueue().remove();
+                assertEquals(other,get(task,"key"));
+                assertEquals(2,((AtomicInteger)get(manager,"activeSurfaceBuilds")).get());
+                assertEquals("DEFERRED",PredictionTeleportSchedulingTest.invoke(manager,"admitSecond",0,0,Long.MAX_VALUE).toString());
+                task.run();
+                assertEquals(0,((AtomicInteger)get(manager,"activeSecond")).get());
+                assertNull(get(manager,"mediumOwner"));
+                assertEquals(due,get(manager,"nextCanopyTurn"));
+                if (n<3) {
+                    assertEquals(other,get(manager,"secondOwner"));
+                    assertTrue(parked().containsKey(other));
+                    assertEquals("DEFERRED",PredictionTeleportSchedulingTest.invoke(manager,"admitSecond",0,0,Long.MAX_VALUE).toString());
+                }
+            }
+            assertNull(get(manager,"secondOwner"));
+            assertTrue(parked().isEmpty());
+            assertEquals(1,manager.pendingCount());
+            var ready=(Map<PredictionTileKey,PredictionTile>)get(manager,"ready");
+            assertTrue(ready.get(other).data().voxyTile.hasVegetation());
+            assertFalse(ready.get(third).data().voxyTile.hasVegetation());
+            var batch=PredictionSeatTrace.drain(1,true);
+            assertEquals(4,batch.split(" wideStart[(]").length-1,batch);
+            assertEquals(4,batch.split(" wideEnd[(]").length-1,batch);
+            assertEquals(1,batch.split(" first[(]").length-1,batch);
+            assertTrue(batch.contains("wide2,minecraft:overworld/-1/2/3"),batch);
+        } finally { held.releaseAdmission(); }
+    }
+
+    // Runs once inside the next region, on the thread that builds it.
+    private Runnable interruption;
+
+    private PredictionTask primary() throws Exception {
+        var soil=new PredictionFarDecoration.GroundCondition(state->{
+            var action=interruption;
+            interruption=null;
+            if (action!=null) action.run();
+            return true;
+        },true);
+        set(manager,"farDecorations",PredictionFirstPreviewTest.service(sampler,new PredictionFarDecoration.Template(List.of(
+                new PredictionFarDecoration.Span(0,0,7,11,Blocks.CHERRY_LEAVES.defaultBlockState())),11,true,Set.of(soil)),1.5));
+        demandRegion(0,4);
+        assertEquals("QUEUED",PredictionTeleportSchedulingTest.invoke(manager,"admitCanopy",0,0,Long.MAX_VALUE).toString());
+        return (PredictionTask)executor.getQueue().remove();
+    }
+
+    private PredictionTask second(PredictionTileKey expected) throws Exception {
+        set(manager,"generationEnqueues",Math.max((long)get(manager,"generationEnqueues"),(long)get(manager,"nextSecondTurn")));
+        assertEquals("QUEUED",PredictionTeleportSchedulingTest.invoke(manager,"admitSecond",0,0,Long.MAX_VALUE).toString());
+        assertEquals(1,((AtomicInteger)get(manager,"activeSecond")).get());
+        var task=(PredictionTask)executor.getQueue().remove();
+        assertEquals(expected,get(task,"key"));
+        return task;
+    }
+
+    private void onlyThePrimaryHoldsASeat() throws Exception {
+        assertEquals(0,((AtomicInteger)get(manager,"activeSecond")).get());
+        for (var field:List.of("activeWidePreviews","activeFarPreviews","activeSurfaceBuilds","activeDetailBuilds"))
+            assertEquals(1,((AtomicInteger)get(manager,field)).get(),field);
+        assertEquals(1,manager.pendingCount());
+        assertEquals(0,memory.activeBuildCount());
+        assertTrue(((Map<?,?>)get(manager,"runningPreviews")).isEmpty());
+    }
+
+    @Test @Tag("paired") void cancelledSecondSeatGoesToTheNextParent() throws Exception {
+        var held=primary();
+        try {
+            var other=demandRegion(-1,3);
+            var third=demandRegion(1,3);
+            var ready=(Map<PredictionTileKey,PredictionTile>)get(manager,"ready");
+            var before=ready.get(other);
+            interruption=()->manager.capturedTerrainChanged(-16,70);
+            second(other).run();
+            assertNull(interruption,"the capture arrived inside the region");
+            onlyThePrimaryHoldsASeat();
+            assertTrue(parked().isEmpty());
+            assertEquals(0,memory.usedBytes());
+            assertSame(before,ready.get(other));
+
+            second(third).run();
+            onlyThePrimaryHoldsASeat();
+            assertEquals(third,get(manager,"secondOwner"));
+            assertTrue(parked().containsKey(third));
+            manager.capturedTerrainChanged(48,70);
+            assertNull(get(manager,"secondOwner"));
+            assertTrue(parked().isEmpty());
+            assertEquals(0,memory.usedBytes());
+        } finally { held.releaseAdmission(); }
+    }
+
+    @Test @Tag("paired") void leavingTheViewDropsAQueuedSecondSeat() throws Exception {
+        var held=primary();
+        try {
+            var other=demandRegion(-1,3);
+            assertEquals("QUEUED",PredictionTeleportSchedulingTest.invoke(manager,"admitSecond",0,0,Long.MAX_VALUE).toString());
+            PredictionTeleportSchedulingTest.invoke(manager,"abandonOldViewWork");
+            assertTrue(executor.getQueue().isEmpty());
+            onlyThePrimaryHoldsASeat();
+            assertFalse(((Set<?>)get(manager,"pending")).contains(other));
+            assertNull(get(manager,"secondOwner"));
+            assertEquals(get(manager,"generationEnqueues"),get(manager,"nextSecondTurn"),"the new view owes no turns");
+        } finally { held.releaseAdmission(); }
+    }
+
+    @Test @Tag("paired") void lowCoverageReturnsTheSecondOwnerToRotation() throws Exception {
+        var held=primary();
+        try {
+            var other=demandRegion(-1,3);
+            second(other).run();
+            assertEquals(other,get(manager,"secondOwner"));
+            held.releaseAdmission();
+            set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(10,8,0,0));
+            // The finished segment offers the tile again. The primary seat then pays the remaining three.
+            PredictionTeleportSchedulingTest.invoke(manager,"queueSurfaceCompletion",other);
+            for (int n=1;n<4;n++) {
+                set(manager,"generationEnqueues",get(manager,"nextCanopyTurn"));
+                assertEquals(true,PredictionTeleportSchedulingTest.invoke(manager,"serviceGenerationTurn",0,0,Long.MAX_VALUE));
+                var task=(PredictionTask)executor.getQueue().remove();
+                assertEquals(other,get(task,"key"));
+                assertNull(get(manager,"secondOwner"));
+                assertEquals(0,((AtomicInteger)get(manager,"activeSecond")).get());
+                task.run();
+            }
+            assertTrue(parked().isEmpty());
+            assertTrue(((Map<PredictionTileKey,PredictionTile>)get(manager,"ready")).get(other).data().voxyTile.hasVegetation());
+        } finally { held.releaseAdmission(); }
+    }
+
+    @Test @Tag("paired") void failedSecondSeatDoesNotKeepItsReservation() throws Exception {
+        var held=primary();
+        try {
+            var other=demandRegion(-1,3);
+            var third=demandRegion(1,3);
+            var ready=(Map<PredictionTileKey,PredictionTile>)get(manager,"ready");
+            var before=ready.get(other);
+            second(other).run();
+            assertEquals(other,get(manager,"secondOwner"));
+            interruption=()->{ throw new IllegalStateException("fixture"); };
+            second(other).run();
+            onlyThePrimaryHoldsASeat();
+            assertEquals(1,manager.failedTileCount());
+            assertTrue(parked().isEmpty());
+            assertEquals(0,memory.usedBytes());
+            assertSame(before,ready.get(other));
+
+            // The next parent takes the turn. Its region completes, but there is no room to park it.
+            var full=memory.tryReserve(1);
+            assertTrue(full.retain(1));
+            interruption=()->full.accountResident(memory.limitBytes()+(64L<<20));
+            second(third).run();
+            full.close();
+            onlyThePrimaryHoldsASeat();
+            assertNull(get(manager,"secondOwner"));
+            assertTrue(parked().isEmpty());
+            assertEquals(0,memory.usedBytes());
+            assertFalse(ready.get(third).data().voxyTile.hasVegetation());
+        } finally { held.releaseAdmission(); }
     }
 
     @Test void wideResumeSurvivesHintReplacementAndReopensFromV13() throws Exception {

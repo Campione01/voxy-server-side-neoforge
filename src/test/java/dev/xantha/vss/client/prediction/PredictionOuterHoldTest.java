@@ -1,0 +1,240 @@
+package dev.xantha.vss.client.prediction;
+
+import static dev.xantha.vss.client.prediction.PredictionTeleportSchedulingTest.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import dev.xantha.vss.client.prediction.PredictionTileManager.*;
+import dev.xantha.vss.config.VSSClientConfig;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.*;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Who the hold on distant full grids exempts, when it ends, and whose turn follows. */
+class PredictionOuterHoldTest {
+    private static final long MARGIN_NANOS = TimeUnit.SECONDS.toNanos(20);
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final VSSClientConfig saved = VSSClientConfig.CONFIG;
+    private PredictionTileManager manager;
+    private ThreadPoolExecutor pool;
+
+    @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
+
+    @BeforeEach void configure() {
+        VSSClientConfig.CONFIG = new VSSClientConfig();
+        VSSClientConfig.CONFIG.predictionDecorations = false;
+    }
+
+    @AfterEach void cleanup() throws Exception {
+        try { if (manager!=null) manager.close(); }
+        finally { release.countDown(); VSSClientConfig.CONFIG=saved; PredictionCacheTestFiles.awaitBackgroundClose(); }
+    }
+
+    // One blocked worker keeps every admitted task in the queue, for the test to run or drop.
+    private void open(ResourceKey<Level> dimension,PredictionDiskCache disk,PredictionCpuBudget cpu) throws Exception {
+        var profile = new DimensionProfile(dimension.location(),42,-64,384,"noise","minecraft:overworld",123);
+        var sampler = new ClientTerrainSampler(42,profile) {
+            @Override int initialTerrainCellAxis(int lod) { return PredictionWorkOrder.initialCellAxis(lod); }
+            @Override public ClientColumnSample sampleForLod(int x,int z,int step) { return PredictionVoxelFixtures.sample(68); }
+            @Override public ClientColumnSample sampleSurface(int x,int z) { return sampleForLod(x,z,1); }
+            @Override public ClientColumnSample samplePreview(int x,int z,int step) { return sampleForLod(x,z,step); }
+            @Override ClientColumnSample sampleInterior(int x,int z) { return sampleForLod(x,z,1); }
+        };
+        manager = new PredictionTileManager(dimension,sampler,new PredictionMemoryBudget(
+                512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1),disk,cpu);
+        set(manager,"layout",VssLodLayout.of(8192,6,true,false));
+        set(manager,"workView",PredictionWorkView.of(8,80,8,0,0,1,70,1.6));
+        set(manager,"cameraBlockX",8D);
+        set(manager,"cameraBlockZ",8D);
+        set(manager,"unifiedVoxy",true);
+        set(manager,"admissionBatch",true);
+        set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(234,172,0,0));
+        ((PredictionDispatch<?>)get(manager,"dispatch")).close();
+        pool = (ThreadPoolExecutor)get(manager,"executor");
+        pool.setCorePoolSize(1);
+        pool.setMaximumPoolSize(1);
+        var entered = new CountDownLatch(1);
+        pool.execute(new PredictionTask(null,0,0,()->{
+            entered.countDown();
+            try { release.await(20,TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }));
+        assertTrue(entered.await(5,TimeUnit.SECONDS));
+    }
+
+    private void open() throws Exception { open(Level.OVERWORLD,null,PredictionCpuBudget.fixed(4)); }
+
+    private PredictionTileKey outer(int z) throws Exception {
+        return new PredictionTileKey((ResourceKey<Level>)get(manager,"dimension"),0,z,4);
+    }
+    private PredictionTileKey want(PredictionTileKey key) throws Exception {
+        residents(manager).put(key,tile(manager.layout(),key,8));
+        keys(manager,"desiredKeys").add(key);
+        keys(manager,"voxyDetailTargets").add(key);
+        return key;
+    }
+    private String offer(PredictionTileKey key) throws Exception {
+        return invoke(manager,"enqueue",key,0,0,false,false).toString();
+    }
+    private String turn() throws Exception {
+        invoke(get(manager,"waits"),"nextTurn");
+        return invoke(manager,"serviceVoxyDetails",0,0,Long.MAX_VALUE).toString();
+    }
+    private PredictionTask queued(PredictionTileKey expected) throws Exception {
+        assertEquals(1,pool.getQueue().size());
+        var task=(PredictionTask)pool.getQueue().remove();
+        assertEquals(expected,get(task,"key"));
+        return task;
+    }
+    private void drop(PredictionTileKey expected) throws Exception {
+        queued(expected).releaseAdmission();
+        keys(manager,"pending").remove(expected);
+    }
+    private void build(PredictionTileKey expected) throws Exception {
+        queued(expected).run();
+        assertEquals(0,manager.pendingCount());
+        assertEquals(64,residents(manager).get(expected).cellAxis());
+    }
+    private Set<PredictionTileKey> held() throws Exception { return keys(manager,"outerUpgrades"); }
+    private void quietFor(long nanos) throws Exception { set(manager,"heldSinceNanos",System.nanoTime()-nanos); }
+
+    @Test void endUpgradesDoNotWaitForTheVoid() throws Exception {
+        open(Level.END,null,PredictionCpuBudget.fixed(4));
+        var key=want(outer(3));
+        assertEquals("QUEUED",offer(key));
+        assertTrue(held().isEmpty());
+        build(key);
+    }
+
+    @Test void coverageThatStandsStillReleasesUpgradesInRefusalOrder() throws Exception {
+        open();
+        var first=want(outer(3));
+        var second=want(outer(4));
+        for (var key:List.of(first,second)) assertEquals("DEFERRED",offer(key));
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS-MARGIN_NANOS);
+        var since=get(manager,"heldSinceNanos");
+        assertEquals("DEFERRED",offer(first));
+        assertEquals(since,get(manager,"heldSinceNanos"),"another refusal does not restart the timer");
+        assertEquals("DEFERRED",turn());
+        assertEquals(List.of(first,second),List.copyOf(held()));
+
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals("DEFERRED",offer(second),"the first refusal keeps its place");
+        for (var key:List.of(first,second)) {
+            assertEquals("QUEUED",turn());
+            build(key); // Coverage is still low when the worker checks again.
+        }
+        assertTrue(held().isEmpty());
+    }
+
+    // Ten frontier parents away from the held grids. Publish through the ordinary loading lane.
+    private void publish(int covered) throws Exception {
+        var frontier=new ArrayList<PredictionTileKey>();
+        for (int x=0;x<10;x++) frontier.add(new PredictionTileKey(Level.OVERWORLD,x,-20,3));
+        for (var key:frontier) {
+            if (frontier.indexOf(key)<covered) residents(manager).put(key,tile(manager.layout(),key,8));
+            else residents(manager).remove(key);
+            manager.markCoverageDirty(key);
+        }
+        set(manager,"mediumCoverage",new PredictionMediumCoverage(Set.copyOf(frontier),Set.copyOf(frontier)));
+        var pipeline=new PredictionPlanningPipeline(Runnable::run,(dimension,now)->null);
+        set(manager,"planning",pipeline);
+        assertTrue(pipeline.loading.request((PredictionLoadingPreparation.Input)invoke(manager,"loadingInput",
+                invoke(manager,"schedulingInput",System.nanoTime()))));
+        invoke(manager,"publishLoadingWork");
+        var progress=(PredictionLoadingProgress)get(manager,"loadingDisplayProgress");
+        assertEquals(10,progress.coverageTotal());
+        assertEquals(covered,progress.coverageReady());
+    }
+
+    @Test void onlyNewCoverageRenewsTheHold() throws Exception {
+        open();
+        set(manager,"loadingDisplayProgress",PredictionLoadingProgress.INITIALIZING);
+        var key=want(outer(3));
+        assertEquals("DEFERRED",offer(key));
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals("QUEUED",offer(key),"an unplanned frontier reaches the exit too");
+        drop(key);
+
+        publish(3);
+        assertEquals("DEFERRED",offer(key));
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        for (int covered:new int[]{2,3}) {
+            publish(covered);
+            assertEquals("QUEUED",offer(key),"losing or regaining old coverage is not progress");
+            drop(key);
+        }
+        publish(4);
+        assertEquals("DEFERRED",offer(key));
+
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        publish(9);
+        assertEquals("QUEUED",offer(key));
+        drop(key);
+        publish(8);
+        assertEquals("DEFERRED",offer(key),"a later drop is timed on its own");
+    }
+
+    @Test void relocationHoldsUpgradesAgain() throws Exception {
+        open();
+        var key=want(outer(3));
+        assertEquals("DEFERRED",offer(key));
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        invoke(manager,"abandonOldViewWork");
+        assertTrue(held().isEmpty());
+        want(key);
+        assertEquals("DEFERRED",offer(key));
+        assertEquals(Set.of(key),held());
+    }
+
+    // The head has no renderer demand. Its last grid step is ordinary, not urgent, work.
+    private PredictionTileKey ordinaryHead() throws Exception {
+        var head=outer(3);
+        residents(manager).put(head,tile(manager.layout(),head,32));
+        keys(manager,"desiredKeys").add(head);
+        set(manager,"ordinaryTargets",Map.of(head,64));
+        set(manager,"terrainTargets",Map.of(head,64));
+        return head;
+    }
+
+    @SuppressWarnings("unchecked")
+    private PredictionTileKey behind(PredictionTileKey head) throws Exception {
+        var next=want(outer(4));
+        for (var key:List.of(head,next)) assertEquals("DEFERRED",offer(key));
+        ((Deque<PredictionTileKey>)get(manager,"voxyDetailWork")).add(next);
+        set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(234,211,0,0));
+        return next;
+    }
+
+    @Test void urgentUpgradePassesAHeadTheCpuBudgetRefused() throws Exception {
+        var cpu=new PredictionCpuBudget(()->2,System::nanoTime); // One of the two is for urgent work only.
+        open(Level.OVERWORLD,null,cpu);
+        var head=ordinaryHead();
+        try (var detail=cpu.tryAcquire(false)) {
+            assertNotNull(detail);
+            var next=behind(head);
+            assertEquals("QUEUED",turn());
+            drop(next);
+            assertEquals(Set.of(head),held());
+        }
+        assertEquals("QUEUED",turn(),"the head still has the next detail seat");
+        drop(head);
+    }
+
+    @Test void upgradePassesAHeadWaitingForTheCacheLane(@TempDir Path directory) throws Exception {
+        var disk=new PredictionDiskCache(directory,1);
+        open(Level.OVERWORLD,disk,PredictionCpuBudget.fixed(4));
+        var head=ordinaryHead();
+        var next=behind(head);
+        invoke(disk,"rememberTerrain",PredictionDiskCache.Key.terrain(head.tileX(),head.tileZ(),head.lod()),
+                new PredictionDiskCache.TerrainHint(64,0));
+        for (int x=0;x<8;x++) keys(manager,"cachePending").add(new PredictionTileKey(Level.OVERWORLD,x,20,0));
+        assertEquals("QUEUED",turn());
+        drop(next);
+        assertEquals(Set.of(head),held());
+    }
+}
