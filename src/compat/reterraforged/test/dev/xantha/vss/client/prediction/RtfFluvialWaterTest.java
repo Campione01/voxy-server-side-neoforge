@@ -8,10 +8,19 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 /**
@@ -21,37 +30,57 @@ import org.objectweb.asm.Opcodes;
 @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
 class RtfFluvialWaterTest {
     private static final String WORLD = "raccoonman.reterraforged.world.worldgen.";
+    private static final String CONTEXT = WORLD + "GeneratorContext";
     private static final String RESOLVER = WORLD + "surface.fluvial.WaterSurfaceResolver";
     private static final int DRY = Integer.MIN_VALUE;
 
     @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
 
+    /** How the RTF of a test differs from its jar. */
+    private enum Change { NONE, EMPTY_RESOLVER, NO_RESOLVER, NO_OVERLAY }
+
     private static final class RtfLoader extends URLClassLoader {
-        private final boolean withoutResolver;
-        RtfLoader(boolean withoutResolver) throws Exception {
+        private final Change change;
+        RtfLoader(Change change) throws Exception {
             super(new URL[]{Path.of(System.getProperty("vss.reTerraForgedJar")).toUri().toURL()}, RtfFluvialWaterTest.class.getClassLoader());
-            this.withoutResolver = withoutResolver;
+            this.change = change;
         }
         @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
-            if (!withoutResolver || !name.equals(RESOLVER)) return super.findClass(name);
+            if (change == Change.NO_OVERLAY && name.equals(CONTEXT)) return withoutOverlay(name);
+            if (!name.equals(RESOLVER) || change != Change.NO_RESOLVER && change != Change.EMPTY_RESOLVER) return super.findClass(name);
+            if (change == Change.NO_RESOLVER) throw new ClassNotFoundException(name);
             var changed = new ClassWriter(0);
             changed.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, name.replace('.', '/'), null, "java/lang/Object", null);
             changed.visitEnd();
             return defineClass(name, changed.toByteArray(), 0, changed.toByteArray().length);
         }
+        private Class<?> withoutOverlay(String name) throws ClassNotFoundException {
+            var renamed = new ClassWriter(0);
+            try (var input = getResourceAsStream(name.replace('.', '/') + ".class")) {
+                new ClassReader(input).accept(new ClassVisitor(Opcodes.ASM9, renamed) {
+                    @Override public MethodVisitor visitMethod(int access, String method, String descriptor, String signature, String[] exceptions) {
+                        return super.visitMethod(access, method.equals("fluvialOverlay") ? "hydrologyOverlay" : method, descriptor, signature, exceptions);
+                    }
+                }, 0);
+            } catch (java.io.IOException unreadable) { throw new ClassNotFoundException(name, unreadable); }
+            return defineClass(name, renamed.toByteArray(), 0, renamed.toByteArray().length);
+        }
     }
 
     /**
-     * RTF's own levels and cells built with RTF's own marks. The context holds nothing but the levels: building a whole one needs
+     * RTF's own levels and cells built with RTF's own marks. The context holds the levels and a generator without overlay: building a whole one needs
      * RTF's registries, which NeoForge creates once per JVM.
      */
     private record Rtf(ClassLoader loader, Object context, Object levels) {
         static Rtf open(ClassLoader loader) throws Exception {
             var unsafe = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
             unsafe.setAccessible(true);
-            Object context = ((sun.misc.Unsafe) unsafe.get(null)).allocateInstance(loader.loadClass(WORLD + "GeneratorContext"));
+            var instances = (sun.misc.Unsafe) unsafe.get(null);
+            Object context = instances.allocateInstance(loader.loadClass(CONTEXT));
             Object levels = loader.loadClass(WORLD + "cell.heightmap.Levels").getConstructor(int.class, int.class).newInstance(256, 63);
             context.getClass().getField("levels").set(context, levels);
+            var generator = context.getClass().getField("generator");
+            generator.set(context, instances.allocateInstance(generator.getType()));
             return new Rtf(loader, context, levels);
         }
         Class<?> type(String name) throws Exception { return loader.loadClass(WORLD + name); }
@@ -128,7 +157,7 @@ class RtfFluvialWaterTest {
 
     @Test
     void everyKindOfColumnHasTheWaterOfRtfsOwnResolver() throws Exception {
-        try (var loader = new RtfLoader(false)) {
+        try (var loader = new RtfLoader(Change.NONE)) {
             var rtf = Rtf.open(loader);
             var water = new FreeTerraForgedWater(rtf.context);
             Class<?> resolver;
@@ -160,7 +189,7 @@ class RtfFluvialWaterTest {
 
     @Test
     void aResolverOfAnotherShapeLeavesOnlyTheWaterOut() throws Exception {
-        try (var loader = new RtfLoader(true)) {
+        try (var loader = new RtfLoader(Change.EMPTY_RESOLVER)) {
             var rtf = Rtf.open(loader);
             var water = new FreeTerraForgedWater(rtf.context);
             Object cell = rtf.cell(80);
@@ -169,5 +198,46 @@ class RtfFluvialWaterTest {
             assertEquals(DRY, water.surfaceY(cell));
             assertEquals(DRY, water.rillGroundY(cell));
         }
+    }
+
+    /** What VSS warns of while it looks for the hydrology of one context, in the order a sampler does. */
+    private static List<String> warnings(Change change) throws Exception {
+        var warnings = new java.util.ArrayList<String>();
+        var logger = (Logger) LogManager.getLogger("VSS");
+        var appender = new AbstractAppender("rtf-fluvial-water", null, null, false, Property.EMPTY_ARRAY) {
+            @Override public void append(LogEvent event) {
+                if (event.getLevel() == Level.WARN) warnings.add(event.getMessage().getFormattedMessage());
+            }
+        };
+        appender.start();
+        logger.addAppender(appender);
+        try (var loader = new RtfLoader(change)) {
+            var rtf = Rtf.open(loader);
+            var water = new FreeTerraForgedWater(rtf.context);
+            assertEquals(DRY, water.surfaceY(rtf.cell(80)));
+            assertNull(water.hydrology() ? LegacyRtfDecidedCells.of(rtf.context) : null);
+        } finally {
+            logger.removeAppender(appender);
+            appender.stop();
+        }
+        return warnings;
+    }
+
+    @Test
+    void aMissingClassOrMethodIsNamedOnceAndOnlyWhereTheCellsHaveHydrology() throws Exception {
+        assertEquals(List.of(), warnings(Change.NONE), "the release as it is");
+        var withoutClass = warnings(Change.NO_RESOLVER);
+        var withoutMethod = warnings(Change.NO_OVERLAY);
+        try (var jar = new java.util.jar.JarFile(System.getProperty("vss.reTerraForgedJar"))) {
+            if (jar.getEntry(RESOLVER.replace('.', '/') + ".class") == null) {
+                assertEquals(List.of(), withoutClass, "an earlier release never had them");
+                assertEquals(List.of(), withoutMethod);
+                return;
+            }
+        }
+        assertEquals(1, withoutClass.size(), withoutClass.toString());
+        assertTrue(withoutClass.getFirst().contains(RESOLVER), withoutClass.getFirst());
+        assertEquals(1, withoutMethod.size(), withoutMethod.toString());
+        assertTrue(withoutMethod.getFirst().contains(CONTEXT + ".fluvialOverlay()"), withoutMethod.getFirst());
     }
 }

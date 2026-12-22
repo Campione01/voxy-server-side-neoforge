@@ -72,12 +72,24 @@ final class FreeTerraForgedWater {
         continentModifier = hydrology.getParameterCount() == 3 ? cell.getField("continentSizeModifier") : null;
     }
 
+    /** Whether RTF's Cell has the fields of 0.0.9's hydrology, so that a missing class or method is a change and not an earlier release. */
+    static boolean hydrologyCell(Class<?> cell) {
+        try {
+            cell.getField("fluvialWaterLevel");
+            return true;
+        } catch (NoSuchFieldException earlierRelease) {
+            return false;
+        }
+    }
+
     private static Method overlaySurface(FreeTerraForgedVariant variant, ClassLoader loader, Class<?> cell, Class<?> levels) {
         if (variant != FreeTerraForgedVariant.LEGACY) return null;
         Class<?> resolver;
         try {
             resolver = loader.loadClass(variant.worldgenClass("surface.fluvial.WaterSurfaceResolver"));
-        } catch (ClassNotFoundException withoutHydrology) {
+        } catch (ClassNotFoundException absent) {
+            if (hydrologyCell(cell)) VSSLogger.warn("Rivers and lakes of RTF's REALISTIC hydrology are not predicted: the class "
+                    + absent.getMessage() + " is missing");
             return null;
         }
         try {

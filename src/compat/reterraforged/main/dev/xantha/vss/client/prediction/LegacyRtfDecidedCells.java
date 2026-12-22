@@ -20,20 +20,31 @@ final class LegacyRtfDecidedCells {
         if (FreeTerraForgedVariant.fromClass(context.getClass()) != FreeTerraForgedVariant.LEGACY) return null;
         java.lang.reflect.Method hydrology;
         try { hydrology = context.getClass().getMethod("fluvialOverlay"); }
-        catch (NoSuchMethodException earlierRelease) { return null; }
+        catch (NoSuchMethodException absent) {
+            if (FreeTerraForgedWater.hydrologyCell(cellType(context))) warn(context.getClass().getName() + ".fluvialOverlay() is missing");
+            return null;
+        }
         Object overlay = hydrology.invoke(context);
         if (overlay == null) return null;
         try {
             return new LegacyRtfDecidedCells(context, overlay, hydrology.getReturnType());
         } catch (ReflectiveOperationException | WrongMethodTypeException changed) {
-            VSSLogger.warn("Previews show no river, lake or rill of RTF's REALISTIC hydrology until their surface is refined: " + changed);
+            warn(changed.toString());
             return null;
         }
     }
 
+    private static void warn(String reason) {
+        VSSLogger.warn("Previews show no river, lake or rill of RTF's REALISTIC hydrology until their surface is refined: " + reason);
+    }
+
+    private static Class<?> cellType(Object context) throws ClassNotFoundException {
+        return context.getClass().getClassLoader().loadClass(FreeTerraForgedVariant.LEGACY.worldgenClass("cell.Cell"));
+    }
+
     private LegacyRtfDecidedCells(Object context, Object overlay, Class<?> overlayType) throws ReflectiveOperationException {
         var handles = MethodHandles.publicLookup();
-        Class<?> cellType = context.getClass().getClassLoader().loadClass(FreeTerraForgedVariant.LEGACY.worldgenClass("cell.Cell"));
+        Class<?> cellType = cellType(context);
         Object lookup = context.getClass().getField("lookup").get(context);
         Class<?>[] area = {int.class, int.class, int.class, int.class};
         retain = handles.unreflect(overlayType.getMethod("retainRange", area)).bindTo(overlay)
