@@ -172,6 +172,30 @@ class PredictionSchedulerRegionTest {
         assertSame(base,manager.readyTiles().iterator().next());
     }
 
+    @Test void plantsPublishOnReducedGroundWhileAChildIsDirty() throws Exception {
+        var ready=(Map<PredictionTileKey,PredictionTile>)get(manager,"ready");
+        var dirty=(Set<PredictionTileKey>)get(manager,"dirtyTiles");
+        ready.putAll(PredictionParentLodTest.children(KEY));
+        var input=PredictionParentLod.capture(KEY,base.cellAxis(),(VssLodLayout)get(manager,"layout"),ready,dirty,Map.of());
+        base.data().parentLod=PredictionParentLod.reduce(input).proof();
+        var child=input.sources()[0].key();
+        dirty.add(child);
+        for(int i=0;i<4;i++)turn();
+        var planted=ready.get(KEY);
+        assertNotSame(base,planted,"plants of dated ground must not be thrown away and built again");
+        assertTrue(planted.data().voxyTile.hasVegetation());
+        assertEquals(base.terrainRevision(),planted.terrainRevision());
+        assertEquals(1,((LongAdder)get(manager,"publishedTileCount")).sum());
+        assertTrue(parked().isEmpty());
+        // The ground still follows its child once that has published.
+        dirty.remove(child);
+        ready.put(child,PredictionParentLodTest.tile(child,99,70));
+        var refresh=PredictionTileManager.class.getDeclaredMethod("refreshDerivedParent",PredictionTileKey.class);
+        refresh.setAccessible(true);
+        synchronized(manager) {refresh.invoke(manager,child);}
+        assertTrue(dirty.contains(KEY));
+    }
+
     @Test void onlyPublicationServesTheRing() throws Exception {
         var rotation=get(get(manager,"canopyWork"),"rotation");
         turn();
