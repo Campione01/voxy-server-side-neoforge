@@ -16,6 +16,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** A finished tile takes in a whole strip of new real terrain at once. Everything else is built without a wait. */
 class PredictionCaptureStripTest {
@@ -58,14 +60,18 @@ class PredictionCaptureStripTest {
         assertTrue(keys(manager, "dirtyTiles").contains(key));
     }
 
-    private String offer() throws Exception { return invoke(manager, "enqueue", key, 0, 0, false, false).toString(); }
+    private String offer() throws Exception { return offer(key); }
+    private String offer(PredictionTileKey key) throws Exception {
+        return invoke(manager, "enqueue", key, 0, 0, false, false).toString();
+    }
 
     /** The last column came long enough ago. */
-    private void quiet() throws Exception {
+    private void quiet() throws Exception { quiet(key, 0); }
+    private void quiet(PredictionTileKey key, long sinceNanos) throws Exception {
         var refresh = (PredictionCaptureRefresh) get(manager, "captureRefresh");
         synchronized (manager) {
             refresh.settled(key);
-            refresh.arrived(key, System.nanoTime()-PredictionCaptureRefresh.STRIP_QUIET_NANOS);
+            refresh.arrived(key, System.nanoTime()-PredictionCaptureRefresh.STRIP_QUIET_NANOS-sinceNanos);
         }
     }
 
@@ -150,6 +156,61 @@ class PredictionCaptureStripTest {
         assertTrue(awaitNext(old).data().plantsFollow);
         arrive(9);
         assertEquals("DEFERRED", offer());
+    }
+
+    /** Ground alone, which reads no column outside its grid. */
+    private static PredictionTile bare(PredictionTileKey key) {
+        var tile = PredictionVoxelCacheTest.tile(key, 64, false);
+        var raw = tile.data().voxyTile;
+        tile.data().voxyTile = new PredictionVoxySource.Tile(key, raw.baseX(), raw.baseZ(), raw.span(), raw.axis(), raw.step(),
+                raw.columns(), List.of(), raw.terrainBytes());
+        return tile;
+    }
+
+    /** The tile and the three others of its parent, all finished. A strip has just crossed the first of them. */
+    private PredictionTileKey openParent() throws Exception {
+        open(false, bare(key));
+        var parent = key(1, 1);
+        for (int i = 1; i < 4; i++) {
+            var child = PredictionParentLod.child(parent, i);
+            residents(manager).put(child, bare(child));
+            keys(manager, "desiredKeys").add(child);
+        }
+        residents(manager).put(parent, bare(parent));
+        keys(manager, "desiredKeys").add(parent);
+        arrive(8);
+        assertEquals(Set.of(key, parent), keys(manager, "dirtyTiles"));
+        quiet();
+        quiet(parent, 0);
+        return parent;
+    }
+
+    @Test void aParentTakesItsGroundFromTheChildrenOnce() throws Exception {
+        var parent = openParent();
+        var old = residents(manager).get(parent);
+        assertEquals("DEFERRED", offer(parent));
+        assertEquals("QUEUED", offer());
+        long deadline = System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+        while (residents(manager).get(parent) == old && System.nanoTime() < deadline) {
+            offer(parent);
+            Thread.sleep(2);
+        }
+        assertNotNull(residents(manager).get(parent).data().parentLod);
+        assertEquals(Set.of(), keys(manager, "dirtyTiles"));
+        assertEquals(2, ((java.util.concurrent.atomic.LongAdder) get(manager, "publishedTileCount")).sum());
+        assertEquals(1, ((java.util.concurrent.atomic.LongAdder) get(manager, "terrainResamples")).sum());
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"a child is missing", "nobody wants the child", "plants of its own", "it took too long"})
+    void aParentThatItsChildrenDoNotServeSoonBuildsItself(String reason) throws Exception {
+        var parent = openParent();
+        switch (reason) {
+            case "a child is missing" -> residents(manager).remove(PredictionParentLod.child(parent, 3));
+            case "nobody wants the child" -> { keys(manager, "desiredKeys").remove(key); keys(manager, "voxyDetailTargets").remove(key); }
+            case "plants of its own" -> set(manager, "surfaceDesired", Set.of(parent));
+            default -> quiet(parent, PredictionCaptureRefresh.CHILDREN_MAX_NANOS);
+        }
+        assertEquals("QUEUED", offer(parent));
     }
 
     @SuppressWarnings("unchecked")

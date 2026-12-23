@@ -4764,10 +4764,28 @@ public final class PredictionTileManager implements AutoCloseable {
 
     /** Whether this dirty tile still waits for more real terrain. Another reason to build it ends the wait. */
     private boolean captureWaits(PredictionTileKey key) {
-        if (!dirtyTiles.contains(key) || !captureRefresh.waits(key, System.nanoTime())) return false;
-        if (finished(key, ready.get(key))) return true;
+        if (!dirtyTiles.contains(key)) return false;
+        long now = System.nanoTime();
+        var tile = ready.get(key);
+        if (!captureRefresh.waits(key, now) && !(captureRefresh.ended(key, now) && childrenDue(key, tile))) return false;
+        if (finished(key, tile)) return true;
         captureRefresh.hurry(key);
         return false;
+    }
+
+    /**
+     * Whether the four children are about to bring this tile its ground. Built before the last of them has settled, it
+     * would sample its whole grid and be dated again by that child. A tile with plants of its own is not dated by them.
+     */
+    private boolean childrenDue(PredictionTileKey key, PredictionTile tile) {
+        if (tile == null || key.lod() == 0 || !desiredKeys.contains(key) || surfaceDesired.contains(key)
+                || !PredictionParentLod.unsettled(key, ready, dirtyTiles)
+                || PredictionParentLod.capture(key, tile.cellAxis(), layout, ready, Set.of(), captureEpochs) == null) return false;
+        for (int i = 0; i < 4; i++) {
+            var child = PredictionParentLod.child(key, i);
+            if (dirtyTiles.contains(child) && !effectivelyDesired(child)) return false;
+        }
+        return true;
     }
 
     private boolean voxyDetailSurface(PredictionTileKey key) {

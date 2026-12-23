@@ -10,6 +10,8 @@ final class PredictionCaptureRefresh {
     static final long QUIET_NANOS = 100_000_000L, MAX_NANOS = 500_000_000L;
     // Real terrain crosses a finished tile in strips. The columns of one mostly come within 5 to 9 s.
     static final long STRIP_QUIET_NANOS = 5_000_000_000L, STRIP_MAX_NANOS = 15_000_000_000L;
+    // A strip dates a tile and its children alike, so they are due together. Their builds are out within seconds.
+    static final long CHILDREN_MAX_NANOS = 10_000_000_000L;
     static final long PAUSE_NANOS = 500_000_000L;
     private record Burst(long first, long latest, boolean repeated, boolean strip, boolean started) { }
     private final Map<PredictionTileKey, Burst> bursts = new HashMap<>();
@@ -36,6 +38,13 @@ final class PredictionCaptureRefresh {
         if (burst == null || burst.started()) return false;
         return burst.strip() ? now - burst.latest() < STRIP_QUIET_NANOS && now - burst.first() < STRIP_MAX_NANOS
                 : burst.repeated() && now - burst.latest() < QUIET_NANOS && now - burst.first() < MAX_NANOS;
+    }
+    /** Whether the strip has ended just now, so that a tile can still let its children go first. */
+    boolean ended(PredictionTileKey key, long now) {
+        Burst burst = bursts.get(key);
+        if (burst == null || !burst.strip() || burst.started() || defer(key, now)) return false;
+        long quiet = now - burst.latest() - STRIP_QUIET_NANOS, late = now - burst.first() - STRIP_MAX_NANOS;
+        return Math.max(quiet, late) < CHILDREN_MAX_NANOS;
     }
     /** Whether a build would be refused, as far as it is known here. Another rule can still refuse it. */
     boolean waits(PredictionTileKey key, long now) {

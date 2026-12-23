@@ -86,6 +86,29 @@ class PredictionCaptureRefreshTest {
         assertFalse(refresh.waits(key, 5*second));
     }
 
+    @Test void aStripIsOverForAWhileUntilItsBuildStarts() {
+        var refresh = new PredictionCaptureRefresh();
+        var key = new PredictionTileKey(Level.OVERWORLD, 0, 0, 1);
+        long quiet = PredictionCaptureRefresh.STRIP_QUIET_NANOS, max = PredictionCaptureRefresh.STRIP_MAX_NANOS;
+        long children = PredictionCaptureRefresh.CHILDREN_MAX_NANOS;
+        assertFalse(refresh.ended(key, 0));
+        refresh.arrived(key, 0);
+        assertFalse(refresh.ended(key, quiet-1), "it still waits for more columns");
+        assertTrue(refresh.ended(key, quiet));
+        assertTrue(refresh.ended(key, quiet+children-1));
+        assertFalse(refresh.ended(key, quiet+children));
+        for (long t = quiet/2; t <= max; t += quiet/2) refresh.arrived(key, t);
+        assertTrue(refresh.ended(key, max));
+        assertFalse(refresh.ended(key, max+children), "columns that keep coming do not prolong it");
+        refresh.started(key);
+        assertFalse(refresh.ended(key, max));
+
+        refresh.settled(key);
+        refresh.arrived(key, 0);
+        refresh.changed(key, 1);
+        assertFalse(refresh.ended(key, quiet+1), "an edit is no strip");
+    }
+
     @Test void theRefusalOfAnotherRuleIsNotAskedForOnEveryTurn() {
         var refresh = new PredictionCaptureRefresh();
         var key = new PredictionTileKey(Level.OVERWORLD, 0, 0, 0);
