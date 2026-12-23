@@ -19,6 +19,16 @@ public final class LegacyRtfHydrology {
 
     private LegacyRtfHydrology() { }
 
+    /** Either side: whether the ReTerraForged of this class loader has REALISTIC hydrology, as every release since 0.0.9. */
+    public static boolean released(ClassLoader loader) {
+        try {
+            Class.forName("raccoonman.reterraforged.world.worldgen.cell.fluvial.FluvialOverlay", false, loader);
+            return true;
+        } catch (ClassNotFoundException earlierRelease) {
+            return false;
+        }
+    }
+
     /** Either side: what the server recorded in this generator root. */
     public static boolean keptOut(JsonObject generatorRoot) {
         return generatorRoot.has(FIELD) && generatorRoot.get(FIELD).getAsBoolean();
@@ -41,12 +51,17 @@ public final class LegacyRtfHydrology {
      * REALISTIC overlay and this level without one.
      */
     public static boolean keptOut(Object state, Object overworld) throws ReflectiveOperationException {
-        Class<?> api = state == overworld ? null : api(state);
-        if (api == null) return false;
+        if (state == overworld) return false;
+        Class<?> api = api(state);
         Method overlay;
         try {
-            overlay = api.getMethod("fluvialOverlay");
-        } catch (NoSuchMethodException earlierRelease) {
+            overlay = api == null ? null : api.getMethod("fluvialOverlay");
+        } catch (NoSuchMethodException absent) {
+            overlay = null;
+        }
+        if (overlay == null) {
+            if (released(state.getClass().getClassLoader())) VSSLogger.warnOnce("ReTerraForged has no " + STATE + (api == null ? "" : ".fluvialOverlay()")
+                    + " any more: levels that it keeps out of the Overworld's REALISTIC rivers are predicted with them");
             return false;
         }
         return overlay.invoke(overworld) != null && api.getMethod("generatorContext").invoke(state) != null

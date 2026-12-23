@@ -199,7 +199,7 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
             dev.xantha.vss.compat.confluence.PinePatch.apply(node);
         if (mixin.endsWith(".C2meSplineSupportMixin")) C2meSplineTransformer.instrument(node);
         if(mixin.endsWith(".FreeTerraForgedPredictionDecorationMixin"))
-            dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.instrument(node);
+            dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.adapt(node);
         if(mixin.endsWith(".PredictionVoxyNeighborSourceMixin"))
             dev.xantha.vss.compat.VoxyFaceData.nativeLayoutVerified=supportsFaceLayout(node);
     }

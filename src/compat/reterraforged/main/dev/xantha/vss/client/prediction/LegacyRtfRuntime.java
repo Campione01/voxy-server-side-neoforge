@@ -157,8 +157,9 @@ final class LegacyRtfRuntime {
         var view = new StateView(stateType, state);
         Field kept = view.findField("biomeSource", BiomeSource.class);
         if (kept != null) view.set(kept, biomes);
-        else if (java.util.Arrays.stream(stateType.getMethods()).anyMatch(method -> method.getName().equals("biomeSource")))
-            VSSLogger.warn("RTF's RandomState has no biomeSource field any more: the edge of ice on predicted rivers and lakes may differ");
+        else if (LegacyRtfHydrology.released(stateType.getClassLoader())
+                || java.util.Arrays.stream(stateType.getMethods()).anyMatch(method -> method.getName().equals("biomeSource")))
+            VSSLogger.warnOnce("RTF's RandomState has no biomeSource field any more: the edge of ice on predicted rivers and lakes may differ");
     }
 
     /**
@@ -206,7 +207,7 @@ final class LegacyRtfRuntime {
             Object tiles = context.getField("cache").get(dry);
             tiles.getClass().getMethod("close").invoke(tiles);
         } catch (ReflectiveOperationException failure) {
-            VSSLogger.warn("RTF's tile cache for terrain without rivers stays open as long as its world: " + cause(failure));
+            VSSLogger.warnOnce("RTF's tile cache for terrain without rivers stays open as long as its world: " + cause(failure));
         }
         return dry;
     }
@@ -220,7 +221,8 @@ final class LegacyRtfRuntime {
         if (overlay == null) return false;
         try {
             return Class.forName(PREFIX + "world.worldgen.cell.fluvial.FluvialOverlay$Lazy", false, context.getClass().getClassLoader()).isInstance(overlay);
-        } catch (ClassNotFoundException decidedAtOnce) {
+        } catch (ClassNotFoundException renamed) {
+            VSSLogger.warnOnce("ReTerraForged has no FluvialOverlay.Lazy any more: land whose rivers are undecided stays empty instead of being shown without them");
             return false;
         }
     }

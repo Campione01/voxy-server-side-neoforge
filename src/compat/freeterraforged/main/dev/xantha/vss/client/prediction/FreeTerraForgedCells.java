@@ -84,8 +84,13 @@ final class FreeTerraForgedCells implements AutoCloseable {
                 // Overlay-aware RTF owns a generator lease in addition to the tile cache.
                 try {
                     context.getClass().getMethod("fluvialOverlay");
-                    context.getClass().getMethod("close").invoke(context);
-                    return;
+                    try {
+                        context.getClass().getMethod("close").invoke(context);
+                        return;
+                    } catch (NoSuchMethodException renamed) {
+                        dev.xantha.vss.common.VSSLogger.warnOnce("ReTerraForged has no GeneratorContext.close() any more: "
+                                + "river maps, erosion tables and landscapes of worlds that are gone stay in memory");
+                    }
                 } catch (NoSuchMethodException legacy) {
                     // Earlier releases expose only the original tile-cache lifecycle.
                 }

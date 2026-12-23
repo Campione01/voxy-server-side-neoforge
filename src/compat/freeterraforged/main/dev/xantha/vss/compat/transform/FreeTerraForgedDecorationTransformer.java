@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Set;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.*;
+import org.spongepowered.asm.service.MixinService;
 
 /** Replaces only verified read-only context lookups; upstream placement stays intact. */
 public final class FreeTerraForgedDecorationTransformer {
@@ -19,6 +20,12 @@ public final class FreeTerraForgedDecorationTransformer {
             "feature/chance/ElevationChanceModifier");
 
     private FreeTerraForgedDecorationTransformer() { }
+
+    /** For a class that the mixin names, before it is woven: one log line if nothing in it is a lookup that VSS can adapt. */
+    public static void adapt(ClassNode node) {
+        if (instrument(node) == 0) MixinService.getService().getLogger("VSS").warn("[vss] hook unavailable: freeterraforged-features -> "
+                + node.name + " (no lookup of the generator's state in a known form); predicted features of this kind may be missing");
+    }
 
     public static int instrument(ClassNode node) {
         String suffix = null;

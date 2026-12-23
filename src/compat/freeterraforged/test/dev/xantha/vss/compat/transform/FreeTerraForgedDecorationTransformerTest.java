@@ -1,7 +1,10 @@
 package dev.xantha.vss.compat.transform;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.*;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.jar.JarFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -9,6 +12,9 @@ import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.*;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.BasicVerifier;
+import org.spongepowered.asm.logging.ILogger;
+import org.spongepowered.asm.service.IMixinService;
+import org.spongepowered.asm.service.MixinService;
 
 class FreeTerraForgedDecorationTransformerTest {
     @Test
@@ -16,6 +22,7 @@ class FreeTerraForgedDecorationTransformerTest {
     void releasedPlacementKeepsAlgorithmsAndGetsOnlyReadOnlyContextBridges() throws Exception {
         int classes = 0, changes = 0, riverReads = 0;
         var bridges = new java.util.TreeMap<String, String>();
+        var unadapted = new java.util.TreeSet<String>();
         boolean reTerraForged;
         try (var jar = new JarFile(Path.of(System.getProperty("vss.freeTerraForgedJar")).toFile())) {
             reTerraForged = jar.getEntry("raccoonman/reterraforged/world/worldgen/feature/ErodeFeature.class") != null;
@@ -23,7 +30,10 @@ class FreeTerraForgedDecorationTransformerTest {
                 var node = new ClassNode();
                 try (var in = jar.getInputStream(entry)) { new ClassReader(in).accept(node, 0); }
                 int replaced = FreeTerraForgedDecorationTransformer.instrument(node);
-                if (replaced == 0) continue;
+                if (replaced == 0) {
+                    unadapted.add(node.name.replace('/', '.'));
+                    continue;
+                }
                 classes++; changes += replaced;
                 var river = node.methods.stream().filter(m -> node.name.endsWith("/feature/template/TemplateFeature")
                         && m.name.equals("standsInRiver") && m.desc.equals("(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/core/BlockPos;[J)Z"))
@@ -48,11 +58,35 @@ class FreeTerraForgedDecorationTransformerTest {
         assertTrue(classes >= 1, "released template/poisson classes must expose the verified context contract");
         assertEquals(classes + riverReads, changes);
         if (reTerraForged) {
+            unadapted.retainAll(mixinTargets());
+            assertEquals(java.util.Set.of(), unadapted, "classes the mixin names without a known lookup");
             assertEquals("randomState", bridges.get("ErodeFeature"));
             // A chance asks about its own place, which a template's origin is not.
             assertEquals("positionState", bridges.get("BiomeEdgeChanceModifier"));
             assertEquals("positionState", bridges.get("ElevationChanceModifier"));
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> mixinTargets() throws Exception {
+        var mixin = new ClassNode();
+        new ClassReader("dev.xantha.vss.mixin.client.FreeTerraForgedPredictionDecorationMixin").accept(mixin, 0);
+        var values = mixin.invisibleAnnotations.stream().filter(a -> a.desc.equals("Lorg/spongepowered/asm/mixin/Mixin;")).findFirst().orElseThrow().values;
+        return (List<String>) values.get(values.indexOf("targets") + 1);
+    }
+
+    @Test void aNamedClassWithoutAKnownLookupIsReported() {
+        var node = new ClassNode();
+        node.name = "raccoonman/reterraforged/world/worldgen/feature/ErodeFeature";
+        var log = mock(ILogger.class);
+        var service = mock(IMixinService.class);
+        when(service.getLogger("VSS")).thenReturn(log);
+        try (var mixin = mockStatic(MixinService.class)) {
+            mixin.when(MixinService::getService).thenReturn(service);
+            FreeTerraForgedDecorationTransformer.adapt(node);
+        }
+        verify(log).warn(startsWith("[vss] hook unavailable: freeterraforged-features -> " + node.name + " "));
+        verifyNoMoreInteractions(log);
     }
 
     @Test void unknownClassesAndLookalikeCallsAreUntouched() {
