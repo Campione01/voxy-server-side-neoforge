@@ -12,6 +12,7 @@ import dev.xantha.vss.common.worldgen.DensityFunctionSnapshot;
 import dev.xantha.vss.common.worldgen.DensityFunctionReferences;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
+import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import dev.xantha.vss.common.worldgen.WorldgenRegistryDependencies;
 import dev.xantha.vss.common.worldgen.WorldgenSectionCache;
 import dev.xantha.vss.common.worldgen.GeneratorTerrainCapabilities;
@@ -270,6 +271,7 @@ final class WorldgenCodecSnapshot {
                         !root.has("vss_original_stages"));
         plan = applyExtension(root, plan, extension);
         root.add(TerrainPredictionPlan.FIELD, plan.encode());
+        if (!root.has("vss_unsupported_reason")) WorldgenFeatureSteps.write(root, generator, access);
         if (generator.getClass() != NoiseBasedChunkGenerator.class) snapshotActualGenerator(root, generator, access, dependencies);
         Encoded encoded = compress(root);
         if (unwrappedRegions && root.get("vss_terrablender") instanceof JsonObject regions
@@ -345,6 +347,7 @@ final class WorldgenCodecSnapshot {
         plan = applyExtension(root, plan, extension);
         root.add(TerrainPredictionPlan.FIELD, plan.encode());
         if (plan.kind() == TerrainPredictionPlan.Kind.UNAVAILABLE) root.addProperty("vss_unsupported_reason", plan.reason());
+        if (plan.kind() == TerrainPredictionPlan.Kind.NOISE_GRAPH) WorldgenFeatureSteps.write(root, generator, access);
         snapshotActualGenerator(root, generator, access, dependencies);
         var encoded = compress(root);
         if (root.has("vss_generator") && exceedsHeadroom(encoded)) {

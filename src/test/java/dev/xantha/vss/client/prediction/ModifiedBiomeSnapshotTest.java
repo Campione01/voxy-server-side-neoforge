@@ -83,8 +83,11 @@ class ModifiedBiomeSnapshotTest {
     }
 
     private static List<List<String>> featureNames(Biome biome) {
-        return biome.getGenerationSettings().features().stream()
-                .map(step -> step.stream().map(Holder::getRegisteredName).toList()).toList();
+        var steps = new ArrayList<List<String>>();
+        for (var step : biome.getGenerationSettings().features()) steps.add(step.stream().map(Holder::getRegisteredName).toList());
+        // Empty steps at the end mean nothing and need not travel.
+        while (!steps.isEmpty() && steps.getLast().isEmpty()) steps.removeLast();
+        return steps;
     }
 
     private static List<String> carverNames(Biome biome) {

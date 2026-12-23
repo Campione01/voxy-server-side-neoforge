@@ -6,6 +6,7 @@ import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
 import dev.xantha.vss.common.processing.LodByteCompression;
 import dev.xantha.vss.common.worldgen.BlueprintSnapshotEncoding;
+import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.io.IOException;
@@ -383,6 +384,7 @@ final class ClientWorldgenProfileDecoder {
                     () -> RandomState.create(settings, registries.noiseLookup(), profile.seed()));
             dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.restore(generatorRoot, generator.getBiomeSource(),
                     registries.ops(), registries.access(), settings, randomState, profile.seed());
+            WorldgenFeatureSteps.restore(generatorRoot, generator, registries.access());
             if (epochBased) {
                 var type = net.minecraft.world.level.dimension.DimensionType.DIRECT_CODEC
                         .parse(registries.ops(), generatorRoot.get("vss_dimension_type")).getOrThrow();

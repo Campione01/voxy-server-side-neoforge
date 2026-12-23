@@ -2,6 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import static dev.xantha.vss.client.prediction.PredictionFarDecoration.*;
 
+import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.*;
@@ -13,7 +14,6 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
-import net.minecraft.world.level.biome.FeatureSorter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.*;
@@ -158,11 +158,9 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             if (!order.isEmpty()) return;
             var generator = context.generatorContext();
             if (generator == null) return;
-            // Use the same local numbering as PredictionVegetation, including
-            // slots occupied by non-tree features. No server order is assumed.
+            // Same numbering as PredictionVegetation, including slots occupied by non-tree features.
             try {
-                var steps = FeatureSorter.buildFeaturesPerStep(List.copyOf(generator.getBiomeSource().possibleBiomes()),
-                        biome -> generator.getBiomeGenerationSettings(biome).features(), true);
+                var steps = WorldgenFeatureSteps.of(generator);
                 if (steps.size() <= 9) return;
                 var plants = steps.get(9).features();
                 for (int i=0; i<plants.size(); i++) order.put(plants.get(i),i);
