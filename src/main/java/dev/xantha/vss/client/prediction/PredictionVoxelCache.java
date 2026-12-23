@@ -66,13 +66,9 @@ final class PredictionVoxelCache {
             String generator = null;
             byte[] data = p.generatorData();
             if (data.length != 0) {
-                byte[] raw = dev.xantha.vss.common.processing.LodByteCompression.decompress(data,
-                        p.generatorCompression(), p.generatorRawSize(),
-                        dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
-                var json = com.google.gson.JsonParser.parseString(new String(raw, StandardCharsets.UTF_8));
-                generator = WorldgenJson.cacheSha256(json);
-                if (json.isJsonObject() && route.matches()
-                        && contentBound(sampler, json.getAsJsonObject(), generator, route)) {
+                var snapshot = generatorSnapshot(data, p.generatorCompression(), p.generatorRawSize());
+                generator = snapshot.content();
+                if (snapshot.object() && route.matches() && contentBound(sampler, snapshot, route)) {
                     String registry = route.group(2);
                     var routing = new com.google.gson.JsonArray();
                     routing.add(sampler.terrainBackendOverride());
@@ -82,8 +78,7 @@ final class PredictionVoxelCache {
                             HexFormat.of().parseHex(registry), tagIdentity());
                 }
                 // Opaque backends may depend on the exact payload. FTF records bind runtime content.
-                if (!(json.isJsonObject() && json.getAsJsonObject().has("vss_freeterraforged_runtime")))
-                    generator = PredictionCacheStorage.digest(data);
+                if (!snapshot.freeTerraForgedRuntime()) generator = snapshot.payload();
             }
             fields.add(namespace); fields.add(sampler.terrainBackendOverride());
             fields.add(generator); fields.add(p.fingerprint());
@@ -96,8 +91,36 @@ final class PredictionVoxelCache {
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }
 
-    private static boolean contentBound(ClientTerrainSampler sampler, com.google.gson.JsonObject root,
-                                        String generator, java.util.regex.Matcher route) {
+    /**
+     * What an identity needs from a generator snapshot. It follows from the payload alone.
+     * @param payload SHA-256 of the compressed bytes
+     * @param content canonical digest of the JSON
+     * @param surfaceRule digest of settings.surface_rule, or null without one
+     */
+    private record GeneratorSnapshot(String payload, int compression, int rawSizeBytes, String content, boolean object,
+                                     boolean biomeChain, boolean freeTerraForgedRuntime, String surfaceRule) { }
+    // The early cache, the final sampler and the manager ask for the same several MiB one after another.
+    private static volatile GeneratorSnapshot lastGenerator;
+
+    private static GeneratorSnapshot generatorSnapshot(byte[] data, int compression, int rawSizeBytes) throws IOException {
+        String payload = PredictionCacheStorage.digest(data);
+        var last = lastGenerator;
+        if (last != null && last.payload().equals(payload) && last.compression() == compression
+                && last.rawSizeBytes() == rawSizeBytes) return last;
+        byte[] raw = dev.xantha.vss.common.processing.LodByteCompression.decompress(data, compression, rawSizeBytes,
+                dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
+        var json = com.google.gson.JsonParser.parseString(new String(raw, StandardCharsets.UTF_8));
+        var root = json.isJsonObject() ? json.getAsJsonObject() : new com.google.gson.JsonObject();
+        String surfaceRule = root.get("settings") instanceof com.google.gson.JsonObject settings
+                && settings.has("surface_rule") ? WorldgenJson.sha256(settings.get("surface_rule")) : null;
+        last = new GeneratorSnapshot(payload, compression, rawSizeBytes, WorldgenJson.cacheSha256(json), json.isJsonObject(),
+                root.has("vss_biome_chain"), root.has("vss_freeterraforged_runtime"), surfaceRule);
+        lastGenerator = last;
+        return last;
+    }
+
+    private static boolean contentBound(ClientTerrainSampler sampler, GeneratorSnapshot generator,
+                                        java.util.regex.Matcher route) {
         String override = sampler.terrainBackendOverride();
         if (sampler instanceof PredictionLodSampler || override != null && !override.equals("terrablender"))
             return false;
@@ -105,14 +128,12 @@ final class PredictionVoxelCache {
         var templates = sampler.decorationContext().structureTemplates();
         if (templates != null && templates.size() != 0 && !templates.has("_vss_catalog")) return false;
         boolean chain = route.group(3) != null;
-        if (chain != root.has("vss_biome_chain")) return false;
+        if (chain != generator.biomeChain()) return false;
         String surface = route.group(4);
-        if (surface != null && (!(root.get("settings") instanceof com.google.gson.JsonObject settings)
-                || !settings.has("surface_rule") || !WorldgenJson.sha256(settings.get("surface_rule")).equals(surface)))
-            return false;
+        if (surface != null && !surface.equals(generator.surfaceRule())) return false;
         // A chain replaces the wire generator with the canonical generator and its active replay digest.
         // Other host routes must still bind the actual generator.
-        return chain || generator.equals(route.group(1));
+        return chain || generator.content().equals(route.group(1));
     }
 
     // Keep the 32-byte field, including its offset in the retirement reader. Short
