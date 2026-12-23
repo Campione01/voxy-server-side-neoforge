@@ -1,0 +1,449 @@
+package dev.xantha.vss.client.prediction;
+
+import static dev.xantha.vss.client.prediction.PredictionTeleportSchedulingTest.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import dev.xantha.vss.client.prediction.PredictionTileManager.*;
+import dev.xantha.vss.config.VSSClientConfig;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.util.*;
+import java.util.concurrent.*;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
+import org.junit.jupiter.api.*;
+
+/** Full grids wait for the base grids and first plants of the visible first ring, and always leave two seats for short work. */
+class PredictionFirstRingHoldTest {
+    private static final long MARGIN_NANOS = TimeUnit.SECONDS.toNanos(20);
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final VSSClientConfig saved = VSSClientConfig.CONFIG;
+    private PredictionTileManager manager;
+    private ThreadPoolExecutor pool;
+
+    @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
+
+    @AfterEach void cleanup() throws Exception {
+        try { if (manager!=null) manager.close(); }
+        finally { release.countDown(); VSSClientConfig.CONFIG=saved; PredictionCacheTestFiles.awaitBackgroundClose(); }
+    }
+
+    private void open(ResourceKey<Level> dimension,PredictionCpuBudget cpu) throws Exception { open(dimension,cpu,1); }
+
+    // Blocked workers keep every admitted task in the queue, for the test to run or drop.
+    private void open(ResourceKey<Level> dimension,PredictionCpuBudget cpu,int workers) throws Exception {
+        var config = new VSSClientConfig();
+        VSSClientConfig.CONFIG = config;
+        config.predictionDecorations = true;
+        config.predictionFarDecorations = true;
+        config.predictionExactDistanceBlocks = 1024;
+        var profile = new DimensionProfile(dimension.location(),42,-64,384,"noise","minecraft:overworld",123);
+        var sampler = new ClientTerrainSampler(42,profile) {
+            @Override int initialTerrainCellAxis(int lod) { return PredictionWorkOrder.initialCellAxis(lod); }
+            @Override boolean supportsFarDecorations() { return true; }
+            @Override boolean stagedSurface() { return true; }
+        };
+        manager = new PredictionTileManager(dimension,sampler,new PredictionMemoryBudget(
+                512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1),null,cpu);
+        set(manager,"layout",VssLodLayout.of(8192,6,true,false));
+        set(manager,"workView",PredictionWorkView.of(8,80,8,0,0,1,70,1.6));
+        set(manager,"cameraBlockX",8D);
+        set(manager,"cameraBlockZ",8D);
+        set(manager,"decorationRange",new PredictionDecorationRange(true,8192,8,8));
+        set(manager,"unifiedVoxy",true);
+        set(manager,"admissionBatch",true);
+        covered(9);
+        ((PredictionDispatch<?>)get(manager,"dispatch")).close();
+        pool = (ThreadPoolExecutor)get(manager,"executor");
+        pool.setCorePoolSize(1);
+        pool.setMaximumPoolSize(workers);
+        pool.setCorePoolSize(workers);
+        var entered = new CountDownLatch(workers);
+        for (int n=0;n<workers;n++) pool.execute(new PredictionTask(null,0,0,()->{
+            entered.countDown();
+            try { release.await(20,TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }));
+        assertTrue(entered.await(5,TimeUnit.SECONDS));
+    }
+
+    private void open() throws Exception { open(Level.OVERWORLD,PredictionCpuBudget.fixed(8)); }
+
+    private void covered(int tenths) throws Exception {
+        set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(10,tenths,0,0));
+    }
+
+    // The camera stands at (8,8) and looks along +z. Level 3 tiles are 512 blocks wide, level 4 tiles 1024.
+    private PredictionTileKey at(int x,int z,int lod) throws Exception {
+        return new PredictionTileKey((ResourceKey<Level>)get(manager,"dimension"),x,z,lod);
+    }
+    private PredictionTileKey want(PredictionTileKey key) throws Exception {
+        keys(manager,"desiredKeys").add(key);
+        keys(manager,"voxyDetailTargets").add(key);
+        return key;
+    }
+    /** Bare terrain on the base grid of eight cells. The renderer asks for the full grid. */
+    private PredictionTileKey bare(PredictionTileKey key,long ageNanos) throws Exception {
+        int step=manager.layout().tileBlocks(key.lod())/8;
+        residents(manager).put(key,new PredictionTile(key,new int[0],new int[0],new ClientColumnSample[0],
+                PredictionVoxelFixtures.flat(key,8,step,64),new PredictionDepthBound(64,64),System.nanoTime()-ageNanos,1,8,step));
+        return want(key);
+    }
+    private PredictionTileKey bare(PredictionTileKey key) throws Exception { return bare(key,0); }
+    /** The same grid with its first template plants. */
+    private PredictionTileKey planted(PredictionTileKey key) throws Exception {
+        var parent=PredictionVoxelCacheTest.tile(key,8,true);
+        var raw=parent.data().voxyTile;
+        parent.data().voxyTile=new PredictionVoxySource.Tile(key,raw.baseX(),raw.baseZ(),raw.span(),8,raw.step(),
+                raw.columns(),raw.features(),raw.terrainBytes(),true,1,null,true,raw.step(),1);
+        residents(manager).put(key,parent);
+        return want(key);
+    }
+
+    private void nextPass() throws Exception { invoke(get(manager,"waits"),"nextTurn"); }
+    private String offer(PredictionTileKey key) throws Exception {
+        nextPass();
+        return invoke(manager,"enqueue",key,0,0,false,false).toString();
+    }
+    private String rendererLane() throws Exception {
+        nextPass();
+        return invoke(manager,"serviceVoxyDetails",0,0,Long.MAX_VALUE).toString();
+    }
+    private Object generationTurn() throws Exception {
+        nextPass();
+        return invoke(manager,"serviceGenerationTurn",0,0,Long.MAX_VALUE);
+    }
+    @SuppressWarnings("unchecked")
+    private void queue(PredictionTileKey... work) throws Exception {
+        var lane=(Deque<PredictionTileKey>)get(manager,"voxyDetailWork");
+        lane.clear();
+        lane.addAll(List.of(work));
+    }
+    private void hint(PredictionTileKey key) throws Exception { invoke(manager,"queueSurfaceCompletion",key); }
+
+    private PredictionTask take(PredictionTileKey expected) throws Exception {
+        assertEquals(1,pool.getQueue().size());
+        var task=(PredictionTask)pool.getQueue().remove();
+        assertEquals(expected,get(task,"key"));
+        return task;
+    }
+    private void drop(PredictionTileKey key) throws Exception {
+        for (var task:List.copyOf(pool.getQueue())) {
+            if (!key.equals(get(task,"key"))) continue;
+            assertTrue(pool.getQueue().remove(task));
+            ((PredictionTask)task).releaseAdmission();
+            keys(manager,"pending").remove(key);
+            keys(manager,"surfacePending").remove(key);
+            return;
+        }
+        fail("not admitted: "+key);
+    }
+
+    @Test void fullGridsWaitForTheBaseAndPlantsOfTheFirstRing() throws Exception {
+        open();
+        var ring=want(at(0,2,3)); // 1016 blocks ahead, without terrain
+        var near=bare(at(0,1,4));
+        var medium=planted(at(1,4,3));
+        var distant=bare(at(0,3,4));
+        var grids=List.of(near,medium,distant);
+        for (var key:grids) assertEquals("DEFERRED",offer(key));
+        bare(ring);
+        for (var key:grids) assertEquals("DEFERRED",offer(key),"the ring has terrain but no plants");
+        assertEquals(0,manager.pendingCount());
+        planted(ring);
+        for (var key:grids) {
+            assertEquals("QUEUED",offer(key));
+            drop(key);
+        }
+    }
+
+    @Test void nearGridsReturnFirstThenDistantOnesInRefusalOrder() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        var closest=bare(at(0,1,4));
+        var close=bare(at(0,2,4)); // 2040 blocks away
+        var first=bare(at(0,4,4));
+        var second=bare(at(0,3,4));
+        for (var key:List.of(first,second,close,closest)) assertEquals("DEFERRED",offer(key));
+        assertEquals("DEFERRED",rendererLane());
+        planted(ring);
+        for (var key:List.of(closest,close,first,second)) {
+            assertEquals("QUEUED",rendererLane());
+            take(key).releaseAdmission();
+            keys(manager,"pending").remove(key);
+        }
+        assertEquals("DEFERRED",rendererLane());
+    }
+
+    @Test void anL3TakesItsOwnPlantsBeforeItsFullGrid() throws Exception {
+        open();
+        // At 1134 blocks a full grid ends the wide preview. Beyond the exact distance it does not.
+        var inside=at(1,2,3);
+        var outside=bare(at(0,4,3));
+        assertEquals("DEFERRED",offer(bare(inside)));
+        assertEquals("QUEUED",offer(outside));
+        drop(outside);
+        bare(inside,PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals("QUEUED",offer(inside),"plants that do not come cannot hold it forever");
+        drop(inside);
+        assertEquals("DEFERRED",offer(bare(inside)));
+        assertEquals("QUEUED",offer(planted(inside)));
+        drop(inside);
+    }
+
+    @Test void aTelescopeTargetDoesNotWait() throws Exception {
+        open();
+        want(at(0,2,3));
+        var other=bare(at(0,1,4));
+        var seen=bare(at(0,5,4));
+        for (var key:List.of(other,seen)) assertEquals("DEFERRED",offer(key));
+        set(manager,"buildFocus",new VssLodFocus(384,5504,64,1000));
+        assertEquals("QUEUED",offer(seen));
+        assertEquals("DEFERRED",offer(other));
+    }
+
+    @Test void theEndDoesNotWait() throws Exception {
+        open(Level.END,PredictionCpuBudget.fixed(8));
+        want(at(0,2,3));
+        for (var key:List.of(bare(at(0,1,4)),bare(at(0,3,4)))) assertEquals("QUEUED",offer(key));
+    }
+
+    private void quietFor(long nanos) throws Exception { set(manager,"ringSinceNanos",System.nanoTime()-nanos); }
+
+    @Test void onlyProgressOfTheRingRenewsTheWait() throws Exception {
+        open();
+        covered(8);
+        var first=bare(at(0,2,3));
+        var second=bare(at(-1,2,3));
+        var grid=bare(at(0,1,4));
+        assertEquals("DEFERRED",offer(grid));
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS-MARGIN_NANOS);
+        assertEquals("DEFERRED",offer(grid));
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        covered(9);
+        assertEquals("DEFERRED",offer(grid),"only covered terrain can ask for all its plants");
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        planted(first);
+        assertEquals("DEFERRED",offer(grid),"one gap less");
+
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        for (int tenths:new int[]{8,9}) {
+            covered(tenths);
+            assertEquals("QUEUED",offer(grid),"coverage renews the wait once");
+            drop(grid);
+        }
+        bare(first);
+        assertEquals("QUEUED",offer(grid));
+        drop(grid);
+        planted(first);
+        assertEquals("QUEUED",offer(grid),"losing and regaining plants is not progress");
+        drop(grid);
+
+        planted(second);
+        assertEquals("QUEUED",offer(grid));
+        drop(grid);
+        bare(second);
+        assertEquals("DEFERRED",offer(grid),"a later gap is timed on its own");
+    }
+
+    @Test void aQueuedGridChecksTheRingAgainBeforeItsFirstLease() throws Exception {
+        open();
+        var grid=bare(at(0,1,4));
+        assertEquals("QUEUED",offer(grid));
+        var ring=want(at(0,2,3));
+        nextPass();
+        take(grid).run();
+        assertEquals(0,manager.pendingCount());
+        assertEquals(0,manager.failedTileCount(),"the build did not start");
+        assertEquals("DEFERRED",offer(grid));
+        planted(ring);
+        assertEquals("QUEUED",offer(grid));
+    }
+
+    private void leavesTwoSeats(PredictionCpuBudget cpu,int seats) throws Exception {
+        open(Level.OVERWORLD,cpu);
+        var grids=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<6;z++) for (int x=-1;x<1;x++) grids.add(bare(at(x,z,4)));
+        for (int n=0;n<seats-2;n++) assertEquals("QUEUED",offer(grids.get(n)));
+        var next=grids.get(seats-2);
+        assertEquals("DEFERRED",offer(next));
+        for (int x=0;x<2;x++) assertEquals("QUEUED",offer(want(at(x,5,2))),"a base grid has a seat");
+        assertEquals("CPU_BUSY",offer(want(at(2,5,2))));
+        assertEquals("CPU_BUSY",offer(next));
+        drop(grids.getFirst());
+        assertEquals("QUEUED",offer(next));
+    }
+
+    @Test void fullGridsLeaveTwoSeats() throws Exception { leavesTwoSeats(PredictionCpuBudget.fixed(7),7); }
+
+    @Test void aSmallerBudgetLeavesTwoSeatsToo() throws Exception { leavesTwoSeats(PredictionCpuBudget.fixed(3),3); }
+
+    @Test void localGenerationSeatsAreNotCounted() throws Exception {
+        var cpu=new PredictionCpuBudget(()->8,()->0L);
+        cpu.observeLocalGeneration(true,1);
+        leavesTwoSeats(cpu,7);
+    }
+
+    @Test void repairingAFullGridTakesOneOfTheirSeats() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(3));
+        var repair=want(at(0,3,4));
+        residents(manager).put(repair,tile(manager.layout(),repair,64));
+        keys(manager,"dirtyTiles").add(repair);
+        assertEquals("QUEUED",offer(repair));
+        var grid=bare(at(0,4,4));
+        assertEquals("DEFERRED",offer(grid));
+        drop(repair);
+        assertEquals("QUEUED",offer(grid));
+    }
+
+    @Test void aMissingBaseGridOfTheRingTakesTheFirstTurn() throws Exception {
+        open();
+        var base=want(at(0,2,3));
+        var fine=bare(at(0,5,2)); // 1272 blocks away
+        queue(base,fine);
+        set(manager,"nearGenerationAdmissions",3); // The fair turn starts at the tail.
+        assertEquals(true,generationTurn());
+        take(base);
+    }
+
+    @Test void heldGridsDoNotUseUpTheScanWindow() throws Exception {
+        open();
+        covered(8);
+        var work=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(planted(at(x,z,4)));
+        for (var key:work) assertEquals("DEFERRED",offer(key));
+        var base=want(at(0,5,2));
+        work.add(base);
+        queue(work.toArray(PredictionTileKey[]::new));
+        assertEquals("QUEUED",rendererLane());
+        take(base);
+    }
+
+    @Test void gridsWithoutASeatKeepTheirOrderAndHideNoShortWork() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(3)); // one full grid at a time
+        var work=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(planted(at(x,z,4)));
+        var running=work.getFirst();
+        assertEquals("QUEUED",offer(running));
+        var base=want(at(0,5,2));
+        work.add(base);
+        queue(work.toArray(PredictionTileKey[]::new));
+        assertEquals("QUEUED",rendererLane());
+        drop(base);
+        drop(running);
+        assertEquals("QUEUED",rendererLane());
+        take(work.get(1));
+    }
+
+    @Test void aHeldNearGridReservesNoDetailSlot() throws Exception {
+        open();
+        pool.setMaximumPoolSize(4);
+        pool.setCorePoolSize(4);
+        want(at(0,2,3));
+        queue(bare(at(0,1,4)));
+        var far=bare(at(100,0,0));
+        var slots=new ArrayList<AutoCloseable>();
+        try {
+            for (int n=0;n<4;n++) {
+                var slot=(AutoCloseable)invoke(manager,"tryReserveBuildSlots",far,false,false);
+                assertNotNull(slot,"slot "+n);
+                slots.add(slot);
+            }
+        } finally { for (var slot:slots) slot.close(); }
+    }
+
+    // Four level 3 tiles of the first ring, 520 to 733 blocks away.
+    private Set<PredictionTileKey> previewsAdmitted(int workers) throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(workers),workers);
+        set(manager,"cameraBlockZ",-8D);
+        set(manager,"workView",PredictionWorkView.of(8,80,-8,0,0,1,70,1.6));
+        for (int x=-2;x<2;x++) hint(bare(at(x,1,3)));
+        hint(bare(at(0,3,3))); // second ring
+        assertEquals("DEFERRED",offer(bare(at(0,1,4))));
+        for (int n=0;n<16;n++) generationTurn();
+        var admitted=new HashSet<PredictionTileKey>();
+        for (var task:pool.getQueue()) {
+            assertTrue((boolean)get(task,"surface"));
+            admitted.add((PredictionTileKey)get(task,"key"));
+        }
+        return admitted;
+    }
+
+    @Test void previewsOfTheRingUseTheSeatsOfWaitingGrids() throws Exception {
+        var admitted=previewsAdmitted(8);
+        assertEquals(Set.of(at(-2,1,3),at(-1,1,3),at(0,1,3),at(1,1,3)),admitted);
+        for (int x=0;x<2;x++) assertEquals("QUEUED",offer(want(at(x,5,2))),"a base grid has a seat");
+    }
+
+    @Test void aSmallBudgetKeepsItsSeatsForShortWork() throws Exception {
+        assertEquals(2,previewsAdmitted(4).size());
+        for (int x=0;x<2;x++) assertEquals("QUEUED",offer(want(at(x,5,2))),"a base grid has a seat");
+    }
+
+    // The next preview is due after three other admissions.
+    private void pacePreviews() throws Exception {
+        set(manager,"nearGenerationAdmissions",3);
+        set(manager,"nextCanopyTurn",(long)get(manager,"generationEnqueues")+3);
+    }
+
+    @Test void anIdleTurnEndsThePacingOfThePreviewLane() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        hint(ring);
+        pacePreviews();
+        assertEquals(false,generationTurn());
+        assertEquals(true,generationTurn(),"nothing else is left to pace it by");
+        assertTrue((boolean)get(take(ring),"surface"));
+    }
+
+    @Test void urgentWorkWithoutASeatKeepsThePacing() throws Exception {
+        var cpu=PredictionCpuBudget.fixed(1);
+        open(Level.OVERWORLD,cpu);
+        hint(bare(at(0,2,3)));
+        var base=want(at(0,5,2));
+        queue(base);
+        pacePreviews();
+        try (var busy=cpu.tryAcquire(true)) {
+            assertNotNull(busy);
+            assertEquals(false,generationTurn());
+            assertEquals(3L,get(manager,"nextCanopyTurn"));
+            assertEquals(3,get(manager,"nearGenerationAdmissions"));
+        }
+        assertEquals(true,generationTurn());
+        take(base);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void ordinaryWorkWithoutASeatDoesNotHoldBackThePreviews() throws Exception {
+        var cpu=new PredictionCpuBudget(()->2,System::nanoTime); // One of the two is for urgent work only.
+        open(Level.OVERWORLD,cpu);
+        var ring=bare(at(0,2,3));
+        hint(ring);
+        var ordinary=at(0,5,2);
+        residents(manager).put(ordinary,tile(manager.layout(),ordinary,8));
+        keys(manager,"desiredKeys").add(ordinary);
+        set(manager,"ordinaryTargets",Map.of(ordinary,16));
+        set(manager,"terrainTargets",Map.of(ordinary,16));
+        ((Collection<PredictionSchedulePreparation.Request>)get(manager,"preparedWork"))
+                .add(new PredictionSchedulePreparation.Request(ordinary,false,0,0));
+        pacePreviews();
+        try (var detail=cpu.tryAcquire(false)) {
+            assertNotNull(detail);
+            assertEquals(false,generationTurn());
+            assertEquals(true,generationTurn());
+            take(ring);
+        }
+    }
+
+    @Test void theFarRotationWaitsWithTheGrids() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        var far=bare(at(0,6,3)); // 3064 blocks away, in the third ring
+        assertEquals("DEFERRED",offer(bare(at(0,1,4))));
+        hint(far);
+        hint(ring);
+        set(manager,"generationEnqueues",get(manager,"nextFarTurn"));
+        set(manager,"nextFarRing",3);
+        assertEquals(true,generationTurn());
+        take(ring);
+    }
+}
