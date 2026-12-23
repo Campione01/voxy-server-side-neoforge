@@ -52,7 +52,7 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
         }
 
         static void routed(DimensionProfile profile, BiomeSource source, JsonObject templates,
-                           JsonObject generator, JsonObject registries) {
+                           JsonObject generator, JsonObject registries, String featureNumbering) {
             var current = CURRENT.get();
             if (current == null || !current.terraBlender || current.task != null || current.storage == null
                     || !dev.xantha.vss.config.VSSClientConfig.CONFIG.rememberTerrain) return;
@@ -63,6 +63,7 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
                 var draft = new PredictionCacheSampler(profile, source, templates);
                 try {
                     draft.terrainBackendOverride("terrablender");
+                    draft.bindFeatureNumbering(featureNumbering);
                     draft.bindDimensionType(generator);
                     PredictionBackendSelection.bind(draft, generator, registries);
                     draft.prepared = current.storage.openExisting(draft);
@@ -130,6 +131,7 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
                 && (terrainBackendOverride() == null || terrainBackendOverride().equals(full.terrainBackendOverride())
                     && routing == context.biomeSourceContext())
                 && java.util.Objects.equals(predictionCacheNamespace(), full.predictionCacheNamespace())
+                && java.util.Objects.equals(featureNumbering(), context.featureNumbering())
                 && biomes.equals(full.cacheBiomes()) && templates.equals(context.structureTemplates())
                 && java.util.Arrays.equals(PredictionVoxelCache.identity(this), PredictionVoxelCache.identity(full));
     }

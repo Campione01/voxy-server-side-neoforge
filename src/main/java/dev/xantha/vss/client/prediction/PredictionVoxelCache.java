@@ -583,7 +583,7 @@ final class PredictionVoxelCache {
         }
         byte[] storedCatalog = in.readBoolean() ? in.readNBytes(32) : null;
         if (!Arrays.equals(catalog, storedCatalog)) {
-            mismatch(disk, key, "catalog");
+            mismatch(disk, key, "catalogOrFeatureOrder");
             throw new IOException("voxel template catalog changed");
         }
         // Hash the canonical body while decoding it. Settings, world identity and catalog

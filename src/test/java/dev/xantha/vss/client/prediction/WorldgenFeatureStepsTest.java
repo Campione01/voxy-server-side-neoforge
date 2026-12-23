@@ -7,6 +7,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
+import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
+import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import dev.xantha.vss.networking.server.session.WorldgenRegistrySnapshotTestBridge;
@@ -22,6 +24,8 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.MappedRegistry;
@@ -39,6 +43,7 @@ import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.biome.CheckerboardColumnBiomeSource;
 import net.minecraft.world.level.biome.FeatureSorter;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
@@ -49,8 +54,10 @@ import net.minecraft.world.level.levelgen.placement.InSquarePlacement;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.neoforged.neoforge.common.world.BiomeModifier;
 import net.neoforged.neoforge.common.world.BiomeModifiers;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** A client numbers features as its server does, whatever order it lists the biomes in and whatever sorter it runs. */
 class WorldgenFeatureStepsTest {
@@ -60,6 +67,8 @@ class WorldgenFeatureStepsTest {
     private static final List<ResourceKey<Biome>> CLIENT_ORDER = SERVER_ORDER.reversed();
 
     @BeforeAll static void bootstrap() { TerrainPredictionFixtures.bootstrap(); }
+
+    @AfterEach void closeCaches() throws Exception { PredictionResources.awaitRetired(); PredictionCacheTestFiles.awaitBackgroundClose(); }
 
     /** One server's registries and generator, and what it sends. */
     private static final class Server {
@@ -283,6 +292,96 @@ class WorldgenFeatureStepsTest {
     }
 
     private static JsonArray order(JsonObject snapshot) { return snapshot.getAsJsonArray(WorldgenFeatureSteps.FIELD); }
+
+    private static final PredictionTileKey TILE = new PredictionTileKey(Level.OVERWORLD, -2, 3, 0);
+
+    private static Map<BlockPos, net.minecraft.world.level.block.state.BlockState> planted() {
+        return Map.of(new BlockPos(1, 72, 2), Blocks.SPRUCE_LEAVES.defaultBlockState());
+    }
+
+    private static void save(PredictionCacheStorage storage, ClientTerrainSampler sampler) throws Exception {
+        try (var disk = storage.open(sampler)) {
+            var samples = new ClientColumnSample[18 * 18];
+            Arrays.fill(samples, PredictionVoxelFixtures.sample(64));
+            try (var lease = disk.lease(PredictionDiskCache.Key.terrain(-2, 3, 0))) {
+                assertTrue(disk.writeTerrain(lease, new PredictionDiskCache.TerrainData(samples, Long.MIN_VALUE, null, null, null)));
+            }
+            try (var lease = disk.lease(PredictionDiskCache.Key.surface(-2, 3, 1))) { assertTrue(disk.writeSurface(lease, planted())); }
+            try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-2, 3, 0))) {
+                assertTrue(disk.writeVoxelsLater(lease, PredictionVoxelCacheTest.tile(TILE, 16, true), 3, PredictionVoxelCache.identity(sampler))
+                        .get(10, TimeUnit.SECONDS));
+            }
+        }
+        PredictionCacheTestFiles.awaitBackgroundClose();
+    }
+
+    /** Which of the three records written by save this sampler may reuse. */
+    private static List<String> reusable(PredictionDiskCache disk, ClientTerrainSampler sampler) {
+        var found = new ArrayList<String>();
+        try (disk) {
+            try (var lease = disk.lease(PredictionDiskCache.Key.terrain(-2, 3, 0))) {
+                if (disk.readTerrainData(lease, 18 * 18) != null) found.add("terrain");
+            }
+            try (var lease = disk.lease(PredictionDiskCache.Key.surface(-2, 3, 1))) {
+                if (planted().equals(disk.readSurface(lease))) found.add("plants");
+            }
+            try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-2, 3, 0))) {
+                if (disk.readVoxels(lease, TILE, 3, PredictionVoxelCache.identity(sampler)) != null) found.add("voxels");
+            }
+        }
+        return found;
+    }
+
+    /** A server may list its biomes in another order each time it starts, as Twilight Forest does, and then numbers other features first. */
+    @Test void aNewOrderKeepsTheTerrainCacheAndOnlyReplacesPlants(@TempDir Path game) throws Exception {
+        boolean remember = VSSClientConfig.CONFIG.rememberTerrain;
+        VSSClientConfig.CONFIG.rememberTerrain = true;
+        var samplers = new ArrayList<ClientTerrainSampler>();
+        try {
+            var server = new Server();
+            var registries = server.registries();
+            var first = server.snapshot();
+            var restarted = first.deepCopy();
+            Collections.swap(order(restarted).get(PLANTS).getAsJsonArray().asList(), 0, 5);
+            for (var snapshot : List.of(first, restarted, first))
+                samplers.addAll(server.join(registries, Map.of("minecraft:overworld", snapshot)).values());
+            var storage = new PredictionCacheStorage(game, null);
+            save(storage, samplers.get(0));
+            assertEquals(storage.directory(samplers.get(0)), storage.directory(samplers.get(1)));
+            assertEquals(List.of("terrain"), reusable(storage.open(samplers.get(1)), samplers.get(1)));
+            PredictionCacheTestFiles.awaitBackgroundClose();
+            assertEquals(List.of("terrain", "plants", "voxels"), reusable(storage.open(samplers.get(2)), samplers.get(2)));
+        } finally {
+            samplers.forEach(PredictionResources::releaseSampler);
+            VSSClientConfig.CONFIG.rememberTerrain = remember;
+        }
+    }
+
+    /** The cache is shown before the generator exists. It must expect the numbers the generator will have, also when that sorts for itself. */
+    @Test void theEarlyCacheExpectsTheSameNumbersAsTheGenerator(@TempDir Path game) throws Exception {
+        boolean remember = VSSClientConfig.CONFIG.rememberTerrain;
+        VSSClientConfig.CONFIG.rememberTerrain = true;
+        var owned = new ArrayList<ClientTerrainSampler>();
+        try {
+            var server = new Server();
+            var snapshot = server.snapshot();
+            var generators = Map.of("test:sent", snapshot, "test:broken", withOrder(snapshot, new JsonArray()));
+            try (var session = ClientWorldgenProfileDecoder.prepare(server.payload(server.registries(), generators), server.connection(), () -> true)) {
+                for (String dimension : generators.keySet()) {
+                    owned.clear();
+                    session.decode(ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(dimension)), () -> true,
+                            (key, full) -> owned.add(full), (key, early) -> owned.add(early));
+                    assertEquals(2, owned.size(), dimension);
+                    var early = assertInstanceOf(PredictionCacheSampler.class, owned.get(0));
+                    assertTrue(early.matches(owned.get(1)), dimension);
+                    var storage = new PredictionCacheStorage(game.resolve(dimension.replace(':', '-')), null);
+                    save(storage, owned.get(1));
+                    assertEquals(List.of("terrain", "plants", "voxels"), reusable(storage.openExisting(early), early), dimension);
+                    owned.forEach(PredictionResources::releaseSampler);
+                }
+            }
+        } finally { VSSClientConfig.CONFIG.rememberTerrain = remember; }
+    }
 
     @Test void clientsOfAnOlderServerSortForThemselves() throws Exception {
         var server = new Server();
