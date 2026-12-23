@@ -72,6 +72,11 @@ class PredictionPlantingBoundaryTest {
     }
 
     private static Fixture fixture(long seed, Holder<ConfiguredFeature<?,?>> spruce, PlacedFeature... trees) {
+        return fixture(seed, spruce, () -> {}, trees);
+    }
+
+    /** @param lookup runs in every biome lookup, which fails when this throws */
+    private static Fixture fixture(long seed, Holder<ConfiguredFeature<?,?>> spruce, Runnable lookup, PlacedFeature... trees) {
         var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
         for (int i = 0; i < trees.length; i++) Registry.register(registry, ResourceLocation.parse("test:spruce" + i), trees[i]);
         var access = new RegistryAccess.ImmutableRegistryAccess(List.of(registry.freeze()));
@@ -86,15 +91,19 @@ class PredictionPlantingBoundaryTest {
                 .generationSettings(settings.build()).build());
         var generator = new NoiseBasedChunkGenerator(new FixedBiomeSource(forest),
                 TerrainPredictionFixtures.noise().generatorSettings());
+        var strips = new FixedBiomeSource(forest) {
+            @Override public Holder<Biome> getNoiseBiome(int x, int y, int z, Climate.Sampler climate) {
+                lookup.run();
+                return (x & 7) == 3 || (x & 7) == 4 ? forest : plains;
+            }
+        };
         var profile = new DimensionProfile(Level.OVERWORLD.location(), seed, -64, 384, "noise", "overworld", 1);
         var sampler = new ClientTerrainSampler(seed, profile) {
             @Override NoiseBasedChunkGenerator generatorContext() { return generator; }
             @Override RegistryAccess decorationAccess() { return access; }
             @Override List<String> cacheBiomes() { return List.of("minecraft:plains", "test:forest"); }
             @Override Holder<Biome> cacheBiomeHolder(int i) { return i == 0 ? plains : forest; }
-            @Override Holder<Biome> noiseBiome(int x, int y, int z) {
-                return (x & 7) == 3 || (x & 7) == 4 ? forest : plains;
-            }
+            @Override Holder<Biome> noiseBiome(int x, int y, int z) { return PredictionBiomeCache.sample(strips, null, x, y, z); }
             @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("wide terrain read"); }
         };
         var climate = new BiomeManager(sampler::noiseBiome, BiomeManager.obfuscateSeed(seed));
@@ -273,6 +282,59 @@ class PredictionPlantingBoundaryTest {
         }
         assertThrows(java.util.concurrent.CancellationException.class, () -> besideABrokenRule(new java.util.concurrent.CancellationException()));
         assertThrows(PredictionWorkDeferred.class, () -> besideABrokenRule(new PredictionWorkDeferred()));
+    }
+
+    /** The preview of one distant tile, as a manager asks for it. */
+    private static PredictionVoxySource.Tile preview(PredictionFarDecorations decorations) {
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64,64,
+                Blocks.GRASS_BLOCK.defaultBlockState())), "test:forest"));
+        return decorations.previewRegion(PredictionFirstPreviewTest.terrain(2,columns), null, null, true, chunk -> false, () -> true,
+                new PredictionFarDecorations.PreviewVersion(0,0,0,3), null, Integer.MAX_VALUE, Long.MAX_VALUE).tile();
+    }
+
+    private static Object read(Object owner, String name) throws ReflectiveOperationException {
+        var field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
+    }
+
+    /** A biome source of a mod can be unready for a moment. That says nothing about the rule being planted. */
+    @Test void aLookupThatFailsWhilePlantingIsRetriedWithTheWholeTile() throws Exception {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var spruce = TerrainPredictionFixtures.access().registryOrThrow(Registries.CONFIGURED_FEATURE)
+                .getHolderOrThrow(net.minecraft.data.worldgen.features.TreeFeatures.SPRUCE);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var unready = new java.util.concurrent.atomic.AtomicBoolean();
+        // Asked once for each attempt of the second rule, right before its biome filter.
+        var fifthAttempt = new BlockPredicate() {
+            @Override public boolean test(net.minecraft.world.level.WorldGenLevel level, BlockPos pos) {
+                if (attempts.incrementAndGet() == 5) unready.set(true);
+                return true;
+            }
+            @Override public net.minecraft.world.level.levelgen.blockpredicates.BlockPredicateType<?> type() {
+                return net.minecraft.world.level.levelgen.blockpredicates.BlockPredicateType.TRUE;
+            }
+        };
+        var ground = HeightmapPlacement.onHeightmap(Heightmap.Types.OCEAN_FLOOR);
+        var data = fixture(20261216, spruce, () -> { if (unready.getAndSet(false)) throw new IllegalStateException("no seed set yet"); },
+                new PlacedFeature(spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(), ground, BiomeFilter.biome())),
+                new PlacedFeature(spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(), ground,
+                        BlockPredicateFilter.forPredicate(fifthAttempt), BiomeFilter.biome())));
+        var decorations = new PredictionFarDecorations(data.catalog.sampler);
+        try (var log = new dev.xantha.vss.testutil.VssLogLines()) {
+            assertThrows(PredictionBiomeCache.LookupFailure.class, () -> preview(decorations), "a tile without these trees must not be finished");
+            assertEquals(5, attempts.get(), "nothing is planted after the failure");
+            var retried = preview(decorations);
+            assertTrue(attempts.get() > 5);
+            // The attempts are past the fifth now, so these lookups never fail.
+            var undisturbed = preview(new PredictionFarDecorations(data.catalog.sampler));
+            assertTrue(undisturbed.templateFeatures() > 0);
+            assertEquals(undisturbed.features(), retried.features());
+            assertEquals(java.util.Set.of(), read(read(read(decorations, "models"), "plantingCatalog"), "failed"));
+            assertEquals(List.of(), log.containing("leaves out distant plants"));
+        }
     }
 
     @Test void changingTheDirtWriteDoesNotRejectPodzol() {
