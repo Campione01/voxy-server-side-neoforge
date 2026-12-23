@@ -14,7 +14,10 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
 
-/** Full grids wait for the base grids and first plants of the visible first ring, and always leave two seats for short work. */
+/**
+ * Full grids wait for the base grids within 1,024 blocks in view and for the first plants from 512 blocks out,
+ * and always leave two seats for short work.
+ */
 class PredictionFirstRingHoldTest {
     private static final long MARGIN_NANOS = TimeUnit.SECONDS.toNanos(20);
     private final CountDownLatch release = new CountDownLatch(1);

@@ -1040,7 +1040,9 @@ public final class PredictionTileManager implements AutoCloseable {
     private PredictionLoadingProgress heldCoverage;
     private long heldSinceNanos;
 
-    // Visible level 3 tiles of the first ring without terrain or first plants, nearest first, in the current pass.
+    // The visible level 3 tiles that full grids wait for, nearest first, in the current pass. Within 1,024 blocks they
+    // lack terrain, or they lack first plants and are at least 512 blocks away (384 for a parent borrowed for its plants).
+    // Nearer ones get their plants from finer levels.
     private List<PredictionTileKey> firstRingGaps = List.of();
     private long firstRingPass = -1;
     // Fewest gaps since full grids began to wait for the ring, 0 while none do.
