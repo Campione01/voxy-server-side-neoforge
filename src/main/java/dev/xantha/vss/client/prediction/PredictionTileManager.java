@@ -4867,6 +4867,83 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
+    /** Withdraws the plants that a build places along with its ground, exactly when that ground is withdrawn. */
+    private final class GroundCheck implements java.util.function.BooleanSupplier {
+        private final PredictionTileKey key;
+        private final long epoch, revision;
+        private final int axis;
+        private final PredictionWorkView view;
+
+        GroundCheck(PredictionTileKey key, long epoch, long revision, int axis, PredictionWorkView view) {
+            this.key = key;
+            this.epoch = epoch;
+            this.revision = revision;
+            this.axis = axis;
+            this.view = view;
+        }
+
+        @Override public boolean getAsBoolean() {
+            if (!templatesOnly()) throw new PredictionDemandChanged("template-mode");
+            requireBuildCurrent(key, epoch, revision, axis, false, false, view);
+            return true;
+        }
+    }
+
+    /**
+     * Whether a finished tile that takes in a strip of real terrain can publish its plants together with the ground.
+     * They have to be templates, which stand on this ground alone. Only narrow tiles, because wide ones take long.
+     */
+    private boolean takesTemplatesAlong(PredictionTile resident, PredictionTile ground) {
+        var key = ground.key();
+        var voxels = ground.data().voxyTile;
+        return resident != null && resident.data().templatesOnly && ground.data().plantsFollow && templatesOnly()
+                && PredictionWorkOrder.surfaceTile(key, layout) && decorationAllowed(key)
+                && !voxels.surfaceComplete() && !voxels.needsDecorationRefinement()
+                && !PredictionDecorationRange.partial(voxels) && !PredictionSurfaceRefinement.pending(ground);
+    }
+
+    /** The ground with its templates, or the ground alone while they are still loading. The surface lane follows then. */
+    private PredictionTile withTemplates(PredictionTile ground, dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,
+                                         java.util.function.BooleanSupplier current) {
+        long started = System.nanoTime();
+        try {
+            var voxels = farDecorations().templatesOnly(ground.data().voxyTile, ground.samples(), cities, true,
+                    editedCells::contains, current);
+            return withPlants(ground, voxels, PredictionVegetation.Tile.EMPTY, true, ground);
+        } catch (PredictionWorkDeferred loading) {
+            return ground;
+        } finally {
+            decorationNanos.add(System.nanoTime() - started);
+        }
+    }
+
+    /**
+     * New plants on the ground of a tile, which keeps its grid and its provenance.
+     *
+     * @param weather resident whose verified weather stays where these plants bring none, or null
+     */
+    private PredictionTile withPlants(PredictionTile ground, PredictionVoxySource.Tile voxels, PredictionVegetation.Tile plants,
+                                      boolean templatesOnly, PredictionTile weather) {
+        var data = ground.data();
+        var mesh = PredictionVoxelData.forVoxy(voxels);
+        mesh.hintedTerrain = data.hintedTerrain;
+        mesh.templatesOnly = templatesOnly;
+        mesh.plantsFollow = data.plantsFollow;
+        mesh.terrainRevision = ground.terrainRevision();
+        mesh.parentLod = data.parentLod;
+        mesh.surfaceRefinement = data.surfaceRefinement;
+        mesh.retainedSampleObjects = data.retainedSampleObjects;
+        mesh.retainedVolumeBytes = data.retainedVolumeBytes;
+        var samples = PredictionSnowCover.withWeather(ground.samples(), voxels, plants, weather);
+        if (samples != ground.samples())
+            mesh.retainedSampleObjects = PredictionSampleCompaction.compact(samples,
+                    mesh.surfaceRefinement == null ? new ClientColumnSample[0] : mesh.surfaceRefinement.clone());
+        return new PredictionTile(ground.key(), ground.heights(), ground.groundHeights(), samples, mesh,
+                new PredictionDepthBound(ground.depthBound().minY(), Math.max(ground.depthBound().maxY(),
+                        voxels.features().stream().mapToInt(PredictionVoxySource.Box::maxY).max().orElse(plants.maxY()))),
+                System.nanoTime(), meshIds.incrementAndGet(), ground.cellAxis(), ground.spacingBlocks(), ground.scopeOnly());
+    }
+
     private void runRestoredSnow() {
         PredictionTile tile = null;
         long revision, epoch;
@@ -7755,11 +7832,13 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             // Read content validity and its epoch together; terrain generation stays outside the lock.
             final long captureEpoch;
-            final boolean retainSurface, localEdit;
+            final boolean retainSurface, localEdit, strip;
             synchronized (this) {
                 captureEpoch = captureEpochs.getOrDefault(key, 0L);
                 retainSurface = !invalidatedSurfaces.contains(key);
                 localEdit = localSurfaceEdits.contains(key);
+                // Only the surface lane settles a tile that lay partly outside the placement range.
+                strip = !cacheOnly && captureRefresh.strip(key) && !partialSurfaceRanges.containsKey(key);
             }
             detailEvent(key,cacheOnly?"cache-running":"generation-running");
             activeBuildThreads.add(Thread.currentThread());
@@ -7977,28 +8056,12 @@ public final class PredictionTileManager implements AutoCloseable {
                     } else {
                         if(approximateSurface)complete=surfaceVoxels.surfaceComplete();
                         if(!complete && !approximateSurface && retainSurface)surfaceVoxels=surfaceVoxels.retainFeatures(base);
-                        var mesh = PredictionVoxelData.forVoxy(surfaceVoxels);
-                        if (!complete && !approximateSurface && retainSurface)
-                            mesh.weatherPending = PredictionVoxelCache.weatherStillPending(surfaceVoxels, previousTerrain);
-                        mesh.hintedTerrain = previousTerrain.data().hintedTerrain;
-                        mesh.templatesOnly = templateBuild;
-                        mesh.plantsFollow = previousTerrain.data().plantsFollow;
-                        mesh.terrainRevision = previousTerrain.terrainRevision();
-                        mesh.parentLod = previousTerrain.data().parentLod;
-                        mesh.surfaceRefinement = previousTerrain.data().surfaceRefinement;
-                        mesh.retainedSampleObjects = previousTerrain.data().retainedSampleObjects;
-                        mesh.retainedVolumeBytes = previousTerrain.data().retainedVolumeBytes;
                         if (previewSurface) watchWeather(key,true);
-                        var surfaceSamples = PredictionSnowCover.withWeather(previousTerrain.samples(), surfaceVoxels,
-                                plants, (!complete || approximateSurface) && retainSurface ? previousTerrain : null);
+                        var completed = withPlants(previousTerrain, surfaceVoxels, plants, templateBuild,
+                                (!complete || approximateSurface) && retainSurface ? previousTerrain : null);
                         if (previewSurface) watchWeather(key,false);
-                        if (surfaceSamples != previousTerrain.samples())
-                            mesh.retainedSampleObjects = PredictionSampleCompaction.compact(surfaceSamples,
-                                    mesh.surfaceRefinement == null ? new ClientColumnSample[0] : mesh.surfaceRefinement.clone());
-                        var completed = new PredictionTile(key, previousTerrain.heights(), previousTerrain.groundHeights(),
-                                surfaceSamples, mesh, new PredictionDepthBound(previousTerrain.depthBound().minY(),
-                                Math.max(previousTerrain.depthBound().maxY(), surfaceVoxels.features().stream().mapToInt(PredictionVoxySource.Box::maxY).max().orElse(plants.maxY()))), System.nanoTime(), meshIds.incrementAndGet(),
-                                previousTerrain.cellAxis(), previousTerrain.spacingBlocks(), previousTerrain.scopeOnly());
+                        if (!complete && !approximateSurface && retainSurface)
+                            completed.data().weatherPending = PredictionVoxelCache.weatherStillPending(surfaceVoxels, previousTerrain);
                         decorationNanos.add(System.nanoTime() - surfaceStarted);
                         if (publishTile(completed, reservation, revision, captureEpoch, true, complete && !approximateSurface,
                                 storedTiles.contains(key), PredictionRelief.of(completed))) {
@@ -8311,7 +8374,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     }
                     surfaceBounds = new PredictionDepthBound(min, max);
                 }
-                PredictionTile completed = new PredictionTile(key, meshHeights, meshGroundHeights,
+                PredictionTile ground = new PredictionTile(key, meshHeights, meshGroundHeights,
                         meshSamples, mesh, LostCityHints.includeBuildings(new PredictionDepthBound(surfaceBounds.minY(),
                         Math.max(surfaceBounds.maxY(), plants.maxY())), cityBuildings),
                         System.nanoTime(), meshIds.incrementAndGet(), mesh.cellAxis(), stepBlocks,
@@ -8320,6 +8383,10 @@ public final class PredictionTileManager implements AutoCloseable {
                 long packStarted = System.nanoTime();
                 meshingNanos.add(packStarted - meshStarted);
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
+                exitStage = "plants";
+                PredictionTile completed = strip && takesTemplatesAlong(resident, ground)
+                        ? withTemplates(ground, cityBuildings, new GroundCheck(key, captureEpoch, revision, activeAxis, buildView))
+                        : ground;
                 if (publishTile(completed, reservation, revision, captureEpoch, surface, surface,
                         diskHit && diskLease.valid(), PredictionRelief.of(completed))) {
                     reservation.completeBuild(completed.retainedHeapBytes(), 0, false);
