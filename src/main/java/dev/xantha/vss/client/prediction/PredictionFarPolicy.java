@@ -7,7 +7,8 @@ final class PredictionFarPolicy {
     static final int PROMOTION_BLOCKS=256;
     static final int DIRECT_BLOCKS=24*16;
     private static final int COVERAGE_LEAD=12*16;
-    // Wide parents this close fill most of the view. Full grids wait for their terrain and first plants.
+    // Wide parents this close fill most of the view. Full grids wait for the terrain of all of them,
+    // and for the first plants of those that firstRing puts in ring 1.
     static final int FIRST_RING_BLOCKS=1024;
 
     static boolean preview(PredictionVoxySource.Tile tile,double cameraX,double cameraZ,int exactRadius,boolean scoped) {
