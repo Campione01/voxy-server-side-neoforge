@@ -184,16 +184,20 @@ class PredictionOwnForestsTest {
 
     /** A patch in every chunk, where the biome allows it. */
     private static PlacedFeature grass(Forests forests) {
-        var blade = new ConfiguredFeature<>(Feature.SIMPLE_BLOCK, new SimpleBlockConfiguration(BlockStateProvider.simple(Blocks.SHORT_GRASS)));
-        var patch = new ConfiguredFeature<>(Feature.RANDOM_PATCH, new RandomPatchConfiguration(96, 7, 0, Holder.direct(new PlacedFeature(Holder.direct(blade), List.of()))));
-        return new PlacedFeature(Holder.direct(patch), List.of(InSquarePlacement.spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE_WG), new PlacementModifier() {
+        return grass(new PlacementModifier() {
             @Override public Stream<BlockPos> getPositions(PlacementContext context, RandomSource random, BlockPos pos) {
                 forests.grassAsks = true;
                 try { return context.getLevel().getBiome(pos) == null ? Stream.empty() : Stream.of(pos); }
                 finally { forests.grassAsks = false; }
             }
             @Override public PlacementModifierType<?> type() { return PlacementModifierType.BIOME_FILTER; }
-        }));
+        });
+    }
+
+    private static PlacedFeature grass(PlacementModifier last) {
+        var blade = new ConfiguredFeature<>(Feature.SIMPLE_BLOCK, new SimpleBlockConfiguration(BlockStateProvider.simple(Blocks.SHORT_GRASS)));
+        var patch = new ConfiguredFeature<>(Feature.RANDOM_PATCH, new RandomPatchConfiguration(96, 7, 0, Holder.direct(new PlacedFeature(Holder.direct(blade), List.of()))));
+        return new PlacedFeature(Holder.direct(patch), List.of(InSquarePlacement.spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE_WG), last));
     }
 
     @Test void grassWhoseBiomeCannotBeToldForAMomentIsNotForgotten() {
@@ -214,6 +218,27 @@ class PredictionOwnForestsTest {
         assertThrows(PredictionBiomeCache.LookupFailure.class, () -> roots(catalog, tile, ground));
         forests.biomeFails = false;
         assertEquals(expected, roots(catalog, tile, ground));
+    }
+
+    @Test void grassWhosePlacementNeedsAClassThatIsNotHereCostsNoTree() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var tile = meadow();
+        var ground = new ClientColumnSample[81];
+        Arrays.fill(ground, PredictionVoxelFixtures.sample(GROUND));
+        var forests = new Forests();
+        var expected = roots(catalog(forests, spread(forests), Integer.MIN_VALUE, Integer.MIN_VALUE), tile, ground);
+        assertFalse(expected.isEmpty());
+        int[] asked = {0};
+        var broken = grass(new PlacementModifier() {
+            @Override public Stream<BlockPos> getPositions(PlacementContext context, RandomSource random, BlockPos pos) {
+                asked[0]++;
+                throw new NoClassDefFoundError("mod/ServerOnly");
+            }
+            @Override public PlacementModifierType<?> type() { return PlacementModifierType.BIOME_FILTER; }
+        });
+        assertEquals(expected, roots(catalog(forests, List.of(broken, spread(forests)), Integer.MIN_VALUE, Integer.MIN_VALUE), tile, ground));
+        assertEquals(1, asked[0], "it is left out from then on");
     }
 
     @Test void treesStandWhereTheGeneratorPutsThemExceptInItsWaterAndOnBareGround() {

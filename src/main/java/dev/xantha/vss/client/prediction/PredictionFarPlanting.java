@@ -326,7 +326,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             visit(rule.feature,origin);
         } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure stop) {
             throw stop;
-        } catch (RuntimeException unsupported) {
+        } catch (RuntimeException | LinkageError unsupported) {
             // A plant whose survival test needs a real world cannot thin the forest. The trees do not depend on it otherwise.
             if (catalog.unusableCovers.add(rule)) dev.xantha.vss.common.VSSLogger.warn("Distant forests ignore the plants of "
                     + session.context.decorationAccess().registryOrThrow(net.minecraft.core.registries.Registries.PLACED_FEATURE)
