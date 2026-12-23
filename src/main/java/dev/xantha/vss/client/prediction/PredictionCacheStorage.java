@@ -174,8 +174,7 @@ record PredictionCacheStorage(Path base, Path legacyBase) {
         var templates = sampler.decorationContext().structureTemplates();
         String catalog = templates.has("_vss_catalog") ? templates.get("_vss_catalog").getAsString() : null;
         // Decides where plants stand, like the templates decide their shape. Raw terrain records carry neither.
-        String numbering = sampler.decorationContext().featureNumbering();
-        String plants = numbering == null ? catalog : digest((catalog + ":" + numbering).getBytes(StandardCharsets.UTF_8));
+        String plants = PredictionVoxelCache.plantIdentity(catalog, sampler.decorationContext().featureNumbering());
         return new PredictionDiskCache(target, fingerprint, mappings, plants);
     }
 

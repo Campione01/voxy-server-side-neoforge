@@ -7,6 +7,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
+import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTile;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
@@ -308,42 +309,86 @@ class WorldgenFeatureStepsTest {
     private static JsonArray order(JsonObject snapshot) { return snapshot.getAsJsonArray(WorldgenFeatureSteps.FIELD); }
 
     private static final PredictionTileKey TILE = new PredictionTileKey(Level.OVERWORLD, -2, 3, 0);
+    private static final int AXIS = 16;
 
     private static Map<BlockPos, net.minecraft.world.level.block.state.BlockState> planted() {
         return Map.of(new BlockPos(1, 72, 2), Blocks.SPRUCE_LEAVES.defaultBlockState());
     }
 
+    private static int settings() {
+        return 3 | PredictionVoxelCache.SURFACE_PREVIEW_VERSION | PredictionVegetation.runtimeSettings(Level.OVERWORLD.location());
+    }
+
+    /** A tile with all of its plants. They left snow at one point of it and none at the others. */
+    private static PredictionTile snowyTile() {
+        var tile = PredictionVoxelCacheTest.tile(TILE, AXIS, true);
+        var voxels = tile.data().voxyTile;
+        var plants = org.mockito.Mockito.mock(PredictionVegetation.Tile.class);
+        org.mockito.Mockito.when(plants.weatherVerified(org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyInt())).thenReturn(true);
+        org.mockito.Mockito.when(plants.blocks()).thenReturn(Map.of(new BlockPos(voxels.baseX(), 64, voxels.baseZ()), Blocks.SNOW.defaultBlockState()));
+        var judged = PredictionSnowCover.withWeather(tile.samples(), voxels, plants, null);
+        assertNotEquals(judged[0], judged[1], "snow at the first point only");
+        System.arraycopy(judged, 0, tile.samples(), 0, judged.length);
+        var refinement = new ClientColumnSample[(AXIS + 2) * (AXIS + 2)];
+        Arrays.fill(refinement, judged[0]);
+        tile.data().surfaceRefinement = refinement;
+        return tile;
+    }
+
+    /** Saves what play saves. The terrain is only in the voxel record, beside the plants. */
     private static void save(PredictionCacheStorage storage, ClientTerrainSampler sampler) throws Exception {
         try (var disk = storage.open(sampler)) {
-            var samples = new ClientColumnSample[18 * 18];
-            Arrays.fill(samples, PredictionVoxelFixtures.sample(64));
-            try (var lease = disk.lease(PredictionDiskCache.Key.terrain(-2, 3, 0))) {
-                assertTrue(disk.writeTerrain(lease, new PredictionDiskCache.TerrainData(samples, Long.MIN_VALUE, null, null, null)));
-            }
             try (var lease = disk.lease(PredictionDiskCache.Key.surface(-2, 3, 1))) { assertTrue(disk.writeSurface(lease, planted())); }
-            try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-2, 3, 0))) {
-                assertTrue(disk.writeVoxelsLater(lease, PredictionVoxelCacheTest.tile(TILE, 16, true), 3, PredictionVoxelCache.identity(sampler))
-                        .get(10, TimeUnit.SECONDS));
-            }
+            assertTrue(write(disk, sampler));
         }
         PredictionCacheTestFiles.awaitBackgroundClose();
     }
 
-    /** Which of the three records written by save this sampler may reuse. */
+    private static boolean write(PredictionDiskCache disk, ClientTerrainSampler sampler) throws Exception {
+        try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-2, 3, 0))) {
+            return disk.writeVoxelsLater(lease, snowyTile(), settings(), PredictionVoxelCache.identity(sampler)).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /** What this sampler may reuse of the records written by save. */
     private static List<String> reusable(PredictionDiskCache disk, ClientTerrainSampler sampler) {
         var found = new ArrayList<String>();
-        try (disk) {
-            try (var lease = disk.lease(PredictionDiskCache.Key.terrain(-2, 3, 0))) {
-                if (disk.readTerrainData(lease, 18 * 18) != null) found.add("terrain");
-            }
-            try (var lease = disk.lease(PredictionDiskCache.Key.surface(-2, 3, 1))) {
-                if (planted().equals(disk.readSurface(lease))) found.add("plants");
-            }
-            try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-2, 3, 0))) {
-                if (disk.readVoxels(lease, TILE, 3, PredictionVoxelCache.identity(sampler)) != null) found.add("voxels");
-            }
+        try (var lease = disk.lease(PredictionDiskCache.Key.surface(-2, 3, 1))) {
+            if (planted().equals(disk.readSurface(lease))) found.add("plants");
+        }
+        try (var lease = disk.lease(PredictionDiskCache.Key.voxels(-2, 3, 0))) {
+            var saved = disk.readVoxels(lease, TILE, settings(), PredictionVoxelCache.identity(sampler));
+            if (saved != null) found.add(saved.voxels().surfaceComplete() ? "planted voxels" : "terrain");
         }
         return found;
+    }
+
+    /** The tile this sampler's manager shows from the cache alone, or null. */
+    @SuppressWarnings("unchecked") private static PredictionTile shown(PredictionCacheStorage storage, ClientTerrainSampler sampler) throws Exception {
+        var budget = new PredictionMemoryBudget(512L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1);
+        try (var disk = storage.open(sampler);
+             var manager = new PredictionTileManager(Level.OVERWORLD, sampler, budget, disk, new PredictionCpuBudget(() -> 1, System::nanoTime))) {
+            managerField("unifiedVoxy").setBoolean(manager, true);
+            for (String name : List.of("desiredKeys", "terrainLeaves")) ((java.util.Set<PredictionTileKey>) managerField(name).get(manager)).add(TILE);
+            for (String name : List.of("terrainTargets", "ordinaryTargets")) managerField(name).set(manager, Map.of(TILE, AXIS));
+            disk.probeTerrain(List.of(PredictionDiskCache.Key.terrain(-2, 3, 0)));
+            disk.flush();
+            var enqueue = PredictionTileManager.class.getDeclaredMethod("enqueue", PredictionTileKey.class, int.class, int.class, boolean.class, boolean.class);
+            enqueue.setAccessible(true);
+            enqueue.invoke(manager, TILE, 0, 0, false, true);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (manager.pendingCount() > 0 && System.nanoTime() < deadline) Thread.sleep(5);
+            assertEquals(0, manager.pendingCount());
+            assertEquals(0, manager.failedTileCount(), manager.surfaceDiagnostics());
+            var tiles = manager.readyTiles().iterator();
+            return tiles.hasNext() ? tiles.next() : null;
+        } finally { PredictionCacheTestFiles.awaitBackgroundClose(); }
+    }
+
+    private static java.lang.reflect.Field managerField(String name) throws Exception {
+        var field = PredictionTileManager.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
     }
 
     /** A server may list its biomes in another order each time it starts, as Twilight Forest does, and then numbers other features first. */
@@ -362,9 +407,34 @@ class WorldgenFeatureStepsTest {
             var storage = new PredictionCacheStorage(game, null);
             save(storage, samplers.get(0));
             assertEquals(storage.directory(samplers.get(0)), storage.directory(samplers.get(1)));
-            assertEquals(List.of("terrain"), reusable(storage.open(samplers.get(1)), samplers.get(1)));
-            PredictionCacheTestFiles.awaitBackgroundClose();
-            assertEquals(List.of("terrain", "plants", "voxels"), reusable(storage.open(samplers.get(2)), samplers.get(2)));
+
+            var saved = snowyTile();
+            var bare = PredictionVoxelCacheTest.tile(TILE, AXIS, true).samples();
+            PredictionTile terrain;
+            try (var log = new VssLogLines()) {
+                terrain = shown(storage, samplers.get(1));
+                assertNotNull(terrain, "the terrain does not depend on the numbers");
+                assertEquals(1, log.containing("the numbers of the server's features changed").size());
+                assertEquals(List.of(), log.containing("mismatch"));
+            }
+            assertArrayEquals(saved.heights(), terrain.heights());
+            assertArrayEquals(saved.groundHeights(), terrain.groundHeights());
+            assertArrayEquals(saved.data().voxyTile.columns(), terrain.data().voxyTile.columns());
+            assertEquals(saved.data().voxyTile.features().subList(0, 1), terrain.data().voxyTile.features(), "the building stays, the tree does not");
+            assertFalse(terrain.data().voxyTile.surfaceComplete(), "the tile still waits for its plants");
+            assertArrayEquals(bare, terrain.samples(), "the snow left by the old plants is gone");
+            for (var sample : terrain.data().surfaceRefinement) assertEquals(bare[0], sample);
+
+            var same = shown(storage, samplers.get(2));
+            assertEquals(saved.data().voxyTile.features(), same.data().voxyTile.features());
+            assertTrue(same.data().voxyTile.surfaceComplete());
+            assertArrayEquals(saved.samples(), same.samples());
+
+            try (var disk = storage.open(samplers.get(1))) {
+                assertEquals(List.of("terrain"), reusable(disk, samplers.get(1)));
+                assertTrue(write(disk, samplers.get(1)), "the tile with its new plants replaces the record");
+                assertEquals(List.of("planted voxels"), reusable(disk, samplers.get(1)));
+            }
         } finally {
             samplers.forEach(PredictionResources::releaseSampler);
             VSSClientConfig.CONFIG.rememberTerrain = remember;
@@ -390,7 +460,7 @@ class WorldgenFeatureStepsTest {
                     assertTrue(early.matches(owned.get(1)), dimension);
                     var storage = new PredictionCacheStorage(game.resolve(dimension.replace(':', '-')), null);
                     save(storage, owned.get(1));
-                    assertEquals(List.of("terrain", "plants", "voxels"), reusable(storage.openExisting(early), early), dimension);
+                    try (var disk = storage.openExisting(early)) { assertEquals(List.of("plants", "planted voxels"), reusable(disk, early), dimension); }
                     owned.forEach(PredictionResources::releaseSampler);
                 }
             }
