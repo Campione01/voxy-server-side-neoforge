@@ -7,6 +7,8 @@ import dev.xantha.vss.common.worldgen.WorldgenRegistryTags;
 
 /** Publication-time diagnostics and algorithm isolation; no work on frame or sample paths. */
 final class PredictionBackendSelection {
+    /** Marks records of ReTerraForged worlds whose ground includes the erosion and whose chance forests grow. */
+    static final String RTF_FEATURES = "rtf-features-r1:";
     private PredictionBackendSelection() { }
     static void bind(ClientTerrainSampler sampler, JsonObject generator, JsonObject registries) {
         if (sampler instanceof PredictionLodSampler) {
@@ -46,6 +48,10 @@ final class PredictionBackendSelection {
         // Older Java/TerraBlender paths could skip their declared surface stage.
         if (execution != null && (execution.javaSurface() || generator.has("vss_original_stages")))
             identity = "staged-worldgen-r4:" + WorldgenJson.cacheSha256(generator) + ':' + WorldgenJson.sha256(registries);
+        if (generator != null && generator.has("vss_freeterraforged_variant")
+                && generator.get("vss_freeterraforged_variant").getAsString()
+                        .equals(dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.LEGACY.namespace))
+            identity = RTF_FEATURES + (identity == null ? "legacy" : identity);
         // Both early cache display and the initialized sampler must reject
         // previous epoch surfaces that were generated without the column pass.
         if (generator != null && generator.has(dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime.FIELD))

@@ -13,7 +13,10 @@ public final class FreeTerraForgedDecorationTransformer {
             "raccoonman/reterraforged/", "com/pandaismyname1/ultraterraforged/");
     private static final Set<String> STATE_READERS = Set.of("feature/placement/poisson/FastPoissonModifier",
             "feature/placement/UndergroundFeatureEnclosure", "feature/RiverGasketFeature", "feature/DecorateSnowFeature",
-            "feature/ScreeFeature");
+            "feature/ScreeFeature", "feature/ErodeFeature");
+    /** The chance of a branch of ReTerraForged's forests, from the terrain under the tree. */
+    private static final Set<String> PLACE_READERS = Set.of("feature/chance/BiomeEdgeChanceModifier",
+            "feature/chance/ElevationChanceModifier");
 
     private FreeTerraForgedDecorationTransformer() { }
 
@@ -22,13 +25,16 @@ public final class FreeTerraForgedDecorationTransformer {
         for (String prefix : PREFIXES) if (node.name.startsWith(prefix + "world/worldgen/"))
             suffix = node.name.substring((prefix + "world/worldgen/").length());
         if (suffix == null) return 0;
-        boolean template = suffix.equals("feature/template/TemplateFeature");
-        if (!template && !STATE_READERS.contains(suffix)) return 0;
+        String worldgen = node.name.substring(0, node.name.length() - suffix.length());
+        boolean template = suffix.equals("feature/template/TemplateFeature"), chance = PLACE_READERS.contains(suffix);
+        if (!template && !chance && !STATE_READERS.contains(suffix)) return 0;
         int changed = template ? templates(node) : 0;
         for (var names : List.of(Names.NAMED, Names.INTERMEDIARY))
             for (var method : node.methods) {
                 boolean placement = template
                         ? method.name.equals("standsInRiver") && method.desc.equals("(L" + names.level + ";" + names.pos + "[J)Z")
+                        : chance
+                        ? method.name.equals("getValue") && method.desc.equals("(L" + worldgen + "feature/chance/ChanceContext;" + names.feature + ")F")
                         : suffix.endsWith("FastPoissonModifier")
                         ? method.name.equals(names.positions) && method.desc.equals("(" + names.placement
                                 + names.random + names.pos + ")Ljava/util/stream/Stream;")
@@ -36,22 +42,39 @@ public final class FreeTerraForgedDecorationTransformer {
                         ? method.name.equals("create") && method.desc.equals("(" + names.placement + ")Ljava/util/Optional;")
                         : method.name.equals(names.place) && method.desc.equals("(" + names.feature + ")Z");
                 if (!placement) continue;
-                for (var instruction : method.instructions.toArray()) {
-                    if (!(instruction instanceof MethodInsnNode level)
-                            || !call(level, Opcodes.INVOKEINTERFACE, names.level, names.getLevel, "()L" + names.server + ";")) continue;
-                    var next = nextCode(level);
-                    if (!(next instanceof MethodInsnNode chunks)
-                            || !call(chunks, Opcodes.INVOKEVIRTUAL, names.server, names.getChunks, "()L" + names.chunks + ";")) continue;
-                    var last = nextCode(chunks);
-                    if (!(last instanceof MethodInsnNode state)
-                            || !call(state, Opcodes.INVOKEVIRTUAL, names.chunks, names.getState, "()L" + names.state + ";")) continue;
-                    method.instructions.set(level, new MethodInsnNode(Opcodes.INVOKESTATIC, API,
-                            "randomState", "(" + OBJECT + ")" + OBJECT, false));
-                    method.instructions.remove(chunks);
-                    method.instructions.set(state, new TypeInsnNode(Opcodes.CHECKCAST, names.state));
-                    changed++;
-                }
+                // These two ask about the place they stand on; the other readers only need the generator's noise.
+                changed += states(method, names, template || chance ? "positionState" : "randomState");
             }
+        return changed;
+    }
+
+    /**
+     * Adapts the hooks ReTerraForged 0.0.9 merged into the game's own features, which ask the server world whether a
+     * place lies in a river or lake. Returns the number of adapted lookups.
+     */
+    public static int instrumentHooks(List<MethodNode> hooks) {
+        int changed = 0;
+        for (var hook : hooks) changed += states(hook, Names.NAMED, "positionState");
+        return changed;
+    }
+
+    private static int states(MethodNode method, Names names, String bridge) {
+        int changed = 0;
+        for (var instruction : method.instructions.toArray()) {
+            if (!(instruction instanceof MethodInsnNode level)
+                    || !call(level, Opcodes.INVOKEINTERFACE, names.level, names.getLevel, "()L" + names.server + ";")) continue;
+            var next = nextCode(level);
+            if (!(next instanceof MethodInsnNode chunks)
+                    || !call(chunks, Opcodes.INVOKEVIRTUAL, names.server, names.getChunks, "()L" + names.chunks + ";")) continue;
+            var last = nextCode(chunks);
+            if (!(last instanceof MethodInsnNode state)
+                    || !call(state, Opcodes.INVOKEVIRTUAL, names.chunks, names.getState, "()L" + names.state + ";")) continue;
+            method.instructions.set(level, new MethodInsnNode(Opcodes.INVOKESTATIC, API,
+                    bridge, "(" + OBJECT + ")" + OBJECT, false));
+            method.instructions.remove(chunks);
+            method.instructions.set(state, new TypeInsnNode(Opcodes.CHECKCAST, names.state));
+            changed++;
+        }
         return changed;
     }
 

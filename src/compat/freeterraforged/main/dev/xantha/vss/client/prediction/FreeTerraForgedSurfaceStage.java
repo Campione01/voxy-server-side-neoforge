@@ -106,7 +106,8 @@ record FreeTerraForgedSurfaceStage(NoiseGeneratorSettings settings, SurfaceRules
         }
     }
 
-    private static final class ColumnLevel extends FeatureStampLevel {
+    /** One chunk of the surface stage at its place in the world, for features that stay inside it. */
+    static class ColumnLevel extends FeatureStampLevel {
         private final ClientTerrainSampler context;
         private final ProtoChunk chunk;
         private final BiomeManager biomes;
@@ -119,6 +120,7 @@ record FreeTerraForgedSurfaceStage(NoiseGeneratorSettings settings, SurfaceRules
         }
 
         @Override public ClientTerrainSampler predictionContext() { return context; }
+        @Override public boolean atWorldPositions() { return true; }
         @Override public BiomeManager getBiomeManager() { return biomes; }
         @Override public Holder<Biome> getUncachedNoiseBiome(int x, int y, int z) { return context.noiseBiome(x, y, z); }
         @Override public int getMinBuildHeight() { return chunk.getMinBuildHeight(); }
@@ -127,7 +129,7 @@ record FreeTerraForgedSurfaceStage(NoiseGeneratorSettings settings, SurfaceRules
         @Override public boolean hasChunk(int x, int z) { return x == chunk.getPos().x && z == chunk.getPos().z; }
         @Override public ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean create) {
             if (hasChunk(x, z)) return chunk;
-            throw new UnsupportedOperationException("FTF surface column requested a neighboring chunk");
+            throw new UnsupportedOperationException("A surface column feature requested a neighboring chunk");
         }
         @Override public BlockState getBlockState(BlockPos pos) { return chunk.getBlockState(pos); }
         @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursion) {

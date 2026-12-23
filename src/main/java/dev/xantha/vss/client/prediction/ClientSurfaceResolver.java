@@ -7,6 +7,7 @@ import java.lang.reflect.Constructor;
 import java.util.function.Function;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderGetter;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.ChunkPos;
@@ -20,6 +21,7 @@ import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import net.minecraft.world.ticks.ProtoChunkTicks;
 
 /** Evaluates the synced Minecraft surface rules against predicted column geometry. */
@@ -31,6 +33,8 @@ final class ClientSurfaceResolver {
     };
     private final NoiseBasedChunkGenerator generator;
     private final RandomState randomState;
+    /** For preview NoiseChunks only; rules always read randomState. The same object unless RTF bound a context to it. */
+    private final RandomState previewState;
     private final LevelHeightAccessor heights;
     private final Registry<Biome> biomes;
     private final PredictionBiomeCache biomeCache;
@@ -88,8 +92,16 @@ final class ClientSurfaceResolver {
 
     ClientSurfaceResolver(NoiseBasedChunkGenerator generator, RandomState randomState,
                           LevelHeightAccessor heights, Registry<Biome> biomes, PredictionBiomeCache biomeCache) {
+        this(generator, randomState, heights, biomes, biomeCache, null);
+    }
+
+    /** noises: the snapshot's noise parameters. Null is refused for a state with an RTF context, which cannot do without. */
+    ClientSurfaceResolver(NoiseBasedChunkGenerator generator, RandomState randomState, LevelHeightAccessor heights,
+                          Registry<Biome> biomes, PredictionBiomeCache biomeCache,
+                          HolderGetter<NormalNoise.NoiseParameters> noises) {
         this.generator = generator;
         this.randomState = randomState;
+        this.previewState = LegacyRtfPreviewState.of(randomState, noises);
         this.heights = heights;
         this.biomes = biomes;
         this.biomeCache = biomeCache;
@@ -218,7 +230,7 @@ final class ClientSurfaceResolver {
         private Worker active;
 
         PreviewNoise(ChunkPos position, NoiseGeneratorSettings settings, Aquifer.FluidStatus fluid) {
-            super(1, randomState, position.getMinBlockX(), position.getMinBlockZ(), settings.noiseSettings(),
+            super(1, previewState, position.getMinBlockX(), position.getMinBlockZ(), settings.noiseSettings(),
                     NO_STRUCTURES, settings, (bx, by, bz) -> fluid, Blender.empty());
         }
 
@@ -229,6 +241,7 @@ final class ClientSurfaceResolver {
         // A modded rule may wrap a density function while it is bound. The wrappers cache around the chunk they were
         // made for, so such a rule gets a NoiseChunk at its own worker's position.
         @Override protected DensityFunction wrap(DensityFunction function) {
+            if (previewState != randomState && LegacyRtfPreviewState.keepsItself(function)) return function;
             return active == null || active.ownNoise == this ? super.wrap(function) : active.ownNoise().wrap(function);
         }
     }

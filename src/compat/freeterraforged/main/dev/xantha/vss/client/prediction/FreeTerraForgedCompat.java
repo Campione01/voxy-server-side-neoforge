@@ -218,6 +218,11 @@ final class FreeTerraForgedCompat {
             context = stateType.getMethod("generatorContext");
         }
 
+        /** Hands a state with a terrain context the biomes its generator reads outside the chunk it builds, if it keeps any. */
+        void biomeSource(Object state, net.minecraft.world.level.biome.BiomeSource biomes) {
+            if (legacyRtf) LegacyRtfRuntime.biomeSource(stateType, state, biomes);
+        }
+
         void initialize(Object state, RegistryAccess registries) {
             if (legacyRtf) {
                 boolean bound = Boolean.TRUE.equals(overworld.get());
