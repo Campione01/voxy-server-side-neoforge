@@ -274,7 +274,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         try {
             visit(rule.feature,origin);
             if (trace!=null) trace.finish();
-        } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred passed) {
+        } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure passed) {
             throw passed;
         } catch (RuntimeException | LinkageError failure) {
             // The chunk's other rules seed themselves. What this one planted before it failed is the same every time.
