@@ -25,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
@@ -381,6 +382,18 @@ class WorldgenFeatureStepsTest {
                 }
             }
         } finally { VSSClientConfig.CONFIG.rememberTerrain = remember; }
+    }
+
+    @Test void anOrderTooLongForTheSnapshotIsLeftOutBeforeAnythingElse() throws Exception {
+        var server = new Server();
+        var steps = new ArrayList<>(WorldgenFeatureSteps.of(server.generator));
+        var nothing = server.feature(VegetationPlacements.BAMBOO).value().feature();
+        var many = Stream.generate(() -> new PlacedFeature(nothing, List.of())).limit(500_000).toList();
+        steps.add(new FeatureSorter.StepFeatureData(many, feature -> -1));
+        var expected = server.snapshot();
+        assertNotNull(expected.remove(WorldgenFeatureSteps.FIELD));
+        server.number(steps);
+        assertEquals(expected, server.snapshot());
     }
 
     @Test void clientsOfAnOlderServerSortForThemselves() throws Exception {
