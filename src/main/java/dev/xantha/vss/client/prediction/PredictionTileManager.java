@@ -1294,6 +1294,8 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         var deferred=new ArrayList<PredictionTileKey>();
         var waiting=new ArrayList<PredictionTileKey>();
+        // Hundreds of tiles can wait for the generator to decide one landmass. After this many the other lanes have their turn.
+        int resting=256;
         try {
             for (int checked=0; checked<8 && !voxyDetailWork.isEmpty() && System.nanoTime()<until; checked++) {
                 var key=fairGenerationAdmission ? voxyDetailWork.removeLast() : voxyDetailWork.removeFirst();
@@ -1304,6 +1306,15 @@ public final class PredictionTileManager implements AutoCloseable {
                 if ((!surface || horizonKey(key) && activeFarPreviews.get()!=0) && passOver(key,surface)) {
                     waiting.add(key);
                     checked--;
+                    continue;
+                }
+                // Nothing can start this tile before its retry is due, so it uses no part of the window and goes behind the
+                // others. A fair turn comes from there and leaves it. A held grid goes on: its first refusal must list it.
+                if (!retryReady(key) && (surface || !holdOuter(key))) {
+                    var stage=surface ? Stage.SURFACE : Stage.TERRAIN;
+                    if (!waits.refused(key,stage)) deferAdmission(key,stage,Wait.RETRY);
+                    (fairGenerationAdmission ? waiting : deferred).add(key);
+                    if (--resting>0) checked--;
                     continue;
                 }
                 var admission=enqueue(key,cx,cz,surface);
