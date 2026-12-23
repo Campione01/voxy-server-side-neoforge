@@ -6,6 +6,7 @@ import com.mojang.serialization.JsonOps;
 import com.google.gson.JsonParser;
 import dev.xantha.vss.common.processing.LodByteCompression;
 import dev.xantha.vss.common.worldgen.DensityFunctionReferences;
+import dev.xantha.vss.common.worldgen.WorldgenJson;
 import dev.xantha.vss.common.worldgen.WorldgenRegistryDependencies;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -35,5 +36,14 @@ public final class WorldgenRegistrySnapshotTestBridge {
     public static byte[] encodeBytes(RegistryAccess server, WorldgenRegistryDependencies dependencies) throws Exception {
         var encoded = WorldgenCodecSnapshot.encodeRegistries(server, null, new DensityFunctionReferences(), dependencies);
         return LodByteCompression.decompress(encoded.bytes(), encoded.compression(), encoded.rawSize(), 64 * 1024 * 1024);
+    }
+
+    /** What a client reads back from this generator root once the server recorded RTF's answer for its level. */
+    public static JsonObject withLegacyRtfHydrology(JsonObject generatorRoot, boolean keptOut) throws Exception {
+        var packed = LodByteCompression.compressForNetwork(WorldgenJson.bytes(generatorRoot), false);
+        var encoded = WorldgenCodecSnapshot.withLegacyRtfHydrology(
+                new WorldgenCodecSnapshot.Encoded(packed.method(), packed.originalLength(), packed.bytes()), keptOut);
+        byte[] raw = LodByteCompression.decompress(encoded.bytes(), encoded.compression(), encoded.rawSize(), 8 * 1024 * 1024);
+        return JsonParser.parseString(new String(raw, StandardCharsets.UTF_8)).getAsJsonObject();
     }
 }

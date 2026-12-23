@@ -1,12 +1,17 @@
 package dev.xantha.vss.client.prediction;
 
+import com.google.gson.JsonObject;
 import com.mojang.serialization.DataResult;
+import com.mojang.serialization.Lifecycle;
 import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.common.worldgen.LegacyRtfHydrology;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
@@ -27,7 +32,7 @@ import net.minecraft.world.level.levelgen.DensityFunction;
  * generation threads, and makeCached in RTF builds without it.
  */
 final class LegacyRtfRuntime {
-    static final String STATE = "raccoonman.reterraforged.world.worldgen.RTFRandomState";
+    static final String STATE = LegacyRtfHydrology.STATE;
     private static final String PREFIX = "raccoonman.reterraforged.";
     static final ResourceKey<Registry<Object>> PRESETS = ResourceKey.createRegistryKey(ResourceLocation.parse("reterraforged:worldgen/preset"));
     static final ResourceKey<Registry<Object>> NOISES = ResourceKey.createRegistryKey(ResourceLocation.parse("reterraforged:worldgen/noise"));
@@ -48,6 +53,33 @@ final class LegacyRtfRuntime {
         } catch (NoSuchMethodException other) {
             return false;
         }
+    }
+
+    /**
+     * The registries a level's RTF state is initialized from: the snapshot's, or, for a level the server recorded as kept out of
+     * the Overworld's REALISTIC rivers, the same with the preset RTF gives such a level: a copy of the world's that is FLAT. RTF
+     * looks up the Overworld's rivers by preset and seed, so the world's own preset would find them here too.
+     */
+    static RegistryAccess registries(JsonObject generatorRoot, RegistryAccess registries, ResourceLocation dimension) {
+        if (!LegacyRtfHydrology.keptOut(generatorRoot)) return registries;
+        Object world = registries.registry(PRESETS).map(presets -> presets.get(PRESET)).orElse(null);
+        if (world == null) return registries; // The initializer refuses a snapshot without a preset.
+        Object own;
+        try {
+            own = world.getClass().getMethod("copy").invoke(world);
+            Object rivers = own.getClass().getMethod("rivers").invoke(own);
+            Field mode = rivers.getClass().getField("hydrologyMode");
+            mode.set(rivers, mode.getType().getField("FLAT").get(null));
+        } catch (ReflectiveOperationException failure) {
+            throw LegacyRtfInitialization.failure("RTF's preset cannot be read without REALISTIC hydrology for " + dimension + ": " + cause(failure));
+        }
+        VSSLogger.info("ReTerraForged generates " + dimension + " without the Overworld's REALISTIC rivers and lakes, and so does its prediction");
+        var presets = new MappedRegistry<Object>(PRESETS, Lifecycle.stable());
+        presets.register(PRESET, own, RegistrationInfo.BUILT_IN);
+        var entries = new java.util.ArrayList<Registry<?>>();
+        registries.registries().filter(entry -> !entry.key().equals(PRESETS)).forEach(entry -> entries.add(entry.value()));
+        entries.add(presets.freeze());
+        return new RegistryAccess.ImmutableRegistryAccess(entries);
     }
 
     /** bound follows RTF's own initializer: the Overworld, and since RTF 0.0.7 the levels sharing its noise settings. */
