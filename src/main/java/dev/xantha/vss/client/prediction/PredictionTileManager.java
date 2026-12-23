@@ -1139,7 +1139,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean standIn(PredictionTileKey key) {
-        return voxyDetail(key) && gridToCome(key) && !coveredByChildren(key)
+        return voxyDetail(key) && gridToCome(key) && !childrenCover(key)
                 && !parkedPreviews.containsKey(key) // A new grid would discard its paid regions.
                 && inFirstView(key);
     }
@@ -6830,7 +6830,11 @@ public final class PredictionTileManager implements AutoCloseable {
     // Only infer coverage for speculative parents. Native, fallback and planned
     // parents can be required as independent render nodes during transitions.
     private boolean coveredByChildren(PredictionTileKey parent) {
-        if (parent.lod() <= 0 || parent.lod() >= layout.levelCount() || dirtyTiles.contains(parent)
+        return !dirtyTiles.contains(parent) && childrenCover(parent);
+    }
+
+    private boolean childrenCover(PredictionTileKey parent) {
+        if (parent.lod() <= 0 || parent.lod() >= layout.levelCount()
                 || ordinaryTargets.containsKey(parent) || fallbackKeys.contains(parent)
                 || viewDependencies.contains(parent) || surfaceDesired.contains(parent)
                 || rendererDemand.containsKey(PredictionVoxyWorkPreparation.detail(parent))) return false;

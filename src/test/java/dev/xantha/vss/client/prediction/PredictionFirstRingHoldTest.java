@@ -278,6 +278,18 @@ class PredictionFirstRingHoldTest {
         fullGridsFollow(List.of(distant));
     }
 
+    @Test void aDirtyTileUnderFinishedChildrenIsNoStandIn() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        var distant=bare(at(0,3,4));
+        assertEquals("DEFERRED",offer(distant));
+        planted(ring,64);
+        var covered=planted(at(0,1,3));
+        keys(manager,"dirtyTiles").add(covered);
+        for (var child:List.of(at(0,2,2),at(1,2,2),at(0,3,2),at(1,3,2))) planted(child,64);
+        fullGridsFollow(List.of(distant));
+    }
+
     @Test void anL3TakesItsOwnPlantsBeforeItsFullGrid() throws Exception {
         open();
         // At 1134 blocks a full grid ends the wide preview. Beyond the exact distance it does not.
