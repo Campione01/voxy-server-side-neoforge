@@ -421,13 +421,21 @@ class PredictionSchedulerRegionTest {
     }
 
     @Test @Tag("paired") void lowCoverageReturnsTheSecondOwnerToRotation() throws Exception {
+        theOwnerReturnsToRotation("loadingDisplayProgress",new PredictionLoadingProgress(10,8,0,0));
+    }
+
+    @Test @Tag("paired") void aTelescopeReturnsTheSecondOwnerToRotation() throws Exception {
+        theOwnerReturnsToRotation("buildFocus",new VssLodFocus(8,6000,64,1000));
+    }
+
+    private void theOwnerReturnsToRotation(String field,Object value) throws Exception {
         var held=primary();
         try {
             var other=demandRegion(-1,3);
             second(other).run();
             assertEquals(other,get(manager,"secondOwner"));
             held.releaseAdmission();
-            set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(10,8,0,0));
+            set(manager,field,value);
             // The finished segment offers the tile again. The primary seat then pays the remaining three.
             PredictionTeleportSchedulingTest.invoke(manager,"queueSurfaceCompletion",other);
             for (int n=1;n<4;n++) {

@@ -1040,8 +1040,10 @@ public final class PredictionTileManager implements AutoCloseable {
     private long heldSinceNanos;
 
     private boolean outerFull(PredictionTileKey key) {
+        // The player is looking straight at a telescope target, so it never waits for coverage.
         if (!unifiedVoxy || key.lod()!=4 || layout.levelCount()<=4
-                || PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)<2048D*2048)
+                || PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)<2048D*2048
+                || PredictionWorkOrder.scoped(key,layout,buildFocus))
             return false;
         var tile=ready.get(key);
         return tile!=null && !tile.scopeOnly() && tile.cellAxis()<layout.cellAxis(4)
@@ -1087,14 +1089,15 @@ public final class PredictionTileManager implements AutoCloseable {
         return null;
     }
 
+    // Like the other reserved turns, holes and held grids do not go ahead of a telescope view.
     private Admission outerCoverageHole(int cx, int cz, long until) {
-        return outerUpgrades.isEmpty() || outerOpen(outerUpgrades.getFirst()) ? Admission.DEFERRED
-                : uncoveredBeforeWide(cx,cz,until);
+        return buildFocus!=null || outerUpgrades.isEmpty() || outerOpen(outerUpgrades.getFirst())
+                ? Admission.DEFERRED : uncoveredBeforeWide(cx,cz,until);
     }
 
     private Admission repayOuter(int cx, int cz, long until) {
-        if (outerUpgrades.isEmpty() || !outerOpen(outerUpgrades.getFirst()) || System.nanoTime()>=until
-                || startupCacheActive()) return Admission.DEFERRED;
+        if (buildFocus!=null || outerUpgrades.isEmpty() || !outerOpen(outerUpgrades.getFirst())
+                || System.nanoTime()>=until || startupCacheActive()) return Admission.DEFERRED;
         var head=firstOuter();
         if (head==null || !retryReady(head) || captureHandoff.blocked(head)
                 || deferBackground(head,false) || waits.blocked(head,Stage.TERRAIN)) return Admission.DEFERRED;
@@ -6997,8 +7000,10 @@ public final class PredictionTileManager implements AutoCloseable {
         if (surface && !decorationAllowed(key)) return Admission.DEFERRED;
         if (surface && !cacheOnly && key.equals(secondOwner) && !key.equals(secondRequest) && !pending.contains(key)) {
             // Other lanes must not install a refusal that hides the reserved continuation.
-            // Below the coverage gate admitSecond never resumes it, so ordinary rotation gets it back.
-            if (key.equals(reclaimAdmissionTarget) || !firstMedium(key) || !coverageEstablished()) secondOwner=null;
+            // Below the coverage gate or during a telescope view admitSecond never resumes it,
+            // so ordinary rotation gets it back.
+            if (key.equals(reclaimAdmissionTarget) || !firstMedium(key) || !coverageEstablished()
+                    || buildFocus!=null) secondOwner=null;
             else return Admission.DEFERRED;
         }
         Stage stage = cacheOnly ? (surface ? Stage.SURFACE_CACHE : Stage.CACHE)
