@@ -5263,14 +5263,17 @@ public final class PredictionTileManager implements AutoCloseable {
         var trace=detailTraces.get(tile.key());
         if(trace!=null)trace.published(System.nanoTime(),captureEpoch);
         markCoverageDirty(tile.key(), !preservesOrdinaryReadiness);
+        if (terrainChanged) refreshDerivedParent(tile.key());
         // While this tile was dirty its parent could not follow the other children either.
-        if (terrainChanged || wasDirty) refreshDerivedParent(tile.key());
+        else if (wasDirty) refreshDerivedParent(tile.key(), false);
         publishedTileCount.increment();
         return true;
     }
 
     /** Child publication invalidates only its direct source-derived parent. Old geometry stays drawable. */
-    private void refreshDerivedParent(PredictionTileKey child) {
+    private void refreshDerivedParent(PredictionTileKey child) { refreshDerivedParent(child, true); }
+
+    private void refreshDerivedParent(PredictionTileKey child, boolean changed) {
         if (child.lod() + 1 >= layout.levelCount()) return;
         var key = new PredictionTileKey(dimension, child.tileX() >> 1, child.tileZ() >> 1, child.lod() + 1);
         var parent = ready.get(key);
@@ -5279,7 +5282,8 @@ public final class PredictionTileManager implements AutoCloseable {
         if (proof == null && voxyDetail(key) && coveredByChildren(key)) return;
         var input = PredictionParentLod.capture(key, parent.cellAxis(), layout, ready, dirtyTiles, captureEpochs);
         // A child that was built again without a change keeps its terrain revision, whatever its capture epoch.
-        if (input == null || proof != null && proof.describes(input.children())) return;
+        // A parent without a proof sampled the ground itself. Then only a change below it can have dated it.
+        if (input == null || (proof != null ? proof.describes(input.children()) : !changed && !input.revised())) return;
         advanceCaptureEpoch(key);
         markDerivedDirty(key);
         failedAt.remove(key);
