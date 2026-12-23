@@ -611,12 +611,23 @@ public class ClientTerrainSampler implements AutoCloseable {
      * planted without that call. May wait for the terrain of that place, like exact placement.
      */
     boolean refusesFeature(ConfiguredFeature<?, ?> feature, net.minecraft.core.BlockPos origin) { return false; }
+    /** The generator's own forests for distant planting; null when vanilla's placement and features say all. */
+    PredictionOwnForests ownForests() { return null; }
 
     /**
      * Runs the generator's own features that rewrite the ground, on a chunk of the surface stage whose surface rules are
      * done. The chunk may hold only the columns that were asked for, with the others empty.
      */
     void finishGround(net.minecraft.world.level.chunk.ProtoChunk chunk, net.minecraft.world.level.biome.BiomeManager biomes) { }
+    /** The ground at a block column in blocks, not rounded: the height of the first free block. NaN where it is unknown. */
+    interface GroundHeights { double at(int x, int z); }
+
+    /**
+     * What {@link #finishGround} would leave of the top block of a column that was only sampled, from the ground around it. For
+     * trees planted between samples, on the client's planting threads. Never starts terrain.
+     */
+    net.minecraft.world.level.block.state.BlockState finishedSoil(net.minecraft.core.BlockPos top,
+            net.minecraft.world.level.block.state.BlockState soil, Holder<Biome> biome, GroundHeights heights) { return soil; }
     /** Whether {@link #finishGround} stands for this feature. Decoration must then leave it out. */
     boolean finishesGround(net.minecraft.world.level.levelgen.placement.PlacedFeature feature) { return false; }
 

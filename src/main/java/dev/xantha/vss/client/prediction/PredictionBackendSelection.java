@@ -8,7 +8,7 @@ import dev.xantha.vss.common.worldgen.WorldgenRegistryTags;
 /** Publication-time diagnostics and algorithm isolation; no work on frame or sample paths. */
 final class PredictionBackendSelection {
     /** Marks records of ReTerraForged worlds whose ground includes the erosion and whose chance forests grow. */
-    static final String RTF_FEATURES = "rtf-features-r1:";
+    static final String RTF_FEATURES = "rtf-features-r2:";
     private PredictionBackendSelection() { }
     static void bind(ClientTerrainSampler sampler, JsonObject generator, JsonObject registries) {
         if (sampler instanceof PredictionLodSampler) {

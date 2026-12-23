@@ -66,6 +66,7 @@ final class PredictionFarDecoration {
     final ClientTerrainSampler sampler;
     final PredictionFarGround anchorGround;
     final ClientTerrainSampler context;
+    final PredictionOwnForests forests;
     final boolean proxyEnvironment;
     final int environmentStep;
     final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<int[]> proxyColumns = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
@@ -343,6 +344,7 @@ final class PredictionFarDecoration {
         this.proxyEnvironment=proxyEnvironment;
         this.environmentStep=environmentStep;
         context=sampler.decorationContext();
+        forests=context==null ? null : context.ownForests();
         replaced=Collections.newSetFromMap(new IdentityHashMap<>());
         plantingCatalog = new PredictionFarPlanting.Catalog();
         biomeRules=new HashMap<>(); parsed=new IdentityHashMap<>(); densities=new IdentityHashMap<>(); templates=new IdentityHashMap<>(); audit=new ArrayList<>();
@@ -403,11 +405,12 @@ final class PredictionFarDecoration {
                 boolean woody=choices.stream().anyMatch(c->c.models.stream().anyMatch(Template::woody));
                 String name=String.valueOf(registry.getKey(feature));
                 var rule = new Rule(stringHash(name),count,choices,woody,chunkSlope(feature));
+                if (woody || forests != null) plantingCatalog.register(rule, feature, forests);
+                boolean planned = plantingCatalog.plans.containsKey(rule);
+                // The grid knows none of the places and conditions of the generator's own forests.
+                if (!planned && forests != null && forests.covers(feature)) continue;
                 rules.add(rule);
-                if (woody) {
-                    plantingCatalog.register(rule, feature);
-                    if (!plantingCatalog.plans.containsKey(rule)) gridTrees = true;
-                }
+                if (woody && !planned) gridTrees = true;
                 replaced.add(feature);
             }
             if (!biomePending) {
@@ -420,7 +423,7 @@ final class PredictionFarDecoration {
 
     private PredictionFarDecoration(PredictionFarDecoration model) {
         anchorGround=model.anchorGround;
-        sampler=model.sampler; context=model.context; proxyEnvironment=model.proxyEnvironment; environmentStep=model.environmentStep;
+        sampler=model.sampler; context=model.context; forests=model.forests; proxyEnvironment=model.proxyEnvironment; environmentStep=model.environmentStep;
         replaced=model.replaced; biomeRules=model.biomeRules; parsed=model.parsed;
         densities=model.densities;
         plantingCatalog=model.plantingCatalog;
@@ -509,6 +512,15 @@ final class PredictionFarDecoration {
                 if (!dimensionAllowed) return List.of();
                 continue;
             }
+            Double places = densities.get(modifier);
+            if (places == null && forests != null) {
+                var mean = forests.mean(modifier);
+                if (mean.isPresent()) densities.put(modifier, places = mean.getAsDouble());
+            }
+            if (places != null) {
+                count *= places;
+                continue;
+            }
             String type=BuiltInRegistries.PLACEMENT_MODIFIER_TYPE.getKey(modifier.type()).getPath();
             if(type.equals("fast_poission") || type.equals("fast_poisson")) {
                 Double density=densities.get(modifier);
@@ -545,7 +557,8 @@ final class PredictionFarDecoration {
     // without a write may contribute zero weight. Unsupported placement
     // modifiers and exceptions must still leave the selector on its real path.
     private boolean emptyTree(PlacedFeature branch) {
-        return branch.placement().isEmpty() && plantingCatalog.emptyTrees.contains(branch.feature().value());
+        var tree = branch.feature().value();
+        return plantingCatalog.emptyTrees.contains(tree) && (branch.placement().isEmpty() || plantingCatalog.ownTrees.contains(tree));
     }
 
     private List<Choice> parseConfigured(ConfiguredFeature<?,?> feature,int depth) {
@@ -594,9 +607,21 @@ final class PredictionFarDecoration {
             plantingCatalog.branches.put(feature, weighted);
             return out;
         }
+        var options = forests == null ? null : forests.options(feature);
+        if (options != null) {
+            for (var option : options) {
+                var choices = parsePlaced(option.feature(),depth+1);
+                if (choices.isEmpty() && !emptyTree(option.feature())) return List.of();
+                for (var choice : choices) out.add(new Choice(choice.feature,choice.weight*option.share(),choice.models));
+            }
+            plantingCatalog.ownSelectors.add(feature);
+            return out;
+        }
         List<Template> models=templates.computeIfAbsent(feature,this::capture);
         return models.isEmpty()?List.of():List.of(new Choice(feature,1,models));
     }
+
+    private static final Template NOTHING = new Template(List.of(),0,true,Set.of());
 
     private List<Template> capture(ConfiguredFeature<?,?> feature) {
         var featureId = BuiltInRegistries.FEATURE.getKey(feature.feature());
@@ -615,6 +640,8 @@ final class PredictionFarDecoration {
             variants = 8;
         boolean shared = PredictionTreeModels.sharedSpruce(feature);
         if (shared) variants = PredictionTreeModels.VARIANTS;
+        var ownModels = forests == null ? null : forests.models(feature);
+        if (ownModels != null) variants = ownModels.size();
         var probe = new PredictionFarPlanting.RootProbe();
         var captureFeature = probe.wrap(feature);
         int declined = 0;
@@ -624,7 +651,11 @@ final class PredictionFarDecoration {
             templateAttempts++;
             long seed=shared ? PredictionTreeModels.modelSeed(variant) : mix(0x4652415254454d50L+variant);
             var soils=new LinkedHashSet<GroundCondition>();
-            var level=new PredictionTemplateStampLevel(seed,context,Blocks.GRASS_BLOCK.defaultBlockState(),nbtTree) {
+            var level=new PredictionTemplateStampLevel(seed,context,Blocks.GRASS_BLOCK.defaultBlockState(),nbtTree || ownModels != null) {
+                // The generator would make terrain to say which biome lies at this origin, which is no place of the world.
+                @Override public net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> getBiome(BlockPos p) {
+                    return ownModels == null ? super.getBiome(p) : context.cacheBiomeHolder(0);
+                }
                 @Override public net.minecraft.resources.ResourceLocation predictionDimension() { return context.profile().dimension(); }
                 @Override public boolean isStateAtPosition(BlockPos p,java.util.function.Predicate<BlockState> predicate) {
                     boolean result=super.isStateAtPosition(p,predicate);
@@ -642,13 +673,18 @@ final class PredictionFarDecoration {
                 }
             };
             try {
-                boolean success=PredictionConfiguredFeaturePlacement.place(captureFeature,level,
+                boolean success=PredictionConfiguredFeaturePlacement.place(ownModels == null ? captureFeature : ownModels.get(variant),level,
                         context.generatorContext(),RandomSource.create(seed),new BlockPos(0,64,0));
                 if (!success && level.writes==0 && probe.foundSupport()) declined++;
                 var cells=level.placed().entrySet().stream()
                         .filter(e->!e.getValue().isAir() && e.getKey().getY()>=64 && PredictionVegetation.renderable(e.getValue()))
                         .map(e->new Cell(e.getKey().getX(),e.getKey().getY()-64,e.getKey().getZ(),e.getValue()))
                         .sorted(Comparator.comparingInt(Cell::z).thenComparingInt(Cell::x).thenComparingInt(Cell::y)).toList();
+                if (ownModels != null && !success && level.writes==0) {
+                    // Pasted on good ground, this model leaves nothing. So nothing grows where the generator draws it.
+                    results.add(NOTHING);
+                    continue;
+                }
                 if(!success || cells.isEmpty()) {templateFailures++;continue;}
                 var spans=new ArrayList<Span>();
                 for(Cell cell:cells) {
@@ -668,6 +704,16 @@ final class PredictionFarDecoration {
             } catch(java.util.concurrent.CancellationException | PredictionWorkDeferred cancelled) {
                 throw cancelled;
             } catch(RuntimeException unsupported) { templateFailures++; }
+        }
+        if (ownModels != null) {
+            // The generator draws a model by its index, so a missing one leaves no right answer.
+            if (results.size() != variants) return List.of();
+            plantingCatalog.ownTrees.add(feature);
+            if (results.stream().allMatch(model -> model == NOTHING)) {
+                plantingCatalog.emptyTrees.add(feature);
+                return List.of();
+            }
+            return List.copyOf(results);
         }
         if (declined==variants) plantingCatalog.emptyTrees.add(feature);
         if (shared && results.size()==variants) plantingCatalog.sharedSpruce.add(feature);

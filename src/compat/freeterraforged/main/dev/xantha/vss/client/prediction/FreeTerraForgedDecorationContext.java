@@ -38,13 +38,14 @@ public final class FreeTerraForgedDecorationContext {
 
     public static Object templateServer(Object world, Class<?> api) {
         var owner = context(world);
-        if (owner != null) {
-            synchronized (TEMPLATES) {
-                return TEMPLATES.computeIfAbsent(owner, ignored -> new java.util.HashMap<>())
-                        .computeIfAbsent(api, key -> createTemplateServer(owner.structureTemplates(), key));
-            }
+        return owner != null ? templateServer(owner, api) : ((WorldGenLevel) world).getServer();
+    }
+
+    static Object templateServer(ClientTerrainSampler owner, Class<?> api) {
+        synchronized (TEMPLATES) {
+            return TEMPLATES.computeIfAbsent(owner, ignored -> new java.util.HashMap<>())
+                    .computeIfAbsent(api, key -> createTemplateServer(owner.structureTemplates(), key));
         }
-        return ((WorldGenLevel) world).getServer();
     }
 
     private static ClientTerrainSampler context(Object world) {

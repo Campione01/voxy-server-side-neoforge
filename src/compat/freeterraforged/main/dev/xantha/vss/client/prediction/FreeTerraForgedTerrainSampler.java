@@ -10,6 +10,7 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -22,11 +23,15 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override boolean supportsFarDecorations() { return !interiorTerrain(); }
     private final FreeTerraForgedCells cells;
     private final AutoCloseable runtimeOwner;
+    /** The mod's own context of this world; null where its terrain is not active. */
+    private final Object terrainContext;
     private final FreeTerraForgedWater water;
     /** Null where previews show no water of the generator's own above the sea. */
     private final LegacyRtfDecidedCells previewCells;
     /** Null where the generator has no hook of its own that refuses a feature's place. */
     private final LegacyRtfFeatureGuard featureGuard;
+    /** Null where the generator has no forests of its own for distant planting. */
+    private final LegacyRtfForests forests;
     /** Null where the temperature alone decides the ice on the generator's own water. */
     private final LegacyRtfIce ownIce;
     private final BiomeManager blockBiomes = new BiomeManager(this::noiseBiome, BiomeManager.obfuscateSeed(profile().seed()));
@@ -58,12 +63,14 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             var api = new FreeTerraForgedCompat.Api(randomState.getClass().getClassLoader(),
                     FreeTerraForgedCompat.variant(randomState));
             Object context = api.context.invoke(randomState);
+            terrainContext = context;
             cells = context == null ? null : new FreeTerraForgedCells(context);
             decidesLater = context != null && FreeTerraForgedCompat.decidesLater(context);
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
             previewCells = water != null && water.hydrology() ? LegacyRtfDecidedCells.of(context) : null;
             featureGuard = context == null ? null : LegacyRtfFeatureGuard.of(context);
+            forests = context == null ? null : LegacyRtfForests.of(this, context);
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
             ownIce = context == null ? null : LegacyRtfIce.of(context, water);
@@ -270,6 +277,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         return featureGuard != null && featureGuard.refuses(feature, origin);
     }
 
+    @Override PredictionOwnForests ownForests() { return forests; }
+
     @Override boolean decidesIce(int blockX, int blockZ) {
         Object cell = ownIce == null ? null : prepare(blockX, blockZ);
         return cell != null && ownIce.decides(cell);
@@ -291,7 +300,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private synchronized LegacyRtfErosion erosion() {
         if (!erosionBound) {
             // Without cells the generator is not RTF's: the feature is in the biome lists of every dimension.
-            erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext());
+            erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext(), terrainContext);
             erosionBound = true;
         }
         return erosion;
@@ -303,6 +312,11 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     }
 
     @Override boolean finishesGround(PlacedFeature feature) { return LegacyRtfErosion.covers(feature); }
+
+    @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
+        var decorator = erosion();
+        return decorator == null ? soil : decorator.soil(top, soil, biome, heights);
+    }
 
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         if (water != null && !FreeTerraForgedDensity.coarse()) {

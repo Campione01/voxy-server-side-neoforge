@@ -18,6 +18,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.function.Function;
+import java.util.stream.Stream;
 import java.util.zip.ZipFile;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -80,19 +82,19 @@ class RtfDecoratorsTest {
 
     @Test void firForestAndErosionAreTheServers() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "grove", false); }
 
-    @Test void distantTemplatesAskNoTerrainForAChance() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "templates", false); }
+    @Test void distantTemplatesOfAChanceForestTakeNoTerrain() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "templates", false); }
 
     static final class Scene {
         private static final String RTF = "raccoonman.reterraforged.";
-        private static final long SEED = 918273645123L;
-        private static final int SEA = 63, MIN_Y = -64, HEIGHT = 384, DEEPEST_EROSION = 32;
+        static final long SEED = 918273645123L;
+        static final int SEA = 63, MIN_Y = -64, HEIGHT = 384;
         private static final int LEAST_ERODED_COLUMNS = 24, LEAST_TREE_BLOCKS = 150;
 
         /** RTF's forest in place of the biome's own trees, as its biome modifiers put it there. */
         private static final Map<ResourceKey<Biome>, String> FORESTS = Map.of(Biomes.BIRCH_FOREST, "birch_trees",
                 Biomes.GROVE, "fir_trees", Biomes.WINDSWEPT_HILLS, "windswept_hills_fir_trees");
 
-        private record World(NoiseBasedChunkGenerator generator, RandomState state, RegistryAccess access, Object context,
+        record World(NoiseBasedChunkGenerator generator, RandomState state, RegistryAccess access, Object context,
                              ClientTerrainSampler sampler, MinecraftServer server) { }
 
         static void birchForest() throws Exception { compare(open(Biomes.BIRCH_FOREST), "birch forest"); }
@@ -151,16 +153,15 @@ class RtfDecoratorsTest {
             assertEquals(filled, asked[0]);
         }
 
-        /** Templates of distant trees are captured at an origin that is no place of the world, where a chance has no answer. */
+        /** Templates of distant trees are captured at an origin that is no place of the world, where RTF has no chance to ask for. */
         static void templates() throws Exception {
             var world = open(Biomes.WINDSWEPT_HILLS);
             var forest = world.generator.getBiomeSource().possibleBiomes().iterator().next().value().getGenerationSettings()
                     .features().get(GenerationStep.Decoration.VEGETAL_DECORATION.ordinal()).get(0).value();
             var far = new PredictionFarDecoration(world.sampler, false, 4);
             far.initialize(() -> true);
-            assertFalse(far.replaced.contains(forest), "the forest stays with exact placement");
-            assertTrue(far.templates.getOrDefault(forest.feature().value(), List.of()).isEmpty());
-            assertTrue(far.templateFailures > 0, "a capture that asked for a chance");
+            assertTrue(far.replaced.contains(forest), "the forest has templates");
+            assertEquals(0, far.templateFailures);
             Object cache = world.context.getClass().getField("cache").get(world.context);
             assertNull(cache.getClass().getMethod("provideAtChunkIfPresent", int.class, int.class).invoke(cache, 0, 0), "a capture made a terrain tile");
         }
@@ -212,11 +213,18 @@ class RtfDecoratorsTest {
             return result;
         }
 
-        private static ProtoChunk chunk(World world, ChunkPos at) {
+        static ProtoChunk chunk(World world, ChunkPos at) {
             return new ProtoChunk(at, UpgradeData.EMPTY, LevelHeightAccessor.create(MIN_Y, HEIGHT), world.access.registryOrThrow(Registries.BIOME), null);
         }
 
+        /** What the biome under test grows in its vegetation step, given RTF's placed features by name. */
+        interface Vegetation { Stream<Holder<PlacedFeature>> of(Biome biome, Function<String, Holder<PlacedFeature>> rtf); }
+
         private static World open(ResourceKey<Biome> key) throws Exception {
+            return open(key, (biome, rtf) -> Stream.of(rtf.apply(FORESTS.get(key))));
+        }
+
+        static World open(ResourceKey<Biome> key, Vegetation vegetation) throws Exception {
             TerrainPredictionFixtures.bootstrap();
             var loader = Scene.class.getClassLoader();
             bindBlockTags(loader);
@@ -226,7 +234,7 @@ class RtfDecoratorsTest {
             int resolution = (int) properties.getClass().getMethod("terrainScaler").invoke(properties);
             assertEquals(SEA, properties.getClass().getField("seaLevel").getInt(properties));
             var rtf = LegacyRtfRuntimeTest.snapshot(loader, preset);
-            var access = withForests(loader, preset);
+            var access = withForest(loader, preset, key, vegetation);
             var base = TerrainPredictionFixtures.noise().generatorSettings().value();
             // Aquifers and ore veins would read RTF's height as their noise.
             var settings = new NoiseGeneratorSettings(base.noiseSettings(), base.defaultBlock(), base.defaultFluid(),
@@ -291,9 +299,9 @@ class RtfDecoratorsTest {
             return (TagKey<Block>) loader.loadClass(RTF + "tags.RTFBlockTags").getField(field).get(null);
         }
 
-        /** The vanilla registries, with RTF's erosion and forest as the only features of the biomes under test. */
+        /** The vanilla registries, with RTF's erosion and the given vegetation as the only features of the biome under test. */
         @SuppressWarnings({"unchecked", "rawtypes"})
-        private static RegistryAccess withForests(ClassLoader loader, Object preset) throws Exception {
+        private static RegistryAccess withForest(ClassLoader loader, Object preset, ResourceKey<Biome> key, Vegetation vegetation) throws Exception {
             var vanilla = TerrainPredictionFixtures.access();
             var configured = new MappedRegistry<ConfiguredFeature<?, ?>>(Registries.CONFIGURED_FEATURE, Lifecycle.stable());
             var placed = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
@@ -305,10 +313,13 @@ class RtfDecoratorsTest {
             placed.freeze();
             var biomes = new MappedRegistry<Biome>(Registries.BIOME, Lifecycle.stable());
             for (var entry : vanilla.registryOrThrow(Registries.BIOME).entrySet()) {
-                String forest = FORESTS.get(entry.getKey());
-                biomes.register(entry.getKey(), forest == null ? entry.getValue() : withFeatures(entry.getValue(), new BiomeGenerationSettings.PlainBuilder()
-                        .addFeature(GenerationStep.Decoration.RAW_GENERATION, feature(placed, "erode"))
-                        .addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, feature(placed, forest)).build()), RegistrationInfo.BUILT_IN);
+                var biome = entry.getValue();
+                if (entry.getKey().equals(key)) {
+                    var features = new BiomeGenerationSettings.PlainBuilder().addFeature(GenerationStep.Decoration.RAW_GENERATION, feature(placed, "erode"));
+                    vegetation.of(biome, name -> feature(placed, name)).forEach(plant -> features.addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, plant));
+                    biome = withFeatures(biome, features.build());
+                }
+                biomes.register(entry.getKey(), biome, RegistrationInfo.BUILT_IN);
             }
             biomes.freeze();
             var registries = new ArrayList<Registry<?>>();
@@ -348,17 +359,15 @@ class RtfDecoratorsTest {
         }
 
         /** The game's own region over nine generated chunks and a ring that has only biomes. The mocked server supplies metadata only. */
-        private static final class Region extends WorldGenRegion {
-            private final World world;
+        static class Region extends WorldGenRegion {
             private final Map<Long, ProtoChunk> chunks;
             private final ChunkPos at;
             /** What features placed through the level. RTF's erosion writes to the chunk itself. */
-            private final Map<BlockPos, BlockState> written = new HashMap<>();
-            private final StructureManager structures = new StructureManager(this, new WorldOptions(SEED, false, false), null);
+            final Map<BlockPos, BlockState> written = new HashMap<>();
+            final StructureManager structures = new StructureManager(this, new WorldOptions(SEED, false, false), null);
 
-            private Region(World world, ServerLevel server, Map<Long, ProtoChunk> chunks, ChunkPos at) {
+            Region(ServerLevel server, Map<Long, ProtoChunk> chunks, ChunkPos at) {
                 super(server, null, null, chunks.get(at.toLong()));
-                this.world = world;
                 this.chunks = chunks;
                 this.at = at;
             }
@@ -366,6 +375,12 @@ class RtfDecoratorsTest {
             static Region generate(World world, ChunkPos at) {
                 var chunks = new HashMap<Long, ProtoChunk>();
                 ChunkPos.rangeClosed(at, 2).forEach(pos -> chunks.put(pos.toLong(), chunk(world, pos)));
+                var region = new Region(server(world), chunks, at);
+                region.fill(world, pos -> pos.getChessboardDistance(at) <= 1);
+                return region;
+            }
+
+            static ServerLevel server(World world) {
                 var server = mock(ServerLevel.class);
                 var source = mock(ServerChunkCache.class);
                 when(server.getSeed()).thenReturn(SEED);
@@ -373,20 +388,23 @@ class RtfDecoratorsTest {
                 when(server.getServer()).thenReturn(world.server);
                 when(server.registryAccess()).thenReturn(world.access);
                 when(source.randomState()).thenReturn(world.state);
-                var region = new Region(world, server, chunks, at);
+                return server;
+            }
+
+            /** Biomes for every chunk of the region, and terrain with its surface for the ones asked for. */
+            void fill(World world, java.util.function.Predicate<ChunkPos> terrain) {
                 for (var chunk : chunks.values()) {
                     chunk.fillBiomesFromNoise(world.generator.getBiomeSource(), world.state.sampler());
                     chunk.setPersistedStatus(ChunkStatus.BIOMES);
                 }
-                var near = chunks.values().stream().filter(chunk -> chunk.getPos().getChessboardDistance(at) <= 1).toList();
+                var near = chunks.values().stream().filter(chunk -> terrain.test(chunk.getPos())).toList();
                 for (var chunk : near) {
-                    world.generator.fillFromNoise(Blender.empty(), world.state, region.structures, chunk).join();
+                    world.generator.fillFromNoise(Blender.empty(), world.state, structures, chunk).join();
                     chunk.setPersistedStatus(ChunkStatus.NOISE);
                 }
-                for (var chunk : near) world.generator.buildSurface(region, region.structures, world.state, chunk);
+                for (var chunk : near) world.generator.buildSurface(this, structures, world.state, chunk);
                 // From here on the game keeps the height maps that features read.
                 for (var chunk : near) chunk.setPersistedStatus(ChunkStatus.CARVERS);
-                return region;
             }
 
             ProtoChunk center() { return chunks.get(at.toLong()); }

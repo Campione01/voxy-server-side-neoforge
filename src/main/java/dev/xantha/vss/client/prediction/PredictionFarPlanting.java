@@ -27,7 +27,8 @@ import net.minecraft.world.level.levelgen.placement.*;
  * same source chunk change the height and substrate of subsequent attempts. */
 final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     record Branch(PlacedFeature feature, int weight) {}
-    record Plan(PlacedFeature feature, int index, long salt) {}
+    /** A cover plan only marks plants that stand where a later forest may not root. The grid draws them. */
+    record Plan(PlacedFeature feature, int index, long salt, boolean cover) {}
 
     // Lithostitched wraps placed trees. Flatten its public configuration at catalog
     // time so three sampled outputs cannot silently lose a minority species.
@@ -131,6 +132,11 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         final Set<ConfiguredFeature<?,?>> sharedSpruce = Collections.newSetFromMap(new IdentityHashMap<>());
         final IdentityHashMap<Template,Roots> roots = new IdentityHashMap<>();
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
+        private final IdentityHashMap<Rule,Plan> covers = new IdentityHashMap<>();
+        private final Set<Plan> ownForests = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<ConfiguredFeature<?,?>> ownSelectors = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<ConfiguredFeature<?,?>> ownTrees = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Set<Plan> unusableCovers = java.util.concurrent.ConcurrentHashMap.newKeySet();
         final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
         final IdentityHashMap<Biome,Integer> indices = new IdentityHashMap<>();
         private final Map<Integer,Plan[]> byBiome = new HashMap<>();
@@ -139,7 +145,14 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         void split(int biome, List<Rule> rules) {
             var scheduled = new TreeMap<Integer,Plan>();
             var remaining = new ArrayList<Rule>();
+            int lastForest = -1;
             for (var rule : rules) {
+                var p = plans.get(rule);
+                if (p != null && ownForests.contains(p)) lastForest = Math.max(lastForest,p.index);
+            }
+            for (var rule : rules) {
+                var cover = covers.get(rule);
+                if (cover != null && cover.index < lastForest) scheduled.put(cover.index,cover);
                 var p = plans.get(rule);
                 if (p == null) remaining.add(rule);
                 else scheduled.put(p.index,p);
@@ -171,21 +184,31 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             }
         }
 
-        void register(Rule rule, PlacedFeature feature) {
+        void register(Rule rule, PlacedFeature feature) { register(rule,feature,null); }
+
+        /** Own forests ask for the highest block, plants included. So the plants that stand first are replayed for them. */
+        void register(Rule rule, PlacedFeature feature, PredictionOwnForests forests) {
             Integer index = order.get(feature);
             if (index == null) return;
+            boolean own = forests != null && forests.covers(feature);
             boolean square = false, height = false;
             for (var modifier : feature.placement()) {
                 if (modifier instanceof InSquarePlacement) square = true;
                 if (modifier instanceof HeightmapPlacement) height = true;
             }
-            if (square && height) plans.put(rule,new Plan(feature,index,rule.salt()));
+            if (!height || !square && !own) return;
+            var plan = new Plan(feature,index,rule.salt(),!rule.woody());
+            if (own) ownForests.add(plan);
+            if (rule.woody()) plans.put(rule,plan);
+            else if (forests != null && feature.getFeatures().anyMatch(part -> part.config() instanceof RandomPatchConfiguration))
+                covers.put(rule,plan);
         }
     }
 
     private final PredictionFarDecoration session;
     private final Catalog catalog;
     private final PredictionPreviewGround preview;
+    private final PredictionOwnForests forests;
     private final BiomeManager climate;
     private final WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0));
     private final LongOpenHashSet visited = new LongOpenHashSet();
@@ -198,6 +221,9 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     private final BlockState[] cover = new BlockState[256];
     private final BlockState[] stems = new BlockState[256];
     private final int[] stemBase = new int[256], stemTop = new int[256];
+    private final BlockState[] plants = new BlockState[256];
+    private final int[] plantTop = new int[256];
+    private final BlockState[] soils = new BlockState[256];
     private final ClientColumnSample[] terrain = new ClientColumnSample[256];
     private int bx, bz, attempt;
     private Plan plan;
@@ -208,6 +234,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         this.session = session;
         this.catalog = catalog;
         this.preview = preview;
+        forests = session.forests;
         climate = new BiomeManager(preview != null && preview.residentOnly()
                 ? this::residentBiome : session.context::noiseBiome, BiomeManager.obfuscateSeed(getSeed()));
     }
@@ -238,6 +265,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         previousBiome=Integer.MIN_VALUE;
         Arrays.fill(cover,null);
         Arrays.fill(stems,null);
+        Arrays.fill(plants,null);
+        Arrays.fill(soils,null);
         Arrays.fill(terrain,null);
         // This union only schedules attempts. BiomeFilter makes the final
         // decision at each root. Reuse the display pages on fine terrain.
@@ -270,11 +299,70 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         plan=rule;
         attempt=0;
         random.setFeatureSeed(seed,rule.index,9);
+        if (rule.cover) {
+            cover(rule,origin);
+            return;
+        }
         trace=PredictionSnowDiagnostics.planting(catalog.observations,session,session.plantingTile(),rule,bx,bz);
         try {
             visit(rule.feature,origin);
             if (trace!=null) trace.finish();
         } finally { trace=null; }
+    }
+
+    private void cover(Plan rule, BlockPos origin) {
+        if (catalog.unusableCovers.contains(rule)) return;
+        try {
+            visit(rule.feature,origin);
+        } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred stop) {
+            throw stop;
+        } catch (RuntimeException unsupported) {
+            // A plant whose survival test needs a real world cannot thin the forest. The trees do not depend on it otherwise.
+            if (catalog.unusableCovers.add(rule)) dev.xantha.vss.common.VSSLogger.warn("Distant forests ignore the plants of "
+                    + session.context.decorationAccess().registryOrThrow(net.minecraft.core.registries.Registries.PLACED_FEATURE)
+                    .getKey(rule.feature) + ": " + unsupported);
+        }
+    }
+
+    /**
+     * RandomPatchFeature's draws. Only a plant on the ground of this chunk can stand in the way of its trees. Half of the
+     * neighbours are decorated earlier, and as much of their patches reaches in as leaves here. So every second plant that
+     * leaves comes back, mirrored at the edge.
+     */
+    private void patch(RandomPatchConfiguration patch, BlockPos pos) {
+        int wide = patch.xzSpread()+1, high = patch.ySpread()+1;
+        for (int i=0; i<patch.tries(); i++) {
+            int x = pos.getX()+random.nextInt(wide)-random.nextInt(wide);
+            int y = pos.getY()+random.nextInt(high)-random.nextInt(high);
+            int z = pos.getZ()+random.nextInt(wide)-random.nextInt(wide);
+            if (slot(x,z)<0) {
+                if ((i&1)!=0) continue;
+                x = mirrored(x,bx);
+                z = mirrored(z,bz);
+            }
+            int at = slot(x,z);
+            if (at<0 || plants[at]!=null) continue;
+            var ground = sample(x,z);
+            if (!ground.hasSurface() || ground.hasFluid() || y!=floor(x,z,ground)) continue;
+            visit(patch.feature().value(),new BlockPos(x,y,z));
+        }
+    }
+
+    private static int mirrored(int v, int chunk) {
+        return v < chunk ? 2*chunk-1-v : v > chunk+15 ? 2*chunk+31-v : v;
+    }
+
+    private void plantOn(SimpleBlockConfiguration plant, BlockPos pos) {
+        var state = plant.toPlace().getState(random,pos);
+        int at = slot(pos.getX(),pos.getZ());
+        if (at<0 || !state.canSurvive(this,pos)) return;
+        plants[at] = state;
+        plantTop[at] = pos.getY()+(state.getBlock() instanceof net.minecraft.world.level.block.DoublePlantBlock ? 2 : 1);
+    }
+
+    /** The generator's own places in the chunk of origin; null for a modifier that answers for itself. */
+    List<BlockPos> ownPlaces(PlacementModifier modifier, BlockPos origin) {
+        return forests == null ? null : forests.places(modifier,origin);
     }
 
     private void gather(int x, int z, ClientColumnSample ground) {
@@ -332,9 +420,23 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                 return;
             }
         }
+        if (catalog.ownSelectors.contains(configured)) {
+            var child = forests.choose(configured,random,pos);
+            if (child==null) return;
+            if (trace!=null) trace.species(child);
+            visit(child,pos);
+            return;
+        }
+        if (plan.cover) {
+            if (configured.config() instanceof RandomPatchConfiguration patch) patch(patch,pos);
+            else if (configured.config() instanceof SimpleBlockConfiguration plant) plantOn(plant,pos);
+            return;
+        }
+        boolean own = catalog.ownTrees.contains(configured);
+        int grown = own ? forests.grow(configured,this,random,pos) : -1;
         var variants = session.templates.get(configured);
         // A cleanly rejected branch still consumes its original selector draw.
-        if (variants.isEmpty()) return;
+        if (variants.isEmpty() || own && (grown<0 || variants.get(grown).spans().isEmpty())) return;
         int x=pos.getX(), z=pos.getZ(), y=pos.getY();
         var ground = sample(x,z);
         if (!ground.hasSurface() || ground.hasFluid()) {
@@ -344,8 +446,9 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         var soil = getBlockState(pos.below());
         if (trace!=null) trace.observed(soil,"occupied");
         if (soil.is(BlockTags.LEAVES) || soil.is(BlockTags.LOGS)) return;
+        if (own && underOwnWater(x,z,ground)) return;
         long id=mix(plan.salt ^ BlockPos.asLong(x,0,z) ^ getSeed() ^ (long)attempt++ * 0x632be59bd9b4e019L);
-        int variant = catalog.sharedSpruce.contains(configured)
+        int variant = own ? grown : catalog.sharedSpruce.contains(configured)
                 ? PredictionTreeModels.variant(getSeed(),pos)
                 : (int)Long.remainderUnsigned(mix(id^31),variants.size());
         var model=variants.get(variant);
@@ -385,6 +488,12 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             stemBase[at]=y;
             stemTop[at]=y+stem.top();
         }
+    }
+
+    /** Whether a river or lake runs between the samples here. Ground of the column itself already shows its water. */
+    private boolean underOwnWater(int x, int z, ClientColumnSample ground) {
+        return preview != null && preview.interpolated(x,z,ground)
+                && session.context.previewWater(x,z,Integer.MIN_VALUE,Integer.MIN_VALUE) != null;
     }
 
     private record Footprint(Span[] canopy, Span[] bases) {}
@@ -462,6 +571,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         int y=floor(x,z,s);
         if (s.hasFluid() && type.isOpaque().test(Blocks.WATER.defaultBlockState())) y=Math.max(y,s.fluidY());
         int at=slot(x,z);
+        if (at>=0 && plants[at]!=null && type.isOpaque().test(plants[at])) y=Math.max(y,plantTop[at]);
         if (at>=0 && cover[at]!=null && type.isOpaque().test(cover[at])) y=Math.max(y,tops[at]);
         if (trace!=null && type==Heightmap.Types.OCEAN_FLOOR) {
             trace.candidate(x,y,z);
@@ -476,6 +586,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         if (at>=0 && stems[at]!=null && y>=stemBase[at] && y<stemTop[at]) return stems[at];
         var s=sample(x,z);
         int surface=floor(x,z,s);
+        if (y>=surface && at>=0 && plants[at]!=null && y<plantTop[at]) return plants[at];
         if (y>=surface) return s.hasFluid() && y<s.fluidY() ? Blocks.WATER.defaultBlockState() : Blocks.AIR.defaultBlockState();
         if (y<surface-1) {
             int depth=surface-1-y;
@@ -492,7 +603,16 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         // The sampled surface already includes the generator's preview rules.
         // Pending chunk refinement does not invalidate the supplied planting soil.
         var soil = BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState();
-        return preview != null && !preview.interpolated(x,z,s) ? soil : session.previewSoil(x,z,s.surfaceY(),soil);
+        boolean between = preview == null || preview.interpolated(x,z,s);
+        if (between) soil = session.previewSoil(x,z,s.surfaceY(),soil);
+        // Low plants do not need the finished ground. Where it is bare, no tree asks for them.
+        if (preview == null || at < 0 || plan.cover || !between && !s.surfacePending()) return soil;
+        if (soils[at] == null) {
+            var biome = climate.getBiome(pos);
+            soils[at] = session.context.finishedSoil(pos.immutable(),soil,
+                    biome != null ? biome : session.context.cacheBiomeHolder(fallback(x,z,s)),preview::height);
+        }
+        return soils[at];
     }
 
     @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> predicate) {

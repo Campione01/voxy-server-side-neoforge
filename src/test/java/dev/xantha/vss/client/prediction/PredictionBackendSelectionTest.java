@@ -74,7 +74,7 @@ class PredictionBackendSelectionTest {
             PredictionBackendSelection.bind(current, generator, new JsonObject());
             PredictionBackendSelection.bind(early, generator.deepCopy(), new JsonObject());
             assertEquals(variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.LEGACY,
-                    current.predictionCacheNamespace().contains(":rtf-features-r1:staged-worldgen-r4:"), current.predictionCacheNamespace());
+                    current.predictionCacheNamespace().contains(":rtf-features-r2:staged-worldgen-r4:"), current.predictionCacheNamespace());
             assertEquals(current.predictionCacheNamespace(), early.predictionCacheNamespace());
         }
     }
