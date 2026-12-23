@@ -33,6 +33,9 @@ public final class VoxyRealCoveragePersistence {
     private static final ThreadLocal<Token> ACTIVE = new ThreadLocal<>();
     private static final long MAGIC = 0x5653535243500001L;
     private static final int MAX_RECORD = 8192, MAX_REGIONS = 16;
+    // v1 proofs may claim cubes that an out-of-order save had removed from the native image. They are never read again;
+    // ClientLodPresenceCache.FILE_VERSION 6 requests the same columns once more.
+    private static final String DIRECTORY = "vss-real-coverage-v2";
 
     private VoxyRealCoveragePersistence() { }
 
@@ -47,7 +50,7 @@ public final class VoxyRealCoveragePersistence {
             String identity = path.toAbsolutePath().normalize() + "|" + world + "|"
                     + field(identifier, "key") + "|" + field(identifier, "dimension") + "|"
                     + field(identifier, "biomeSeed");
-            register(storage, path.resolve(world).resolve("vss-real-coverage-v1"), identity);
+            register(storage, path.resolve(world).resolve(DIRECTORY), identity);
         } catch (ReflectiveOperationException | RuntimeException failure) {
             VSSLogger.warn("VSS real coverage storage identity unavailable: " + failure.getClass().getSimpleName());
         }
