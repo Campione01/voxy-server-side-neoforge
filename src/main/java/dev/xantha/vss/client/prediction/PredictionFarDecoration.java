@@ -557,7 +557,8 @@ final class PredictionFarDecoration {
     // without a write may contribute zero weight. Unsupported placement
     // modifiers and exceptions must still leave the selector on its real path.
     private boolean emptyTree(PlacedFeature branch) {
-        return branch.placement().isEmpty() && plantingCatalog.emptyTrees.contains(branch.feature().value());
+        var tree = branch.feature().value();
+        return plantingCatalog.emptyTrees.contains(tree) && (branch.placement().isEmpty() || plantingCatalog.ownTrees.contains(tree));
     }
 
     private List<Choice> parseConfigured(ConfiguredFeature<?,?> feature,int depth) {

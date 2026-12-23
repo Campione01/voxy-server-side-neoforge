@@ -10,6 +10,7 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -22,6 +23,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override boolean supportsFarDecorations() { return !interiorTerrain(); }
     private final FreeTerraForgedCells cells;
     private final AutoCloseable runtimeOwner;
+    /** The mod's own context of this world; null where its terrain is not active. */
+    private final Object terrainContext;
     private final FreeTerraForgedWater water;
     /** Null where previews show no water of the generator's own above the sea. */
     private final LegacyRtfDecidedCells previewCells;
@@ -56,6 +59,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             var api = new FreeTerraForgedCompat.Api(randomState.getClass().getClassLoader(),
                     FreeTerraForgedCompat.variant(randomState));
             Object context = api.context.invoke(randomState);
+            terrainContext = context;
             cells = context == null ? null : new FreeTerraForgedCells(context);
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
@@ -248,7 +252,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private synchronized LegacyRtfErosion erosion() {
         if (!erosionBound) {
             // Without cells the generator is not RTF's: the feature is in the biome lists of every dimension.
-            erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext());
+            erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext(), terrainContext);
             erosionBound = true;
         }
         return erosion;
@@ -260,6 +264,11 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     }
 
     @Override boolean finishesGround(PlacedFeature feature) { return LegacyRtfErosion.covers(feature); }
+
+    @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
+        var decorator = erosion();
+        return decorator == null ? soil : decorator.soil(top, soil, biome, heights);
+    }
 
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         if (water != null && !FreeTerraForgedDensity.coarse()) {

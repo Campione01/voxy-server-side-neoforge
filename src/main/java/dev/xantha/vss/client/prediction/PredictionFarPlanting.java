@@ -223,6 +223,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     private final int[] stemBase = new int[256], stemTop = new int[256];
     private final BlockState[] plants = new BlockState[256];
     private final int[] plantTop = new int[256];
+    private final BlockState[] soils = new BlockState[256];
     private final ClientColumnSample[] terrain = new ClientColumnSample[256];
     private int bx, bz, attempt;
     private Plan plan;
@@ -265,6 +266,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         Arrays.fill(cover,null);
         Arrays.fill(stems,null);
         Arrays.fill(plants,null);
+        Arrays.fill(soils,null);
         Arrays.fill(terrain,null);
         // This union only schedules attempts. BiomeFilter makes the final
         // decision at each root. Reuse the display pages on fine terrain.
@@ -322,19 +324,32 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         }
     }
 
-    /** RandomPatchFeature's draws. Only a plant on the ground of this chunk can stand in the way of its trees. */
+    /**
+     * RandomPatchFeature's draws. Only a plant on the ground of this chunk can stand in the way of its trees. Half of the
+     * neighbours are decorated earlier, and as much of their patches reaches in as leaves here. So every second plant that
+     * leaves comes back, mirrored at the edge.
+     */
     private void patch(RandomPatchConfiguration patch, BlockPos pos) {
         int wide = patch.xzSpread()+1, high = patch.ySpread()+1;
         for (int i=0; i<patch.tries(); i++) {
             int x = pos.getX()+random.nextInt(wide)-random.nextInt(wide);
             int y = pos.getY()+random.nextInt(high)-random.nextInt(high);
             int z = pos.getZ()+random.nextInt(wide)-random.nextInt(wide);
+            if (slot(x,z)<0) {
+                if ((i&1)!=0) continue;
+                x = mirrored(x,bx);
+                z = mirrored(z,bz);
+            }
             int at = slot(x,z);
             if (at<0 || plants[at]!=null) continue;
             var ground = sample(x,z);
             if (!ground.hasSurface() || ground.hasFluid() || y!=floor(x,z,ground)) continue;
             visit(patch.feature().value(),new BlockPos(x,y,z));
         }
+    }
+
+    private static int mirrored(int v, int chunk) {
+        return v < chunk ? 2*chunk-1-v : v > chunk+15 ? 2*chunk+31-v : v;
     }
 
     private void plantOn(SimpleBlockConfiguration plant, BlockPos pos) {
@@ -588,7 +603,16 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         // The sampled surface already includes the generator's preview rules.
         // Pending chunk refinement does not invalidate the supplied planting soil.
         var soil = BuiltInRegistries.BLOCK.byId(s.topBlockIndex()).defaultBlockState();
-        return preview != null && !preview.interpolated(x,z,s) ? soil : session.previewSoil(x,z,s.surfaceY(),soil);
+        boolean between = preview == null || preview.interpolated(x,z,s);
+        if (between) soil = session.previewSoil(x,z,s.surfaceY(),soil);
+        // Low plants do not need the finished ground. Where it is bare, no tree asks for them.
+        if (preview == null || at < 0 || plan.cover || !between && !s.surfacePending()) return soil;
+        if (soils[at] == null) {
+            var biome = climate.getBiome(pos);
+            soils[at] = session.context.finishedSoil(pos.immutable(),soil,
+                    biome != null ? biome : session.context.cacheBiomeHolder(fallback(x,z,s)),preview::height);
+        }
+        return soils[at];
     }
 
     @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> predicate) {

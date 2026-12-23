@@ -184,52 +184,45 @@ class RtfFarForestsTest {
             return result;
         }
 
+        private static List<ChunkPos> lands(World world, int size, boolean wet, int count) {
+            var result = new ArrayList<ChunkPos>();
+            for (int i = 0; i < 800 && result.size() < count; i++) {
+                var corner = new ChunkPos((i % 20 * 3 - 20) * size, (i / 20 * 4) * size);
+                int low = 0, all = 0;
+                for (int dx = 8; dx < size * 16; dx += 16) for (int dz = 8; dz < size * 16; dz += 16) {
+                    int y = world.sampler().surfaceY(corner.getMinBlockX() + dx, corner.getMinBlockZ() + dz);
+                    all++;
+                    if (y <= RtfDecoratorsTest.Scene.SEA + 1) low++;
+                }
+                if (wet ? low * 4 > all && low * 2 < all : low == 0) result.add(corner);
+            }
+            return result;
+        }
+
         static void probe(Change change, boolean grass) throws Exception {
             var world = RtfDecoratorsTest.Scene.open(change.biome, grass ? change::of : (biome, rtf) -> Stream.of(rtf.apply(change.forest)));
-            int found = 0, size = 8;
-            var forests = world.sampler().ownForests();
-            for (var feature : world.generator().getBiomeSource().possibleBiomes().iterator().next().value().getGenerationSettings().features().get(VEGETATION).stream()
-                    .map(Holder::value).filter(forests::covers).toList()) {
-                var options = forests.options(feature.feature().value());
-                System.out.println("PROBE options " + options.size());
-                for (var option : options) {
-                    var models = forests.models(option.feature().feature().value());
-                    System.out.println("PROBE option " + option.share() + " " + option.feature().placement() + " " + (models == null ? "not own" : models.size()));
-                    if (models != null) for (var model : models) {
-                        var level = new PredictionTemplateStampLevel(5, world.sampler(), Blocks.GRASS_BLOCK.defaultBlockState(), true) {
-                            @Override public Holder<Biome> getBiome(BlockPos p) { return world.sampler().cacheBiomeHolder(0); }
-                        };
-                        try { System.out.println("PROBE model " + PredictionConfiguredFeaturePlacement.place(model, level, world.generator(), net.minecraft.util.RandomSource.create(5), new BlockPos(0, 64, 0)) + " " + level.placed().size()
-                                + " " + level.placed().keySet().stream().mapToInt(BlockPos::getY).summaryStatistics()); }
-                        catch (RuntimeException failure) { failure.printStackTrace(System.out); }
-                    }
-                }
-            }
-            for (int i = 0; i < 400 && found < 3; i++) {
-                var corner = new ChunkPos((i % 20 * 3 - 20) * size, (i / 20 * 4) * size);
-                int low = Integer.MAX_VALUE, high = 0;
-                for (int dx = 0; dx <= size * 16; dx += 16) for (int dz = 0; dz <= size * 16; dz += 16) {
-                    int y = world.sampler().surfaceY(corner.getMinBlockX() + dx, corner.getMinBlockZ() + dz);
-                    low = Math.min(low, y);
-                    high = Math.max(high, y);
-                }
-                if (low <= RtfDecoratorsTest.Scene.SEA + 1) continue;
-                found++;
+            int size = 8;
+            var corners = new ArrayList<>(lands(world, size, false, 4));
+            corners.addAll(lands(world, size, true, 1));
+            var totals = new TreeMap<String, int[]>();
+            for (var corner : corners) {
                 var land = new Land(world, corner, size, false);
-                System.out.println("PROBE " + change.biome.location().getPath() + " " + corner + " heights " + low + ".." + high + " SERVER " + land.trees.size() + " " + kinds(land.trees));
-                for (int step : new int[]{32, 16, 8, 4, 1}) for (boolean refined : new boolean[]{false, true}) {
+                System.out.println("PROBE " + change.biome.location().getPath() + " " + corner + " SERVER " + land.trees.size() + " " + kinds(land.trees));
+                var there = new java.util.HashSet<Long>();
+                land.trees.forEach(tree -> there.add(BlockPos.asLong(tree.root.getX(), 0, tree.root.getZ())));
+                for (int step : new int[]{32, 16, 4}) for (boolean refined : new boolean[]{false, true}) {
                     var trees = far(world, corner, size, step, refined);
-                    var there = new java.util.HashSet<Long>();
-                    land.trees.forEach(tree -> there.add(BlockPos.asLong(tree.root.getX(), 0, tree.root.getZ())));
-                    var here = new java.util.HashSet<Long>();
-                    trees.forEach(tree -> here.add(BlockPos.asLong(tree.root.getX(), 0, tree.root.getZ())));
                     var extra = new TreeMap<String, Integer>();
-                    here.stream().filter(at -> !there.contains(at)).forEach(at -> extra.merge(land.soil(at), 1, Integer::sum));
-                    var missing = new TreeMap<String, Integer>();
-                    there.stream().filter(at -> !here.contains(at)).forEach(at -> missing.merge(land.soil(at), 1, Integer::sum));
-                    System.out.println("PROBE   extra " + extra + " missing " + missing);
+                    trees.stream().map(tree -> BlockPos.asLong(tree.root.getX(), 0, tree.root.getZ())).filter(at -> !there.contains(at)).forEach(at -> extra.merge(land.soil(at), 1, Integer::sum));
+                    System.out.println("PROBE   extra " + extra);
+                    int bad = extra.entrySet().stream().filter(e -> !e.getKey().startsWith("grass_block") && !e.getKey().startsWith("coarse_dirt") && !e.getKey().startsWith("podzol")).mapToInt(Map.Entry::getValue).sum();
+                    var sum = totals.computeIfAbsent(String.format("%02d %s", step, refined), key -> new int[3]);
+                    sum[0] += land.trees.size();
+                    sum[1] += trees.size();
+                    sum[2] += bad;
                 }
             }
+            totals.forEach((key, sum) -> System.out.println("PROBE TOTAL " + change.biome.location().getPath() + " step " + key + " server " + sum[0] + " far " + sum[1] + " on bare ground " + sum[2]));
         }
     }
 }

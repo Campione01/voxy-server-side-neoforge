@@ -2,6 +2,11 @@ package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.WrongMethodTypeException;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -11,7 +16,11 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -33,12 +42,14 @@ final class LegacyRtfErosion {
     /** The biomes that have the features; null when every biome of the generator has, as RTF's own preset makes it. */
     private final Set<Holder<Biome>> carriers;
     private final Holder<Biome> anyBiome;
+    private final Slopes slopes;
     private volatile boolean failed;
 
-    private LegacyRtfErosion(List<PlacedFeature> features, Set<Holder<Biome>> carriers, Holder<Biome> anyBiome) {
+    private LegacyRtfErosion(List<PlacedFeature> features, Set<Holder<Biome>> carriers, Holder<Biome> anyBiome, Slopes slopes) {
         this.features = features;
         this.carriers = carriers;
         this.anyBiome = anyBiome;
+        this.slopes = slopes;
     }
 
     /** RTF places it without a modifier: once in a chunk, for all of its columns. */
@@ -46,8 +57,8 @@ final class LegacyRtfErosion {
         return feature.placement().isEmpty() && feature.feature().value().feature().getClass().getName().equals(FEATURE);
     }
 
-    /** Null where no biome of the generator is eroded. */
-    static LegacyRtfErosion of(NoiseBasedChunkGenerator generator) {
+    /** Null where no biome of the generator is eroded. context is RTF's, for the same world. */
+    static LegacyRtfErosion of(NoiseBasedChunkGenerator generator, Object context) {
         var features = new LinkedHashSet<PlacedFeature>();
         var carriers = new HashSet<Holder<Biome>>();
         var possible = generator.getBiomeSource().possibleBiomes();
@@ -60,7 +71,88 @@ final class LegacyRtfErosion {
             }
         }
         return features.isEmpty() ? null : new LegacyRtfErosion(List.copyOf(features),
-                carriers.size() == possible.size() ? null : Set.copyOf(carriers), possible.iterator().next());
+                carriers.size() == possible.size() ? null : Set.copyOf(carriers), possible.iterator().next(),
+                Slopes.of(context, features.getFirst().feature().value().config(), generator));
+    }
+
+    /**
+     * What the erosion leaves of the top block of a column without a chunk, by its height and its slope. The scree it lays on
+     * some steep columns depends on RTF's terrain tile and stays out.
+     */
+    BlockState soil(BlockPos top, BlockState soil, Holder<Biome> biome, ClientTerrainSampler.GroundHeights heights) {
+        if (slopes == null || carriers != null && !carriers.contains(biome) || biome.is(Biomes.DESERT)
+                || biome.is(Biomes.BADLANDS) || biome.is(Biomes.WOODED_BADLANDS)) return soil;
+        return slopes.soil(top, soil, heights);
+    }
+
+    /** RTF's choice of the top block, on cells that hold no more than the height and the slope it asks for. */
+    private static final class Slopes {
+        private final Object config, noise, steepness;
+        private final TagKey<Block> erodible;
+        private final BlockState stone;
+        private final int lowest;
+        private final float unit;
+        private final Class<?> tileType;
+        private final MethodHandle cell, heightOf, height, slope, material;
+
+        /** Null where RTF changed one of the types; planted trees then also stand on slopes that it strips. */
+        static Slopes of(Object context, Object config, NoiseBasedChunkGenerator generator) {
+            try { return new Slopes(context, config, generator); }
+            catch (ReflectiveOperationException | WrongMethodTypeException | ClassCastException | IllegalArgumentException changed) {
+                VSSLogger.warn("Distant trees can stand on slopes that ReTerraForged strips to rock: " + changed);
+                return null;
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private Slopes(Object context, Object config, NoiseBasedChunkGenerator generator) throws ReflectiveOperationException {
+            this.config = config;
+            stone = generator.generatorSettings().value().defaultBlock();
+            lowest = generator.getSeaLevel() - 1;
+            var types = new LegacyRtfForests.Types(context.getClass().getClassLoader());
+            erodible = (TagKey<Block>) types.load("tags.RTFBlockTags").getField("ERODIBLE").get(null);
+            Object tiles = context.getClass().getField("generator").get(context);
+            Object heightmap = tiles.getClass().getMethod("getHeightmap").invoke(tiles);
+            Object climate = heightmap.getClass().getMethod("climate").invoke(heightmap);
+            Object levels = heightmap.getClass().getMethod("levels").invoke(heightmap);
+            unit = levels.getClass().getField("unit").getFloat(levels);
+            noise = types.of("noise.module.Noises").getMethod("white", int.class, int.class)
+                    .invoke(null, climate.getClass().getMethod("randomSeed").invoke(climate), 1);
+            var filters = tiles.getClass().getDeclaredField("filters");
+            filters.setAccessible(true);
+            var steep = types.of("WorldFilters").getDeclaredField("steepness");
+            steep.setAccessible(true);
+            steepness = steep.get(filters.get(tiles));
+            tileType = types.of("densityfunction.tile.filter.Filterable");
+            var cellType = types.of("cell.Cell");
+            cell = types.create(cellType);
+            heightOf = types.field(cellType, "height", float.class);
+            height = types.lookup(cellType).findSetter(cellType, "height", float.class).asType(MethodType.methodType(void.class, Object.class, float.class));
+            slope = types.method(steepness.getClass(), "visit", void.class, tileType, cellType, int.class, int.class);
+            material = types.method(types.of("feature.ErodeFeature"), "getMaterial", BlockState.class,
+                    types.of("feature.ErodeFeature$Config"), types.of("noise.module.Noise"), cellType, BlockPos.MutableBlockPos.class,
+                    BlockState.class, BlockState.class);
+        }
+
+        BlockState soil(BlockPos top, BlockState soil, ClientTerrainSampler.GroundHeights heights) {
+            if (top.getY() < lowest || !soil.is(erodible)) return soil;
+            try {
+                Object column = (Object) cell.invokeExact(), near = (Object) cell.invokeExact();
+                double ground = heights.at(top.getX(), top.getZ());
+                // The heights end one block above the top block, which is where RTF's heights end.
+                float own = (float) ((Double.isNaN(ground) ? top.getY() : ground - 1) * unit);
+                height.invokeExact(column, own);
+                InvocationHandler around = (proxy, method, at) -> {
+                    if (!method.getName().equals("getCellRaw")) throw new UnsupportedOperationException(method.toString());
+                    double other = heights.at((int) at[0], (int) at[1]);
+                    height.invokeExact(near, Double.isNaN(other) || Double.isNaN(ground) ? own : (float) ((other - 1) * unit));
+                    return near;
+                };
+                slope.invokeExact(steepness, Proxy.newProxyInstance(tileType.getClassLoader(), new Class<?>[]{tileType}, around),
+                        column, top.getX(), top.getZ());
+                return (BlockState) material.invokeExact(config, noise, column, top.mutable(), soil, stone);
+            } catch (Throwable failure) { throw LegacyRtfForests.failed("slopes", failure); }
+        }
     }
 
     /** Erodes the filled columns of a chunk whose surface rules are done. Columns without a block stay empty. */

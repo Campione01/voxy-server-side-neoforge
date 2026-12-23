@@ -1,5 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
+import com.google.common.collect.MapMaker;
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
 import java.lang.invoke.MethodHandle;
@@ -59,8 +60,9 @@ final class LegacyRtfForests implements PredictionOwnForests {
     private final MethodHandle templates, placement, paste, decorator, config, manager, load, dimensions, canPlaceAt;
     private final float leastFade;
     private final Map<PlacementModifier, Spread> spreads = new ConcurrentHashMap<>();
-    private final Map<ConfiguredFeature<?, ?>, List<Choice>> selectors = new ConcurrentHashMap<>();
-    private final Map<ConfiguredFeature<?, ?>, Trees> trees = new ConcurrentHashMap<>();
+    // By identity: a feature's own hash goes through its whole configuration.
+    private final Map<ConfiguredFeature<?, ?>, List<Choice>> selectors = new MapMaker().weakKeys().makeMap();
+    private final Map<ConfiguredFeature<?, ?>, Trees> trees = new MapMaker().weakKeys().makeMap();
     private final AtomicBoolean unknownCondition = new AtomicBoolean();
 
     /** Null for another variant and where RTF changed one of the types; its forests then stay out of distant templates. */
@@ -158,7 +160,7 @@ final class LegacyRtfForests implements PredictionOwnForests {
     }
 
     /** RTF's types by their name below its world generation package, as handles that take and return them as Object. */
-    private static final class Types {
+    static final class Types {
         private final ClassLoader loader;
         private final MethodHandles.Lookup lookup = MethodHandles.lookup();
 
@@ -193,7 +195,7 @@ final class LegacyRtfForests implements PredictionOwnForests {
         }
     }
 
-    private static RuntimeException failed(String what, Throwable failure) {
+    static RuntimeException failed(String what, Throwable failure) {
         if (failure instanceof RuntimeException unchecked) return unchecked;
         if (failure instanceof Error error) throw error;
         return new IllegalStateException("ReTerraForged's " + what + " failed", failure);
