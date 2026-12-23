@@ -185,9 +185,15 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Map<Long, Long> captureVersions = new java.util.HashMap<>();
     private static final int MAX_PENDING_CAPTURES = 32;
     private static final long MAX_PENDING_CAPTURE_BYTES = 16L * PredictionMemoryBudget.MIB;
+    private static final int CAPTURES_PER_COMMIT = 4;
     private long pendingCaptureBytes;
     private boolean captureDrainQueued;
-    private Long activeCapture;
+    // Columns of the running drain. It alone removes their queue entries.
+    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet activeCaptures = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    // New ground from before its commit until the tiles hear of it: column to whether that is its first real ground.
+    // An entry outlives a failed or superseded capture. The next capture then announces the ground even when it finds
+    // it stored, and closing revokes the stored tiles.
+    private final Map<Long, Boolean> unannouncedCaptures = new java.util.HashMap<>();
     private final Set<Long> captureEdits = new HashSet<>();
     private final PredictionCapturedTerrain capturedTerrain;
     private final Map<PredictionTileKey, PredictionTile> ready = new ConcurrentHashMap<>();
@@ -1044,11 +1050,13 @@ public final class PredictionTileManager implements AutoCloseable {
     // lack terrain, or they lack first plants and are at least 512 blocks away (384 for a parent borrowed for its plants).
     // Nearer ones get their plants from finer levels.
     private List<PredictionTileKey> firstRingGaps = List.of();
-    // The visible level 3 tiles nearer than that which still lack their final grid, nearest first. There are none while
-    // the ring has a gap. The player looks at them until finer levels come. The scans offer those levels first, and ask
-    // these tiles for plants while the ring waits, so no refusal lists them for repayment.
-    private List<PredictionTileKey> standIns = List.of();
     private long firstRingPass = -1;
+    // The visible level 3 tiles within STAND_IN_BLOCKS that still lack their final grid, nearest first, in the current
+    // pass. There are none while full grids wait for the ring. The player looks at them until finer levels come. The
+    // scans offer those levels first, and ask these tiles for plants while the ring waits, so no refusal lists them
+    // for repayment.
+    private List<PredictionTileKey> standIns = List.of();
+    private long standInPass = -1;
     // Fewest gaps since full grids began to wait for the ring, 0 while none do.
     private int ringBest;
     private boolean ringCovered;
@@ -1060,6 +1068,7 @@ public final class PredictionTileManager implements AutoCloseable {
         heldCoverage=null;
         ringBest=0;
         firstRingPass=-1;
+        standInPass=-1;
     }
 
     /** Whether the next terrain job of this resident samples its final grid. From level 3 up that can take minutes. */
@@ -1122,11 +1131,17 @@ public final class PredictionTileManager implements AutoCloseable {
         return firstPreviewRing(key)==1 && awaitsPlants(key);
     }
 
+    // The repairs of a dirty tile that never had its final grid lead to it one step at a time, and count like that grid.
+    private boolean gridToCome(PredictionTileKey key) {
+        if (!dirtyTiles.contains(key)) return outerFull(key);
+        var tile=ready.get(key);
+        return tile!=null && !tile.scopeOnly() && tile.cellAxis()<layout.cellAxis(key.lod());
+    }
+
     private boolean standIn(PredictionTileKey key) {
-        return PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)
-                    <(double)PredictionFarPolicy.FIRST_RING_INNER_BLOCKS*PredictionFarPolicy.FIRST_RING_INNER_BLOCKS
-                && voxyDetail(key) && outerFull(key) && !dirtyTiles.contains(key) && !coveredByChildren(key)
-                && !parkedPreviews.containsKey(key); // A new grid would discard its paid regions.
+        return voxyDetail(key) && gridToCome(key) && !childrenCover(key)
+                && !parkedPreviews.containsKey(key) // A new grid would discard its paid regions.
+                && inFirstView(key);
     }
 
     private List<PredictionTileKey> firstRingGaps() {
@@ -1134,20 +1149,31 @@ public final class PredictionTileManager implements AutoCloseable {
         return firstRingGaps;
     }
 
+    private List<PredictionTileKey> standIns() {
+        if (standInPass!=waits.turn()) {
+            standInPass=waits.turn();
+            var found=new ArrayList<PredictionTileKey>();
+            if (!ringWaits())
+                for (var key:nearestParents(PredictionFarPolicy.STAND_IN_BLOCKS)) if (standIn(key)) found.add(key);
+            standIns=found;
+        }
+        return standIns;
+    }
+
+    /** The level 3 tiles nearer than this, nearest first. None in the End, where full grids never wait for a ring. */
+    private List<PredictionTileKey> nearestParents(int radiusBlocks) {
+        return unifiedVoxy && workView!=null && layout.levelCount()>3 && !dimension.equals(Level.END)
+                ? PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,radiusBlocks) : List.of();
+    }
+
     // Do not take the planner's list. It has no gaps before coverage is established,
     // and an empty list would look like a finished ring.
     private void refreshFirstRing() {
         firstRingPass=waits.turn();
         var gaps=new ArrayList<PredictionTileKey>();
-        var inside=new ArrayList<PredictionTileKey>();
-        if (unifiedVoxy && workView!=null && layout.levelCount()>3 && !dimension.equals(Level.END))
-            for (var key:PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,
-                    PredictionFarPolicy.FIRST_RING_BLOCKS)) if (inFirstView(key)) {
-                if (firstRingGap(key)) gaps.add(key);
-                else if (gaps.isEmpty() && standIn(key)) inside.add(key);
-            }
+        for (var key:nearestParents(PredictionFarPolicy.FIRST_RING_BLOCKS))
+            if (inFirstView(key) && firstRingGap(key)) gaps.add(key);
         firstRingGaps=gaps;
-        standIns=gaps.isEmpty() ? inside : List.of();
         trackRing();
     }
 
@@ -1234,9 +1260,9 @@ public final class PredictionTileManager implements AutoCloseable {
     // The nearest stand-in that can start, then the nearest near grid, then the distant ones in the order of their
     // first refusal.
     private PredictionTileKey firstOuter() {
-        if (firstRingGaps().isEmpty()) for (var key:standIns)
+        for (var key:standIns())
             if (!pending.contains(key) && (gridWait==null || !gridWait.parked.containsKey(key))
-                    && outerFull(key) && outerOpen(key) && canStart(key)) return key;
+                    && gridToCome(key) && outerOpen(key) && canStart(key)) return key;
         PredictionTileKey near=null;
         double closest=Double.MAX_VALUE;
         for (var it=nearUpgrades.iterator(); it.hasNext(); ) {
@@ -1286,6 +1312,21 @@ public final class PredictionTileManager implements AutoCloseable {
             var target=missingParent(key);
             if (pending.contains(target) || !retryReady(target) || captureHandoff.blocked(target)) continue;
             var result=enqueue(target,cx,cz,false,false);
+            if (result!=Admission.DEFERRED) return result;
+        }
+        return firstRingRepair(cx,cz,until);
+    }
+
+    // First plants only start on current ground, so the ring waits for these repairs as well. One at a time, because
+    // captures can make the whole ring dirty again and again while its previews need the seats.
+    private Admission firstRingRepair(int cx, int cz, long until) {
+        for (var key:firstRingGaps())
+            if (ready.containsKey(key) && pending.contains(key) && !surfacePending.contains(key)) return Admission.DEFERRED;
+        for (var key:firstRingGaps()) {
+            if (System.nanoTime()>=until) break;
+            if (!ready.containsKey(key) || !dirtyTiles.contains(key) || pending.contains(key)
+                    || !retryReady(key) || captureHandoff.blocked(key)) continue;
+            var result=enqueue(key,cx,cz,false,false);
             if (result!=Admission.DEFERRED) return result;
         }
         return Admission.DEFERRED;
@@ -5041,22 +5082,28 @@ public final class PredictionTileManager implements AutoCloseable {
         var trace=detailTraces.get(tile.key());
         if(trace!=null)trace.published(System.nanoTime(),captureEpoch);
         markCoverageDirty(tile.key(), !preservesOrdinaryReadiness);
+        if (terrainChanged) refreshDerivedParent(tile.key());
         // While this tile was dirty its parent could not follow the other children either.
-        if (terrainChanged || wasDirty) refreshDerivedParent(tile.key());
+        else if (wasDirty) refreshDerivedParent(tile.key(), false);
         publishedTileCount.increment();
         return true;
     }
 
     /** Child publication invalidates only its direct source-derived parent. Old geometry stays drawable. */
-    private void refreshDerivedParent(PredictionTileKey child) {
+    private void refreshDerivedParent(PredictionTileKey child) { refreshDerivedParent(child, true); }
+
+    /** @param changed false if this child has the ground it had before */
+    private void refreshDerivedParent(PredictionTileKey child, boolean changed) {
         if (child.lod() + 1 >= layout.levelCount()) return;
         var key = new PredictionTileKey(dimension, child.tileX() >> 1, child.tileZ() >> 1, child.lod() + 1);
         var parent = ready.get(key);
         if (parent == null || !desiredKeys.contains(key) || surfaceDesired.contains(key) || dirtyTiles.contains(key)) return;
         var input = PredictionParentLod.capture(key, parent.cellAxis(), layout, ready, dirtyTiles, captureEpochs);
         // A child that was built again without a change keeps its terrain revision, whatever its capture epoch.
-        if (input == null || parent.data().parentLod != null
-                && parent.data().parentLod.describes(input.children())) return;
+        // A parent without a proof sampled the ground itself. Then only a change below it can have dated it.
+        var proof = parent.data().parentLod;
+        if (input == null || (proof != null ? proof.describes(input.children())
+                : !changed && !PredictionParentLod.revised(key, captureEpochs))) return;
         captureEpochs.merge(key, 1L, Long::sum);
         markDerivedDirty(key);
         failedAt.remove(key);
@@ -5067,6 +5114,47 @@ public final class PredictionTileManager implements AutoCloseable {
         return PredictionParentLod.capture(key, axis, buildLayout, ready, dirtyTiles, captureEpochs);
     }
 
+    /**
+     * The children to reduce this grid from, or null if the tile has to sample the ground itself.
+     * A tile that is dirty only because of its children is withdrawn instead while one of them is unsettled. Its own
+     * samples would cost the whole grid and, on the levels that read no captures, bring predicted ground back.
+     */
+    private synchronized PredictionParentLod.Input reductionInput(PredictionTileKey key, PredictionTile resident,
+                                                                  int axis, VssLodLayout buildLayout) {
+        var input = parentInput(key, axis, buildLayout);
+        if (input == null && leaveToChildren(key, resident, axis)) throw new PredictionDemandChanged("children-unsettled");
+        return input;
+    }
+
+    /** Keeps the grid of a dirty tile until its children report again. False if it needs the build for another reason. */
+    private boolean leaveToChildren(PredictionTileKey key, PredictionTile resident, int axis) {
+        if (resident == null || ready.get(key) != resident || !derivedRefresh.contains(key)
+                || resident.cellAxis() < axis || PredictionSurfaceRefinement.pending(resident)
+                || !PredictionParentLod.unsettled(key, ready, dirtyTiles)) return false;
+        // New plants of a finer tile ask for the same refresh, but over unchanged ground no child repeats that.
+        // Without a proof, refreshDerivedParent answers a child that settles unchanged only if one was revised.
+        var proof = resident.data().parentLod;
+        if (proof != null ? !proof.outdated(ready)
+                : key.lod() < captureLevels() || !PredictionParentLod.revised(key, captureEpochs)) return false;
+        dirtyTiles.remove(key);
+        derivedRefresh.remove(key);
+        if (schedulingCounts != null) schedulingCounts.finishDirty(key, "left-to-children");
+        markCoverageDirty(key, false);
+        // It has settled without a change, so its own parent can follow the others.
+        refreshDerivedParent(key, false);
+        return true;
+    }
+
+    /**
+     * For ground that was not reduced from the children. The levels that read no captures get real ground only from
+     * them, and the report of a child that settled during the build was dropped, because this tile was dirty.
+     * Not after a refused reduction: the same children would refuse again and again.
+     *
+     * @param changed false for a stored grid, which is as new as its children unless one of them was revised since
+     */
+    private synchronized void followSettledChildren(PredictionTileKey key, boolean changed) {
+        if (key.lod() >= captureLevels()) refreshDerivedParent(PredictionParentLod.child(key, 0), changed);
+    }
 
     private String watchedText;
     private long[] watchedPoints = new long[0];
@@ -5603,7 +5691,7 @@ public final class PredictionTileManager implements AutoCloseable {
             VoxelColumnData withdrawn = latestCaptures.remove(columnKey);
             if (withdrawn != null) pendingCaptureBytes -= captureBytes(withdrawn);
             captureRetryAfter.remove(columnKey);
-            if (!Long.valueOf(columnKey).equals(activeCapture)) {
+            if (!activeCaptures.contains(columnKey)) {
                 pendingCaptures.remove(columnKey); captureVersions.remove(columnKey); captureEdits.remove(columnKey);
             }
             authoritativeCells.add(columnKey);
@@ -5916,40 +6004,67 @@ public final class PredictionTileManager implements AutoCloseable {
         catch (RejectedExecutionException ignored) { captureDrainQueued = false; }
     }
 
+    /** A column between its extraction and its publication. */
+    private record ExtractedCapture(long key, long version, VoxelColumnData data, ClientColumnSample[] samples) { }
+
     private void drainCaptures() {
         var cpu = cpuBudget.tryAcquire(true);
         PredictionSeatTrace.tag(cpu,null,"capture");
         var reservation = memoryBudget.tryReserve(2L * PredictionMemoryBudget.MIB);
         try {
             if (cpu == null || reservation == null) return;
-            for (int batch = 0; batch < 4 && !closed; batch++) {
+            // The first steps extract one column each, one commit then stores them all, and the remaining steps publish
+            // them. After the extraction the worker mostly waits for the disk, so it gives its CPU seat back.
+            var extracted = new ArrayList<ExtractedCapture>(CAPTURES_PER_COMMIT);
+            var batch = new ArrayList<PredictionCapturedTerrain.Column>(CAPTURES_PER_COMMIT);
+            for (int step = 0; step < CAPTURES_PER_COMMIT + extracted.size() && !closed; step++) {
+                if (step == CAPTURES_PER_COMMIT) {
+                    cpu.close();
+                    capturedTerrain.putAhead(batch);
+                }
+                ExtractedCapture stored = null;
                 long captureKey, version;
                 VoxelColumnData current;
-                synchronized (this) {
+                if (step < CAPTURES_PER_COMMIT) synchronized (this) {
                     long now = System.nanoTime();
-                    Long next = latestCaptures.keySet().stream()
-                            .filter(key -> now >= captureRetryAfter.getOrDefault(key, 0L)).findFirst().orElse(null);
-                    if (next == null) return;
+                    Long next = latestCaptures.keySet().stream().filter(key -> !activeCaptures.contains(key.longValue())
+                            && now >= captureRetryAfter.getOrDefault(key, 0L)).findFirst().orElse(null);
+                    if (next == null) continue;
                     captureKey = next;
-                    activeCapture = captureKey;
+                    activeCaptures.add(captureKey);
                     // Retain the accepted snapshot and account for its bytes until it commits.
                     current = latestCaptures.get(captureKey);
                     version = captureVersions.getOrDefault(captureKey, 0L);
+                } else {
+                    stored = extracted.get(step - CAPTURES_PER_COMMIT);
+                    captureKey = stored.key; version = stored.version; current = stored.data;
                 }
                 int chunkX = (int) (captureKey >> 32), chunkZ = (int) captureKey;
-                if (cpu.trace!=null)
-                    PredictionSeatTrace.tag(cpu,new PredictionTileKey(dimension,chunkX,chunkZ,-1),"capture");
                 try {
-                    var samples = ClientCaptureExtractor.extractAll(chunkX, chunkZ, current, sampler);
-                    synchronized (this) {
-                        if (closed || version != captureVersions.getOrDefault(captureKey, -1L)) continue;
+                    if (stored == null) {
+                        if (cpu.trace!=null)
+                            PredictionSeatTrace.tag(cpu,new PredictionTileKey(dimension,chunkX,chunkZ,-1),"capture");
+                        var samples = ClientCaptureExtractor.extractAll(chunkX, chunkZ, current, sampler);
+                        var column = new PredictionCapturedTerrain.Column(chunkX, chunkZ, samples);
+                        var before = capturedTerrain.column(chunkX, chunkZ);
+                        synchronized (this) {
+                            if (closed || version != captureVersions.getOrDefault(captureKey, -1L)) continue;
+                            if (!java.util.Arrays.equals(before, samples)) unannouncedCaptures.put(captureKey,
+                                    before == null || unannouncedCaptures.getOrDefault(captureKey, false));
+                        }
+                        batch.add(column);
+                        extracted.add(new ExtractedCapture(captureKey, version, current, samples));
+                        continue;
                     }
+                    var samples = stored.samples;
                     // Disk IO and mip generation never hold the monitor used by rendering/ticks.
-                    boolean arrival = capturedTerrain.exact(chunkX * 16, chunkZ * 16) == null;
                     boolean changed = capturedTerrain.put(chunkX, chunkZ, samples);
                     synchronized (this) {
                         // A newer notice can arrive during IO. It alone owns the input barrier now.
                         if (closed || version != captureVersions.getOrDefault(captureKey, -1L)) continue;
+                        Boolean first = unannouncedCaptures.remove(captureKey);
+                        boolean arrival = first != null && first;
+                        changed |= first != null;
                         for (int index = 0; index < samples.length; index++) {
                             long sampleKey = pack(chunkX * 16 + (index & 15), chunkZ * 16 + (index >>> 4));
                             sampleCache.put(sampleKey, samples[index]);
@@ -5978,19 +6093,22 @@ public final class PredictionTileManager implements AutoCloseable {
                 } catch (RuntimeException failure) {
                     retryCapture(captureKey, version);
                     dev.xantha.vss.common.VSSLogger.warn("VSS real-terrain capture failed; retrying retained snapshot", failure);
-                } finally {
-                    synchronized (this) {
-                        if (!latestCaptures.containsKey(captureKey)) {
-                            pendingCaptures.remove(captureKey); captureVersions.remove(captureKey); captureEdits.remove(captureKey);
-                        }
-                        activeCapture = null;
-                    }
                 }
             }
         } finally {
             if (reservation != null) reservation.close();
             if (cpu != null) cpu.close();
-            synchronized (this) { captureDrainQueued = false; }
+            synchronized (this) {
+                boolean replaced = false;
+                for (long key : activeCaptures) {
+                    if (latestCaptures.containsKey(key)) replaced = true;
+                    else { pendingCaptures.remove(key); captureVersions.remove(key); captureEdits.remove(key); }
+                }
+                activeCaptures.clear();
+                captureDrainQueued = false;
+                // A newer capture of a column could not start while this drain held it.
+                if (replaced) queueCaptureDrain();
+            }
         }
     }
 
@@ -6712,7 +6830,11 @@ public final class PredictionTileManager implements AutoCloseable {
     // Only infer coverage for speculative parents. Native, fallback and planned
     // parents can be required as independent render nodes during transitions.
     private boolean coveredByChildren(PredictionTileKey parent) {
-        if (parent.lod() <= 0 || parent.lod() >= layout.levelCount() || dirtyTiles.contains(parent)
+        return !dirtyTiles.contains(parent) && childrenCover(parent);
+    }
+
+    private boolean childrenCover(PredictionTileKey parent) {
+        if (parent.lod() <= 0 || parent.lod() >= layout.levelCount()
                 || ordinaryTargets.containsKey(parent) || fallbackKeys.contains(parent)
                 || viewDependencies.contains(parent) || surfaceDesired.contains(parent)
                 || rendererDemand.containsKey(PredictionVoxyWorkPreparation.detail(parent))) return false;
@@ -7671,6 +7793,7 @@ public final class PredictionTileManager implements AutoCloseable {
                                     scopePromoted && (voxelResident == null || voxelResident.scopeOnly()),voxelResident);
                             if (publishTile(completed,reservation,revision,captureEpoch,false,false,true,PredictionRelief.of(completed))) {
                                 reservation.completeBuild(completed.retainedHeapBytes(),0,false); reservation = null;
+                                followSettledChildren(key, false);
                                 if (completed.data().voxyTile != saved.voxels())
                                     persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                                 restoredViewTile(completed);
@@ -7822,7 +7945,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (surface && !PredictionWorkOrder.scoped(key, tileLayout, buildFocus)) mediumSinceSurface.set(0);
                 buildAdmitted = true;
                 PredictionParentLod.Input parentSource = !surface && !cacheOnly && !diskHit
-                        ? parentInput(key, cellAxis, tileLayout) : null;
+                        ? reductionInput(key, resident, cellAxis, tileLayout) : null;
                 if (parentSource != null) requireBuildCurrent(key, captureEpoch, revision, cellAxis, surface, cacheOnly, buildView);
                 PredictionParentLod.Result derivedParent = parentSource == null ? null : PredictionParentLod.reduce(parentSource);
                 if (derivedParent != null) batch = derivedParent.samples();
@@ -8088,6 +8211,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     reservation.completeBuild(completed.retainedHeapBytes(), 0, false);
                     reservation = null;
                     long commitStartedNanos = System.nanoTime();
+                    if (!surface && parentSource == null) followSettledChildren(key, !diskHit);
                     persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                     // An unusually large feature set can exceed the voxel codec's limit.
                     // Keep terrain recovery for that case without writing every grid twice.
@@ -8995,7 +9119,12 @@ public final class PredictionTileManager implements AutoCloseable {
         idleAllowed = false;
         pendingCaptures.clear();
         pendingCaptureBytes = 0;
-        activeCapture = null; captureEdits.clear();
+        activeCaptures.clear(); captureEdits.clear();
+        if (diskCache != null) for (var ground : unannouncedCaptures.entrySet()) {
+            if (ground.getValue()) diskCache.invalidateArrival(ground.getKey(), captureLevels());
+            else diskCache.invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(ground.getKey().longValue()));
+        }
+        unannouncedCaptures.clear();
         localCaptures.clear();
         capturedTerrain.clear();
         latestCaptures.clear();
