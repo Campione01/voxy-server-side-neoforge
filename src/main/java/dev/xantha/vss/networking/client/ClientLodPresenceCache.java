@@ -26,8 +26,9 @@ import net.minecraft.world.level.Level;
 
 final class ClientLodPresenceCache {
     private static final int FILE_MAGIC = 0x56535043;
-    // Versions before 3 did not store the section manifest needed to detect partial columns.
-    private static final int FILE_VERSION = 5;
+    // Versions before 3 did not store the section manifest needed to detect partial columns. Columns recorded before 6
+    // may have lost cubes in Voxy's storage (see VoxyRealCoveragePersistence.DIRECTORY), so they are requested again.
+    private static final int FILE_VERSION = 6;
     private static final int MAX_SCOPES = 64;
     private static final int MAX_DIMENSIONS_PER_SCOPE = 16;
     private static final int MAX_REGIONS_PER_DIMENSION = 262_144;
@@ -346,7 +347,7 @@ final class ClientLodPresenceCache {
              DataInputStream in = new DataInputStream(fileIn)) {
             int magic = in.readInt();
             int fileVersion = in.readInt();
-            if (magic != FILE_MAGIC || (fileVersion != 4 && fileVersion != FILE_VERSION)) {
+            if (magic != FILE_MAGIC || fileVersion != FILE_VERSION) {
                 return;
             }
             int scopeCount = Math.min(Math.max(0, in.readInt()), MAX_SCOPES);
@@ -365,7 +366,7 @@ final class ClientLodPresenceCache {
                         for (int c = 0; c < columnCount; c++) {
                             int slot = in.readUnsignedShort();
                             long timestamp = in.readLong();
-                            int sectionCount = fileVersion == 4 ? in.readUnsignedByte() : in.readUnsignedShort();
+                            int sectionCount = in.readUnsignedShort();
                             if (sectionCount > VSSConstants.MAX_COLUMN_SECTIONS) {
                                 throw new IllegalArgumentException("Invalid cached section manifest length");
                             }
