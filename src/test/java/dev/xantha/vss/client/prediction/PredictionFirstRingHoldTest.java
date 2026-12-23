@@ -237,6 +237,31 @@ class PredictionFirstRingHoldTest {
         assertEquals("DEFERRED",rendererLane());
     }
 
+    @SuppressWarnings("unchecked")
+    @Test void aStandInWhoseInputIsNotReadyLeavesItsTurnToTheNextOne() throws Exception {
+        open();
+        var near=bare(at(0,0,4));
+        var closest=bare(at(-1,0,3));
+        var close=planted(at(0,1,3));
+        var ring=bare(at(0,2,3));
+        assertEquals("DEFERRED",offer(near));
+        planted(ring);
+        var retries=(Map<PredictionTileKey,Long>)get(manager,"deferredUntil");
+        retries.put(closest,System.nanoTime()+TimeUnit.MINUTES.toNanos(1));
+        queue(closest);
+        for (var key:List.of(close,near)) {
+            assertEquals("QUEUED",rendererLane());
+            take(key).releaseAdmission();
+            keys(manager,"pending").remove(key);
+            residents(manager).put(key,tile(manager.layout(),key,64));
+        }
+        assertEquals("DEFERRED",rendererLane());
+        assertEquals(List.of(closest),List.copyOf((Deque<PredictionTileKey>)get(manager,"voxyDetailWork")));
+        retries.put(closest,System.nanoTime());
+        assertEquals("QUEUED",rendererLane());
+        take(closest);
+    }
+
     @Test void nearStandInsDoNotGoFirstWhileTheRingHasAGap() throws Exception {
         open();
         bare(at(0,2,3));
