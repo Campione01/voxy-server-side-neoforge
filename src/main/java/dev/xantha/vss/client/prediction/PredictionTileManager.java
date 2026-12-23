@@ -5082,22 +5082,28 @@ public final class PredictionTileManager implements AutoCloseable {
         var trace=detailTraces.get(tile.key());
         if(trace!=null)trace.published(System.nanoTime(),captureEpoch);
         markCoverageDirty(tile.key(), !preservesOrdinaryReadiness);
+        if (terrainChanged) refreshDerivedParent(tile.key());
         // While this tile was dirty its parent could not follow the other children either.
-        if (terrainChanged || wasDirty) refreshDerivedParent(tile.key());
+        else if (wasDirty) refreshDerivedParent(tile.key(), false);
         publishedTileCount.increment();
         return true;
     }
 
     /** Child publication invalidates only its direct source-derived parent. Old geometry stays drawable. */
-    private void refreshDerivedParent(PredictionTileKey child) {
+    private void refreshDerivedParent(PredictionTileKey child) { refreshDerivedParent(child, true); }
+
+    /** @param changed false if this child has the ground it had before */
+    private void refreshDerivedParent(PredictionTileKey child, boolean changed) {
         if (child.lod() + 1 >= layout.levelCount()) return;
         var key = new PredictionTileKey(dimension, child.tileX() >> 1, child.tileZ() >> 1, child.lod() + 1);
         var parent = ready.get(key);
         if (parent == null || !desiredKeys.contains(key) || surfaceDesired.contains(key) || dirtyTiles.contains(key)) return;
         var input = PredictionParentLod.capture(key, parent.cellAxis(), layout, ready, dirtyTiles, captureEpochs);
         // A child that was built again without a change keeps its terrain revision, whatever its capture epoch.
-        if (input == null || parent.data().parentLod != null
-                && parent.data().parentLod.describes(input.children())) return;
+        // A parent without a proof sampled the ground itself. Then only a change below it can have dated it.
+        var proof = parent.data().parentLod;
+        if (input == null || (proof != null ? proof.describes(input.children())
+                : !changed && !PredictionParentLod.revised(key, captureEpochs))) return;
         captureEpochs.merge(key, 1L, Long::sum);
         markDerivedDirty(key);
         failedAt.remove(key);
@@ -5108,6 +5114,47 @@ public final class PredictionTileManager implements AutoCloseable {
         return PredictionParentLod.capture(key, axis, buildLayout, ready, dirtyTiles, captureEpochs);
     }
 
+    /**
+     * The children to reduce this grid from, or null if the tile has to sample the ground itself.
+     * A tile that is dirty only because of its children is withdrawn instead while one of them is unsettled. Its own
+     * samples would cost the whole grid and, on the levels that read no captures, bring predicted ground back.
+     */
+    private synchronized PredictionParentLod.Input reductionInput(PredictionTileKey key, PredictionTile resident,
+                                                                  int axis, VssLodLayout buildLayout) {
+        var input = parentInput(key, axis, buildLayout);
+        if (input == null && leaveToChildren(key, resident, axis)) throw new PredictionDemandChanged("children-unsettled");
+        return input;
+    }
+
+    /** Keeps the grid of a dirty tile until its children report again. False if it needs the build for another reason. */
+    private boolean leaveToChildren(PredictionTileKey key, PredictionTile resident, int axis) {
+        if (resident == null || ready.get(key) != resident || !derivedRefresh.contains(key)
+                || resident.cellAxis() < axis || PredictionSurfaceRefinement.pending(resident)
+                || !PredictionParentLod.unsettled(key, ready, dirtyTiles)) return false;
+        // New plants of a finer tile ask for the same refresh, but over unchanged ground no child repeats that.
+        // Without a proof, refreshDerivedParent answers a child that settles unchanged only if one was revised.
+        var proof = resident.data().parentLod;
+        if (proof != null ? !proof.outdated(ready)
+                : key.lod() < captureLevels() || !PredictionParentLod.revised(key, captureEpochs)) return false;
+        dirtyTiles.remove(key);
+        derivedRefresh.remove(key);
+        if (schedulingCounts != null) schedulingCounts.finishDirty(key, "left-to-children");
+        markCoverageDirty(key, false);
+        // It has settled without a change, so its own parent can follow the others.
+        refreshDerivedParent(key, false);
+        return true;
+    }
+
+    /**
+     * For ground that was not reduced from the children. The levels that read no captures get real ground only from
+     * them, and the report of a child that settled during the build was dropped, because this tile was dirty.
+     * Not after a refused reduction: the same children would refuse again and again.
+     *
+     * @param changed false for a stored grid, which is as new as its children unless one of them was revised since
+     */
+    private synchronized void followSettledChildren(PredictionTileKey key, boolean changed) {
+        if (key.lod() >= captureLevels()) refreshDerivedParent(PredictionParentLod.child(key, 0), changed);
+    }
 
     private String watchedText;
     private long[] watchedPoints = new long[0];
@@ -7742,6 +7789,7 @@ public final class PredictionTileManager implements AutoCloseable {
                                     scopePromoted && (voxelResident == null || voxelResident.scopeOnly()),voxelResident);
                             if (publishTile(completed,reservation,revision,captureEpoch,false,false,true,PredictionRelief.of(completed))) {
                                 reservation.completeBuild(completed.retainedHeapBytes(),0,false); reservation = null;
+                                followSettledChildren(key, false);
                                 if (completed.data().voxyTile != saved.voxels())
                                     persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                                 restoredViewTile(completed);
@@ -7893,7 +7941,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (surface && !PredictionWorkOrder.scoped(key, tileLayout, buildFocus)) mediumSinceSurface.set(0);
                 buildAdmitted = true;
                 PredictionParentLod.Input parentSource = !surface && !cacheOnly && !diskHit
-                        ? parentInput(key, cellAxis, tileLayout) : null;
+                        ? reductionInput(key, resident, cellAxis, tileLayout) : null;
                 if (parentSource != null) requireBuildCurrent(key, captureEpoch, revision, cellAxis, surface, cacheOnly, buildView);
                 PredictionParentLod.Result derivedParent = parentSource == null ? null : PredictionParentLod.reduce(parentSource);
                 if (derivedParent != null) batch = derivedParent.samples();
@@ -8159,6 +8207,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     reservation.completeBuild(completed.retainedHeapBytes(), 0, false);
                     reservation = null;
                     long commitStartedNanos = System.nanoTime();
+                    if (!surface && parentSource == null) followSettledChildren(key, !diskHit);
                     persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                     // An unusually large feature set can exceed the voxel codec's limit.
                     // Keep terrain recovery for that case without writing every grid twice.
