@@ -185,9 +185,15 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Map<Long, Long> captureVersions = new java.util.HashMap<>();
     private static final int MAX_PENDING_CAPTURES = 32;
     private static final long MAX_PENDING_CAPTURE_BYTES = 16L * PredictionMemoryBudget.MIB;
+    private static final int CAPTURES_PER_COMMIT = 4;
     private long pendingCaptureBytes;
     private boolean captureDrainQueued;
-    private Long activeCapture;
+    // Columns of the running drain. It alone removes their queue entries.
+    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet activeCaptures = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    // New ground from before its commit until the tiles hear of it: column to whether that is its first real ground.
+    // An entry outlives a failed or superseded capture. The next capture then announces the ground even when it finds
+    // it stored, and closing revokes the stored tiles.
+    private final Map<Long, Boolean> unannouncedCaptures = new java.util.HashMap<>();
     private final Set<Long> captureEdits = new HashSet<>();
     private final PredictionCapturedTerrain capturedTerrain;
     private final Map<PredictionTileKey, PredictionTile> ready = new ConcurrentHashMap<>();
@@ -5603,7 +5609,7 @@ public final class PredictionTileManager implements AutoCloseable {
             VoxelColumnData withdrawn = latestCaptures.remove(columnKey);
             if (withdrawn != null) pendingCaptureBytes -= captureBytes(withdrawn);
             captureRetryAfter.remove(columnKey);
-            if (!Long.valueOf(columnKey).equals(activeCapture)) {
+            if (!activeCaptures.contains(columnKey)) {
                 pendingCaptures.remove(columnKey); captureVersions.remove(columnKey); captureEdits.remove(columnKey);
             }
             authoritativeCells.add(columnKey);
@@ -5916,40 +5922,67 @@ public final class PredictionTileManager implements AutoCloseable {
         catch (RejectedExecutionException ignored) { captureDrainQueued = false; }
     }
 
+    /** A column between its extraction and its publication. */
+    private record ExtractedCapture(long key, long version, VoxelColumnData data, ClientColumnSample[] samples) { }
+
     private void drainCaptures() {
         var cpu = cpuBudget.tryAcquire(true);
         PredictionSeatTrace.tag(cpu,null,"capture");
         var reservation = memoryBudget.tryReserve(2L * PredictionMemoryBudget.MIB);
         try {
             if (cpu == null || reservation == null) return;
-            for (int batch = 0; batch < 4 && !closed; batch++) {
+            // The first steps extract one column each, one commit then stores them all, and the remaining steps publish
+            // them. After the extraction the worker mostly waits for the disk, so it gives its CPU seat back.
+            var extracted = new ArrayList<ExtractedCapture>(CAPTURES_PER_COMMIT);
+            var batch = new ArrayList<PredictionCapturedTerrain.Column>(CAPTURES_PER_COMMIT);
+            for (int step = 0; step < CAPTURES_PER_COMMIT + extracted.size() && !closed; step++) {
+                if (step == CAPTURES_PER_COMMIT) {
+                    cpu.close();
+                    capturedTerrain.putAhead(batch);
+                }
+                ExtractedCapture stored = null;
                 long captureKey, version;
                 VoxelColumnData current;
-                synchronized (this) {
+                if (step < CAPTURES_PER_COMMIT) synchronized (this) {
                     long now = System.nanoTime();
-                    Long next = latestCaptures.keySet().stream()
-                            .filter(key -> now >= captureRetryAfter.getOrDefault(key, 0L)).findFirst().orElse(null);
-                    if (next == null) return;
+                    Long next = latestCaptures.keySet().stream().filter(key -> !activeCaptures.contains(key.longValue())
+                            && now >= captureRetryAfter.getOrDefault(key, 0L)).findFirst().orElse(null);
+                    if (next == null) continue;
                     captureKey = next;
-                    activeCapture = captureKey;
+                    activeCaptures.add(captureKey);
                     // Retain the accepted snapshot and account for its bytes until it commits.
                     current = latestCaptures.get(captureKey);
                     version = captureVersions.getOrDefault(captureKey, 0L);
+                } else {
+                    stored = extracted.get(step - CAPTURES_PER_COMMIT);
+                    captureKey = stored.key; version = stored.version; current = stored.data;
                 }
                 int chunkX = (int) (captureKey >> 32), chunkZ = (int) captureKey;
-                if (cpu.trace!=null)
-                    PredictionSeatTrace.tag(cpu,new PredictionTileKey(dimension,chunkX,chunkZ,-1),"capture");
                 try {
-                    var samples = ClientCaptureExtractor.extractAll(chunkX, chunkZ, current, sampler);
-                    synchronized (this) {
-                        if (closed || version != captureVersions.getOrDefault(captureKey, -1L)) continue;
+                    if (stored == null) {
+                        if (cpu.trace!=null)
+                            PredictionSeatTrace.tag(cpu,new PredictionTileKey(dimension,chunkX,chunkZ,-1),"capture");
+                        var samples = ClientCaptureExtractor.extractAll(chunkX, chunkZ, current, sampler);
+                        var column = new PredictionCapturedTerrain.Column(chunkX, chunkZ, samples);
+                        var before = capturedTerrain.column(chunkX, chunkZ);
+                        synchronized (this) {
+                            if (closed || version != captureVersions.getOrDefault(captureKey, -1L)) continue;
+                            if (!java.util.Arrays.equals(before, samples)) unannouncedCaptures.put(captureKey,
+                                    before == null || unannouncedCaptures.getOrDefault(captureKey, false));
+                        }
+                        batch.add(column);
+                        extracted.add(new ExtractedCapture(captureKey, version, current, samples));
+                        continue;
                     }
+                    var samples = stored.samples;
                     // Disk IO and mip generation never hold the monitor used by rendering/ticks.
-                    boolean arrival = capturedTerrain.exact(chunkX * 16, chunkZ * 16) == null;
                     boolean changed = capturedTerrain.put(chunkX, chunkZ, samples);
                     synchronized (this) {
                         // A newer notice can arrive during IO. It alone owns the input barrier now.
                         if (closed || version != captureVersions.getOrDefault(captureKey, -1L)) continue;
+                        Boolean first = unannouncedCaptures.remove(captureKey);
+                        boolean arrival = first != null && first;
+                        changed |= first != null;
                         for (int index = 0; index < samples.length; index++) {
                             long sampleKey = pack(chunkX * 16 + (index & 15), chunkZ * 16 + (index >>> 4));
                             sampleCache.put(sampleKey, samples[index]);
@@ -5978,19 +6011,18 @@ public final class PredictionTileManager implements AutoCloseable {
                 } catch (RuntimeException failure) {
                     retryCapture(captureKey, version);
                     dev.xantha.vss.common.VSSLogger.warn("VSS real-terrain capture failed; retrying retained snapshot", failure);
-                } finally {
-                    synchronized (this) {
-                        if (!latestCaptures.containsKey(captureKey)) {
-                            pendingCaptures.remove(captureKey); captureVersions.remove(captureKey); captureEdits.remove(captureKey);
-                        }
-                        activeCapture = null;
-                    }
                 }
             }
         } finally {
             if (reservation != null) reservation.close();
             if (cpu != null) cpu.close();
-            synchronized (this) { captureDrainQueued = false; }
+            synchronized (this) {
+                for (long key : activeCaptures) if (!latestCaptures.containsKey(key)) {
+                    pendingCaptures.remove(key); captureVersions.remove(key); captureEdits.remove(key);
+                }
+                activeCaptures.clear();
+                captureDrainQueued = false;
+            }
         }
     }
 
@@ -8995,7 +9027,12 @@ public final class PredictionTileManager implements AutoCloseable {
         idleAllowed = false;
         pendingCaptures.clear();
         pendingCaptureBytes = 0;
-        activeCapture = null; captureEdits.clear();
+        activeCaptures.clear(); captureEdits.clear();
+        if (diskCache != null) for (var ground : unannouncedCaptures.entrySet()) {
+            if (ground.getValue()) diskCache.invalidateArrival(ground.getKey(), captureLevels());
+            else diskCache.invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(ground.getKey().longValue()));
+        }
+        unannouncedCaptures.clear();
         localCaptures.clear();
         capturedTerrain.clear();
         latestCaptures.clear();
