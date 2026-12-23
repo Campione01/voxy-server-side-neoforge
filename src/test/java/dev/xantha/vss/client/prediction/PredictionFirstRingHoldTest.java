@@ -402,6 +402,31 @@ class PredictionFirstRingHoldTest {
         assertEquals("QUEUED",offer(other));
     }
 
+    @SuppressWarnings("unchecked")
+    @Test void aWaitingGridUnderThePlayerDoesNotPutHiddenWorkBeforeVisiblePlants() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
+        var ring=want(at(0,2,3));
+        assertEquals("QUEUED",offer(ring),"full grids wait until it has terrain and plants");
+        var waiting=bare(at(0,0,4));
+        var plants=Set.of(at(-1,2,2),at(0,2,2),at(1,2,2));
+        for (var key:plants) hint(bare(key));
+        var behind=Set.of(want(at(0,-2,2)),want(at(1,-2,2)));
+        queue(waiting,at(0,-2,2));
+        prepare(waiting,at(1,-2,2));
+
+        var admitted=new LinkedHashSet<PredictionTileKey>();
+        for (int n=0;n<5;n++) {
+            assertEquals(true,generationTurn());
+            for (var task:pool.getQueue()) admitted.add((PredictionTileKey)get(task,"key"));
+        }
+        admitted.remove(ring);
+        var order=List.copyOf(admitted);
+        assertEquals(plants,Set.copyOf(order.subList(0,3)));
+        assertEquals(behind,Set.copyOf(order.subList(3,5)));
+        assertEquals(waiting,((Deque<PredictionTileKey>)get(manager,"voxyDetailWork")).peekFirst());
+        assertEquals(waiting,((Deque<PredictionSchedulePreparation.Request>)get(manager,"preparedWork")).peekFirst().key());
+    }
+
     @Test void aHeldNearGridReservesNoDetailSlot() throws Exception {
         open();
         pool.setMaximumPoolSize(4);
