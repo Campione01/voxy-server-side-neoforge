@@ -13,6 +13,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.levelgen.DensityFunction;
 
 /**
@@ -105,6 +106,19 @@ final class LegacyRtfRuntime {
     /** VSS's prediction router reads the context; a marked router without a complete context is refused. */
     static void validateRouter(Class<?> stateType, Object state) {
         if (stateType.isInstance(state)) LegacyRtfInitialization.validate(new StateView(stateType, state));
+    }
+
+    /**
+     * Hands a state with a generator context the biomes RTF 0.0.9 reads around a chunk to decide its ice, as RTF's own
+     * initializer does. Without them RTF asks the biome manager of the surface stage, which may know that chunk alone.
+     * Does nothing for the releases that keep no biome source.
+     */
+    static void biomeSource(Class<?> stateType, Object state, BiomeSource biomes) {
+        var view = new StateView(stateType, state);
+        Field kept = view.findField("biomeSource", BiomeSource.class);
+        if (kept != null) view.set(kept, biomes);
+        else if (java.util.Arrays.stream(stateType.getMethods()).anyMatch(method -> method.getName().equals("biomeSource")))
+            VSSLogger.warn("RTF's RandomState has no biomeSource field any more: the edge of ice on predicted rivers and lakes may differ");
     }
 
     /**
