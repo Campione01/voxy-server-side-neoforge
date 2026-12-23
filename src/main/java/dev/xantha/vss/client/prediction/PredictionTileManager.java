@@ -6052,11 +6052,15 @@ public final class PredictionTileManager implements AutoCloseable {
             if (reservation != null) reservation.close();
             if (cpu != null) cpu.close();
             synchronized (this) {
-                for (long key : activeCaptures) if (!latestCaptures.containsKey(key)) {
-                    pendingCaptures.remove(key); captureVersions.remove(key); captureEdits.remove(key);
+                boolean replaced = false;
+                for (long key : activeCaptures) {
+                    if (latestCaptures.containsKey(key)) replaced = true;
+                    else { pendingCaptures.remove(key); captureVersions.remove(key); captureEdits.remove(key); }
                 }
                 activeCaptures.clear();
                 captureDrainQueued = false;
+                // A newer capture of a column could not start while this drain held it.
+                if (replaced) queueCaptureDrain();
             }
         }
     }
