@@ -33,6 +33,12 @@ import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.SurfaceRules.RuleSource;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import terrablender.worldgen.surface.NamespacedSurfaceRuleSource;
@@ -292,17 +298,77 @@ class PredictionSurfaceProgramTest {
         return (T) method.invoke(record);
     }
 
+    /** The VSS warnings that start with a text, while it is open. */
+    private static final class Warnings extends AbstractAppender implements AutoCloseable {
+        final List<String> lines = new ArrayList<>();
+        private final Logger logger = (Logger) LogManager.getLogger("VSS");
+        private final Level level = logger.getLevel();
+        private final String prefix;
+
+        Warnings(String prefix) {
+            super("surface-program-test", null, null, false, Property.EMPTY_ARRAY);
+            this.prefix = prefix;
+            start();
+            logger.addAppender(this);
+            logger.setLevel(Level.WARN);
+        }
+
+        @Override public void append(LogEvent event) {
+            var line = event.getMessage().getFormattedMessage();
+            if (line.startsWith(prefix)) lines.add(line);
+        }
+
+        @Override public void close() {
+            logger.removeAppender(this);
+            logger.setLevel(level);
+            stop();
+        }
+    }
+
     @Test void anOwnerWhoseRulesKeepChangingGetsThemUnprepared() {
         var owner = PredictionSurfaceProgram.whole();
-        RuleSource last = null, prepared = null;
-        for (int i = 0; i < 8; i++) {
-            last = rules().source();
-            prepared = owner.prepare(last);
-            assertNotSame(last, prepared);
+        var sources = new ArrayList<RuleSource>();
+        var prepared = new ArrayList<RuleSource>();
+        try (var warnings = new Warnings("Prediction got more than")) {
+            for (int i = 0; i < 8; i++) {
+                sources.add(rules().source());
+                prepared.add(owner.prepare(sources.get(i)));
+                assertNotSame(sources.get(i), prepared.get(i));
+                for (int turn = 0; turn < 20; turn++) {
+                    int tree = turn % sources.size();
+                    assertSame(prepared.get(tree), owner.prepare(sources.get(tree)), "trees that take turns are not new ones");
+                }
+            }
+            assertEquals(List.of(), warnings.lines);
+            for (int i = 0; i < 3; i++) {
+                var next = rules().source();
+                assertSame(next, owner.prepare(next));
+                assertSame(prepared.get(i), owner.prepare(sources.get(i)), "the first eight stay prepared");
+                assertNotSame(next, PredictionSurfaceProgram.whole().prepare(next), "other owners still prepare it");
+            }
+            assertEquals(1, warnings.lines.size(), "the owner logs it once: " + warnings.lines);
+
+            var later = PredictionSurfaceProgram.whole();
+            for (int i = 0; i < 10; i++) later.prepare(rules().source());
+            assertEquals(2, warnings.lines.size(), "the next world's owner logs it again: " + warnings.lines);
         }
-        var next = rules().source();
-        assertSame(next, owner.prepare(next));
-        assertSame(prepared, owner.prepare(last));
-        assertNotSame(next, PredictionSurfaceProgram.whole().prepare(next), "other owners still prepare it");
+    }
+
+    @Test void everyOwnerKeepsRulesOfUnknownShapeAndLogsThemOnce() {
+        // TerraBlender's rule without the map a program reads.
+        var unknown = List.of(rulesWithoutNamespaces(), rulesWithoutNamespaces());
+        try (var warnings = new Warnings("Prediction does not know the shape of these surface rules")) {
+            int owners = 0;
+            for (int world = 0; world < 2; world++)
+                for (var owner : List.of(PredictionSurfaceProgram.whole(), PredictionSurfaceProgram.nested())) {
+                    for (int i = 0; i < 3; i++) for (var source : unknown) assertSame(source, owner.prepare(source));
+                    assertEquals(++owners, warnings.lines.size(), "" + warnings.lines);
+                }
+        }
+    }
+
+    private static RuleSource rulesWithoutNamespaces() {
+        return SurfaceRules.sequence(new NamespacedSurfaceRuleSource(SurfaceRuleData.overworld(), null),
+                SurfaceRules.state(Blocks.STONE.defaultBlockState()));
     }
 }

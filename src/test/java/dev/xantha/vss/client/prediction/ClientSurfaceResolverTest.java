@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.function.Function;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -16,6 +17,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.*;
 import org.junit.jupiter.api.*;
 
@@ -108,11 +110,13 @@ class ClientSurfaceResolverTest {
         });
     }
 
-    private static Object read(Object context, String name) {
+    private static Object read(Object context, String name) { return read(context.getClass(), context, name); }
+
+    private static Object read(Class<?> declaring, Object owner, String name) {
         try {
-            var field = context.getClass().getDeclaredField(name);
+            var field = declaring.getDeclaredField(name);
             field.setAccessible(true);
-            return field.get(context);
+            return field.get(owner);
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError(failure);
         }
@@ -136,8 +140,11 @@ class ClientSurfaceResolverTest {
 
     @Test void blocksARuleWritesToItsChunkStayInThatChunk() {
         var at = new BlockPos(0, 70, 0);
+        var starts = new ArrayList<LevelChunkSection[]>();
         var resolver = resolver(rule(context -> {
             var chunk = (ChunkAccess) read(context, "chunk");
+            // Read from the field: a worker chunk takes sections of its own when it is asked for them.
+            starts.add(((LevelChunkSection[]) read(ChunkAccess.class, chunk, "sections")).clone());
             var before = chunk.getBlockState(at);
             if (chunk.getPos().x == 0) chunk.setBlockState(at, Blocks.GLASS.defaultBlockState(), false);
             var after = chunk.getBlockState(at);
@@ -149,6 +156,9 @@ class ClientSurfaceResolverTest {
                 assertSame(x < 16 ? Blocks.GLASS : Blocks.AIR, top(result), x + " " + preview);
             }
         }
+        assertEquals(6, starts.size(), "three chunks for exact columns and three for previews");
+        for (var sections : starts) for (int i = 0; i < sections.length; i++)
+            assertSame(starts.getFirst()[i], sections[i], "every worker chunk starts with the same empty sections");
     }
 
     @Test void previewsOfOneRequestKeepTheirOwnPreliminaryHeightsAndDensityCaches() {
@@ -171,12 +181,15 @@ class ClientSurfaceResolverTest {
             @Override public double maxValue() { return 1e6; }
             @Override public KeyDispatchDataCodec<? extends DensityFunction> codec() { throw new UnsupportedOperationException(); }
         };
+        var noises = new ArrayList<Object>();
         var densities = resolver(rule(context -> {
+            var noise = read(context, "noiseChunk");
+            noises.add(noise);
             DensityFunction wrapped;
             try {
                 var wrap = NoiseChunk.class.getDeclaredMethod("wrap", DensityFunction.class);
                 wrap.setAccessible(true);
-                wrapped = (DensityFunction) wrap.invoke(read(context, "noiseChunk"), DensityFunctions.flatCache(eastward));
+                wrapped = (DensityFunction) wrap.invoke(noise, DensityFunctions.flatCache(eastward));
             } catch (ReflectiveOperationException failure) {
                 throw new AssertionError(failure);
             }
@@ -189,5 +202,10 @@ class ClientSurfaceResolverTest {
                 assertSame(Blocks.GRASS_BLOCK, top(densities.resolvePreview(stone(), x, 3, terrain)), "preview " + x);
             }
         }
+        assertEquals(8, noises.size(), "each of the four chunks binds an exact worker, then a preview worker");
+        for (int i = 3; i < 8; i += 2) assertSame(noises.get(1), noises.get(i), "previews of one request share a NoiseChunk");
+        assertEquals(5, new HashSet<>(noises).size(), "exact workers keep their own");
+        try (var request = densities.request()) { densities.resolvePreview(stone(), 3, 3, terrain); }
+        assertNotSame(noises.get(1), noises.getLast(), "the next request makes a new one");
     }
 }

@@ -8,13 +8,13 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -41,13 +41,13 @@ final class PredictionSurfaceProgram extends SurfaceRules {
     // One result per source object: ByePregen compiles again whenever a SurfaceSystem gets another root object.
     private static final ConcurrentMap<RuleSource, RuleSource> WHOLE = new MapMaker().weakKeys().weakValues().makeMap();
     private static final ConcurrentMap<RuleSource, RuleSource> NESTED = new MapMaker().weakKeys().weakValues().makeMap();
-    private static final AtomicBoolean UNKNOWN = new AtomicBoolean(), REPLACED = new AtomicBoolean();
 
     private record Entry(RuleSource source, RuleSource prepared) { }
 
     private final boolean whole;
-    private volatile Entry entry;
-    private int sources;
+    /** The sources this owner got, each with its result. Replaced as a whole, so that readers need no lock. */
+    private volatile Entry[] entries = {};
+    private boolean unknownReported, replacedReported;
 
     private PredictionSurfaceProgram(boolean whole) { this.whole = whole; }
 
@@ -60,47 +60,56 @@ final class PredictionSurfaceProgram extends SurfaceRules {
      */
     static PredictionSurfaceProgram nested() { return new PredictionSurfaceProgram(false); }
 
-    /** Any thread. Returns the source itself when there is nothing to prepare or its shape is unknown. */
+    /**
+     * Any thread. Returns the source itself when there is nothing to prepare, when its shape is unknown, and when this
+     * owner already got SOURCES_PER_OWNER others. Each owner logs the last two once.
+     */
     RuleSource prepare(RuleSource source) {
-        Entry known = entry;
-        if (known != null && known.source == source) return known.prepared;
+        RuleSource known = find(source);
+        if (known != null) return known;
         synchronized (this) {
-            known = entry;
-            if (known != null && known.source == source) return known.prepared;
+            known = find(source);
+            if (known != null) return known;
             // Citadel can merge its rules into another tree on every call. Preparing each costs more than binding it.
-            if (sources == SOURCES_PER_OWNER) {
-                if (REPLACED.compareAndSet(false, true)) VSSLogger.warn("Prediction got more than " + SOURCES_PER_OWNER
-                        + " surface rule trees for one generator; it binds the whole tree for each context instead");
+            if (entries.length == SOURCES_PER_OWNER) {
+                if (!replacedReported) VSSLogger.warn("Prediction got more than " + SOURCES_PER_OWNER
+                        + " surface rule trees for one generator; it binds every further tree whole for each context");
+                replacedReported = true;
                 return source;
             }
-            sources++;
-            RuleSource prepared = whole ? WHOLE.computeIfAbsent(source, PredictionSurfaceProgram::compile)
-                    : NESTED.computeIfAbsent(source, PredictionSurfaceProgram::compileNested);
-            entry = new Entry(source, prepared);
+            RuleSource prepared = shared(source);
+            Entry[] next = Arrays.copyOf(entries, entries.length + 1);
+            next[entries.length] = new Entry(source, prepared);
+            entries = next;
             return prepared;
         }
     }
 
-    private static RuleSource compile(RuleSource source) {
-        try {
-            return program(source);
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError unknown) {
-            return keep(source, unknown);
-        }
+    private RuleSource find(RuleSource source) {
+        for (Entry entry : entries) if (entry.source == source) return entry.prepared;
+        return null;
     }
 
-    private static RuleSource compileNested(RuleSource source) {
+    /** What every owner of this kind gets for the source. An unknown shape is not shared: each owner finds and logs it. */
+    private RuleSource shared(RuleSource source) {
+        var results = whole ? WHOLE : NESTED;
+        RuleSource prepared = results.get(source);
+        if (prepared != null) return prepared;
         try {
-            return source.getClass().getName().equals(NAMESPACED) ? source : replaceDispatches(source);
+            prepared = compile(source);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unknown) {
-            return keep(source, unknown);
+            if (!unknownReported) VSSLogger.warn("Prediction does not know the shape of these surface rules; "
+                    + "it binds the whole tree for each context instead", unknown);
+            unknownReported = true;
+            return source;
         }
+        RuleSource first = results.putIfAbsent(source, prepared);
+        return first == null ? prepared : first;
     }
 
-    private static RuleSource keep(RuleSource source, Throwable unknown) {
-        if (UNKNOWN.compareAndSet(false, true)) VSSLogger.warn("Prediction does not know the shape of these surface rules; "
-                + "it binds the whole tree for each context instead", unknown);
-        return source;
+    private RuleSource compile(RuleSource source) throws ReflectiveOperationException {
+        if (whole) return program(source);
+        return source.getClass().getName().equals(NAMESPACED) ? source : replaceDispatches(source);
     }
 
     private static RuleSource replaceDispatches(RuleSource source) throws ReflectiveOperationException {
