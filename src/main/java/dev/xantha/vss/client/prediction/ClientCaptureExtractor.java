@@ -53,7 +53,11 @@ final class ClientCaptureExtractor {
         // flag controls Voxy storage cleanup, not whether fresh terrain is complete.
         boolean complete = data != null && data.completesRequest();
         // Complete real columns need metadata, never 256 expensive density evaluations.
-        ClientColumnSample metadata = complete ? sampler.samplePreview(chunkX * 16 + 8, chunkZ * 16 + 8, 16) : null;
+        ClientColumnSample metadata = null;
+        if (complete) {
+            try { metadata = sampler.samplePreview(chunkX * 16 + 8, chunkZ * 16 + 8, 16); }
+            catch (PredictionWorkDeferred deferred) { metadata = withoutPrediction(deferred, minY); }
+        }
         ClientColumnSample[] result = new ClientColumnSample[256];
         for (int z = 0; z < 16; z++) {
             for (int x = 0; x < 16; x++) {
@@ -100,7 +104,8 @@ final class ClientCaptureExtractor {
             }
             if (!portalContext && state.is(Blocks.OBSIDIAN)) {
                 // Only portal/obsidian ambiguity needs the original per-column seed comparison.
-                predicted = sampler.sampleSurface(chunkX * 16 + x, chunkZ * 16 + z);
+                try { predicted = sampler.sampleSurface(chunkX * 16 + x, chunkZ * 16 + z); }
+                catch (PredictionWorkDeferred deferred) { predicted = withoutPrediction(deferred, minY); }
                 portalContext = true;
             }
             if (isGround(state) && !elevatedPortalBlock(access, x, y, z, state, predicted)) {
@@ -171,6 +176,19 @@ final class ClientCaptureExtractor {
             BlockState state = access.state(x, y, z);
             return state == null || !state.isAir();
         });
+    }
+
+    /**
+     * Stands in for the prediction under a complete real column while the generator's input is undecided, which can last for
+     * minutes and would hold back every tile over the column. No biome, and the lowest ground there is, so that the block below
+     * alone tells a portal from natural obsidian. Work that another worker is about to finish is still waited for.
+     */
+    private static ClientColumnSample withoutPrediction(PredictionWorkDeferred deferred, int minY) {
+        if (!deferred.input) throw deferred;
+        return new ClientColumnSample(minY, minY, -1, ClientColumnSample.NO_BLOCK, 0, 0, 0, 0, 0, 0, 0,
+                PredictionMaterialPalette.dirtIndex(), PredictionMaterialPalette.stoneIndex(),
+                ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN,
+                ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN);
     }
 
     private static BlockState solidBelow(SectionAccess access, int x, int fromY, int z,

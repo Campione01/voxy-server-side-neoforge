@@ -112,6 +112,19 @@ class ClientCaptureExtractorTest {
 
     @Test
     void portalFrameAndUndergroundBuildingDoNotBecomeExtrudedTerrain() {
+        assertEquals(0, portalFrameAndUndergroundBuilding(sampler()).biomeIndex());
+    }
+
+    @Test
+    void portalsAreRecognisedWithoutThePredictionWhileItsInputIsUndecided() {
+        var undecided = new ClientTerrainSampler(42L, sampler().profile()) {
+            @Override public ClientColumnSample sample(int x, int z) { throw PredictionWorkDeferred.awaiting(0); }
+        };
+        assertEquals(-1, portalFrameAndUndergroundBuilding(undecided).biomeIndex());
+    }
+
+    /** Returns the ground that a real portal frame stands over. */
+    private static ClientColumnSample portalFrameAndUndergroundBuilding(ClientTerrainSampler sampler) {
         var section = section();
         section.setBlockState(8, 0, 8, Blocks.COARSE_DIRT.defaultBlockState());
         for (int y = 4; y <= 13; y++) section.setBlockState(8, y, 8, Blocks.OBSIDIAN.defaultBlockState());
@@ -120,7 +133,7 @@ class ClientCaptureExtractorTest {
         var data = new VoxelColumnData(new VoxelColumnData.SectionData[]{
                 new VoxelColumnData.SectionData(4, section, null, null),
                 new VoxelColumnData.SectionData(2, below, null, null)}, 1L, true);
-        var captured = ClientCaptureExtractor.extract(0, 0, data, sampler());
+        var captured = ClientCaptureExtractor.extract(0, 0, data, sampler);
         assertEquals(65, captured.surfaceY(), "portal lintel must not raise the terrain to its roof");
         assertEquals(BuiltInRegistries.BLOCK.getId(Blocks.COARSE_DIRT), captured.topBlockIndex());
         assertEquals(0, captured.structureIndex());
@@ -134,8 +147,9 @@ class ClientCaptureExtractorTest {
         var natural = new VoxelColumnData(new VoxelColumnData.SectionData[]{
                 new VoxelColumnData.SectionData(4, section, null, null),
                 new VoxelColumnData.SectionData(3, below, null, null)}, 1L, true);
-        assertEquals(65, ClientCaptureExtractor.extract(0, 0, natural, sampler()).surfaceY(),
+        assertEquals(65, ClientCaptureExtractor.extract(0, 0, natural, sampler).surfaceY(),
                 "supported surface obsidian remains a valid ground material");
+        return captured;
     }
 
 

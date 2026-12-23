@@ -32,10 +32,13 @@ class PredictionInputDeferralTest {
         /** Null where the input of a column is decided, else how long it has been outstanding. */
         volatile Waits waits = (x, z) -> null;
         volatile boolean snowWaits;
+        /** Another worker is making the terrain that every column needs. */
+        volatile boolean busy;
 
         Rivers() { super(42, new DimensionProfile(Level.OVERWORLD.location(), 42, -64, 384, "noise", "overworld", 77)); }
 
         private ClientColumnSample column(int x, int z) {
+            if (busy) throw new PredictionWorkDeferred();
             Long waited = waits.nanos(x, z);
             if (waited != null) throw PredictionWorkDeferred.awaiting(waited);
             return PredictionVoxelFixtures.sample(64);
@@ -179,13 +182,47 @@ class PredictionInputDeferralTest {
         assertEquals(grid * grid, finished.size() + rivers.gridReads.size());
     }
 
-    @Test void waitingCaptureIsKeptAndRetriedWithoutAReport() throws Exception {
-        rivers.waits = (x, z) -> 4 * SECOND;
+    @Test void realChunksDoNotWaitForUndecidedInput() throws Exception {
+        rivers.waits = (x, z) -> 60 * SECOND;
+        var tile = demand();
+        var barrier = (PredictionCaptureHandoff) get(manager, "captureHandoff");
+        var kept = (Map<Long, VoxelColumnData>) get(manager, "latestCaptures");
+        var data = PredictionEditedTerrainTest.craterData();
+        int limit = (int) get(manager, "MAX_PENDING_CAPTURES");
+        // The lane runs on this thread, where the static mock can see what it logs.
+        set(manager, "captureDrainQueued", true);
+        manager.awaitExactColumns(new long[]{PositionUtil.packPosition(0, 0)}, new long[]{1});
+        assertTrue(barrier.blocked(tile));
+        for (int x = 0; x < limit; x++) assertTrue(manager.captureExactColumn(x, 0, data));
+        assertFalse(manager.captureExactColumn(limit, 0, data), "the queue is full");
+        try (var log = mockStatic(VSSLogger.class)) {
+            // A turn of the lane takes four chunks.
+            for (int turn = 0; turn < limit; turn += 4) call("drainCaptures");
+            log.verify(() -> VSSLogger.warn(anyString(), any()), never());
+        }
+        assertEquals(Set.of(), kept.keySet(), "real chunks still wait for the generator's rivers");
+        assertEquals(Map.of(), get(manager, "captureRetryAfter"));
+        assertEquals(0L, get(manager, "pendingCaptureBytes"));
+        assertTrue(cpu.diagnostics().contains("active=0,"), cpu.diagnostics());
+        assertFalse(barrier.blocked(tile), "the tiles over the changed chunk must build again");
+        assertFalse(manager.requiresExactCapture(0, 0));
+        var real = (PredictionCapturedTerrain) get(manager, "capturedTerrain");
+        for (int x = 0; x < limit; x++) {
+            var hole = real.exact(x * 16 + 8, 8);
+            assertTrue(hole.captured());
+            assertEquals(56, hole.surfaceY());
+            assertEquals(64, real.exact(x * 16, 0).surfaceY());
+            assertEquals(-1, hole.biomeIndex(), "unknown until a reader resolves it at the column's own place");
+        }
+        assertTrue(manager.captureExactColumn(limit, 0, data), "the queue must take further chunks");
+    }
+
+    @Test void captureThatNeedsOtherWorkersIsKeptAndRetriedWithoutAReport() throws Exception {
+        rivers.busy = true;
         long column = PositionUtil.packPosition(0, 0);
         var kept = (Map<Long, VoxelColumnData>) get(manager, "latestCaptures");
         var retries = (Map<Long, Long>) get(manager, "captureRetryAfter");
-        var data = new VoxelColumnData(new VoxelColumnData.SectionData[0], 1, true);
-        // The lane runs on this thread, where the static mock can see what it logs.
+        var data = PredictionEditedTerrainTest.craterData();
         set(manager, "captureDrainQueued", true);
         assertTrue(manager.captureExactColumn(0, 0, data));
         try (var log = mockStatic(VSSLogger.class)) {
@@ -194,15 +231,15 @@ class PredictionInputDeferralTest {
         }
         assertSame(data, kept.get(column));
         long left = retries.get(column) - System.nanoTime();
-        assertTrue(left > 2 * SECOND && left <= 4 * SECOND, "retry in " + left);
+        assertTrue(left <= SECOND / 10, "retry in " + left);
         assertTrue(cpu.diagnostics().contains("active=0,"), cpu.diagnostics());
 
-        rivers.waits = (x, z) -> null;
+        rivers.busy = false;
         retries.clear();
         call("drainCaptures");
         assertTrue(kept.isEmpty());
         assertEquals(0L, get(manager, "pendingCaptureBytes"));
-        assertNotNull(((PredictionCapturedTerrain) get(manager, "capturedTerrain")).exact(0, 0));
+        assertEquals(56, ((PredictionCapturedTerrain) get(manager, "capturedTerrain")).exact(8, 8).surfaceY());
     }
 
     @Test void terrainIsPublishedWhileItsSnowWaits() throws Exception {
