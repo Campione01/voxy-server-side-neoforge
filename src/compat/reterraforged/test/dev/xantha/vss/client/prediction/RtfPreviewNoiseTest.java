@@ -76,8 +76,10 @@ class RtfPreviewNoiseTest {
         mixins.addConfiguration("vss.compat.test.mixins.json", shippedFeatureMixins());
         mixins.initialize();
         Class.forName("com.llamalad7.mixinextras.MixinExtrasBootstrap").getMethod("init").invoke(null);
-        var targets = new ArrayList<>(List.of(LEVELGEN + "RandomState", LEVELGEN + "NoiseChunk",
-                "raccoonman.reterraforged.world.worldgen.feature.template.TemplateFeature"));
+        var targets = new ArrayList<>(List.of(LEVELGEN + "RandomState", LEVELGEN + "NoiseChunk"));
+        for (String feature : List.of("template.TemplateFeature", "placement.poisson.FastPoissonModifier", "ErodeFeature",
+                "chance.BiomeEdgeChanceModifier", "chance.ElevationChanceModifier"))
+            targets.add("raccoonman.reterraforged.world.worldgen.feature." + feature);
         for (String feature : HOOKED_FEATURES) targets.add(LEVELGEN + "feature." + feature);
         for (String target : targets) MIXED.put(target, mixins.apply(target));
     }

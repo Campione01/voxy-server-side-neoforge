@@ -5,9 +5,12 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 
 /** Ensures density and biome queries can see FreeTerraForged's filtered tiles. */
@@ -25,6 +28,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     // Neighbouring tiles and their refinement grids revisit these small, surface-only samples.
     private final FreeTerraForgedSamples previewSamples = new FreeTerraForgedSamples(32768);
     private volatile FreeTerraForgedExterior exterior;
+    private LegacyRtfErosion erosion;
+    private boolean erosionBound;
     private volatile boolean closed;
 
     FreeTerraForgedTerrainSampler(DimensionProfile profile, NoiseBasedChunkGenerator generator,
@@ -199,6 +204,22 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override boolean refusesFeature(ConfiguredFeature<?, ?> feature, BlockPos origin) {
         return featureGuard != null && featureGuard.refuses(feature, origin);
     }
+
+    private synchronized LegacyRtfErosion erosion() {
+        if (!erosionBound) {
+            // Without cells the generator is not RTF's: the feature is in the biome lists of every dimension.
+            erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext());
+            erosionBound = true;
+        }
+        return erosion;
+    }
+
+    @Override void finishGround(ProtoChunk chunk, BiomeManager biomes) {
+        var decorator = erosion();
+        if (decorator != null) decorator.apply(this, chunk, biomes);
+    }
+
+    @Override boolean finishesGround(PlacedFeature feature) { return LegacyRtfErosion.covers(feature); }
 
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         if (water != null && !FreeTerraForgedDensity.coarse()) {
