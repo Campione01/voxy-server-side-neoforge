@@ -184,15 +184,24 @@ class PredictionVoxyLoadingIntegrationTest {
             var held=new ArrayList<PredictionCpuBudget.Lease>();
             try {
                 for(int i=0;i<8;i++) {var lease=cpu.tryAcquire(true);assertNotNull(lease);held.add(lease);}
-                invoke(manager,"servicePreparedWork",new Class[]{long.class},System.nanoTime());await(manager);
+                serveAtMostTwice(manager,key,8);
                 assertEquals(8,manager.renderSnapshot().tiles().get(key).cellAxis());assertEquals(0,calls.get());
                 assertFalse(source.requestDetail(pos,(x,z)->false),"Cache presence cannot claim final precision");
             } finally {held.forEach(PredictionCpuBudget.Lease::close);}
             refreshDetails(manager);
-            invoke(manager,"servicePreparedWork",new Class[]{long.class},System.nanoTime());await(manager);
+            serveAtMostTwice(manager,key,64);
             assertEquals(64,manager.renderSnapshot().tiles().get(key).cellAxis());assertTrue(calls.get()>0);
             assertTrue(source.requestDetail(pos,(x,z)->false));
         } finally {}
+    }
+    // A planner turn stops at its time limit, and the first one in a cold JVM can reach it before it has
+    // started any work. What it left has to start in the next turn.
+    private static void serveAtMostTwice(PredictionTileManager manager,PredictionTileKey key,int cellAxis) throws Exception {
+        for(int turn=0;turn<2;turn++) {
+            invoke(manager,"servicePreparedWork",new Class[]{long.class},System.nanoTime());await(manager);
+            var tile=manager.renderSnapshot().tiles().get(key);
+            if(tile!=null && tile.cellAxis()==cellAxis)return;
+        }
     }
     @Test @SuppressWarnings("unchecked")
     void nodeRefinementGeneratesFullPlantsWithoutOrdinarySurfaceDemandAndRestoresOnReentry() throws Exception {
