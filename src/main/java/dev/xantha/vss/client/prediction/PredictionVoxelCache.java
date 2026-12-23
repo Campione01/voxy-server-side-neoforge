@@ -32,6 +32,13 @@ final class PredictionVoxelCache {
 
     // Only built-in routes binding both full content digests can replace a transport fingerprint.
     private static final String DIGEST = "[0-9a-f]{64}";
+    // Settings that change the sampled terrain, and the registry view the digest was taken of, follow the digests.
+    private static final String OUTPUT_ROUTE = "(?:[|]prediction-detail-r1:(?:low|high|extreme))?(?:[|]prediction-supersample-r1)?"
+            + "(?:[|]sparse-surface-r2:(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)"
+            + "(?:,(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)){0,3})?"
+            + "(?:[|]preview-height-r2:p1)?(?:[|]transition-preview-only-r1)?"
+            + "(?:[|]far-height-sampling-r1:(?:precise_low_cost|corner|full))?"
+            + "(?:[|]vss-rtf-terrain-identity-r[12])?";
     private static final Pattern CONTENT_ROUTE = Pattern.compile(
             "session-block-mappings-r1:(?:aquifer-material-r1:density-preview-height-r1:)?"
             + "(?:ftf-runtime-surface-r1:)?(?:terrain-surface-context-r2:)?"
@@ -39,13 +46,10 @@ final class PredictionVoxelCache {
             // Active biome chains repeat the effective generator and registry digests from the host route.
             + "(?:[|]vss-biome-chain-cache-128-r2:\\1:\\2"
             + "[|]vss-rtf-biome-chain-140-r1:java-point-fallback-r1:active:(" + DIGEST + "))?"
-            + "(?:[|]effective-surface-v2-biome-zoom:(" + DIGEST + "))?"
-            + "(?:[|]prediction-detail-r1:(?:low|high|extreme))?(?:[|]prediction-supersample-r1)?"
-            + "(?:[|]sparse-surface-r2:(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)"
-            + "(?:,(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)){0,3})?"
-            + "(?:[|]preview-height-r2:p1)?(?:[|]transition-preview-only-r1)?"
-            + "(?:[|]far-height-sampling-r1:(?:precise_low_cost|corner|full))?"
-            + "(?:[|]vss-rtf-terrain-identity-r[12])?");
+            + "(?:[|]effective-surface-v2-biome-zoom:(" + DIGEST + "))?" + OUTPUT_ROUTE);
+    // PredictionLodContext.cacheIdentity ends every LOD source's namespace with the digests of its generator and registries.
+    private static final Pattern LOD_ROUTE = Pattern.compile(
+            "session-block-mappings-r1:.+:capture-palette-r2:.*:-?[0-9]+:[0-9]+:(" + DIGEST + "):(" + DIGEST + ")" + OUTPUT_ROUTE);
     private static final String[] PARTS = {"world", "generatorOrRouting", "registries", "blockTags"};
     private static final short STAMP = (short) 0x5653;
     private static final int PART_BYTES = 3;
@@ -58,7 +62,8 @@ final class PredictionVoxelCache {
         try {
             var p = sampler.profile();
             String namespace = sampler.predictionCacheNamespace();
-            var route = CONTENT_ROUTE.matcher(namespace == null ? "" : namespace);
+            var route = (sampler instanceof PredictionLodSampler ? LOD_ROUTE : CONTENT_ROUTE)
+                    .matcher(namespace == null ? "" : namespace);
             var fields = new com.google.gson.JsonArray();
             fields.add(p.seed()); fields.add(p.dimension().toString());
             fields.add(p.minY()); fields.add(p.height());
@@ -99,11 +104,11 @@ final class PredictionVoxelCache {
     private static boolean contentBound(ClientTerrainSampler sampler, com.google.gson.JsonObject root,
                                         String generator, java.util.regex.Matcher route) {
         String override = sampler.terrainBackendOverride();
-        if (sampler instanceof PredictionLodSampler || override != null && !override.equals("terrablender"))
-            return false;
+        if (override != null && !override.equals("terrablender")) return false;
         // The separate catalog check covers modern templates, never the old inline format.
         var templates = sampler.decorationContext().structureTemplates();
         if (templates != null && templates.size() != 0 && !templates.has("_vss_catalog")) return false;
+        if (sampler instanceof PredictionLodSampler) return generator.equals(route.group(1));
         boolean chain = route.group(3) != null;
         if (chain != root.has("vss_biome_chain")) return false;
         String surface = route.group(4);
