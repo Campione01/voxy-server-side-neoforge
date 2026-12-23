@@ -372,7 +372,10 @@ class PredictionFirstRingHoldTest {
         open(Level.OVERWORLD,PredictionCpuBudget.fixed(3)); // one full grid at a time
         var running=planted(at(-1,5,4));
         assertEquals("QUEUED",offer(running));
-        // These have not started. There is one in each place where a turn looks for work.
+        var paused=planted(at(-1,4,4));
+        var ticket=pause(paused);
+        // These have not started. There is one in each place where a turn looks for work. The paused grid is in none
+        // of them: a plan that was made while it ran leaves it out.
         var ring=want(at(0,2,3));
         assertEquals("DEFERRED",offer(planted(at(0,4,4))));
         planted(ring);
@@ -381,8 +384,6 @@ class PredictionFirstRingHoldTest {
         queue(planted(at(0,5,4)));
         prepare(planted(at(-1,3,4)));
 
-        var paused=planted(at(-1,4,4));
-        var ticket=pause(paused);
         assertEquals(false,generationTurn(),"it takes no seat of the short work");
         drop(running);
         assertEquals(true,generationTurn());
