@@ -39,7 +39,7 @@ tasks.register('moduleRegressionTest', Test) {
     include '**/PredictionDemandLifecycleTest.class', '**/PredictionViewRefinementTest.class'
     include '**/PredictionDimensionLifecycleTest.class'
     include '**/FreeTerraForgedSamplesTest.class', '**/PredictionSchedulingConcurrencyTest.class'
-    include '**/LegacyRtfRuntimeTest.class'
+    include '**/LegacyRtfRuntimeTest.class', '**/LegacyRtfHydrologyTest.class'
     include '**/RtfTerraBlenderRegionsTest.class', '**/TerraBlenderRegionSourceTest.class'
     include '**/PredictionFarDecorationTest.class', '**/PredictionFarDecorationNativeTest.class', '**/PredictionFarPlacementCountTest.class'
     include '**/TheBeyondStructureStartGuardTest.class'
@@ -149,5 +149,5 @@ tasks.register('verifyModules') {
     description = 'Required module dependency checks and CPU handoff regressions.'
     dependsOn tasks.named('architectureTest'), tasks.named('moduleRegressionTest'), tasks.named('columnFilterTest'), tasks.named('predictionStructureCompatTest')
 }
-tasks.named('test', Test).configure { exclude '**/architecture/*Test.class', '**/CappedProcessorPredictionSeedTest.class', '**/RoadWeaverPredictionRoadQueryTest.class', '**/LithostitchedPredictionNoiseTest.class', '**/LithostitchedParametersTest.class', '**/ConfluencePineTest.class' }
+tasks.named('test', Test).configure { exclude '**/architecture/*Test.class', '**/CappedProcessorPredictionSeedTest.class', '**/RoadWeaverPredictionRoadQueryTest.class', '**/LithostitchedPredictionNoiseTest.class', '**/LithostitchedParametersTest.class', '**/ConfluencePineTest.class', '**/LegacyRtfHydrologyTest.class' }
 tasks.named('check').configure { dependsOn tasks.named('verifyModules') }
