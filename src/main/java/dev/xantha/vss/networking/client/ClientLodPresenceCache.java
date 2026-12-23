@@ -52,6 +52,8 @@ final class ClientLodPresenceCache {
     // class's lock nor rewrite every column.
     private static final String CLOSED_RUNS_FILE = "vss-lod-presence.closed";
     private static final Object CLOSED_RUNS_LOCK = new Object();
+    /** Guarded by CLOSED_RUNS_LOCK. The file on disk may still list columns that have been forgotten since. */
+    private static boolean saveFailed;
 
     private static final Map<String, ScopeCache> scopes = new HashMap<>();
     private static boolean loaded;
@@ -341,8 +343,10 @@ final class ClientLodPresenceCache {
                 lastSaveNanos = System.nanoTime();
             }
         }
-        if (snapshot != null) {
-            writeSnapshot(snapshot);
+        if (snapshot != null && !writeSnapshot(snapshot)) {
+            synchronized (ClientLodPresenceCache.class) {
+                dirty = true;
+            }
         }
     }
 
@@ -478,11 +482,30 @@ final class ClientLodPresenceCache {
 
     private static void appendClosedRun(Path path, long run) {
         synchronized (CLOSED_RUNS_LOCK) {
+            if (saveFailed) {
+                VSSLogger.warn("The LOD presence cache could not be saved; this session's columns may be requested again");
+                return;
+            }
             try {
                 Files.write(path, ByteBuffer.allocate(Long.BYTES).putLong(run).array(),
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             } catch (IOException failure) {
                 throw new java.io.UncheckedIOException(failure);
+            }
+        }
+    }
+
+    /** Until a save succeeds, no run may confirm the file on disk, whether it closes later or has already closed. */
+    private static void saveFinished(Path presence, boolean saved) {
+        synchronized (CLOSED_RUNS_LOCK) {
+            saveFailed = !saved;
+            if (saved) {
+                return;
+            }
+            try {
+                Files.deleteIfExists(presence.resolveSibling(CLOSED_RUNS_FILE));
+            } catch (IOException failure) {
+                VSSLogger.warn("Could not withdraw the closed Voxy sessions after a failed LOD presence save", failure);
             }
         }
     }
@@ -639,6 +662,7 @@ final class ClientLodPresenceCache {
                 }
             }
             moveIntoPlace(tmp, path);
+            saveFinished(path, true);
             dropObsoleteClosedRuns(path);
             return true;
         } catch (Exception e) {
@@ -647,6 +671,7 @@ final class ClientLodPresenceCache {
                 Files.deleteIfExists(tmp);
             } catch (Exception ignored) {
             }
+            saveFinished(path, false);
             return false;
         }
     }

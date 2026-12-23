@@ -17,6 +17,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 
@@ -77,9 +79,7 @@ class ClientLodPresenceDurabilityTest {
         manager.onSessionConfig(new SessionConfigS2CPayload(1, true, 128, 0, 0, 0, 0, 0, 128, true, 0L, 1L));
         field(LodRequestManager.class, "lastDimension").set(manager, Level.OVERWORLD);
         field(VSSClientNetworking.class, "requestManager").set(null, manager);
-        Field voxy = field(ModCompat.class, "voxyLoaded");
-        voxy.setBoolean(null, true);
-        try { VSSClientNetworking.stopClientSessionForWorldShutdown(); } finally { voxy.setBoolean(null, false); }
+        leave();
         AtomicBoolean processed = new AtomicBoolean();
         assertFalse(manager.processLocalPregenColumn(Level.OVERWORLD, 9, 9, 100L, new int[0], () -> { processed.set(true); return true; }));
         assertFalse(processed.get());
@@ -87,6 +87,30 @@ class ClientLodPresenceDurabilityTest {
         nextGameStart();
         assertTrue(known(FIRST));
         assertFalse(known(SECOND));
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aFailedSaveOnLeavingNeverConfirmsTheOlderFile(boolean voxyClosesFirst) throws Exception {
+        Object storage = openStorage();
+        VoxyIngestTracker.begin(new Object(), PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
+        receive(FIRST);
+        ClientLodPresenceCache.flush();
+        if (voxyClosesFirst) VoxyStorageRun.flushed(storage);
+        Path blocked = Files.createDirectory(game.resolve("vss-lod-presence.dat.tmp"));
+        Path occupant = Files.createFile(blocked.resolve("occupied"));
+        leave();
+        if (!voxyClosesFirst) VoxyStorageRun.flushed(storage);
+        nextGameStart();
+        assertFalse(known(FIRST));
+
+        Files.delete(occupant);
+        Files.delete(blocked);
+        storage = openStorage();
+        receive(SECOND);
+        ClientLodPresenceCache.flush();
+        VoxyStorageRun.flushed(storage);
+        nextGameStart();
+        assertTrue(known(SECOND));
     }
 
     @Test void closingStorageNeverWaitsForThePresenceCache() throws Exception {
@@ -102,6 +126,11 @@ class ClientLodPresenceDurabilityTest {
         assertEquals(Long.BYTES, Files.size(game.resolve("vss-lod-presence.closed")));
     }
 
+    private static void leave() throws Exception {
+        Field voxy = field(ModCompat.class, "voxyLoaded");
+        voxy.setBoolean(null, true);
+        try { VSSClientNetworking.stopClientSessionForWorldShutdown(); } finally { voxy.setBoolean(null, false); }
+    }
     private static void receive(long packed) {
         ClientLodPresenceCache.recordColumn(SCOPE, Level.OVERWORLD, packed, 100L, new int[] {-4, 0});
     }
