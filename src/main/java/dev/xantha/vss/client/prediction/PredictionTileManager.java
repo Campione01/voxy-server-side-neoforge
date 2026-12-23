@@ -704,7 +704,10 @@ public final class PredictionTileManager implements AutoCloseable {
     // Native coverage leaves can be the displayed terrain before the renderer
     // requests a finer grid. Only an active, visible first preview can use them.
     private boolean previewDemand(PredictionTileKey key) {
-        return (voxyDetail(key) || unifiedVoxy && coverageEstablished()
+        // A provisional tile gets no plants, so nothing may wait for them.
+        var tile = ready.get(key);
+        return tile != null && tile.data().provisional == null
+                && (voxyDetail(key) || unifiedVoxy && coverageEstablished()
                 && (borrowed(key) || ordinaryTargets.containsKey(key) && desiredKeys.contains(key))
                 && firstPreviewRing(key) != 0) && farTemplatePreview(key);
     }

@@ -51,6 +51,7 @@ class PredictionProvisionalTerrainTest {
         @Override int initialTerrainCellAxis(int lod) { return firstAxis; }
         @Override boolean supportsLodGrid() { return true; }
         @Override boolean stagedSurface() { return true; }
+        @Override boolean supportsFarDecorations() { return true; }
         @Override boolean interiorTerrain() { return true; }
         @Override boolean basicInteriorTerrain() { return false; }
         @Override boolean sampleLodGridRequest(int x, int z, int step, int size, ClientColumnSample[] target,
@@ -91,6 +92,8 @@ class PredictionProvisionalTerrainTest {
         VSSClientConfig.CONFIG = new VSSClientConfig();
         // The coarsest tiles are 1,024 blocks wide, 8 cells of 128, and theirs 512, 32 cells of 16 where a grid waits.
         VSSClientConfig.CONFIG.predictionDistanceBlocks = 1024;
+        VSSClientConfig.CONFIG.predictionFarDecorations = true;
+        VSSClientConfig.CONFIG.predictionExactDistanceBlocks = 1024;
         world.withoutRivers = new World(PROVISIONAL, 1, "minecraft:plains", "minecraft:river");
         manager = new PredictionTileManager(Level.OVERWORLD, world, memory, null, cpu);
         set(manager, "unifiedVoxy", true);
@@ -156,6 +159,18 @@ class PredictionProvisionalTerrainTest {
         set(look(tile), "nextNanos", now);
     }
 
+    /** Whether the tile is offered for its first plants when the renderer shows it far away. */
+    private boolean wantsPlants(PredictionTileKey key) throws Exception {
+        var shown = (Set<PredictionTileKey>) get(manager, "voxyDetailTargets");
+        shown.add(key);
+        set(manager, "cameraBlockX", -4000D);
+        try { return (boolean) call("previewDemand", key); }
+        finally {
+            set(manager, "cameraBlockX", 0D);
+            shown.remove(key);
+        }
+    }
+
     private static void assertColumns(PredictionTile tile, IntPredicate right) {
         int row = tile.cellAxis() + 1;
         for (int i = 0; i < tile.samples().length; i++) {
@@ -177,6 +192,7 @@ class PredictionProvisionalTerrainTest {
         assertEquals(10 * 10, look(first).columns);
         assertTrue(first.data().hintedTerrain, "it must not reach the disk");
         assertFalse((boolean) call("surfaceBuildReady", key), "no plants on terrain that is about to move");
+        assertFalse(wantsPlants(key), "what waits for the first plants would wait for minutes");
         assertEquals("DEFERRED", call("enqueue", key, 0, 0).toString(), "the next read is not due");
 
         world.waits = (x, z) -> 60 * SECOND;
@@ -192,6 +208,7 @@ class PredictionProvisionalTerrainTest {
         assertColumns(right, x -> true);
         assertNull(look(right));
         assertFalse(right.data().hintedTerrain);
+        assertTrue(wantsPlants(key));
         for (int i = 0; i < 20 && PredictionSurfaceRefinement.pending(right); i++) right = build(key);
         assertTrue((boolean) call("surfaceBuildReady", key), manager.surfaceDiagnostics());
     }
