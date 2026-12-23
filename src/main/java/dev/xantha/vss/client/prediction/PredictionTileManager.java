@@ -4917,7 +4917,9 @@ public final class PredictionTileManager implements AutoCloseable {
                                      PredictionMemoryBudget.Reservation reservation,
                                      long revision, long captureEpoch, boolean surface, boolean refreshAncestors,
                                      boolean stored, PredictionRelief error) {
-        if (tile.data().parentLod != null
+        // A changed child only dates ground reduced from it. Plants stand on the resident ground, and
+        // refusing them would build the same plants again for as long as that child stays dirty.
+        if (!surface && tile.data().parentLod != null
                 && !tile.data().parentLod.current(ready, dirtyTiles, captureEpochs)) return false;
         boolean optional = idlePending.contains(tile.key());
         if (optional && idleResidentBytes() - idleResidents.getOrDefault(tile.key(), 0L)
