@@ -314,7 +314,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         if (catalog.unusableCovers.contains(rule)) return;
         try {
             visit(rule.feature,origin);
-        } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred stop) {
+        } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure stop) {
             throw stop;
         } catch (RuntimeException unsupported) {
             // A plant whose survival test needs a real world cannot thin the forest. The trees do not depend on it otherwise.

@@ -36,7 +36,11 @@ import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.configurations.NoneFeatureConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.RandomPatchConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.SimpleBlockConfiguration;
+import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
 import net.minecraft.world.level.levelgen.placement.HeightmapPlacement;
+import net.minecraft.world.level.levelgen.placement.InSquarePlacement;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.placement.PlacementContext;
 import net.minecraft.world.level.levelgen.placement.PlacementModifier;
@@ -75,6 +79,8 @@ class PredictionOwnForestsTest {
         /** Whether the generator changes the ground after its surface rules, how often it was asked for that, and biomes looked up. */
         boolean finishesSoil = true;
         int soils, biomes;
+        /** Grass stands before the trees come. While it asks for its biome, the generator may fail to tell it. */
+        boolean grass, grassAsks, biomeFails;
 
         @Override public boolean covers(PlacedFeature feature) { return feature.placement().stream().anyMatch(Spread.class::isInstance); }
         @Override public OptionalDouble mean(PlacementModifier modifier) { return modifier instanceof Spread ? OptionalDouble.of(4) : OptionalDouble.empty(); }
@@ -88,7 +94,7 @@ class PredictionOwnForestsTest {
             return feature == selector ? List.of(new Option(birches, .5f), new Option(nothing, .5f)) : null;
         }
         @Override public PlacedFeature choose(ConfiguredFeature<?, ?> selector, RandomSource random, BlockPos pos) {
-            assertEquals(GROUND, pos.getY());
+            assertEquals(grass && pos.getY() > GROUND ? GROUND + 1 : GROUND, pos.getY());
             return (pos.getZ() & EVERY) == 0 ? birches : nothing;
         }
         @Override public List<ConfiguredFeature<?, ?>> models(ConfiguredFeature<?, ?> feature) {
@@ -100,10 +106,17 @@ class PredictionOwnForestsTest {
     }
 
     private static PredictionFarDecoration catalog(Forests forests, PlacedFeature feature, int riverX, int rockZ) {
+        return catalog(forests, List.of(feature), riverX, rockZ);
+    }
+
+    private static PredictionFarDecoration catalog(Forests forests, List<PlacedFeature> vegetation, int riverX, int rockZ) {
         var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
-        Registry.register(registry, ResourceLocation.parse("test:own"), feature);
+        var features = new BiomeGenerationSettings.PlainBuilder();
+        for (var feature : vegetation) {
+            Registry.register(registry, ResourceLocation.parse("test:own" + registry.size()), feature);
+            features.addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, Holder.direct(feature));
+        }
         var access = new RegistryAccess.ImmutableRegistryAccess(List.of(registry.freeze()));
-        var features = new BiomeGenerationSettings.PlainBuilder().addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, Holder.direct(feature));
         var forest = Holder.direct(new Biome.BiomeBuilder().hasPrecipitation(true).temperature(.6f).downfall(.6f)
                 .specialEffects(new BiomeSpecialEffects.Builder().fogColor(0).waterColor(0).waterFogColor(0).skyColor(0).build())
                 .mobSpawnSettings(MobSpawnSettings.EMPTY).generationSettings(features.build()).build());
@@ -114,7 +127,11 @@ class PredictionOwnForestsTest {
             @Override RegistryAccess decorationAccess() { return access; }
             @Override List<String> cacheBiomes() { return List.of("test:forest"); }
             @Override Holder<Biome> cacheBiomeHolder(int i) { return forest; }
-            @Override Holder<Biome> noiseBiome(int x, int y, int z) { forests.biomes++; return forest; }
+            @Override Holder<Biome> noiseBiome(int x, int y, int z) {
+                forests.biomes++;
+                if (forests.grassAsks && forests.biomeFails) throw new PredictionBiomeCache.LookupFailure(x, y, z, new IllegalStateException("not now"));
+                return forest;
+            }
             @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("terrain read for a tree"); }
             @Override PredictionOwnForests ownForests() { return forests; }
             @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) {
@@ -141,6 +158,40 @@ class PredictionOwnForestsTest {
 
     private static PlacedFeature spread(Forests forests) {
         return new PlacedFeature(Holder.direct(forests.selector), List.of(new Spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE)));
+    }
+
+    /** A patch in every chunk, where the biome allows it. */
+    private static PlacedFeature grass(Forests forests) {
+        var blade = new ConfiguredFeature<>(Feature.SIMPLE_BLOCK, new SimpleBlockConfiguration(BlockStateProvider.simple(Blocks.SHORT_GRASS)));
+        var patch = new ConfiguredFeature<>(Feature.RANDOM_PATCH, new RandomPatchConfiguration(96, 7, 0, Holder.direct(new PlacedFeature(Holder.direct(blade), List.of()))));
+        return new PlacedFeature(Holder.direct(patch), List.of(InSquarePlacement.spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE_WG), new PlacementModifier() {
+            @Override public Stream<BlockPos> getPositions(PlacementContext context, RandomSource random, BlockPos pos) {
+                forests.grassAsks = true;
+                try { return context.getLevel().getBiome(pos) == null ? Stream.empty() : Stream.of(pos); }
+                finally { forests.grassAsks = false; }
+            }
+            @Override public PlacementModifierType<?> type() { return PlacementModifierType.BIOME_FILTER; }
+        }));
+    }
+
+    @Test void grassWhoseBiomeCannotBeToldForAMomentIsNotForgotten() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var tile = meadow();
+        var ground = new ClientColumnSample[81];
+        Arrays.fill(ground, PredictionVoxelFixtures.sample(GROUND));
+        var forests = new Forests();
+        var everywhere = roots(catalog(forests, spread(forests), Integer.MIN_VALUE, Integer.MIN_VALUE), tile, ground);
+        forests.grass = true;
+        var vegetation = List.of(grass(forests), spread(forests));
+        var expected = roots(catalog(forests, vegetation, Integer.MIN_VALUE, Integer.MIN_VALUE), tile, ground);
+        assertTrue(everywhere.containsAll(expected) && expected.size() < everywhere.size(), expected.size() + " trees between the grass, " + everywhere.size() + " without it");
+
+        var catalog = catalog(forests, vegetation, Integer.MIN_VALUE, Integer.MIN_VALUE);
+        forests.biomeFails = true;
+        assertThrows(PredictionBiomeCache.LookupFailure.class, () -> roots(catalog, tile, ground));
+        forests.biomeFails = false;
+        assertEquals(expected, roots(catalog, tile, ground));
     }
 
     @Test void treesStandWhereTheGeneratorPutsThemExceptInItsWaterAndOnBareGround() {
