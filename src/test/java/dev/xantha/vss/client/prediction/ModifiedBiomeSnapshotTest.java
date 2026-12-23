@@ -52,7 +52,7 @@ class ModifiedBiomeSnapshotTest {
         for (var biome : biomes.holders().toList())
             biome.value().modifiableBiomeInfo().applyBiomeModifiers(biome, modifiers, server);
 
-        var client = ClientWorldgenRegistries.decode(WorldgenRegistrySnapshotTestBridge.encode(server), 
+        var client = ClientWorldgenRegistries.decode(WorldgenRegistrySnapshotTestBridge.encode(server),
                 RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY), List.of())
                 .access().registryOrThrow(Registries.BIOME);
 
