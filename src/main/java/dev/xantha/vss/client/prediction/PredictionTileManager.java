@@ -6477,6 +6477,9 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean reserveForNearby(PredictionTileKey key, boolean surface) {
+        // The small turn holds the kept seat for a quarter of a second at a time. Near work can wait for many minutes,
+        // and until it is done no other turn brings plants to the small tiles beyond its radius.
+        if (smallTurn && firstRingGaps().isEmpty()) return false;
         if (surface && activeFarPreviews.get()==0 && (canopyTurn || key.equals(reclaimAdmissionTarget) && farTemplatePreview(key))) return false;
         if (nearbyDetail(key) || !surface && key.equals(reservedRendererTurn)) return false;
         if (fairGenerationAdmission && !surface && voxyDetail(key)) {

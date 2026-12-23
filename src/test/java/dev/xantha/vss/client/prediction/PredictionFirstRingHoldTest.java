@@ -10,6 +10,7 @@ import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
@@ -558,6 +559,64 @@ class PredictionFirstRingHoldTest {
                 slots.add(slot);
             }
         } finally { for (var slot:slots) slot.close(); }
+    }
+
+    /** What the planner makes of these renderer targets once they have waited longer than a small turn asks for. */
+    private void plan(PredictionTileKey... targets) throws Exception {
+        var pipeline=new PredictionPlanningPipeline(Runnable::run,(dimension,now)->null);
+        set(manager,"planning",pipeline);
+        var since=new HashMap<PredictionTileKey,Long>();
+        for (var key:targets) since.put(key,System.nanoTime()-TimeUnit.SECONDS.toNanos(3));
+        assertTrue(pipeline.details.request(new PredictionVoxyWorkPreparation.Input(manager.layout(),null,
+                (PredictionWorkView)get(manager,"workView"),8,80,8,1000,-64,384,768,0,0,Set.of(targets),Set.of(),Set.of(),Set.of(),
+                new RenderSnapshot(Level.OVERWORLD,manager.layout(),Map.copyOf(residents(manager)),Map.of()),Map.of(),1024,true,
+                Map.of(),Map.of(),Set.of(),(PredictionDecorationRange)get(manager,"decorationRange"),Set.of(),Set.of(),since,
+                PredictionNearPreload.OFF)));
+        invoke(manager,"publishVoxyWork");
+    }
+
+    // Five full grids and a wide preview run, which is every seat but the one that is kept while near work waits.
+    private PredictionTileKey fillAllButTheNearSeat() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
+        set(manager,"previewWorkPending",true);
+        for (int n=0;n<5;n++) assertEquals("QUEUED",offer(bare(at(n%2,3+n/2,4))));
+        var wide=bare(at(-1,3,3)); // 1528 blocks away, in the second ring
+        hint(wide);
+        assertEquals(true,generationTurn());
+        assertEquals(6,((AtomicInteger)get(manager,"activeDetailBuilds")).get());
+        return wide;
+    }
+
+    @Test void overdueSmallPlantsTakeTheNearSeatOnceTheRingIsDone() throws Exception {
+        var wide=fillAllButTheNearSeat();
+        var near=bare(at(0,1,2));
+        var small=bare(at(0,5,2)); // 1272 blocks away
+        plan(near,small);
+        assertEquals(true,generationTurn());
+        assertEquals(Set.of(wide,small),keys(manager,"surfacePending"));
+        assertFalse(keys(manager,"pending").contains(near));
+        assertEquals(true,generationTurn());
+        assertTrue(keys(manager,"pending").contains(near),"near work follows at once");
+    }
+
+    @Test void smallPlantsLeaveTheNearSeatAloneWhileTheRingHasAGap() throws Exception {
+        var wide=fillAllButTheNearSeat();
+        var ring=want(at(-1,1,3));
+        assertEquals("QUEUED",offer(ring));
+        assertEquals("DEFERRED",offer(bare(at(-1,3,4))));
+        var near=bare(at(0,1,2));
+        var small=bare(at(0,5,2));
+        plan(near,small);
+        for (long quiet:new long[]{0,PredictionTileManager.COVERAGE_STALL_NANOS}) {
+            quietFor(quiet);
+            assertEquals(true,generationTurn());
+            assertEquals(Set.of(wide),keys(manager,"surfacePending"),"quiet for "+quiet);
+            drop(near);
+        }
+        drop(ring);
+        planted(ring);
+        assertEquals(true,generationTurn());
+        assertEquals(Set.of(wide,small),keys(manager,"surfacePending"));
     }
 
     // Four level 3 tiles of the first ring, 520 to 733 blocks away.
