@@ -14,6 +14,8 @@ final class PredictionBiomeCache {
     private static final int STRIPES = 16, BUCKETS = 256, WAYS = 16;
     private final Stripe[] stripes = new Stripe[STRIPES];
     private final ThreadLocal<Local> workers = ThreadLocal.withInitial(Local::new);
+    /** Answers for crown snow, which repeats more of them than fit here. Both follow this source. */
+    final PredictionCrownBiomes crowns = new PredictionCrownBiomes();
     private final java.util.concurrent.atomic.LongAdder localHits = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder sharedHits = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder loads = new java.util.concurrent.atomic.LongAdder();
@@ -66,7 +68,7 @@ final class PredictionBiomeCache {
     String diagnostics() {
         return "localHits=" + localHits.sum() + ",sharedHits=" + sharedHits.sum()
                 + ",loads=" + loads.sum() + ",evictions=" + evictions.sum()
-                + ",pageEvictions=0,answerCapacity=" + STRIPES * BUCKETS * WAYS;
+                + ",pageEvictions=0,answerCapacity=" + STRIPES * BUCKETS * WAYS + "," + crowns.diagnostics();
     }
     private static class Points {
         final int[] xs, ys, zs;

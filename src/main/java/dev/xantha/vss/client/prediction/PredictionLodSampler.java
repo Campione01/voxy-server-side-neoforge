@@ -58,6 +58,7 @@ final class PredictionLodSampler extends ClientTerrainSampler {
         Holder<Biome> result = source.biome(x, y, z);
         return result != null ? result : super.noiseBiome(x, y, z);
     }
+    @Override PredictionCrownBiomes crownBiomes() { return null; }
     @Override List<String> cacheBiomes() {
         return sourceBiomes.isEmpty() ? super.cacheBiomes() : sourceBiomeNames;
     }
