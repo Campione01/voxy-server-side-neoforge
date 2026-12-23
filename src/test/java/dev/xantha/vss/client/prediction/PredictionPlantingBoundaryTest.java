@@ -63,8 +63,12 @@ class PredictionPlantingBoundaryTest {
     }
 
     private static Fixture fixture(long seed, Holder<ConfiguredFeature<?,?>> spruce) {
-        var trees = new PlacedFeature(spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(),
+        return fixture(seed, spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(),
                 HeightmapPlacement.onHeightmap(Heightmap.Types.OCEAN_FLOOR), BiomeFilter.biome()));
+    }
+
+    private static Fixture fixture(long seed, Holder<ConfiguredFeature<?,?>> spruce, List<PlacementModifier> placement) {
+        var trees = new PlacedFeature(spruce, placement);
         var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
         Registry.register(registry, ResourceLocation.parse("test:spruce"), trees);
         var access = new RegistryAccess.ImmutableRegistryAccess(List.of(registry.freeze()));
@@ -191,6 +195,39 @@ class PredictionPlantingBoundaryTest {
             assertFalse(session.generate(base.baseX(),base.baseZ(),base.span(),1,false).anchors().isEmpty());
         }
         assertTrue(selector(true).catalog.replaced.isEmpty(), "unsupported features must retain formal placement");
+    }
+
+    @Test void treesWithoutInSquareStandAtTheSameChunkCornersAsOnTheServer() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        long seed = 20261216;
+        var data = fixture(seed, TerrainPredictionFixtures.access().registryOrThrow(Registries.CONFIGURED_FEATURE)
+                .getHolderOrThrow(net.minecraft.data.worldgen.features.TreeFeatures.SPRUCE), List.of(
+                HeightmapPlacement.onHeightmap(Heightmap.Types.MOTION_BLOCKING), RarityFilter.onAverageOnceEvery(3)));
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64,64,
+                Blocks.GRASS_BLOCK.defaultBlockState())), "test:forest"));
+        var base = PredictionFirstPreviewTest.terrain(2,columns);
+        // The game's own draws for feature 0 of the vegetation step, chunk by chunk.
+        var server = new java.util.TreeSet<String>();
+        var random = new WorldgenRandom(new XoroshiroRandomSource(0));
+        for (int z = base.baseZ(); z < base.baseZ()+base.span(); z += 16)
+            for (int x = base.baseX(); x < base.baseX()+base.span(); x += 16) {
+                random.setFeatureSeed(random.setDecorationSeed(seed,x,z), 0,
+                        GenerationStep.Decoration.VEGETAL_DECORATION.ordinal());
+                if (random.nextFloat() < 1f/3) server.add(x + "," + z);
+            }
+        assertFalse(server.isEmpty());
+        var session = data.catalog.session();
+        try (var scope = session.enter(() -> true, k -> false, base)) {
+            session.usePreviewGround();
+            var client = new java.util.TreeSet<String>();
+            for (var root : session.generate(base.baseX(),base.baseZ(),base.span(),1,false).anchors())
+                if (root.x() >= base.baseX() && root.z() >= base.baseZ()
+                        && root.x() < base.baseX()+base.span() && root.z() < base.baseZ()+base.span())
+                    client.add(root.x() + "," + root.z());
+            assertEquals(server, client);
+        }
     }
 
     @Test void changingTheDirtWriteDoesNotRejectPodzol() {

@@ -172,12 +172,15 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         void register(Rule rule, PlacedFeature feature) {
             Integer index = order.get(feature);
             if (index == null) return;
-            boolean square = false, height = false;
+            // Filters and counts never move a site sideways. Without in_square every attempt
+            // stays at the chunk's corner, where the spatial grid would scatter it.
+            boolean square = false, height = false, corner = true;
             for (var modifier : feature.placement()) {
                 if (modifier instanceof InSquarePlacement) square = true;
                 if (modifier instanceof HeightmapPlacement) height = true;
+                else if (!(modifier instanceof PlacementFilter || modifier instanceof RepeatingPlacement)) corner = false;
             }
-            if (square && height) plans.put(rule,new Plan(feature,index,rule.salt()));
+            if (height && (square || corner)) plans.put(rule,new Plan(feature,index,rule.salt()));
         }
     }
 
