@@ -7,12 +7,14 @@ import dev.xantha.vss.client.prediction.PredictionTileManager.*;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.lang.reflect.Proxy;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Full grids wait for the base grids within 1,024 blocks in view and for the first plants from 512 blocks out,
@@ -36,6 +38,9 @@ class PredictionFirstRingHoldTest {
 
     // Blocked workers keep every admitted task in the queue, for the test to run or drop.
     private void open(ResourceKey<Level> dimension,PredictionCpuBudget cpu,int workers) throws Exception {
+        open(dimension,null,cpu,workers);
+    }
+    private void open(ResourceKey<Level> dimension,PredictionDiskCache disk,PredictionCpuBudget cpu,int workers) throws Exception {
         var config = new VSSClientConfig();
         VSSClientConfig.CONFIG = config;
         config.predictionDecorations = true;
@@ -48,7 +53,7 @@ class PredictionFirstRingHoldTest {
             @Override boolean stagedSurface() { return true; }
         };
         manager = new PredictionTileManager(dimension,sampler,new PredictionMemoryBudget(
-                512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1),null,cpu);
+                512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1),disk,cpu);
         set(manager,"layout",VssLodLayout.of(8192,6,true,false));
         set(manager,"workView",PredictionWorkView.of(8,80,8,0,0,1,70,1.6));
         set(manager,"cameraBlockX",8D);
@@ -59,6 +64,10 @@ class PredictionFirstRingHoldTest {
         covered(9);
         ((PredictionDispatch<?>)get(manager,"dispatch")).close();
         pool = (ThreadPoolExecutor)get(manager,"executor");
+        block(pool,workers);
+    }
+
+    private void block(ThreadPoolExecutor pool,int workers) throws Exception {
         pool.setCorePoolSize(1);
         pool.setMaximumPoolSize(workers);
         pool.setCorePoolSize(workers);
@@ -429,6 +438,75 @@ class PredictionFirstRingHoldTest {
         assertEquals(behind,Set.copyOf(order.subList(3,5)));
         assertEquals(waiting,((Deque<PredictionTileKey>)get(manager,"voxyDetailWork")).peekFirst());
         assertEquals(waiting,((Deque<PredictionSchedulePreparation.Request>)get(manager,"preparedWork")).peekFirst().key());
+    }
+
+    private List<PredictionTileKey> nearest(int count,int lod,int band,int fromBlocks) throws Exception {
+        var tiles=new ArrayList<PredictionTileKey>();
+        for (var key:PredictionWorkOrder.closeTiles(Level.OVERWORLD,manager.layout(),lod,8,8,8192))
+            if (band==(int)invoke(manager,"classifyView",key)
+                    && PredictionWorkOrder.distanceSquared(key,manager.layout(),8,8)>=(double)fromBlocks*fromBlocks) tiles.add(key);
+        return tiles.subList(0,count);
+    }
+
+    private void gapsBehindAHundredWaitingGridsComeFirst(boolean renderer) throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
+        var ring=want(at(0,2,3));
+        assertEquals("QUEUED",offer(ring),"full grids wait until it has terrain and plants");
+        var work=new ArrayList<PredictionTileKey>();
+        for (var key:nearest(100,3,PredictionWorkView.VISIBLE,1024)) {
+            assertEquals("DEFERRED",offer(planted(key)));
+            work.add(key);
+        }
+        var gaps=nearest(8,4,PredictionWorkView.VISIBLE,6144);
+        for (var key:gaps) work.add(want(key));
+        if (renderer) queue(work.toArray(PredictionTileKey[]::new));
+        else prepare(work.toArray(PredictionTileKey[]::new));
+        for (var key:nearest(40,2,PredictionWorkView.BUFFER,1024)) hint(bare(key)); // just outside the view
+
+        var admitted=new ArrayList<PredictionTileKey>();
+        for (int n=0;n<14;n++) {
+            assertEquals(true,generationTurn());
+            for (var key:List.copyOf(keys(manager,"pending"))) {
+                if (key.equals(ring)) continue;
+                drop(key);
+                planted(key); // done before the next turn
+                admitted.add(key);
+            }
+        }
+        assertEquals(14,admitted.size());
+        assertTrue(admitted.containsAll(gaps),()->"admitted "+admitted);
+    }
+
+    @Test void gapsBehindWaitingGridsOfTheRendererComeFirst() throws Exception {
+        gapsBehindAHundredWaitingGridsComeFirst(true);
+    }
+
+    @Test void gapsBehindWaitingGridsOfThePlanComeFirst() throws Exception {
+        gapsBehindAHundredWaitingGridsComeFirst(false);
+    }
+
+    @Test void aWaitingGridWithAFinishedCopyOnDiskGoesBeforeHiddenPlants(@TempDir Path directory) throws Exception {
+        var disk=new PredictionDiskCache(directory,1);
+        open(Level.OVERWORLD,disk,PredictionCpuBudget.fixed(8),8);
+        var restores=(ThreadPoolExecutor)get(manager,"cacheExecutor");
+        block(restores,1);
+        assertEquals("QUEUED",offer(want(at(0,2,3))),"full grids wait until it has terrain and plants");
+        var rendered=planted(at(-1,3,4));
+        var planned=planted(at(0,3,4));
+        for (var key:List.of(rendered,planned)) {
+            assertEquals("DEFERRED",offer(key));
+            invoke(disk,"rememberTerrain",PredictionDiskCache.Key.terrain(key.tileX(),key.tileZ(),key.lod()),
+                    new PredictionDiskCache.TerrainHint(64,0));
+        }
+        queue(rendered);
+        prepare(planned);
+        for (var key:nearest(2,2,PredictionWorkView.BUFFER,1024)) hint(bare(key));
+        set(manager,"nextCanopyTurn",(long)get(manager,"generationEnqueues")+3); // only lane 0 offers the plants
+
+        for (int n=0;n<2;n++) assertEquals(true,generationTurn());
+        var restored=new HashSet<PredictionTileKey>();
+        for (var task:restores.getQueue()) restored.add((PredictionTileKey)get(task,"key"));
+        assertEquals(Set.of(rendered,planned),restored);
     }
 
     @Test void aHeldNearGridReservesNoDetailSlot() throws Exception {
