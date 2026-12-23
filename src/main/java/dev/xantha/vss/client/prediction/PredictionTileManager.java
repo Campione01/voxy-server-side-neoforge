@@ -1161,9 +1161,13 @@ public final class PredictionTileManager implements AutoCloseable {
                 && (gridWait==null || !gridWait.parked.containsKey(key));
     }
 
-    // Scans pass over a grid that is still held, instead of taking it through every admission gate again.
-    private boolean stillHeld(PredictionTileKey key) {
-        return (nearUpgrades.contains(key) || outerUpgrades.contains(key)) && holdOuter(key);
+    // Scans pass over a full grid that cannot start now, instead of taking it through every admission gate.
+    // A finished copy on disk needs no seat, so it does not wait here.
+    private boolean passOver(PredictionTileKey key) {
+        boolean held=(nearUpgrades.contains(key) || outerUpgrades.contains(key)) && holdOuter(key);
+        if (!held && !fullGridCapped(key) || cachedUpgrade(key)) return false;
+        seatRefusal(key,held ? PredictionSeatTrace.COVERAGE : PredictionSeatTrace.SLOT);
+        return true;
     }
 
     private void deferOuter(PredictionTileKey key) {
@@ -1225,6 +1229,20 @@ public final class PredictionTileManager implements AutoCloseable {
                 ? Admission.DEFERRED : uncoveredBeforeWide(cx,cz,until);
     }
 
+    // The renderer lanes offer level 3 after every finer grid in view, which can take minutes.
+    private Admission firstRingBase(int cx, int cz, long until) {
+        if (buildFocus!=null || !generationReady || startupCacheActive()) return Admission.DEFERRED;
+        for (var key:firstRingGaps()) {
+            if (System.nanoTime()>=until) break;
+            if (ready.containsKey(key) || pending.contains(key)) continue;
+            var target=missingParent(key);
+            if (pending.contains(target) || !retryReady(target) || captureHandoff.blocked(target)) continue;
+            var result=enqueue(target,cx,cz,false,false);
+            if (result!=Admission.DEFERRED) return result;
+        }
+        return Admission.DEFERRED;
+    }
+
     private Admission repayOuter(int cx, int cz, long until) {
         if (buildFocus!=null || outerUpgrades.isEmpty() && nearUpgrades.isEmpty() || ringWaits() || !roomForFullGrid()
                 || System.nanoTime()>=until || startupCacheActive()) return Admission.DEFERRED;
@@ -1244,6 +1262,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (aged != Admission.DEFERRED) return aged;
         }
         var deferred=new ArrayList<PredictionTileKey>();
+        var waiting=new ArrayList<PredictionTileKey>();
         try {
             for (int checked=0; checked<8 && !voxyDetailWork.isEmpty() && System.nanoTime()<until; checked++) {
                 var key=fairGenerationAdmission ? voxyDetailWork.removeLast() : voxyDetailWork.removeFirst();
@@ -1251,8 +1270,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (pending.contains(key)) { deferred.add(key); continue; }
                 boolean surface=surfaceBuildReady(key) && (!terrainBuildNeeded(key) || farTemplatePreview(key));
                 if (!surface && !terrainBuildNeeded(key)) continue;
-                if (stillHeld(key) && (!surface || horizonKey(key) && activeFarPreviews.get()!=0)) {
-                    deferred.add(key);
+                if ((!surface || horizonKey(key) && activeFarPreviews.get()!=0) && passOver(key)) {
+                    waiting.add(key);
                     checked--;
                     continue;
                 }
@@ -1272,6 +1291,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (fairGenerationAdmission) voxyDetailWork.addFirst(key);
                 else voxyDetailWork.addLast(key);
             }
+            // Waiting full grids use no part of the window, and the first of them takes the next free place.
+            restoreDeferred(voxyDetailWork,waiting,fairGenerationAdmission);
         }
     }
 
@@ -2602,7 +2623,23 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
+    // Whether this turn found work that only lacked a seat.
+    private boolean seatRefused;
+
+    // Reserved turns come due after a number of other admissions. When no other work can start,
+    // that number is never reached and the free seats would stay empty until a long job ends.
+    private void endPacing() {
+        nearGenerationAdmissions=0;
+        nextCanopyTurn=Math.min(nextCanopyTurn,generationEnqueues);
+        nextSecondTurn=Math.min(nextSecondTurn,generationEnqueues);
+        nextRepairTurn=Math.min(nextRepairTurn,generationEnqueues);
+        nextSmallTurn=Math.min(nextSmallTurn,generationEnqueues);
+        nextFlightTurn=Math.min(nextFlightTurn,generationEnqueues);
+        nextGridTurn=Math.min(nextGridTurn,ordinaryTurns);
+    }
+
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
+        seatRefused=false;
         if (!flightWork.isEmpty() && generationEnqueues>=nextFlightTurn) {
             var ahead=admitFlight(cx,cz,until);
             if (ahead!=Admission.DEFERRED) return ahead==Admission.QUEUED;
@@ -2615,6 +2652,8 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         var hole=outerCoverageHole(cx,cz,until);
         if (hole!=Admission.DEFERRED) return hole==Admission.QUEUED;
+        var base=firstRingBase(cx,cz,until);
+        if (base!=Admission.DEFERRED) return base==Admission.QUEUED;
         boolean reserved = activeFarPreviews.get() == 0 && generationEnqueues >= nextCanopyTurn && farTurnDue();
         if (reserved) {
             var far = admitCanopy(cx, cz, until);
@@ -2700,6 +2739,7 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         } finally { fairGenerationAdmission=false; }
+        if (!seatRefused && System.nanoTime()<until) endPacing();
         return false;
     }
 
@@ -2716,7 +2756,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 work.addLast(key);
                 continue;
             }
-            var admission = pending.contains(key) || stillHeld(key) ? Admission.DEFERRED : enqueue(key, cx, cz, false);
+            var admission = pending.contains(key) || passOver(key) ? Admission.DEFERRED : enqueue(key, cx, cz, false);
             if (admission == Admission.CPU_BUSY) {
                 work.addFirst(key);
                 return admission;
@@ -2780,7 +2820,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private Admission servicePreparedCandidates(int cx,int cz,long until) {
-        int count=Math.min(64,preparedWork.size());
+        int size=preparedWork.size(), count=Math.min(64,size);
         var deferred=new ArrayList<PredictionSchedulePreparation.Request>();
         try {
             for(int checked=0;checked<count && System.nanoTime()<until;checked++) {
@@ -2791,6 +2831,11 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (pending.contains(key)) { deferred.add(request); continue; }
                 var target=request.surface() || cachedUpgrade(key) ? key : missingParent(key);
                 if (pending.contains(target)) { deferred.add(request); continue; }
+                if (!request.surface() && passOver(target)) {
+                    deferred.add(request);
+                    count=Math.min(size,count+1);
+                    continue;
+                }
                 var admission=enqueue(target,cx,cz,request.surface());
                 // Admission is not publication: a worker may still yield its
                 // memory/CPU lease. Keep demand until the requested result exists.
@@ -2955,8 +3000,10 @@ public final class PredictionTileManager implements AutoCloseable {
         return Admission.DEFERRED;
     }
 
+    // While full grids wait for the first ring, its previews do not give turns to the other rings either.
     private boolean farTurnDue() {
         return generationEnqueues >= nextFarTurn && coverageEstablished() && workView != null
+                && (ringBest==0 || !ringWaits())
                 && (wideContinuation()!=null || canopyWork.firstInRing(nextFarRing)!=null);
     }
 
@@ -7289,6 +7336,7 @@ public final class PredictionTileManager implements AutoCloseable {
         PredictionCpuBudget.Reservation cpuReservation = cacheOnly ? null
                 : unifiedVoxy ? cpuBudget.tryReserve(urgent) : cpuBudget.tryReserveQueued(urgent, queueLimit);
         if (!cacheOnly && cpuReservation == null) {
+            seatRefused=true;
             detailEvent(key,"cpu-budget");admissionReasons[ADMIT_CPU_BUDGET].increment();
             // Preserve an urgent head across a shared capacity refusal. A refused
             // detail-only lane may still leave a slot for missing coverage.

@@ -315,6 +315,22 @@ class PredictionFirstRingHoldTest {
         take(base);
     }
 
+    @Test void gridsWithoutASeatKeepTheirOrderAndHideNoShortWork() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(3)); // one full grid at a time
+        var work=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(planted(at(x,z,4)));
+        var running=work.getFirst();
+        assertEquals("QUEUED",offer(running));
+        var base=want(at(0,5,2));
+        work.add(base);
+        queue(work.toArray(PredictionTileKey[]::new));
+        assertEquals("QUEUED",rendererLane());
+        drop(base);
+        drop(running);
+        assertEquals("QUEUED",rendererLane());
+        take(work.get(1));
+    }
+
     @Test void aHeldNearGridReservesNoDetailSlot() throws Exception {
         open();
         pool.setMaximumPoolSize(4);
