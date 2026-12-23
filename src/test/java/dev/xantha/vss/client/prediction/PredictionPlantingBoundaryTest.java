@@ -68,16 +68,19 @@ class PredictionPlantingBoundaryTest {
     }
 
     private static Fixture fixture(long seed, Holder<ConfiguredFeature<?,?>> spruce, List<PlacementModifier> placement) {
-        var trees = new PlacedFeature(spruce, placement);
+        return fixture(seed, spruce, new PlacedFeature(spruce, placement));
+    }
+
+    private static Fixture fixture(long seed, Holder<ConfiguredFeature<?,?>> spruce, PlacedFeature... trees) {
         var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
-        Registry.register(registry, ResourceLocation.parse("test:spruce"), trees);
+        for (int i = 0; i < trees.length; i++) Registry.register(registry, ResourceLocation.parse("test:spruce" + i), trees[i]);
         var access = new RegistryAccess.ImmutableRegistryAccess(List.of(registry.freeze()));
         var effects = new BiomeSpecialEffects.Builder().fogColor(0).waterColor(0).waterFogColor(0).skyColor(0).build();
         var plains = Holder.direct(new Biome.BiomeBuilder().hasPrecipitation(true).temperature(.5f).downfall(.5f)
                 .specialEffects(effects).mobSpawnSettings(MobSpawnSettings.EMPTY)
                 .generationSettings(BiomeGenerationSettings.EMPTY).build());
         var settings = new BiomeGenerationSettings.PlainBuilder();
-        settings.addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, Holder.direct(trees));
+        for (var tree : trees) settings.addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, Holder.direct(tree));
         var forest = Holder.direct(new Biome.BiomeBuilder().hasPrecipitation(true).temperature(.3f).downfall(.7f)
                 .specialEffects(effects).mobSpawnSettings(MobSpawnSettings.EMPTY)
                 .generationSettings(settings.build()).build());
@@ -228,6 +231,48 @@ class PredictionPlantingBoundaryTest {
                     client.add(root.x() + "," + root.z());
             assertEquals(server, client);
         }
+    }
+
+    /** Where a forest of two rules plants when a modded predicate of the first one answers no, or throws this. */
+    private static List<BlockPos> besideABrokenRule(RuntimeException failure) {
+        var predicate = new BlockPredicate() {
+            @Override public boolean test(net.minecraft.world.level.WorldGenLevel level, BlockPos pos) {
+                if (failure != null) throw failure;
+                return false;
+            }
+            @Override public net.minecraft.world.level.levelgen.blockpredicates.BlockPredicateType<?> type() {
+                return net.minecraft.world.level.levelgen.blockpredicates.BlockPredicateType.TRUE;
+            }
+        };
+        var spruce = TerrainPredictionFixtures.access().registryOrThrow(Registries.CONFIGURED_FEATURE)
+                .getHolderOrThrow(net.minecraft.data.worldgen.features.TreeFeatures.SPRUCE);
+        var ground = HeightmapPlacement.onHeightmap(Heightmap.Types.OCEAN_FLOOR);
+        var data = fixture(20261216, spruce,
+                new PlacedFeature(spruce, List.of(InSquarePlacement.spread(), ground, BlockPredicateFilter.forPredicate(predicate))),
+                new PlacedFeature(spruce, List.of(CountPlacement.of(12), InSquarePlacement.spread(), ground, BiomeFilter.biome())));
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64,64,
+                Blocks.GRASS_BLOCK.defaultBlockState())), "test:forest"));
+        var base = PredictionFirstPreviewTest.terrain(2,columns);
+        var session = data.catalog.session();
+        try (var scope = session.enter(() -> true, k -> false, base)) {
+            session.usePreviewGround();
+            return session.generate(base.baseX(),base.baseZ(),base.span(),1,false).anchors().stream()
+                    .map(root -> new BlockPos(root.x(),root.y(),root.z())).toList();
+        }
+    }
+
+    @Test void aRuleThatThrowsLosesOnlyItsOwnPlants() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var expected = besideABrokenRule(null);
+        assertFalse(expected.isEmpty());
+        try (var log = new dev.xantha.vss.testutil.VssLogLines()) {
+            assertEquals(expected, besideABrokenRule(new IllegalStateException("broken mod")));
+            assertEquals(1, log.containing("test:spruce0").size(), "one line for a rule that fails in every chunk");
+        }
+        assertThrows(java.util.concurrent.CancellationException.class, () -> besideABrokenRule(new java.util.concurrent.CancellationException()));
+        assertThrows(PredictionWorkDeferred.class, () -> besideABrokenRule(new PredictionWorkDeferred()));
     }
 
     @Test void changingTheDirtWriteDoesNotRejectPodzol() {

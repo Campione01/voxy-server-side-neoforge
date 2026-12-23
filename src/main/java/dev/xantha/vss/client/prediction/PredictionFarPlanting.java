@@ -133,6 +133,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
         final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
         final IdentityHashMap<Biome,Integer> indices = new IdentityHashMap<>();
+        private final Set<PlacedFeature> failed = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
         private final Map<Integer,Plan[]> byBiome = new HashMap<>();
         private final Map<Integer,List<Rule>> grid = new HashMap<>();
 
@@ -273,6 +274,14 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         try {
             visit(rule.feature,origin);
             if (trace!=null) trace.finish();
+        } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred passed) {
+            throw passed;
+        } catch (RuntimeException | LinkageError failure) {
+            // The chunk's other rules seed themselves. What this one planted before it failed is the same every time.
+            if (catalog.failed.add(rule.feature)) {
+                var id = session.context.decorationAccess().registryOrThrow(net.minecraft.core.registries.Registries.PLACED_FEATURE).getKey(rule.feature);
+                dev.xantha.vss.common.VSSLogger.warn("VSS leaves out distant plants of " + id + " where its placement fails", failure);
+            }
         } finally { trace=null; }
     }
 
