@@ -61,6 +61,7 @@ public final class VoxyStorageRun {
 
     /** Injected into WorldEngine.free, which refuses to run with loaded sections, after its storage flush succeeded. */
     public static void flushed(Object storage) {
+        VoxyRealCoveragePersistence.finishWriting(storage);
         synchronized (OPEN) {
             if (!OPEN.remove(storage)) return;
         }
@@ -89,7 +90,8 @@ public final class VoxyStorageRun {
         }
     }
 
-    private static boolean closeObserved(Object storage) {
+    /** Whether {@link #flushed} will be called for this storage. */
+    static boolean closeObserved(Object storage) {
         try {
             Class<?> engine = Class.forName("me.cortex.voxy.common.world.WorldEngine", false, storage.getClass().getClassLoader());
             return Boolean.TRUE.equals(engine.getMethod("vss$storageCloseReady").invoke(null));
