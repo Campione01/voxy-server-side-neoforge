@@ -2549,27 +2549,33 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private long nextSmallTurn;
-    private boolean smallTurn, preferMiddle = true;
-    private final int[] smallCursor = new int[3];
+    private boolean smallTurn, beyondNear, preferMiddle = true;
+    private final int[] smallCursor = new int[4];
     private final AtomicInteger activeSmallPreviews = new AtomicInteger();
 
     // Spend at most one ordinary turn per burst. A stale head never requires
     // a full queue walk. Global CPU refusal keeps its place for the next wake.
     private Admission admitSmall(int cx, int cz, long until) {
         var small = canopyWork.small;
-        for (int pass=0; pass<3; pass++) {
-            int lane = pass==2 || preferMiddle ? pass : 1-pass;
+        // Near work can wait for many minutes and keeps a seat meanwhile. No other turn brings plants to the small
+        // tiles beyond its radius, so once the ring is done a last pass lets them have that seat.
+        boolean beyond = !small.local.isEmpty() && nearbyDetailWaiting() && firstRingGaps().isEmpty();
+        for (int pass=0; pass<(beyond ? 4 : 3); pass++) {
+            int lane = pass==3 ? 1 : pass==2 || preferMiddle ? pass : 1-pass;
+            int cursor = pass==3 ? 3 : lane;
             var turns = lane==0 ? small.middle : lane==1 ? small.local : small.terrain;
             int limit = Math.min(8, turns.size());
             for (int n=0; n<limit && System.nanoTime()<until; n++) {
-                if (smallCursor[lane] >= turns.size()) smallCursor[lane]=0;
-                var turn = turns.get(smallCursor[lane]);
+                if (smallCursor[cursor] >= turns.size()) smallCursor[cursor]=0;
+                var turn = turns.get(smallCursor[cursor]);
                 if (System.nanoTime()-turn.since() < RENDERER_WAIT_NANOS) {
-                    smallCursor[lane]=0;
+                    smallCursor[cursor]=0;
                     break;
                 }
-                smallCursor[lane]++;
+                smallCursor[cursor]++;
                 var key=turn.key();
+                // Asking one of them earlier would refuse it for this whole turn.
+                if (beyond && lane==1 && nearbyDetail(key)==(pass==3)) continue;
                 var tile=ready.get(key);
                 if (tile==null || tile.scopeOnly() || !effectivelyDesired(key) || pending.contains(key)
                         || dirtyTiles.contains(key) || captureHandoff.blocked(key) || !retryReady(key)
@@ -2584,17 +2590,18 @@ public final class PredictionTileManager implements AutoCloseable {
                         || !terrainBuildNeeded(key) || surfaceBuildReady(key)) continue;
                 long before = generationEnqueues;
                 smallTurn=true;
+                beyondNear=pass==3;
                 Admission admission;
                 try { admission=enqueue(key,cx,cz,surface); }
-                finally { smallTurn=false; }
-                if (admission==Admission.CPU_BUSY) { smallCursor[lane]--; return admission; }
+                finally { smallTurn=beyondNear=false; }
+                if (admission==Admission.CPU_BUSY) { smallCursor[cursor]--; return admission; }
                 if (admission==Admission.QUEUED) {
                     if (generationEnqueues!=before) {
                         nextSmallTurn=generationEnqueues+NEAR_WORK_BURST;
                         chargeOrdinary();
                         if (surface) preferMiddle=lane!=0;
                     }
-                    smallCursor[lane]=0;
+                    smallCursor[cursor]=0;
                     return admission;
                 }
             }
@@ -6500,9 +6507,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean reserveForNearby(PredictionTileKey key, boolean surface) {
-        // The small turn holds the kept seat for a quarter of a second at a time. Near work can wait for many minutes,
-        // and until it is done no other turn brings plants to the small tiles beyond its radius.
-        if (smallTurn && firstRingGaps().isEmpty()) return false;
+        if (beyondNear) return false;
         if (surface && activeFarPreviews.get()==0 && (canopyTurn || key.equals(reclaimAdmissionTarget) && farTemplatePreview(key))) return false;
         if (nearbyDetail(key) || !surface && key.equals(reservedRendererTurn)) return false;
         if (fairGenerationAdmission && !surface && voxyDetail(key)) {

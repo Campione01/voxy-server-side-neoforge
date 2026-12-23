@@ -653,6 +653,23 @@ class PredictionFirstRingHoldTest {
         assertEquals(Set.of(wide,small),keys(manager,"surfacePending"));
     }
 
+    @Test void nearerSmallPlantsGoBeforeThoseBeyondTheNearRadius() throws Exception {
+        var wide=fillAllButTheNearSeat();
+        var near=bare(at(0,1,2));
+        var first=bare(at(0,3,2)); // 760 blocks away
+        var second=bare(at(1,3,2)); // 800 blocks away
+        var beyond=bare(at(0,5,2)); // 1272 blocks away
+        plan(near,first,second,beyond);
+        for (var expected:List.of(first,second,beyond)) {
+            set(manager,"nextSmallTurn",0L);
+            set(manager,"nearGenerationAdmissions",0);
+            assertEquals(true,generationTurn());
+            assertEquals(Set.of(wide,expected),keys(manager,"surfacePending"));
+            drop(expected);
+            planted(expected);
+        }
+    }
+
     // Four level 3 tiles of the first ring, 520 to 733 blocks away.
     private Set<PredictionTileKey> previewsAdmitted(int workers) throws Exception {
         open(Level.OVERWORLD,PredictionCpuBudget.fixed(workers),workers);
