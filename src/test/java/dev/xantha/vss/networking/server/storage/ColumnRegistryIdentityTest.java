@@ -2,6 +2,7 @@ package dev.xantha.vss.networking.server.storage;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import dev.xantha.vss.common.processing.EncodedColumnData;
 import dev.xantha.vss.testutil.ColumnFilterFixtures;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
@@ -64,6 +65,15 @@ class ColumnRegistryIdentityTest {
         Collections.swap(states, 1000 + used - 1, 5000);
         assertNotEquals(original, body(body, states));
         assertThrows(RuntimeException.class, () -> body(body, states.subList(0, 900)));
+    }
+
+    @Test void aColumnCarriesItsBodyIdentityFromEncodingToTheWrite() throws Exception {
+        var column = ColumnFilterFixtures.source(3);
+        var encoded = ColumnRegistryIdentity.encode(column, 5L, ColumnFilterFixtures.biomes());
+        long expected = ColumnRegistryIdentity.ofBody(column.sectionBytes(), ColumnFilterFixtures.registries());
+        assertEquals(expected, encoded.bodyIdentity());
+        assertEquals(expected, encoded.withColumnStamp(6L).bodyIdentity());
+        assertNotEquals(EncodedColumnData.NO_BODY_IDENTITY, expected);
     }
 
     private static long body(byte[] body, List<BlockState> states) {

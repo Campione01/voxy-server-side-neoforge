@@ -10,6 +10,7 @@ import dev.xantha.vss.testutil.HighWorldColumnFixtures;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.core.MappedRegistry;
@@ -58,7 +59,7 @@ class PersistentColumnRegistryTest {
         assertTrue(store.writeConfirmed(before, Level.OVERWORLD, column));
         store.flushDirtyIndexesBlocking(before);
 
-        var entries = new ArrayList<>(ColumnFilterFixtures.biomes().entrySet());
+        var entries = inIdOrder();
         entries.removeIf(entry -> entry.getKey().equals(Biomes.PLAINS));
         Collections.reverse(entries);
         int plains = ColumnFilterFixtures.biomes().getId(Biomes.PLAINS);
@@ -104,10 +105,20 @@ class PersistentColumnRegistryTest {
         return server;
     }
 
+    /** The biome of every column here is plains, which gets another id. */
     private static Registry<Biome> reordered() {
-        var entries = new ArrayList<>(ColumnFilterFixtures.biomes().entrySet());
+        var entries = inIdOrder();
         Collections.reverse(entries);
-        return registry(entries);
+        var registry = registry(entries);
+        assertNotEquals(ColumnFilterFixtures.biomes().getId(Biomes.PLAINS), registry.getId(Biomes.PLAINS));
+        return registry;
+    }
+
+    /** entrySet() follows the identity hashes of the keys, so its order differs between launches. */
+    private static ArrayList<Map.Entry<ResourceKey<Biome>, Biome>> inIdOrder() {
+        var entries = new ArrayList<>(ColumnFilterFixtures.biomes().entrySet());
+        entries.sort(Comparator.comparingInt(entry -> ColumnFilterFixtures.biomes().getId(entry.getValue())));
+        return entries;
     }
 
     private static Registry<Biome> registry(List<Map.Entry<ResourceKey<Biome>, Biome>> entries) {

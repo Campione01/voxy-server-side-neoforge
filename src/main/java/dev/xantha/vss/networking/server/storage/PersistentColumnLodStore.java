@@ -38,8 +38,6 @@ public final class PersistentColumnLodStore {
     private static final int FILE_VERSION_CURRENT = 10;
     private static final int INDEX_MAGIC = 0x56535349;
     private static final int INDEX_VERSION_CURRENT = 6;
-    /** In a column file: the names behind its ids could not be told, so only a server with the same ids reads it. */
-    private static final long NO_BODY_IDENTITY = 0L;
     private static final int REGION_SIZE = 32;
     private static final int REGION_SLOT_COUNT = REGION_SIZE * REGION_SIZE;
     private static final int REGION_BITMAP_LONGS = REGION_SLOT_COUNT / Long.SIZE;
@@ -131,23 +129,25 @@ public final class PersistentColumnLodStore {
         }
     }
 
-    private long bodyIdentity(MinecraftServer server, byte[] encodedBytes, int method, int rawSize) {
+    /** Without a value in the file, only a server with the same ids reads it. */
+    private long bodyIdentity(MinecraftServer server, EncodedColumnData column) {
+        if (column.bodyIdentity() != EncodedColumnData.NO_BODY_IDENTITY) return column.bodyIdentity();
         try {
-            long value = ColumnRegistryIdentity.ofBody(decodeStoredBody(encodedBytes, method, rawSize), server.registryAccess());
-            return value == NO_BODY_IDENTITY ? 1L : value;
+            return ColumnRegistryIdentity.ofBody(decodeStoredBody(column.encodedBytes(), column.compression(), column.rawSize()),
+                    server.registryAccess());
         } catch (IOException | RuntimeException failure) {
             if (bodyIdentityFailed.compareAndSet(false, true)) {
                 VSSLogger.warn("VSS column cache: cannot name the blocks of a column; such columns are read again from their "
                         + "chunks whenever the ids change", failure);
             }
-            return NO_BODY_IDENTITY;
+            return EncodedColumnData.NO_BODY_IDENTITY;
         }
     }
 
     /** Whether the ids in the body still mean what they meant when the file was written. */
     private boolean sameMeaning(MinecraftServer server, StoredHeader header, byte[] encodedBytes) {
         if (header.registryIdentity() == registryIdentity(server)) return true;
-        if (header.bodyIdentity() == NO_BODY_IDENTITY) return false;
+        if (header.bodyIdentity() == EncodedColumnData.NO_BODY_IDENTITY) return false;
         try {
             byte[] body = decodeStoredBody(encodedBytes, header.slot().method(), header.slot().rawSize());
             return ColumnRegistryIdentity.ofBody(body, server.registryAccess()) == header.bodyIdentity();
@@ -251,7 +251,7 @@ public final class PersistentColumnLodStore {
                     ColumnFilters.snapshot().isEmpty(),
                     header.sectionYs(),
                     header.sectionLengths(),
-                    header.encodedCrc32c(), new ColumnCoverage(ColumnFilters.snapshot().cacheKey())));
+                    header.encodedCrc32c(), new ColumnCoverage(ColumnFilters.snapshot().cacheKey()), stored.bodyIdentity()));
         } catch (Exception e) {
             misses++;
             deleteQuietly(path);
@@ -337,7 +337,7 @@ public final class PersistentColumnLodStore {
                     out.writeLong(columnData.columnStamp());
                     out.writeBoolean(columnData.completeColumn());
                     out.writeLong(registryIdentity(server));
-                    out.writeLong(bodyIdentity(server, columnData.encodedBytes(), columnData.compression(), columnData.rawSize()));
+                    out.writeLong(bodyIdentity(server, columnData));
                     out.writeInt(columnData.compression());
                     out.writeInt(columnData.rawSize());
                     out.writeInt(columnData.schemaVersion());
