@@ -7,6 +7,7 @@ import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.Holder;
@@ -240,12 +241,17 @@ public class ClientTerrainSampler implements AutoCloseable {
         this.ceilingY = heights.getMaxBuildHeight() - 1;
         this.customSurface = null;
         this.surfaceMaterials = access == null ? null : new ClientSurfaceResolver(generator, randomState,
-                heights, access.registryOrThrow(net.minecraft.core.registries.Registries.BIOME), biomeCache);
+                heights, access.registryOrThrow(net.minecraft.core.registries.Registries.BIOME), biomeCache,
+                registries != null ? registries.noiseLookup()
+                        : access.lookup(net.minecraft.core.registries.Registries.NOISE).orElse(null));
     }
 
     ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         return surfaceMaterials == null ? sample : surfaceMaterials.resolve(sample, x, z, terrain);
     }
+
+    /** Top faces, in blocks, of the solid ground and of the water above it. */
+    record WaterColumn(int groundY, int waterY) { }
 
     ClientColumnSample resolvePreviewSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         return surfaceMaterials == null ? sample : surfaceMaterials.resolvePreview(sample, x, z, terrain);
@@ -577,6 +583,12 @@ public class ClientTerrainSampler implements AutoCloseable {
 
     ClientTerrainSampler decorationContext() { return this; }
 
+    /**
+     * Whether the generator's own hook in ConfiguredFeature.place refuses this feature at a world position. For trees
+     * planted without that call. May wait for the terrain of that place, like exact placement.
+     */
+    boolean refusesFeature(ConfiguredFeature<?, ?> feature, net.minecraft.core.BlockPos origin) { return false; }
+
     ClientColumnSample wallEvidence(int x, int z, ClientColumnSample sample) {
         if (generatorContext() == null || randomStateContext() == null) return sample;
         var column = generatorContext().getBaseColumn(x, z,
@@ -706,6 +718,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         int fluid = !empty && floor < seaLevel && !fluidState.getFluidState().isEmpty()
                 ? (lavaOcean ? 2 : 1) : 0;
         int fluidY = fluid == 0 ? floor : seaLevel;
+        var water = empty ? null : previewWater(x, z, floor, fluidY);
+        if (water != null) {
+            floor = water.groundY();
+            fluid = 1;
+            fluidY = water.waterY();
+        }
         var biome = previewBiome(x, floor - 1, z);
         boolean snow = biome.value().coldEnoughToSnow(new net.minecraft.core.BlockPos(x,
                 fluid == 0 ? floor : fluidY - 1, z));
@@ -719,6 +737,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         return empty || surfaceMaterials == null ? sample
                 : surfaceMaterials.resolvePreview(sample, x, z, this::previewSurfaceY);
     }
+
+    /**
+     * The generator's own water in a preview column whose density ends at groundY and whose sea, if any, ends at fluidY. Null
+     * leaves the column as it is, also when the answer would take a wait: a preview reads what is decided and starts nothing.
+     */
+    WaterColumn previewWater(int x, int z, int groundY, int fluidY) { return null; }
 
     int previewSurfaceY(int x, int z) {
         if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();

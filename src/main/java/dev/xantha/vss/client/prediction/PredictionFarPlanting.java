@@ -212,6 +212,8 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                 ? this::residentBiome : session.context::noiseBiome, BiomeManager.obfuscateSeed(getSeed()));
     }
 
+    @Override public boolean atWorldPositions() { return true; }
+
     // Filtered noiseBiome can load another tile. Keep the seeded quart lookup
     // but read that quart's available surface biome without opening a request.
     private Holder<Biome> residentBiome(int qx, int qy, int qz) {

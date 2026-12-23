@@ -1,11 +1,13 @@
 package dev.xantha.vss.client.prediction;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 
 /** Ensures density and biome queries can see FreeTerraForged's filtered tiles. */
@@ -14,6 +16,10 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private final FreeTerraForgedCells cells;
     private final AutoCloseable runtimeOwner;
     private final FreeTerraForgedWater water;
+    /** Null where previews show no water of the generator's own above the sea. */
+    private final LegacyRtfDecidedCells previewCells;
+    /** Null where the generator has no hook of its own that refuses a feature's place. */
+    private final LegacyRtfFeatureGuard featureGuard;
     private final FreeTerraForgedSurfaceRules previewRules;
     private final FreeTerraForgedSamples exactSamples = new FreeTerraForgedSamples(32768);
     // Neighbouring tiles and their refinement grids revisit these small, surface-only samples.
@@ -39,6 +45,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             cells = context == null ? null : new FreeTerraForgedCells(context);
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
+            previewCells = water != null && water.hydrology() ? LegacyRtfDecidedCells.of(context) : null;
+            featureGuard = context == null ? null : LegacyRtfFeatureGuard.of(context);
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
             dev.xantha.vss.common.VSSLogger.info("VSS FreeTerraForged adapter ready: dimension="
@@ -167,19 +175,45 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         return FreeTerraForgedDensity.coarse(preview, () -> super.waterTintForLod(x,y,z,preview));
     }
 
+    /**
+     * A column whose density ends at groundY and whose sea, if any, ends at fluidY, with the generator's own water up to waterY;
+     * null where that water does not show. A narrow rill replaces both. Its neighbours, and the slope its surface rules read
+     * through the terrain function, keep the density's ground: in RTF's chunk the rill's water stands there, not its bed.
+     */
+    private WaterColumn waterColumn(Object cell, int waterY, int groundY, int fluidY) throws ReflectiveOperationException {
+        int rillY = water.rillGroundY(cell);
+        if (rillY != Integer.MIN_VALUE) return new WaterColumn(rillY, waterY);
+        return waterY > groundY && waterY > fluidY ? new WaterColumn(groundY, waterY) : null;
+    }
+
+    @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) {
+        Object cell = previewCells == null ? null : previewCells.cellAt(x, z);
+        if (cell == null) return null;
+        try {
+            return waterColumn(cell, Math.min(profile().minY() + profile().height(), water.surfaceY(cell)), groundY, fluidY);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("FreeTerraForged preview water sampling failed", failure);
+        }
+    }
+
+    @Override boolean refusesFeature(ConfiguredFeature<?, ?> feature, BlockPos origin) {
+        return featureGuard != null && featureGuard.refuses(feature, origin);
+    }
+
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         if (water != null && !FreeTerraForgedDensity.coarse()) {
             try {
                 Object cell = prepare(x, z);
                 int waterY = cell == null ? Integer.MIN_VALUE : Math.min(
                         profile().minY() + profile().height(), water.surfaceY(cell));
-                if (waterY > sample.surfaceY() && waterY > sample.fluidY()) {
+                var column = cell == null ? null : waterColumn(cell, waterY, sample.surfaceY(), sample.fluidY());
+                if (column != null) {
                     int flags = sample.flags() & ~(ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE);
                     if (noiseBiome(x >> 2, (waterY - 1) >> 2, z >> 2).value().coldEnoughToSnow(
                             new net.minecraft.core.BlockPos(x, waterY - 1, z))) {
                         flags |= ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE;
                     }
-                    sample = new ClientColumnSample(sample.surfaceY(), waterY, sample.biomeIndex(), sample.topBlockIndex(),
+                    sample = new ClientColumnSample(column.groundY(), waterY, sample.biomeIndex(), sample.topBlockIndex(),
                             sample.structureIndex(), sample.treeKind(), sample.treeDensity(), sample.treeHeight(), 1, flags,
                             sample.groundFeatureKind(), sample.underBlockIndex(), sample.deepBlockIndex(),
                             sample.surfaceBottom(), sample.lowerTop(), sample.lowerBottom(), sample.spanFloor());

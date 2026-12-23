@@ -204,6 +204,8 @@ public class FeatureStampLevel implements WorldGenLevel, dev.xantha.vss.client.p
      * through {@code getLevel().getChunkSource().randomState()}; null when the level predicts no generator.
      */
     public net.minecraft.world.level.levelgen.RandomState predictionRandomState() { return null; }
+    /** Whether positions here are the predicted world's. False for a stamp, whose origin stands for any place. */
+    public boolean atWorldPositions() { return false; }
     @Override public long getSeed() { return seed; }
     @Override public boolean isClientSide() { return false; }
     @Override public boolean hasChunk(int x, int z) { return true; }

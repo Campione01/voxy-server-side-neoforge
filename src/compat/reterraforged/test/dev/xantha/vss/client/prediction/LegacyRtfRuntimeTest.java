@@ -212,7 +212,7 @@ class LegacyRtfRuntimeTest {
         return state;
     }
 
-    private static NoiseRouter markedRouter(ClassLoader loader) throws Exception {
+    static NoiseRouter markedRouter(ClassLoader loader) throws Exception {
         String prefix = "raccoonman.reterraforged.world.worldgen.densityfunction.";
         Class<?> field = loader.loadClass(prefix + "CellSampler$Field");
         Object marker = loader.loadClass(prefix + "CellSampler$Marker").getConstructor(field).newInstance(field.getField("HEIGHT").get(null));
@@ -224,7 +224,7 @@ class LegacyRtfRuntimeTest {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static RegistryAccess snapshot(ClassLoader loader, Object preset) throws Exception {
+    static RegistryAccess snapshot(ClassLoader loader, Object preset) throws Exception {
         String prefix = "raccoonman.reterraforged.";
         for (String type : List.of("module.Noises", "domain.Domains", "function.CurveFunctions"))
             loader.loadClass(prefix + "world.worldgen.noise." + type).getMethod("bootstrap").invoke(null);
@@ -289,6 +289,7 @@ class LegacyRtfRuntimeTest {
             assertNotNull(context, "CellSampler markers: a generator context is built");
             contexts.add(context);
             LegacyRtfRuntime.validateRouter(api.stateType, state);
+            assertNull(LegacyRtfDecidedCells.of(context), "previews read no hydrology of a world without a REALISTIC landscape");
 
             Class<?> config = loader.loadClass("raccoonman.reterraforged.config.PerformanceConfig");
             Object defaults = config.getMethod("makeDefault").invoke(null);
