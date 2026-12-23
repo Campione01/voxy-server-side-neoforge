@@ -355,6 +355,7 @@ final class ClientWorldgenProfileDecoder {
     static ClientTerrainSampler decodeJavaSampler(DimensionProfile profile,
             JsonObject generatorRoot, ClientWorldgenRegistries registries, RegistryAccess clientRegistries,
             BiomeSource biomeSource) {
+        BiomeSource unbound = biomeSource;
         biomeSource = dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.wrap(generatorRoot, biomeSource);
         NoiseGeneratorSettings settings = NoiseGeneratorSettings.DIRECT_CODEC
                 .parse(registries.ops(), PredictionSurfacePlan.settings(generatorRoot))
@@ -412,6 +413,10 @@ final class ClientWorldgenProfileDecoder {
             ClientTerrainSampler result = generatorRoot.has("vss_original_stages") ? originalStages(sampler)
                     : registries.hasDensityNamespace("etn") ? new MinecraftColumnTerrainSampler(sampler) : sampler;
             if (ClientSurfaceResolver.seededZoomSurface(generatorRoot)) result.bindSurfaceBiomeZoom(profile.seed());
+            // This runs once more there, with a random state of its own: restore() has bound the wrapped biome source to this one.
+            if (result instanceof FreeTerraForgedTerrainSampler terrain)
+                terrain.prepareProvisional(() -> FreeTerraForgedCompat.withoutHydrology(() ->
+                        decodeJavaSampler(profile, generatorRoot, registries, clientRegistries, unbound)));
             return result;
         } catch (ReflectiveOperationException | RuntimeException | Error failure) {
             if (owner != null) try { owner.close(); }

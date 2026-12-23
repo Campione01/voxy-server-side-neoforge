@@ -83,5 +83,6 @@ final class PredictionSurfaceTerrainSampler extends ClientTerrainSampler {
     @Override SamplingScope terrainRequest(){return source.terrainRequest();}
     @Override boolean interiorTerrain(){return true;}
     @Override ClientTerrainSampler decorationContext(){return source;}
+    @Override ClientTerrainSampler provisional(){return source.provisional();}
     @Override public void close(){surfaces.close();source.close();}
 }

@@ -10,6 +10,8 @@ final class FreeTerraForgedCells implements AutoCloseable {
     private final Object context, cache;
     private final MethodHandle provide, lookup;
     private final boolean tiled;
+    /** Null where cells come from the filtered storage. */
+    private final LegacyRtfLoneCells lone;
     private final java.util.concurrent.atomic.LongAdder storageReads = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder storageNanos = new java.util.concurrent.atomic.LongAdder();
 
@@ -34,6 +36,7 @@ final class FreeTerraForgedCells implements AutoCloseable {
 
     FreeTerraForgedCells(Object context) throws ReflectiveOperationException {
         this.context = context;
+        lone = FreeTerraForgedCompat.leavesOutHydrology(context) ? new LegacyRtfLoneCells(context) : null;
         var handles = MethodHandles.publicLookup();
         var type = context.getClass();
         var loader = type.getClassLoader();
@@ -63,6 +66,7 @@ final class FreeTerraForgedCells implements AutoCloseable {
 
     Object cellAt(int x, int z) {
         try {
+            if (lone != null) return lone.cellAt(x, z);
             long key = (long) (x >> 4) << 32 | (z >> 4) & 0xffffffffL;
             Object storage = tiled ? null : FreeTerraForgedRegions.get(context, key);
             if (storage == null) {
