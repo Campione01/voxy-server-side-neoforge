@@ -152,6 +152,31 @@ class ClientLodPresenceDurabilityTest {
         assertTrue(known(SECOND));
     }
 
+    @Test void leavingForgetsColumnsAnotherModHasNotFinished() throws Exception {
+        Object storage = openStorage();
+        var finished = VoxyIngestTracker.columnUnfinished(PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
+        VoxyIngestTracker.columnUnfinished(PositionUtil.unpackX(SECOND), PositionUtil.unpackZ(SECOND));
+        receive(FIRST);
+        receive(SECOND);
+        VoxyIngestTracker.columnFinished(finished);
+        assertFalse(VoxyIngestTracker.pendingColumn(PositionUtil.unpackX(SECOND), PositionUtil.unpackZ(SECOND)));
+        ClientLodPresenceCache.flush();
+        VoxyStorageRun.flushed(storage); // Voxy restarts inside the world; the open note keeps the session unconfirmed.
+        Object restarted = openStorage();
+        leave();
+        VoxyStorageRun.flushed(restarted);
+        nextGameStart();
+        assertTrue(known(FIRST));
+        assertFalse(known(SECOND));
+
+        storage = openStorage(); // The note ended with its world.
+        receive(SECOND);
+        leave();
+        VoxyStorageRun.flushed(storage);
+        nextGameStart();
+        assertTrue(known(SECOND));
+    }
+
     @Test void aFailedSectionSaveKeepsTheSessionUnconfirmed() throws Exception {
         Object storage = openStorage();
         receive(FIRST);

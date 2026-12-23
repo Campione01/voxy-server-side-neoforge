@@ -22,6 +22,7 @@ public final class VoxyIngestTracker {
     private static final ThreadLocal<WorkerScope> WORKER = new ThreadLocal<>();
     /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
     private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
+    private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
     private static long authorityGeneration;
@@ -172,13 +173,40 @@ public final class VoxyIngestTracker {
     }
 
     /**
-     * Receives, once per world reset, the packed positions of columns Voxy accepted but was not seen to finish. Voxy drops
-     * its queue when it shuts down, so such a column may be incomplete in its storage.
+     * Receives, once per world reset, the packed positions of columns Voxy accepted but was not seen to finish, and of those
+     * with an open {@link UnfinishedColumn}. Voxy drops its queue when it shuts down, so such a column may be incomplete in
+     * its storage.
      */
     public static void onUnsettledColumns(Consumer<long[]> listener) { unsettledListener = listener; }
 
+    /** One owner's note that a received column still lacks sections; see {@link #columnUnfinished}. */
+    public static final class UnfinishedColumn {
+        private final long column;
+        private UnfinishedColumn(long column) { this.column = column; }
+    }
+
+    /**
+     * For a mod that takes a column from VSS but hands some of its sections to Voxy later. VSS counts the column as received
+     * at once. If the note is still open when the client leaves the world, VSS forgets the column and asks for it again next
+     * time. Open the note before the column is reported as accepted. Client side, any thread.
+     *
+     * @param x chunk X
+     * @param z chunk Z
+     * @return never null; close it with {@link #columnFinished}
+     */
+    public static UnfinishedColumn columnUnfinished(int x, int z) {
+        UnfinishedColumn note = new UnfinishedColumn(column(x, z));
+        UNFINISHED.add(note);
+        return note;
+    }
+
+    /** Every section of the column is in Voxy. Null, a second call, and a note from an earlier world do nothing. */
+    public static void columnFinished(UnfinishedColumn note) { if (note != null) UNFINISHED.remove(note); }
+
     /** Takes no lock. COLUMNS first: a reset copies it into UNSETTLED before clearing it. */
-    static boolean hasUnsettledColumns() { return !COLUMNS.isEmpty() || !UNSETTLED.isEmpty(); }
+    static boolean hasUnsettledColumns() {
+        return !COLUMNS.isEmpty() || !UNFINISHED.isEmpty() || !UNSETTLED.isEmpty();
+    }
 
     /** Native local and VSS submissions share the same world-session lifetime. */
     public static void published(Object task) {
@@ -304,6 +332,7 @@ public final class VoxyIngestTracker {
             VoxyRealCoveragePersistence.reset();
         }
         reset();
+        for (UnfinishedColumn note : UNFINISHED) { UNSETTLED.add(note.column); UNFINISHED.remove(note); }
         long[] columns;
         synchronized (LOCK) {
             columns = UNSETTLED.stream().mapToLong(Long::longValue).toArray();
