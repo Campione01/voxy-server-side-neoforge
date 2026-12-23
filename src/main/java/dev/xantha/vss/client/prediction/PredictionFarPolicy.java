@@ -10,6 +10,8 @@ final class PredictionFarPolicy {
     // Wide parents this close fill most of the view. Full grids wait for the terrain of all of them,
     // and for the first plants of those that firstRing puts in ring 1.
     static final int FIRST_RING_BLOCKS=1024;
+    // Ring 1 begins here for a tile of 512 blocks. Finer levels bring the first plants of nearer ones.
+    static final int FIRST_RING_INNER_BLOCKS=512;
 
     static boolean preview(PredictionVoxySource.Tile tile,double cameraX,double cameraZ,int exactRadius,boolean scoped) {
         // Terrain may still be on its first 8x8 grid. Only LODs with a final step <=16 get templates.
@@ -54,7 +56,7 @@ final class PredictionFarPolicy {
         if (distance >= FIRST_RING_BLOCKS*FIRST_RING_BLOCKS) return 2;
         // The wide parent is also the first cover for its far-side children.
         if (visibleFarGap && tile.span() == 512 && distance > DIRECT_BLOCKS * DIRECT_BLOCKS) return 1;
-        return distance >= 512*512 || tile.span() == 1024 ? 1 : 0;
+        return distance >= FIRST_RING_INNER_BLOCKS*FIRST_RING_INNER_BLOCKS || tile.span() == 1024 ? 1 : 0;
     }
 
     static double surfaceDistance(double distanceSquared,PredictionVoxySource.Tile tile,int exactRadius) {

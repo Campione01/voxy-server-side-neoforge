@@ -1044,6 +1044,10 @@ public final class PredictionTileManager implements AutoCloseable {
     // lack terrain, or they lack first plants and are at least 512 blocks away (384 for a parent borrowed for its plants).
     // Nearer ones get their plants from finer levels.
     private List<PredictionTileKey> firstRingGaps = List.of();
+    // The visible level 3 tiles nearer than that which still lack their final grid, nearest first. There are none while
+    // the ring has a gap. The player looks at them until finer levels come. The scans offer those levels first, and ask
+    // these tiles for plants while the ring waits, so no refusal lists them for repayment.
+    private List<PredictionTileKey> standIns = List.of();
     private long firstRingPass = -1;
     // Fewest gaps since full grids began to wait for the ring, 0 while none do.
     private int ringBest;
@@ -1106,13 +1110,23 @@ public final class PredictionTileManager implements AutoCloseable {
                 && !surfaceReady.contains(key) && !failedAt.containsKey(key);
     }
 
+    private boolean inFirstView(PredictionTileKey key) {
+        return effectivelyDesired(key) && !failedAt.containsKey(key) && !scheduledOccluded.contains(key)
+                && !PredictionWorkOrder.scoped(key,layout,buildFocus) && !occludedWork(key)
+                && classifyView(key)==PredictionWorkView.VISIBLE;
+    }
+
     private boolean firstRingGap(PredictionTileKey key) {
-        if (!effectivelyDesired(key) || failedAt.containsKey(key) || scheduledOccluded.contains(key)
-                || PredictionWorkOrder.scoped(key,layout,buildFocus) || occludedWork(key)
-                || classifyView(key)!=PredictionWorkView.VISIBLE) return false;
         // A parent that is only borrowed for its plants shows no terrain of its own.
         if (!ready.containsKey(key)) return voxyDetail(key) || desiredKeys.contains(key);
         return firstPreviewRing(key)==1 && awaitsPlants(key);
+    }
+
+    private boolean standIn(PredictionTileKey key) {
+        return PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)
+                    <(double)PredictionFarPolicy.FIRST_RING_INNER_BLOCKS*PredictionFarPolicy.FIRST_RING_INNER_BLOCKS
+                && voxyDetail(key) && outerFull(key) && !dirtyTiles.contains(key) && !coveredByChildren(key)
+                && !parkedPreviews.containsKey(key); // A new grid would discard its paid regions.
     }
 
     private List<PredictionTileKey> firstRingGaps() {
@@ -1125,10 +1139,15 @@ public final class PredictionTileManager implements AutoCloseable {
     private void refreshFirstRing() {
         firstRingPass=waits.turn();
         var gaps=new ArrayList<PredictionTileKey>();
+        var inside=new ArrayList<PredictionTileKey>();
         if (unifiedVoxy && workView!=null && layout.levelCount()>3 && !dimension.equals(Level.END))
             for (var key:PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,
-                    PredictionFarPolicy.FIRST_RING_BLOCKS)) if (firstRingGap(key)) gaps.add(key);
+                    PredictionFarPolicy.FIRST_RING_BLOCKS)) if (inFirstView(key)) {
+                if (firstRingGap(key)) gaps.add(key);
+                else if (gaps.isEmpty() && standIn(key)) inside.add(key);
+            }
         firstRingGaps=gaps;
+        standIns=gaps.isEmpty() ? inside : List.of();
         trackRing();
     }
 
@@ -1212,8 +1231,12 @@ public final class PredictionTileManager implements AutoCloseable {
                 && !cachedUpgrade(key) && !waits.refused(key,Stage.TERRAIN);
     }
 
-    // The nearest near grid that can start, then the distant ones in the order of their first refusal.
+    // The nearest stand-in that can start, then the nearest near grid, then the distant ones in the order of their
+    // first refusal.
     private PredictionTileKey firstOuter() {
+        if (firstRingGaps().isEmpty()) for (var key:standIns)
+            if (!pending.contains(key) && (gridWait==null || !gridWait.parked.containsKey(key))
+                    && outerFull(key) && outerOpen(key) && canStart(key)) return key;
         PredictionTileKey near=null;
         double closest=Double.MAX_VALUE;
         for (var it=nearUpgrades.iterator(); it.hasNext(); ) {

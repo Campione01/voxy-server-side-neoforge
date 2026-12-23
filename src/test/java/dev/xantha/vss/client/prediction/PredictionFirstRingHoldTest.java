@@ -19,7 +19,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Full grids wait for the base grids within 1,024 blocks in view and for the first plants from 512 blocks out,
- * and always leave two seats for short work.
+ * and always leave two seats for short work. When they need not wait, the level 3 tiles nearer than that go first.
  */
 class PredictionFirstRingHoldTest {
     private static final long MARGIN_NANOS = TimeUnit.SECONDS.toNanos(20);
@@ -215,6 +215,40 @@ class PredictionFirstRingHoldTest {
             keys(manager,"pending").remove(key);
         }
         assertEquals("DEFERRED",rendererLane());
+    }
+
+    @Test void nearStandInsGetTheFirstFullGridsOnceTheRingIsDone() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        var near=bare(at(0,0,4)); // The player stands on it.
+        var distant=bare(at(0,3,4));
+        for (var key:List.of(distant,near)) assertEquals("DEFERRED",offer(key));
+        // 8 and 504 blocks away. No lane has asked for their full grids yet.
+        var closest=bare(at(-1,0,3));
+        var close=planted(at(0,1,3));
+        assertEquals("DEFERRED",rendererLane());
+        planted(ring);
+        for (var key:List.of(closest,close,near,distant)) {
+            assertEquals("QUEUED",rendererLane());
+            take(key).releaseAdmission();
+            keys(manager,"pending").remove(key);
+            residents(manager).put(key,tile(manager.layout(),key,64));
+        }
+        assertEquals("DEFERRED",rendererLane());
+    }
+
+    @Test void nearStandInsDoNotGoFirstWhileTheRingHasAGap() throws Exception {
+        open();
+        bare(at(0,2,3));
+        bare(at(-1,0,3));
+        planted(at(0,1,3));
+        var near=bare(at(0,1,4));
+        assertEquals("DEFERRED",offer(near));
+        assertEquals("DEFERRED",rendererLane());
+        assertEquals(0,manager.pendingCount());
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals("QUEUED",rendererLane());
+        take(near);
     }
 
     @Test void anL3TakesItsOwnPlantsBeforeItsFullGrid() throws Exception {
