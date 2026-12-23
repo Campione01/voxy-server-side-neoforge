@@ -7,6 +7,7 @@ import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.Holder;
@@ -581,6 +582,12 @@ public class ClientTerrainSampler implements AutoCloseable {
     }
 
     ClientTerrainSampler decorationContext() { return this; }
+
+    /**
+     * Whether the generator's own hook in ConfiguredFeature.place refuses this feature at a world position. For trees
+     * planted without that call. May wait for the terrain of that place, like exact placement.
+     */
+    boolean refusesFeature(ConfiguredFeature<?, ?> feature, net.minecraft.core.BlockPos origin) { return false; }
 
     ClientColumnSample wallEvidence(int x, int z, ClientColumnSample sample) {
         if (generatorContext() == null || randomStateContext() == null) return sample;

@@ -2,21 +2,28 @@ package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonParser;
 import com.mojang.datafixers.util.Pair;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
 import dev.xantha.vss.testutil.VoxyMixinHarness;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.zip.ZipFile;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -50,16 +57,44 @@ import org.objectweb.asm.tree.MethodInsnNode;
 @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
 class RtfPreviewNoiseTest {
     private static final String LEVELGEN = "net.minecraft.world.level.levelgen.";
+    static final String RTF_MIXINS = "raccoonman.reterraforged.mixin.";
+    private static final Set<String> FEATURE_MIXINS = Set.of("client.FreeTerraForgedPredictionDecorationMixin",
+            "client.ReTerraForgedPredictionFeatureMixin");
     private static VoxyMixinHarness mixins;
     private static final Map<String, byte[]> MIXED = new LinkedHashMap<>();
 
     @BeforeAll
     static void applyRtfsMixins() throws Exception {
         if (mixins != null) return; // Mixin allows one transformer per JVM; RtfFluvialColumnsTest uses these classes too.
+        var own = new ArrayList<>(List.of("MixinRandomState", "MixinNoiseChunk"));
+        // Hooks of 0.0.9 in the game's features.
+        for (String hook : List.of("MixinConfiguredFeature", "MixinWaterPlantFeature")) if (released(RTF_MIXINS + hook)) own.add(hook);
         mixins = new VoxyMixinHarness(System.getProperty("vss.reTerraForgedJar"), """
                 {"required": true, "package": "raccoonman.reterraforged.mixin", "compatibilityLevel": "JAVA_17",
-                 "mixins": ["MixinRandomState", "MixinNoiseChunk"], "injectors": {"defaultRequire": 1}}""");
-        for (String target : List.of("RandomState", "NoiseChunk")) MIXED.put(LEVELGEN + target, mixins.apply(LEVELGEN + target));
+                 "mixins": %s, "injectors": {"defaultRequire": 1}}""".formatted(new Gson().toJson(own)));
+        mixins.addConfiguration("vss.compat.test.mixins.json", shippedFeatureMixins());
+        mixins.initialize();
+        Class.forName("com.llamalad7.mixinextras.MixinExtrasBootstrap").getMethod("init").invoke(null);
+        for (String target : List.of(LEVELGEN + "RandomState", LEVELGEN + "NoiseChunk", LEVELGEN + "feature.ConfiguredFeature",
+                LEVELGEN + "feature.SeagrassFeature", LEVELGEN + "feature.KelpFeature",
+                "raccoonman.reterraforged.world.worldgen.feature.template.TemplateFeature")) MIXED.put(target, mixins.apply(target));
+    }
+
+    static boolean released(String type) throws IOException {
+        try (var jar = new ZipFile(System.getProperty("vss.reTerraForgedJar"))) {
+            return jar.getEntry(type.replace('.', '/') + ".class") != null;
+        }
+    }
+
+    /** The shipped configuration with only the mixins that adapt RTF's features. */
+    private static String shippedFeatureMixins() throws IOException {
+        var shipped = JsonParser.parseString(Files.readString(Path.of("src/main/resources/vss.compat.mixins.json"))).getAsJsonObject();
+        shipped.remove("mixins");
+        shipped.remove("refmap");
+        var client = new JsonArray();
+        for (var name : shipped.getAsJsonArray("client")) if (FEATURE_MIXINS.contains(name.getAsString())) client.add(name);
+        shipped.add("client", client);
+        return shipped.toString();
     }
 
     /** RTF asks for C2ME once, when NoiseChunk is initialized. */

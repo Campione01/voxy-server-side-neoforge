@@ -1,11 +1,13 @@
 package dev.xantha.vss.client.prediction;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 
 /** Ensures density and biome queries can see FreeTerraForged's filtered tiles. */
@@ -16,6 +18,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private final FreeTerraForgedWater water;
     /** Null where previews show no water of the generator's own above the sea. */
     private final LegacyRtfDecidedCells previewCells;
+    /** Null where the generator has no hook of its own that refuses a feature's place. */
+    private final LegacyRtfFeatureGuard featureGuard;
     private final FreeTerraForgedSurfaceRules previewRules;
     private final FreeTerraForgedSamples exactSamples = new FreeTerraForgedSamples(32768);
     // Neighbouring tiles and their refinement grids revisit these small, surface-only samples.
@@ -42,6 +46,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
             previewCells = water != null && water.hydrology() ? LegacyRtfDecidedCells.of(context) : null;
+            featureGuard = context == null ? null : LegacyRtfFeatureGuard.of(context);
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
             dev.xantha.vss.common.VSSLogger.info("VSS FreeTerraForged adapter ready: dimension="
@@ -189,6 +194,10 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("FreeTerraForged preview water sampling failed", failure);
         }
+    }
+
+    @Override boolean refusesFeature(ConfiguredFeature<?, ?> feature, BlockPos origin) {
+        return featureGuard != null && featureGuard.refuses(feature, origin);
     }
 
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {

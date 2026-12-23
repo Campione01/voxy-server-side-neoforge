@@ -46,7 +46,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 class RtfFluvialColumnsTest {
     @BeforeAll static void applyRtfsMixins() throws Exception { RtfPreviewNoiseTest.applyRtfsMixins(); }
 
-    private static boolean realistic() throws Exception {
+    static boolean realistic() throws Exception {
         try (var jar = new ZipFile(Path.of(System.getProperty("vss.reTerraForgedJar")).toFile())) {
             return jar.getEntry("raccoonman/reterraforged/world/worldgen/surface/fluvial/WaterSurfaceResolver.class") != null;
         }
@@ -67,7 +67,7 @@ class RtfFluvialColumnsTest {
         private static final long SEED = 918273645123L;
         private static final int SEA = 63, MIN_Y = -64, HEIGHT = 384, OWNED = 96;
         /** The compared chunk's corner. */
-        private static final int X0 = 1600, Z0 = -800;
+        static final int X0 = 1600, Z0 = -800;
         private static final int CREEK = 3, PLUNGE = 8, RIVER = 8, RIVER_END = 12, LAKE = 14, LAKE_END = 40;
         private static final int NONE = Integer.MIN_VALUE;
 
@@ -101,7 +101,7 @@ class RtfFluvialColumnsTest {
         private static void set(Object target, String field, Object value) throws Exception { target.getClass().getField(field).set(target, value); }
 
         /** A landscape that owns a square around the chunk and sets every height in it. */
-        private static final class Landscape implements InvocationHandler {
+        static final class Landscape implements InvocationHandler {
             private final Object levels;
             private volatile boolean decided = true;
             /** Reads that would wait for an undecided landmass. */
@@ -160,9 +160,9 @@ class RtfFluvialColumnsTest {
         }
 
         /** The overlay is held here because RTF's registry holds it weakly. */
-        private record World(Object context, Object overlay, Landscape landscape, Supplier<FreeTerraForgedTerrainSampler> samplers) { }
+        record World(Object context, Object overlay, Landscape landscape, Supplier<FreeTerraForgedTerrainSampler> samplers) { }
 
-        private static World open() throws Exception {
+        static World open() throws Exception {
             TerrainPredictionFixtures.bootstrap();
             var loader = Scene.class.getClassLoader();
             Object preset = loader.loadClass("raccoonman.reterraforged.data.worldgen.preset.settings.Presets").getMethod("makeRTFDefault").invoke(null);

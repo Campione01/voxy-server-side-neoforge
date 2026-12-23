@@ -37,7 +37,14 @@ final class PredictionConfiguredFeaturePlacement {
         // ensureCanWrite and constructs the ordinary FeaturePlaceContext.
         // Streams Reflowing 2.16.2 injects a live-ServerLevel lookup into that wrapper. On our
         // isolated level, call the feature itself with the same inputs; do not change real worldgen.
-        return placeDirect(configured, level, generator, random, origin);
+        return !refused(configured, level, origin) && placeDirect(configured, level, generator, random, origin);
+    }
+
+    /** The generator's own veto over a place, for features planted past ConfiguredFeature.place where it hooks in. */
+    static boolean refused(ConfiguredFeature<?, ?> configured, WorldGenLevel level, BlockPos origin) {
+        if (!(level instanceof FeatureStampLevel stamp) || !stamp.atWorldPositions()) return false;
+        var context = stamp.predictionContext();
+        return context != null && context.refusesFeature(configured, origin);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

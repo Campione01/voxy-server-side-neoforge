@@ -44,6 +44,7 @@
     "client.FreeTerraForgedPredictionOreMixin",
     "client.FreeTerraForgedPredictionDimensionMixin",
     "client.FreeTerraForgedPredictionDecorationMixin",
+    "client.ReTerraForgedPredictionFeatureMixin",
     "client.UltraTerraForgedPredictionTasksMixin",
     "client.UltraTerraForgedPredictionTileCacheMixin",
     "client.SurfaceRulesContextAccessor",
