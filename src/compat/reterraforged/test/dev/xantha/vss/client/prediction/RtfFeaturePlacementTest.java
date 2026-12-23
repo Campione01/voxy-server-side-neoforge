@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
@@ -35,6 +36,9 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 
 /**
  * Features of the game as VSS predicts them under ReTerraForged's own feature mixins and VSS's shipped adaptation of them, with
@@ -43,6 +47,17 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
 class RtfFeaturePlacementTest {
     @BeforeAll static void applyRtfsMixins() throws Exception { RtfPreviewNoiseTest.applyRtfsMixins(); }
+
+    @Test void onlyTheReleaseWithHooksHasItsFeaturesAdapted() throws Exception {
+        for (String feature : RtfPreviewNoiseTest.HOOKED_FEATURES) {
+            var node = new ClassNode();
+            new ClassReader(RtfPreviewNoiseTest.MIXED.get(RtfPreviewNoiseTest.LEVELGEN + "feature." + feature)).accept(node, 0);
+            var calls = new TreeSet<String>();
+            for (var method : node.methods) for (var instruction : method.instructions)
+                if (instruction instanceof MethodInsnNode call && (call.name.equals("positionState") || call.name.equals("getLevel"))) calls.add(call.name);
+            assertEquals(RtfFluvialColumnsTest.realistic() ? Set.of("positionState") : Set.of(), calls, feature);
+        }
+    }
 
     @Test void aForestGrowsNearAndFar() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "forest", false); }
 

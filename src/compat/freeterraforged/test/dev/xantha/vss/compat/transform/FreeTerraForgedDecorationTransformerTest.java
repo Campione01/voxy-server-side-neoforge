@@ -29,7 +29,7 @@ class FreeTerraForgedDecorationTransformerTest {
                     riverReads++;
                     assertEquals(1, java.util.stream.StreamSupport.stream(river.get().instructions.spliterator(), false)
                             .filter(i -> i instanceof MethodInsnNode c && c.owner.endsWith("/FreeTerraForgedDecorationContext")
-                                    && c.name.equals("randomState")).count());
+                                    && c.name.equals("positionState")).count());
                 }
                 assertEquals(river.isPresent() ? 2 : 1, replaced, node.name);
                 assertEquals(0, FreeTerraForgedDecorationTransformer.instrument(node), "adaptation is idempotent");

@@ -56,12 +56,13 @@ import org.objectweb.asm.tree.MethodInsnNode;
  */
 @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
 class RtfPreviewNoiseTest {
-    private static final String LEVELGEN = "net.minecraft.world.level.levelgen.";
+    static final String LEVELGEN = "net.minecraft.world.level.levelgen.";
     static final String RTF_MIXINS = "raccoonman.reterraforged.mixin.";
+    static final List<String> HOOKED_FEATURES = List.of("ConfiguredFeature", "SeagrassFeature", "KelpFeature");
     private static final Set<String> FEATURE_MIXINS = Set.of("client.FreeTerraForgedPredictionDecorationMixin",
             "client.ReTerraForgedPredictionFeatureMixin");
     private static VoxyMixinHarness mixins;
-    private static final Map<String, byte[]> MIXED = new LinkedHashMap<>();
+    static final Map<String, byte[]> MIXED = new LinkedHashMap<>();
 
     @BeforeAll
     static void applyRtfsMixins() throws Exception {
@@ -75,9 +76,10 @@ class RtfPreviewNoiseTest {
         mixins.addConfiguration("vss.compat.test.mixins.json", shippedFeatureMixins());
         mixins.initialize();
         Class.forName("com.llamalad7.mixinextras.MixinExtrasBootstrap").getMethod("init").invoke(null);
-        for (String target : List.of(LEVELGEN + "RandomState", LEVELGEN + "NoiseChunk", LEVELGEN + "feature.ConfiguredFeature",
-                LEVELGEN + "feature.SeagrassFeature", LEVELGEN + "feature.KelpFeature",
-                "raccoonman.reterraforged.world.worldgen.feature.template.TemplateFeature")) MIXED.put(target, mixins.apply(target));
+        var targets = new ArrayList<>(List.of(LEVELGEN + "RandomState", LEVELGEN + "NoiseChunk",
+                "raccoonman.reterraforged.world.worldgen.feature.template.TemplateFeature"));
+        for (String feature : HOOKED_FEATURES) targets.add(LEVELGEN + "feature." + feature);
+        for (String target : targets) MIXED.put(target, mixins.apply(target));
     }
 
     static boolean released(String type) throws IOException {
