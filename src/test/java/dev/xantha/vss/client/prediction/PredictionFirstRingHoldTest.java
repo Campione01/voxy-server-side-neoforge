@@ -409,6 +409,32 @@ class PredictionFirstRingHoldTest {
         take(base);
     }
 
+    @Test void theRingRepairsItsDirtyTilesOneAtATimeAfterItsMissingGrids() throws Exception {
+        open();
+        // With templates only, a tile on cells of 16 blocks can still take its preview. The lane for coarse repairs
+        // leaves it alone.
+        set(manager,"nearPreload",new PredictionNearPreload(0,0,16));
+        assertEquals(true,invoke(manager,"templatesOnly"));
+        var missing=want(at(0,2,3)); // 1016 blocks away
+        // 713 and 724 blocks away, still without plants.
+        var first=at(1,1,3);
+        var second=at(-2,1,3);
+        for (var key:List.of(first,second)) {
+            residents(manager).put(want(key),tile(manager.layout(),key,32));
+            keys(manager,"dirtyTiles").add(key);
+        }
+        var fine=bare(at(0,5,2)); // 1272 blocks away
+        queue(fine);
+        for (var key:List.of(missing,first,fine)) {
+            assertEquals(true,generationTurn());
+            take(key);
+        }
+        keys(manager,"dirtyTiles").remove(first);
+        keys(manager,"pending").remove(first);
+        assertEquals(true,generationTurn());
+        take(second);
+    }
+
     @Test void heldGridsDoNotUseUpTheScanWindow() throws Exception {
         open();
         covered(8);

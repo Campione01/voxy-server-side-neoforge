@@ -1314,6 +1314,21 @@ public final class PredictionTileManager implements AutoCloseable {
             var result=enqueue(target,cx,cz,false,false);
             if (result!=Admission.DEFERRED) return result;
         }
+        return firstRingRepair(cx,cz,until);
+    }
+
+    // First plants only start on current ground, so the ring waits for these repairs as well. One at a time, because
+    // captures can make the whole ring dirty again and again while its previews need the seats.
+    private Admission firstRingRepair(int cx, int cz, long until) {
+        for (var key:firstRingGaps())
+            if (ready.containsKey(key) && pending.contains(key) && !surfacePending.contains(key)) return Admission.DEFERRED;
+        for (var key:firstRingGaps()) {
+            if (System.nanoTime()>=until) break;
+            if (!ready.containsKey(key) || !dirtyTiles.contains(key) || pending.contains(key)
+                    || !retryReady(key) || captureHandoff.blocked(key)) continue;
+            var result=enqueue(key,cx,cz,false,false);
+            if (result!=Admission.DEFERRED) return result;
+        }
         return Admission.DEFERRED;
     }
 
