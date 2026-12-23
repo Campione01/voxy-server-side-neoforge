@@ -58,9 +58,10 @@ class RtfWaterIceTest {
 
     static final class Scene {
         private static final String WORLD = "raccoonman.reterraforged.world.worldgen.";
-        private static final long SEED = 918273645123L;
-        private static final int SEA = 63, MIN_Y = -64, HEIGHT = 384, OWNED = 96, LAND = 180, WATER = 179, SEABED = 40;
-        private static final int X0 = 1600, Z0 = -800;
+        static final long SEED = 918273645123L;
+        static final int SEA = 63, MIN_Y = -64, HEIGHT = 384, OWNED = 96;
+        private static final int LAND = 180, WATER = 179, SEABED = 40;
+        static final int X0 = 1600, Z0 = -800;
         /** Biomes change from snowy plains to windswept hills at this column. */
         private static final int HILLS = 8;
 
@@ -81,7 +82,7 @@ class RtfWaterIceTest {
             int ground() { return this == SEA ? SEABED : this == RIVER || this == LAKE || this == LAKE_IN_WARM_LAND ? WATER - 3 : Scene.LAND; }
         }
 
-        private static Class<?> type(String name) throws ClassNotFoundException { return Class.forName(WORLD + name); }
+        static Class<?> type(String name) throws ClassNotFoundException { return Class.forName(WORLD + name); }
 
         private static Object call(Class<?> owner, Object target, String name, Object... arguments) throws Exception {
             for (Method method : owner.getMethods()) {
@@ -143,7 +144,7 @@ class RtfWaterIceTest {
             }
         }
 
-        private static final class Bands extends BiomeSource {
+        static final class Bands extends BiomeSource {
             @Override protected MapCodec<? extends BiomeSource> codec() { return MapCodec.unit(this); }
             @Override protected Stream<Holder<Biome>> collectPossibleBiomes() { return Stream.of(biome(Biomes.SNOWY_PLAINS), biome(Biomes.WINDSWEPT_HILLS)); }
             @Override public Holder<Biome> getNoiseBiome(int x, int y, int z, Climate.Sampler climate) {
@@ -162,10 +163,16 @@ class RtfWaterIceTest {
             return new NoiseRouter(cell, cell, cell, cell, cell, cell, cell, cell, cell, cell, depth, depth, cell, cell, cell);
         }
 
-        /** The overlay is held here because RTF's registry holds it weakly. */
+        static final DimensionProfile PROFILE = new DimensionProfile(ResourceLocation.withDefaultNamespace("overworld"), SEED, MIN_Y, HEIGHT, "noise",
+                "minecraft:overworld", 1);
+
+        /** RTF's settings of a world, and the hydrology a level of this process has registered for it: the test landscape, or null. */
+        record Rtf(Object preset, Object overlay, NoiseGeneratorSettings settings) { }
+
+        /** The overlay must be held as long as it is read because RTF's registry holds it weakly. */
         private record World(Object context, Object overlay, RandomState state, FreeTerraForgedTerrainSampler sampler) { }
 
-        private static World open(boolean realistic) throws Exception {
+        static Rtf rtf(boolean realistic) throws Exception {
             TerrainPredictionFixtures.bootstrap();
             FarVanillaTags.bootstrap();
             var loader = Scene.class.getClassLoader();
@@ -184,17 +191,23 @@ class RtfWaterIceTest {
                 registry.getMethod("register", overlayType, long.class, String.class, preset.getClass(), Object.class)
                         .invoke(registry.getMethod("global").invoke(null), overlay, SEED, "minecraft:overworld", preset, null);
             }
-            var rtf = LegacyRtfRuntimeTest.snapshot(loader, preset);
-            var vanilla = TerrainPredictionFixtures.access();
             var base = TerrainPredictionFixtures.noise().generatorSettings().value();
-            var settings = new NoiseGeneratorSettings(base.noiseSettings(), base.defaultBlock(), base.defaultFluid(), router(resolution), base.surfaceRule(),
-                    base.spawnTarget(), SEA, base.disableMobGeneration(), base.isAquifersEnabled(), base.oreVeinsEnabled(), base.useLegacyRandomSource());
-            var state = FreeTerraForgedCompat.create(true, true, rtf, "reterraforged", settings, true,
-                    () -> RandomState.create(settings, vanilla.lookupOrThrow(Registries.NOISE), SEED));
-            Object context = Class.forName(LegacyRtfRuntime.STATE).getMethod("generatorContext").invoke(state);
-            var profile = new DimensionProfile(ResourceLocation.withDefaultNamespace("overworld"), SEED, MIN_Y, HEIGHT, "noise", "minecraft:overworld", 1);
-            return new World(context, overlay, state, new FreeTerraForgedTerrainSampler(profile, new NoiseBasedChunkGenerator(new Bands(), Holder.direct(settings)),
-                    state, LevelHeightAccessor.create(MIN_Y, HEIGHT), null, vanilla));
+            return new Rtf(preset, overlay, new NoiseGeneratorSettings(base.noiseSettings(), base.defaultBlock(), base.defaultFluid(), router(resolution),
+                    base.surfaceRule(), base.spawnTarget(), SEA, base.disableMobGeneration(), base.isAquifersEnabled(), base.oreVeinsEnabled(),
+                    base.useLegacyRandomSource()));
+        }
+
+        private static World open(boolean realistic) throws Exception {
+            var rtf = rtf(realistic);
+            var vanilla = TerrainPredictionFixtures.access();
+            var state = FreeTerraForgedCompat.create(true, true, LegacyRtfRuntimeTest.snapshot(Scene.class.getClassLoader(), rtf.preset), "reterraforged",
+                    rtf.settings, true, () -> RandomState.create(rtf.settings, vanilla.lookupOrThrow(Registries.NOISE), SEED));
+            return new World(context(state), rtf.overlay, state, new FreeTerraForgedTerrainSampler(PROFILE,
+                    new NoiseBasedChunkGenerator(new Bands(), Holder.direct(rtf.settings)), state, LevelHeightAccessor.create(MIN_Y, HEIGHT), null, vanilla));
+        }
+
+        static Object context(RandomState state) throws Exception {
+            return Class.forName(LegacyRtfRuntime.STATE).getMethod("generatorContext").invoke(state);
         }
 
         /** The chunk as the noise stage leaves it, without the sea. */

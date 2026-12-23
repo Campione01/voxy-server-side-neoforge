@@ -590,6 +590,23 @@ public class ClientTerrainSampler implements AutoCloseable {
     ClientTerrainSampler decorationContext() { return this; }
 
     /**
+     * A sampler of the same world that leaves out what the generator decides only as time goes on, such as rivers, and so never
+     * puts a reader off. Its columns are for display until the right ones can be read. It shares no sampled state with this
+     * sampler, which owns and closes it. Any worker may call this.
+     *
+     * @return null where the generator decides nothing later, and where that sampler could not be built
+     * @throws PredictionWorkDeferred while it is being built
+     */
+    ClientTerrainSampler provisional() { return null; }
+
+    /**
+     * Whether everything that {@link #provisional} leaves out is known in a rectangle of blocks, edges included, so that columns
+     * there can be read without being put off. It may be forgotten again before they are. Asks the generator for nothing and does
+     * not wait. Any worker may call this.
+     */
+    boolean decided(int minX, int minZ, int maxX, int maxZ) { return true; }
+
+    /**
      * Whether the generator's own hook in ConfiguredFeature.place refuses this feature at a world position. For trees
      * planted without that call. May wait for the terrain of that place, like exact placement.
      */

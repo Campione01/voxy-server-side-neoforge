@@ -37,6 +37,10 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private volatile FreeTerraForgedExterior exterior;
     private LegacyRtfErosion erosion;
     private boolean erosionBound;
+    private final boolean decidesLater;
+    /** What {@link #provisional} answers with. Guarded by this, like the flag below. */
+    private ClientTerrainSampler provisional;
+    private boolean provisionalPending;
     private volatile boolean closed;
 
     FreeTerraForgedTerrainSampler(DimensionProfile profile, NoiseBasedChunkGenerator generator,
@@ -55,6 +59,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
                     FreeTerraForgedCompat.variant(randomState));
             Object context = api.context.invoke(randomState);
             cells = context == null ? null : new FreeTerraForgedCells(context);
+            decidesLater = context != null && FreeTerraForgedCompat.decidesLater(context);
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
             previewCells = water != null && water.hydrology() ? LegacyRtfDecidedCells.of(context) : null;
@@ -69,6 +74,49 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("FreeTerraForged filtered tile API unavailable", failure);
         }
+    }
+
+    /**
+     * Has a thread of its own build what {@link #provisional} returns, if this generator decides terrain as time goes on. That
+     * takes as long as building this sampler did, so nobody waits for it. This sampler closes the result.
+     */
+    void prepareProvisional(java.util.function.Supplier<ClientTerrainSampler> factory) {
+        synchronized (this) {
+            if (!decidesLater || closed || provisionalPending || provisional != null) return;
+            provisionalPending = true;
+        }
+        var thread = new Thread(() -> buildProvisional(factory), "vss-provisional-terrain");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        thread.start();
+    }
+
+    private void buildProvisional(java.util.function.Supplier<ClientTerrainSampler> factory) {
+        ClientTerrainSampler built = null;
+        try {
+            built = factory.get();
+        } catch (RuntimeException | Error failure) {
+            dev.xantha.vss.common.VSSLogger.warn("Predicted terrain of " + profile().dimension() + " stays empty where ReTerraForged has "
+                    + "not decided its rivers and lakes: its sampler without them could not be built", failure);
+        }
+        synchronized (this) {
+            provisionalPending = false;
+            if (!closed) {
+                provisional = built;
+                return;
+            }
+        }
+        if (built != null) built.close();
+    }
+
+    @Override synchronized ClientTerrainSampler provisional() {
+        if (closed) throw new java.util.concurrent.CancellationException();
+        if (provisionalPending) throw new PredictionWorkDeferred();
+        return provisional;
+    }
+
+    @Override boolean decided(int minX, int minZ, int maxX, int maxZ) {
+        return previewCells == null || previewCells.decided(minX, minZ, maxX, maxZ);
     }
 
     private Object prepare(int blockX, int blockZ) {
@@ -283,12 +331,15 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     }
 
     @Override public void close() {
+        ClientTerrainSampler companion;
         synchronized (this) {
             closed = true;
+            companion = provisional;
+            provisional = null;
             exactSamples.close(); previewSamples.close();
             if (exterior != null) exterior.close();
         }
-        try {
+        try (companion) {
             if (runtimeOwner != null) runtimeOwner.close();
             else if (cells != null) cells.close();
         }

@@ -42,6 +42,8 @@ final class LegacyRtfRuntime {
             ResourceLocation.parse("reterraforged:additional_noise_router_functions"));
     static final ResourceKey<DensityFunction> UNIQUENESS = ResourceKey.create(Registries.DENSITY_FUNCTION,
             ResourceLocation.parse("terrablender:uniqueness"));
+    /** Set while a state is initialized whose context leaves out the rivers and lakes RTF decides as time goes on. */
+    static final ThreadLocal<Boolean> WITHOUT_HYDROLOGY = new ThreadLocal<>();
 
     private LegacyRtfRuntime() { }
 
@@ -125,8 +127,11 @@ final class LegacyRtfRuntime {
                 int tileSize = (int) invoke(config, read, "tileSize");
                 int batchCount = (int) invoke(config, read, "batchCount");
                 boolean queue = (int) invoke(load(loader, "concurrent.ThreadPools"), null, "availableProcessors") > 4;
-                Object context = generatorContext(load(loader, "world.worldgen.GeneratorContext"), preset, noises, (int) seed, tileSize, batchCount, queue);
-                String hydrology = hydrology(context, preset);
+                Class<?> type = load(loader, "world.worldgen.GeneratorContext");
+                boolean dry = Boolean.TRUE.equals(WITHOUT_HYDROLOGY.get());
+                Object context = dry ? dryContext(type, preset, noises, (int) seed, tileSize, batchCount, queue)
+                        : generatorContext(type, preset, noises, (int) seed, tileSize, batchCount, queue);
+                String hydrology = dry ? "left out" : hydrology(context, preset);
                 VSSLogger.info("Legacy RTF prediction context: seedInt=" + (int) seed + ", tileSize=" + tileSize
                         + ", batchCount=" + batchCount + ", queue=" + queue + ", hydrology=" + hydrology);
                 if (hydrology.equals(HYDROLOGY_WITHOUT_OVERLAY)) VSSLogger.warn("This world has RTF's REALISTIC hydrology, but no level of this game "
@@ -186,6 +191,37 @@ final class LegacyRtfRuntime {
             return factory.invoke(null, preset, noises, seed, tileSize, batchCount, queue);
         } catch (ReflectiveOperationException failure) {
             throw LegacyRtfInitialization.failure("RTF generator context could not be built: " + cause(failure));
+        }
+    }
+
+    /** A context of its own for the same world without its rivers and lakes. RTF shares the samples of a context between all threads. */
+    private static Object dryContext(Class<?> context, Object preset, Object noises, int seed, int tileSize, int batchCount, boolean queue) {
+        Object overlay = LegacyRtfDryOverlay.create(load(context.getClassLoader(), "world.worldgen.cell.fluvial.FluvialOverlay"));
+        return invoke(context, null, "makeBackground", preset, noises, seed, tileSize, batchCount, queue, overlay);
+    }
+
+    /** Whether the context was built {@link #WITHOUT_HYDROLOGY}. */
+    static boolean leavesOutHydrology(Object context) { return LegacyRtfDryOverlay.isDry(overlay(context)); }
+
+    /** Whether rivers and lakes of the context can still be undecided when they are read. */
+    static boolean decidesLater(Object context) {
+        Object overlay = overlay(context);
+        if (overlay == null) return false;
+        try {
+            return Class.forName(PREFIX + "world.worldgen.cell.fluvial.FluvialOverlay$Lazy", false, context.getClass().getClassLoader()).isInstance(overlay);
+        } catch (ClassNotFoundException decidedAtOnce) {
+            return false;
+        }
+    }
+
+    /** Null before RTF 0.0.9, with REALISTIC off, and where no level of this process holds the world's hydrology. */
+    private static Object overlay(Object context) {
+        try {
+            return context.getClass().getMethod("fluvialOverlay").invoke(context);
+        } catch (NoSuchMethodException earlierRelease) {
+            return null;
+        } catch (ReflectiveOperationException failure) {
+            throw LegacyRtfInitialization.failure("RTF's hydrology cannot be read: " + cause(failure));
         }
     }
 

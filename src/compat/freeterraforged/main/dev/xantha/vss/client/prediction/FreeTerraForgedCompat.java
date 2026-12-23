@@ -82,6 +82,15 @@ final class FreeTerraForgedCompat {
         }
     }
 
+    /** Runs an action whose ReTerraForged contexts leave out the rivers and lakes that ReTerraForged decides as time goes on. */
+    static <T> T withoutHydrology(Supplier<T> action) { return scoped(LegacyRtfRuntime.WITHOUT_HYDROLOGY, true, action); }
+
+    /** Whether a generator context was built inside {@link #withoutHydrology}. */
+    static boolean leavesOutHydrology(Object context) { return LegacyRtfRuntime.leavesOutHydrology(context); }
+
+    /** Whether terrain of a generator context can still be undecided when it is read. */
+    static boolean decidesLater(Object context) { return LegacyRtfRuntime.decidesLater(context); }
+
     static void copyClimateContext(Object source, Object target) {
         for (Class<?> api : source.getClass().getInterfaces()) {
             if (api.getName().equals(FreeTerraForgedVariant.CURRENT.worldgenClass("biome.FTFClimateSampler"))

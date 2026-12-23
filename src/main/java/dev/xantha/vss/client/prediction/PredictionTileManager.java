@@ -704,7 +704,10 @@ public final class PredictionTileManager implements AutoCloseable {
     // Native coverage leaves can be the displayed terrain before the renderer
     // requests a finer grid. Only an active, visible first preview can use them.
     private boolean previewDemand(PredictionTileKey key) {
-        return (voxyDetail(key) || unifiedVoxy && coverageEstablished()
+        // A provisional tile gets no plants, so nothing may wait for them.
+        var tile = ready.get(key);
+        return tile != null && tile.data().provisional == null
+                && (voxyDetail(key) || unifiedVoxy && coverageEstablished()
                 && (borrowed(key) || ordinaryTargets.containsKey(key) && desiredKeys.contains(key))
                 && firstPreviewRing(key) != 0) && farTemplatePreview(key);
     }
@@ -738,7 +741,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 || !(surfaceDesired.contains(key) || voxyDetail(key))) return false;
         var raw = tile.data().voxyTile;
         return raw != null && !raw.surfaceComplete() && !raw.approximateDecorations()
-                && !raw.hasVegetation() && PredictionSurfaceRefinement.pending(tile);
+                && !raw.hasVegetation() && tile.data().provisional == null && PredictionSurfaceRefinement.pending(tile);
     }
 
     // Park only a continuation and its own resident charge, never a base tile
@@ -3101,6 +3104,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final AtomicLong failedTiles = new AtomicLong();
     private final AtomicLong contentionDeferrals = new AtomicLong();
     private final AtomicLong inputDeferrals = new AtomicLong();
+    private final PredictionProvisionalTerrain provisionalTerrain = new PredictionProvisionalTerrain();
     private final AtomicLong captureCancelledBuilds = new AtomicLong();
     private final AtomicLong ignoredCaptureInvalidations = new AtomicLong();
     private final PredictionCaptureRefresh captureRefresh = new PredictionCaptureRefresh();
@@ -4379,7 +4383,8 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!decorationAllowed(key)) return false;
         PredictionTile tile = ready.get(key);
         if (tile!=null && tile.spacingBlocks()>16 && farRegion(key) && !farTemplatePreview(key)) return false;
-        boolean terrainReady = tile != null && tile.data().voxyTile != null
+        // Plants are placed by the generator's own terrain, which is what a provisional tile lacks.
+        boolean terrainReady = tile != null && tile.data().voxyTile != null && tile.data().provisional == null
                 && (!PredictionSurfaceRefinement.pending(tile) || farTemplatePreview(key));
         return (surfaceDesired.contains(key) || voxyDetailSurface(key) || previewDemand(key) || needsExactSurface(key) || needsFarSurface(key)) && terrainReady
                 && !dirtyTiles.contains(key) && !surfaceReady.contains(key);
@@ -4721,11 +4726,13 @@ public final class PredictionTileManager implements AutoCloseable {
                         tile.key(), layout.cellAxis(tile.key().lod()));
         // A late disk/build completion cannot undo already published detail.
         if (current != null && current.spacingBlocks() < tile.spacingBlocks()) return false;
-        if (current != null && current.cellAxis() >= tile.cellAxis() && !dirtyTiles.contains(tile.key())
-                && !PredictionSurfaceRefinement.pending(current) && PredictionSurfaceRefinement.pending(tile)) return false;
+        boolean settled = current != null && current.data().provisional == null;
+        if (settled && current.cellAxis() >= tile.cellAxis() && !dirtyTiles.contains(tile.key())
+                && (tile.data().provisional != null
+                    || !PredictionSurfaceRefinement.pending(current) && PredictionSurfaceRefinement.pending(tile))) return false;
         // Completed decoration does not complete the staged terrain grid.
         // Its boxes are carried by the terrain build while pending columns improve.
-        if (current != null && !surface && surfaceReady.contains(tile.key()) && !dirtyTiles.contains(tile.key())
+        if (settled && !surface && surfaceReady.contains(tile.key()) && !dirtyTiles.contains(tile.key())
                 && current.spacingBlocks() == tile.spacingBlocks()
                 && (!tile.data().voxyTile.surfaceComplete() || !PredictionSurfaceRefinement.advances(current, tile))) return false;
         PredictionMemoryBudget.Reservation previous = residentMemory.put(tile.key(), reservation);
@@ -4733,6 +4740,7 @@ public final class PredictionTileManager implements AutoCloseable {
         takePreview(tile.key(),null,null);
         if (gridWait != null) gridWait.cancel(tile.key());
         ready.put(tile.key(), tile);
+        provisionalTerrain.published(current, tile, ready);
         if (current==null && !surface) wakeSeamBase(tile);
         var residentSurface = tile.data().voxyTile;
         if (residentSurface != null && (residentSurface.approximateDecorations() || tile.spacingBlocks() <= 16
@@ -5461,6 +5469,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ",ignoredCaptureInvalidations=" + ignoredCaptureInvalidations.get()
                 + ",contentionDeferrals=" + contentionDeferrals.get()
                 + ",inputDeferrals=" + inputDeferrals.get()
+                + ",provisionalTerrain=" + provisionalTerrain.diagnostics()
                 + ",deferred=" + deferredUntil.size()
                 + ",active=" + activeSurfaceBuilds.get() + "," + (vegetation == null ? "vegetation=uninitialized" : vegetation.diagnostics())
                 + "," + (farDecorations==null ? "farDecoration=uninitialized" : farDecorations.diagnostics())
@@ -6196,7 +6205,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean terrainBuildNeeded(PredictionTileKey key) {
         PredictionTile tile = ready.get(key);
         return tile == null || dirtyTiles.contains(key) || tile.cellAxis() < targetCellAxis(key)
-                || !previewOnly(key) && PredictionSurfaceRefinement.pending(tile);
+                || !previewOnly(key) && (tile.data().provisional == null ? PredictionSurfaceRefinement.pending(tile)
+                        : tile.data().provisional.due(System.nanoTime()));
     }
 
     private boolean retryReady(PredictionTileKey key) {
@@ -7472,6 +7482,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         if (!complete && !approximateSurface && retainSurface)
                             mesh.weatherPending = PredictionVoxelCache.weatherStillPending(surfaceVoxels, previousTerrain);
                         mesh.hintedTerrain = previousTerrain.data().hintedTerrain;
+                        mesh.provisional = previousTerrain.data().provisional;
                         mesh.templatesOnly = templateBuild;
                         mesh.terrainRevision = previousTerrain.terrainRevision();
                         mesh.parentLod = previousTerrain.data().parentLod;
@@ -7574,6 +7585,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 ClientColumnSample[] samples;
                 var captureReader = capturedTerrain.new GridReader();
                 ClientColumnSample[] capturedOverrides = null;
+                PredictionProvisionalTerrain.Build provisional = null;
                 // Bounded native batches evaluate the grid; the Java fallback
                 // samples the exterior surface without underground spans.
                 exitStage = "grid";
@@ -7642,12 +7654,12 @@ public final class PredictionTileManager implements AutoCloseable {
                     // Don't enter a whole-grid backend or retain a seed-only array after withdrawal.
                     requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
                     if (resumeIdentity != null) resumableGrid = samples;
-                    java.util.function.BooleanSupplier gridCurrent =
-                            () -> buildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
+                    provisional = provisionalTerrain.new Build(sampler, key, resident, ready, tileLayout, activeAxis, dirtyTiles.contains(key),
+                            () -> buildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView));
                     if (!surface && sampler.preferChunkSurfaceGrid(stepBlocks)) {
                         // Every intersecting chunk is needed at this spacing. Reuse its
                         // final columns directly and publish one complete dense tile.
-                        PredictionSurfaceRefinement.completeGrid(sampler, baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, gridCurrent);
+                        provisional.completeGrid(baseBlockX, baseBlockZ, gridSize, samples);
                         batch = samples;
                     } else {
                         gridAttempt = gridStamp == null ? null : gridWait.new Attempt(gridStamp,cpuBudget,
@@ -7657,7 +7669,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         if (checkpointable) PredictionGridWait.enter();
                         try (var attempt = gridAttempt) {
                             batch = sampleGridFast(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples,
-                                    preview && !surface, !preview && !surface, basicSurface, !cacheOnly, gridCurrent);
+                                    preview && !surface, !preview && !surface, basicSurface, !cacheOnly, provisional);
                         } finally {
                             if (checkpointable) PredictionGridWait.leave();
                         }
@@ -7773,6 +7785,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 boolean retainedPlants = resident != null && !surface && (retainSurface || localEdit)
                         && (voxels.approximateDecorations() || voxels.hasVegetation());
                 mesh.hintedTerrain = hintedTerrain || retainedPlants && resident.data().hintedTerrain;
+                mesh.provisional = provisional == null ? null : provisional.look();
                 mesh.templatesOnly = retainedPlants && resident.data().templatesOnly;
                 if(sampler.stagedSurface() && PredictionSurfaceRefinement.pending(samples))mesh.surfaceRefinement=samples;
                 var retainedSamples=mesh.surfaceRefinement==null?new ClientColumnSample[0]:samples;
@@ -8130,13 +8143,21 @@ public final class PredictionTileManager implements AutoCloseable {
                                                 java.util.function.BooleanSupplier captureCurrent) {
         boolean floating = sampler.floatingTerrain();
         boolean staged = sampler.stagedSurface();
+        var provisional = PredictionProvisionalTerrain.of(captureCurrent);
+        int gridX = baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks, gridZ = baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks;
         if (staged && !basicSurface) {
             // Sparse basic columns establish the new grid immediately. Full hooks improve it in bounded slices.
             sampleGridFast(baseBlockX,baseBlockZ,stepBlocks,gridSize,samples,true,false,true,captureCurrent);
             if (!captureCurrent.getAsBoolean()) return samples;
             for(int i=0;i<samples.length;i++)if(samples[i]!=null && !samples[i].reusableFor(false))
                 samples[i]=PredictionSurfaceRefinement.basic(samples[i]);
-            PredictionSurfaceRefinement.completeGridSlice(sampler,baseBlockX,baseBlockZ,stepBlocks,gridSize,samples,captureCurrent);
+            if (provisional != null && provisional.stoodIn()) return samples;
+            try {
+                PredictionSurfaceRefinement.completeGridSlice(sampler,baseBlockX,baseBlockZ,stepBlocks,gridSize,samples,captureCurrent);
+            } catch (PredictionWorkDeferred deferred) {
+                if (provisional == null) throw deferred;
+                provisional.settle(deferred, gridX, gridZ, gridSize, samples, captureCurrent);
+            }
             return samples;
         }
         if (basicSurface && !LegacyGridWait.resumingGrid(samples)) {
@@ -8175,14 +8196,20 @@ public final class PredictionTileManager implements AutoCloseable {
         if (sampler.supportsLodGrid()) {
             long revision = meshRevision.get();
             if (!captureCurrent.getAsBoolean()) return samples;
-            // FTF can finish each filtered region across the full tile. Other backends keep small batches.
-            if (sampler.sampleLodGridRequest(baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks,
-                    baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks, stepBlocks,
-                    gridSize, samples, preview, () -> {
-                        if (closed || paused || Thread.currentThread().isInterrupted() || meshRevision.get() != revision)
-                            throw new java.util.concurrent.CancellationException();
-                        return captureCurrent.getAsBoolean();
-                    })) return samples;
+            java.util.function.BooleanSupplier valid = () -> {
+                if (closed || paused || Thread.currentThread().isInterrupted() || meshRevision.get() != revision)
+                    throw new java.util.concurrent.CancellationException();
+                return captureCurrent.getAsBoolean();
+            };
+            try {
+                // FTF can finish each filtered region across the full tile. Other backends keep small batches.
+                if (provisional != null && provisional.begin(gridX, gridZ, gridSize, samples, valid)
+                        || sampler.sampleLodGridRequest(gridX, gridZ, stepBlocks, gridSize, samples, preview, valid)) return samples;
+            } catch (PredictionWorkDeferred deferred) {
+                if (provisional == null) throw deferred;
+                provisional.settle(deferred, gridX, gridZ, gridSize, samples, valid);
+                return samples;
+            }
             for (int z = 0; z < gridSize; z += 8) for (int x = 0; x < gridSize; x += 8) {
                 if (!captureCurrent.getAsBoolean()) return samples;
                 if (closed || paused || Thread.currentThread().isInterrupted() || meshRevision.get() != revision)
