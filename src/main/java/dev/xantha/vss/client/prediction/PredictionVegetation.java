@@ -60,7 +60,8 @@ final class PredictionVegetation {
     // Old stamps and derived voxel tiles may have filtered saplings against synthetic snow.
     private static final int PLACEMENT_SOIL_SETTINGS_VERSION = 1 << 26;
     // Old placements lack the features biome modifiers add and used the client's own feature numbers.
-    private static final int SERVER_FEATURES_SETTINGS_VERSION = 1 << 27;
+    // The voxel record header owns bits 27 to 29.
+    private static final int SERVER_FEATURES_SETTINGS_VERSION = 1 << 30;
     private static final int DIMENSION_FILTER_SETTINGS = ModList.get() != null
             && (ModList.get().isLoaded("freeterraforged") || ModList.get().isLoaded("reterraforged"))
             ? DIMENSION_FILTER_SETTINGS_VERSION : 0;
