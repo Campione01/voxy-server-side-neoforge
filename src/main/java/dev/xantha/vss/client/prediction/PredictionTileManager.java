@@ -791,7 +791,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void discardPreview(PredictionTileKey key, String reason) {
-        if (key.equals(secondOwner)) secondOwner=null;
+        secondOwners.remove(key);
         forgetWideTurn(key);
         takePreview(key, null, null, reason);
         var running=runningPreviews.get(key);
@@ -811,7 +811,7 @@ public final class PredictionTileManager implements AutoCloseable {
         dueGrid=GridCover.BARE;
         oldestBare=oldestApproximate=false;
         largeOwner=mediumOwner=interruptedMedium=null;
-        secondOwner=null;
+        secondOwners.clear();
         nextSecondTurn=0;
 
         largeSlices=mediumArea=0;
@@ -903,7 +903,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         canopyWork.charge(base.key(),slots.previewRing,result.area());
                     check();
                     if (result.next()==null) {
-                        if (slots.second) secondOwner=null;
+                        if (slots.second) secondOwners.remove(base.key());
                         else if (result.area()>0) paidWideSlice(base.key(),result.area(),false);
                         return result.tile();
                     }
@@ -917,7 +917,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     workspace.completeBuild(bytes,0,false);
                     parkedPreviews.put(base.key(),new ParkedPreview(owner,version,result.next(),range,workspace,bytes));
                     parkedPreviewBytes+=bytes;
-                    if (slots.second) secondOwner=base.key();
+                    if (slots.second) secondOwners.add(base.key());
                     else if (result.area()>0) paidWideSlice(base.key(),result.area(),true);
                     parked=true;
                     return null;
@@ -2571,11 +2571,18 @@ public final class PredictionTileManager implements AutoCloseable {
         return enqueue(yieldedPreview, cx, cz, false) == Admission.QUEUED;
     }
 
-    // A first layer can borrow one surplus surface slot. Park it between
+    // A first layer can borrow a surplus surface slot. Park it between
     // segments under its own key, never taking the primary pair's state.
     private final AtomicInteger activeSecond = new AtomicInteger();
-    private PredictionTileKey secondOwner, secondRequest;
+    private final java.util.LinkedHashSet<PredictionTileKey> secondOwners = new java.util.LinkedHashSet<>();
+    private PredictionTileKey secondRequest;
     private long nextSecondTurn;
+
+    // One slot, or every seat that full grids leave idle while they wait for the first ring.
+    private int secondLimit() {
+        return ringBest==0 || !ringWaits() ? 1 : Math.max(1,cpuBudget.predictionSeats()
+                -activeFullGrids.get()-PredictionWorkOrder.SHORT_WORK_SEATS-1);
+    }
 
     private boolean firstMedium(PredictionTileKey key) {
         return key.lod()==3 && firstPreviewRing(key)!=0 && resumableWide(key)
@@ -2583,20 +2590,23 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private Admission admitSecond(int cx,int cz,long until) {
-        if (activeSecond.get()!=0 || !generationReady || startupCacheActive()
+        if (activeSecond.get()>=secondLimit() || !generationReady || startupCacheActive()
                 || !unifiedVoxy || workView==null || buildFocus!=null
                 || !coverageEstablished() || System.nanoTime()>=until) return Admission.DEFERRED;
-        var key=secondOwner;
-        if (key!=null && (!parkedPreviews.containsKey(key) || !firstMedium(key))) {
+        PredictionTileKey key=null;
+        for (var it=secondOwners.iterator(); key==null && it.hasNext(); ) {
+            var owner=it.next();
+            if (surfacePending.contains(owner)) continue; // Its next segment already has a seat.
             // A changed view can return the parked work to ordinary rotation.
-            secondOwner=null;
-            key=null;
+            if (!parkedPreviews.containsKey(owner) || !firstMedium(owner)) it.remove();
+            else key=owner;
         }
         if (key==null) {
             if (activeWidePreviews.get()!=1 || activeFarPreviews.get()!=1
                     || !roomForWideStart() || canopyWork.isEmpty()) return Admission.DEFERRED;
             key=canopyWork.closestMedium(this::readyMedium,null);
-            if (key==null || !firstMedium(key)) return Admission.DEFERRED;
+            if (key==null || !firstMedium(key)
+                    || activeSecond.get()!=0 && firstPreviewRing(key)!=1) return Admission.DEFERRED;
         }
         if (generationEnqueues<nextSecondTurn) {
             seatRefusal(key,PredictionSeatTrace.TURN);
@@ -2670,7 +2680,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (repair != Admission.DEFERRED) return repair == Admission.QUEUED;
             var grid=admitBareGrid(cx,cz,until);
             if (grid!=Admission.DEFERRED) return grid==Admission.QUEUED;
-            if (secondOwner!=null || activeWidePreviews.get()!=0) {
+            if (!secondOwners.isEmpty() || activeWidePreviews.get()!=0) {
                 var extra=admitSecond(cx,cz,until);
                 if (extra!=Admission.DEFERRED) return extra==Admission.QUEUED;
             }
@@ -2968,7 +2978,7 @@ public final class PredictionTileManager implements AutoCloseable {
             return largeOwner;
         }
         for (var key : parkedPreviews.keySet())
-            if (!key.equals(secondOwner) && resumableWide(key)) return key;
+            if (!secondOwners.contains(key) && resumableWide(key)) return key;
         return null;
     }
 
@@ -3687,7 +3697,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     /** Navigation invalidates demand, never resident geometry or its content revision. */
     private synchronized void abandonOldViewWork() {
-        secondOwner=null;
+        secondOwners.clear();
         nextSecondTurn=generationEnqueues;
         forgetHeldGrids();
         firstWaits = null;
@@ -6434,8 +6444,8 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean wide = farPreview && horizonKey(key);
         boolean second=wide && key.equals(secondRequest);
         if (second) {
-            if (activeSecond.get()!=0 || !firstMedium(key)
-                    || !key.equals(secondOwner) && (activeWidePreviews.get()!=1 || !roomForWideStart())) {
+            if (activeSecond.get()>=secondLimit() || !firstMedium(key)
+                    || !secondOwners.contains(key) && (activeWidePreviews.get()!=1 || !roomForWideStart())) {
                 admissionReasons[ADMIT_NO_SURFACE_SLOT].increment();return null;
             }
         } else if (wide) {
@@ -7186,12 +7196,12 @@ public final class PredictionTileManager implements AutoCloseable {
                                       boolean surface, boolean cacheOnly) {
         if (closed || paused) return Admission.DEFERRED;
         if (surface && !decorationAllowed(key)) return Admission.DEFERRED;
-        if (surface && !cacheOnly && key.equals(secondOwner) && !key.equals(secondRequest) && !pending.contains(key)) {
+        if (surface && !cacheOnly && secondOwners.contains(key) && !key.equals(secondRequest) && !pending.contains(key)) {
             // Other lanes must not install a refusal that hides the reserved continuation.
             // Below the coverage gate or during a telescope view admitSecond never resumes it,
             // so ordinary rotation gets it back.
             if (key.equals(reclaimAdmissionTarget) || !firstMedium(key) || !coverageEstablished()
-                    || buildFocus!=null) secondOwner=null;
+                    || buildFocus!=null) secondOwners.remove(key);
             else return Admission.DEFERRED;
         }
         Stage stage = cacheOnly ? (surface ? Stage.SURFACE_CACHE : Stage.CACHE)
@@ -7349,7 +7359,7 @@ public final class PredictionTileManager implements AutoCloseable {
         BuildSlots buildSlots = needsDetail ? tryReserveBuildSlots(key,surface,surface && farCompletion(key)) : null;
         if (needsDetail && buildSlots == null) {
             boolean turn=surface && horizonKey(key) && activeFarPreviews.get()==0
-                    && (generationEnqueues<nextCanopyTurn || key.equals(secondOwner) || !parkedPreviews.isEmpty());
+                    && (generationEnqueues<nextCanopyTurn || secondOwners.contains(key) || !parkedPreviews.isEmpty());
             seatRefusal(key,turn ? PredictionSeatTrace.TURN : PredictionSeatTrace.SLOT);
             detailEvent(key,"detail-slot");
             if (cpuReservation != null) cpuReservation.close();

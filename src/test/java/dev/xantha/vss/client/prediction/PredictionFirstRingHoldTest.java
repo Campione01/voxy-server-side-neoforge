@@ -27,8 +27,10 @@ class PredictionFirstRingHoldTest {
         finally { release.countDown(); VSSClientConfig.CONFIG=saved; PredictionCacheTestFiles.awaitBackgroundClose(); }
     }
 
-    // One blocked worker keeps every admitted task in the queue, for the test to run or drop.
-    private void open(ResourceKey<Level> dimension,PredictionCpuBudget cpu) throws Exception {
+    private void open(ResourceKey<Level> dimension,PredictionCpuBudget cpu) throws Exception { open(dimension,cpu,1); }
+
+    // Blocked workers keep every admitted task in the queue, for the test to run or drop.
+    private void open(ResourceKey<Level> dimension,PredictionCpuBudget cpu,int workers) throws Exception {
         var config = new VSSClientConfig();
         VSSClientConfig.CONFIG = config;
         config.predictionDecorations = true;
@@ -53,9 +55,10 @@ class PredictionFirstRingHoldTest {
         ((PredictionDispatch<?>)get(manager,"dispatch")).close();
         pool = (ThreadPoolExecutor)get(manager,"executor");
         pool.setCorePoolSize(1);
-        pool.setMaximumPoolSize(1);
-        var entered = new CountDownLatch(1);
-        pool.execute(new PredictionTask(null,0,0,()->{
+        pool.setMaximumPoolSize(workers);
+        pool.setCorePoolSize(workers);
+        var entered = new CountDownLatch(workers);
+        for (int n=0;n<workers;n++) pool.execute(new PredictionTask(null,0,0,()->{
             entered.countDown();
             try { release.await(20,TimeUnit.SECONDS); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -346,6 +349,34 @@ class PredictionFirstRingHoldTest {
                 slots.add(slot);
             }
         } finally { for (var slot:slots) slot.close(); }
+    }
+
+    // Four level 3 tiles of the first ring, 520 to 733 blocks away.
+    private Set<PredictionTileKey> previewsAdmitted(int workers) throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(workers),workers);
+        set(manager,"cameraBlockZ",-8D);
+        set(manager,"workView",PredictionWorkView.of(8,80,-8,0,0,1,70,1.6));
+        for (int x=-2;x<2;x++) hint(bare(at(x,1,3)));
+        hint(bare(at(0,3,3))); // second ring
+        assertEquals("DEFERRED",offer(bare(at(0,1,4))));
+        for (int n=0;n<16;n++) generationTurn();
+        var admitted=new HashSet<PredictionTileKey>();
+        for (var task:pool.getQueue()) {
+            assertTrue((boolean)get(task,"surface"));
+            admitted.add((PredictionTileKey)get(task,"key"));
+        }
+        return admitted;
+    }
+
+    @Test void previewsOfTheRingUseTheSeatsOfWaitingGrids() throws Exception {
+        var admitted=previewsAdmitted(8);
+        assertEquals(Set.of(at(-2,1,3),at(-1,1,3),at(0,1,3),at(1,1,3)),admitted);
+        for (int x=0;x<2;x++) assertEquals("QUEUED",offer(want(at(x,5,2))),"a base grid has a seat");
+    }
+
+    @Test void aSmallBudgetKeepsItsSeatsForShortWork() throws Exception {
+        assertEquals(2,previewsAdmitted(4).size());
+        for (int x=0;x<2;x++) assertEquals("QUEUED",offer(want(at(x,5,2))),"a base grid has a seat");
     }
 
     // The next preview is due after three other admissions.
