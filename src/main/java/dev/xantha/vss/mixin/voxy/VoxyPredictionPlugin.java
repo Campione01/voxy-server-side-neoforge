@@ -1,6 +1,8 @@
 package dev.xantha.vss.mixin.voxy;
 
+import dev.xantha.vss.compat.thebeyond.BeyondHandlerPatch;
 import dev.xantha.vss.compat.transform.C2meSplineTransformer;
+import dev.xantha.vss.compat.transform.ReTerraForgedFeatureHooks;
 import java.util.List;
 import java.util.Set;
 import org.objectweb.asm.tree.*;
@@ -65,6 +67,7 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
     @Override public boolean shouldApplyMixin(String target, String mixin) {
         if (mixin.endsWith(".ConfluencePinePredictionMixin"))
             return dev.xantha.vss.compat.confluence.PinePatch.available(target);
+        if (mixin.endsWith(".ReTerraForgedPredictionFeatureMixin")) return ReTerraForgedFeatureHooks.released(target);
         if (mixin.endsWith(".C2meSplineSupportMixin")) {
             try {
                 return C2meSplineTransformer.supports(MixinService.getService().getBytecodeProvider().getClassNode(target));
@@ -196,11 +199,14 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
             dev.xantha.vss.compat.confluence.PinePatch.apply(node);
         if (mixin.endsWith(".C2meSplineSupportMixin")) C2meSplineTransformer.instrument(node);
         if(mixin.endsWith(".FreeTerraForgedPredictionDecorationMixin"))
-            dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.instrument(node);
+            dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.adapt(node);
         if(mixin.endsWith(".PredictionVoxyNeighborSourceMixin"))
             dev.xantha.vss.compat.VoxyFaceData.nativeLayoutVerified=supportsFaceLayout(node);
     }
     @Override public void postApply(String target, ClassNode node, String mixin, IMixinInfo info) {
+        // The other mods' mixins of this class are merged by now.
+        if (mixin.endsWith(".ReTerraForgedPredictionFeatureMixin"))
+            ReTerraForgedFeatureHooks.adapt(target, BeyondHandlerPatch.mergedFrom(node, ReTerraForgedFeatureHooks.mixin(target)));
         if (mixin.endsWith(".VoxyTraversalCapacityMixin")) {
             // Mutable resource handles are updated together on the render thread during growth.
             var handles = Set.of("idx2topNodeMapping", "topNodeIds", "scratchQueueA", "scratchQueueB");

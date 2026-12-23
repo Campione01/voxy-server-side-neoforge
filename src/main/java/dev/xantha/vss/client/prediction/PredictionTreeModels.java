@@ -143,6 +143,10 @@ final class PredictionTreeModels {
                 if (trace != null) trace.result(decoration, "soil-or-fluid-rejected");
                 return;
             }
+            if (PredictionConfiguredFeaturePlacement.refused(feature, level, pos)) {
+                if (trace != null) trace.result(decoration, "generator-rejected");
+                return;
+            }
             int variant = variant(level.getSeed(), pos);
             List<Cell> model = model(new Key(feature, ground, variant,
                     decoration == null ? null : decoration.getBiome(pos),

@@ -7,6 +7,7 @@ import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.Holder;
@@ -242,12 +243,17 @@ public class ClientTerrainSampler implements AutoCloseable {
         this.ceilingY = heights.getMaxBuildHeight() - 1;
         this.customSurface = null;
         this.surfaceMaterials = access == null ? null : new ClientSurfaceResolver(generator, randomState,
-                heights, access.registryOrThrow(net.minecraft.core.registries.Registries.BIOME), biomeCache);
+                heights, access.registryOrThrow(net.minecraft.core.registries.Registries.BIOME), biomeCache,
+                registries != null ? registries.noiseLookup()
+                        : access.lookup(net.minecraft.core.registries.Registries.NOISE).orElse(null));
     }
 
     ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         return surfaceMaterials == null ? sample : surfaceMaterials.resolve(sample, x, z, terrain);
     }
+
+    /** Top faces, in blocks, of the solid ground and of the water above it. */
+    record WaterColumn(int groundY, int waterY) { }
 
     ClientColumnSample resolvePreviewSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         return surfaceMaterials == null ? sample : surfaceMaterials.resolvePreview(sample, x, z, terrain);
@@ -572,6 +578,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         return biomeSource;
     }
 
+    /**
+     * Whether the generator itself decides the ice on the water of a block column when it places that water, so that the
+     * freeze step adds none. May wait for the terrain of that place, like exact placement.
+     */
+    boolean decidesIce(int blockX, int blockZ) { return false; }
+
     /** Null only for height-only sources without a biome context. Subclasses may supply their own source. */
     Holder<Biome> noiseBiome(int quartX, int quartY, int quartZ) {
         if (biomeCache != null) return biomeCache.get(quartX, quartY, quartZ);
@@ -582,6 +594,50 @@ public class ClientTerrainSampler implements AutoCloseable {
     }
 
     ClientTerrainSampler decorationContext() { return this; }
+
+    /**
+     * A sampler of the same world that leaves out what the generator decides only as time goes on, such as rivers, and so never
+     * puts a reader off. Its columns are for display until the right ones can be read. It shares no sampled state with this
+     * sampler, which owns and closes it. Any worker may call this.
+     *
+     * @return null where the generator decides nothing later, and where that sampler could not be built
+     * @throws PredictionWorkDeferred while it is being built
+     */
+    ClientTerrainSampler provisional() { return null; }
+
+    /**
+     * Whether everything that {@link #provisional} leaves out is known in a rectangle of blocks, edges included, so that columns
+     * there can be read without being put off. It may be forgotten again before they are. Asks the generator for nothing and does
+     * not wait. Any worker may call this.
+     */
+    boolean decided(int minX, int minZ, int maxX, int maxZ) { return true; }
+
+    /**
+     * Whether the generator's own hook in ConfiguredFeature.place refuses this feature at a world position. For trees
+     * planted without that call. May wait for the terrain of that place, like exact placement.
+     */
+    boolean refusesFeature(ConfiguredFeature<?, ?> feature, net.minecraft.core.BlockPos origin) { return false; }
+    /** The generator's own forests for distant planting; null when vanilla's placement and features say all. */
+    PredictionOwnForests ownForests() { return null; }
+
+    /**
+     * Runs the generator's own features that rewrite the ground, on a chunk of the surface stage whose surface rules are
+     * done. The chunk may hold only the columns that were asked for, with the others empty.
+     */
+    void finishGround(net.minecraft.world.level.chunk.ProtoChunk chunk, net.minecraft.world.level.biome.BiomeManager biomes) { }
+    /** The ground at a block column in blocks, not rounded: the height of the first free block. NaN where it is unknown. */
+    interface GroundHeights { double at(int x, int z); }
+
+    /**
+     * What {@link #finishGround} would leave of the top block of a column that was only sampled, from the ground around it. For
+     * trees planted between samples, on the client's planting threads. Never starts terrain.
+     */
+    net.minecraft.world.level.block.state.BlockState finishedSoil(net.minecraft.core.BlockPos top,
+            net.minecraft.world.level.block.state.BlockState soil, Holder<Biome> biome, GroundHeights heights) { return soil; }
+    /** Whether {@link #finishedSoil} can answer with another block anywhere in this world. Cheap; any thread. */
+    boolean finishesSoil() { return false; }
+    /** Whether {@link #finishGround} stands for this feature. Decoration must then leave it out. */
+    boolean finishesGround(net.minecraft.world.level.levelgen.placement.PlacedFeature feature) { return false; }
 
     ClientColumnSample wallEvidence(int x, int z, ClientColumnSample sample) {
         if (generatorContext() == null || randomStateContext() == null) return sample;
@@ -712,6 +768,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         int fluid = !empty && floor < seaLevel && !fluidState.getFluidState().isEmpty()
                 ? (lavaOcean ? 2 : 1) : 0;
         int fluidY = fluid == 0 ? floor : seaLevel;
+        var water = empty ? null : previewWater(x, z, floor, fluidY);
+        if (water != null) {
+            floor = water.groundY();
+            fluid = 1;
+            fluidY = water.waterY();
+        }
         var biome = previewBiome(x, floor - 1, z);
         boolean snow = biome.value().coldEnoughToSnow(new net.minecraft.core.BlockPos(x,
                 fluid == 0 ? floor : fluidY - 1, z));
@@ -725,6 +787,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         return empty || surfaceMaterials == null ? sample
                 : surfaceMaterials.resolvePreview(sample, x, z, this::previewSurfaceY);
     }
+
+    /**
+     * The generator's own water in a preview column whose density ends at groundY and whose sea, if any, ends at fluidY. Null
+     * leaves the column as it is. Where the answer is not known yet, this waits or yields like the read of the column's ground.
+     */
+    WaterColumn previewWater(int x, int z, int groundY, int fluidY) { return null; }
 
     int previewSurfaceY(int x, int z) {
         if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
@@ -742,7 +810,8 @@ public class ClientTerrainSampler implements AutoCloseable {
         return floor;
     }
 
-    private Holder<Biome> previewBiome(int x,int y,int z) {
+    /** The biome a preview column reads at a block, from cells that need not belong to a filtered tile. */
+    Holder<Biome> previewBiome(int x,int y,int z) {
         var cache = previewBiomes;
         if (cache == null) synchronized (this) {
             if (previewBiomes == null) previewBiomes = new PredictionBiomeCache(biomeSource,climate);

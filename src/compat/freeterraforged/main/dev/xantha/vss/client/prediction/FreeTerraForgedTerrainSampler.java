@@ -1,11 +1,21 @@
 package dev.xantha.vss.client.prediction;
 
+import com.mojang.serialization.MapCodec;
+import java.util.stream.Stream;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 
 /** Ensures density and biome queries can see FreeTerraForged's filtered tiles. */
@@ -13,12 +23,30 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override boolean supportsFarDecorations() { return !interiorTerrain(); }
     private final FreeTerraForgedCells cells;
     private final AutoCloseable runtimeOwner;
+    /** The mod's own context of this world; null where its terrain is not active. */
+    private final Object terrainContext;
     private final FreeTerraForgedWater water;
+    /** Null where previews show no water of the generator's own above the sea. */
+    private final LegacyRtfDecidedCells previewCells;
+    /** Null where the generator has no hook of its own that refuses a feature's place. */
+    private final LegacyRtfFeatureGuard featureGuard;
+    /** Null where the generator has no forests of its own for distant planting. */
+    private final LegacyRtfForests forests;
+    /** Null where the temperature alone decides the ice on the generator's own water. */
+    private final LegacyRtfIce ownIce;
+    private final BiomeManager blockBiomes = new BiomeManager(this::noiseBiome, BiomeManager.obfuscateSeed(profile().seed()));
     private final FreeTerraForgedSurfaceRules previewRules;
     private final FreeTerraForgedSamples exactSamples = new FreeTerraForgedSamples(32768);
     // Neighbouring tiles and their refinement grids revisit these small, surface-only samples.
     private final FreeTerraForgedSamples previewSamples = new FreeTerraForgedSamples(32768);
     private volatile FreeTerraForgedExterior exterior;
+    private LegacyRtfErosion erosion;
+    /** Set after the rule, which every planting and surface worker then reads without the lock. */
+    private volatile boolean erosionBound;
+    private final boolean decidesLater;
+    /** What {@link #provisional} answers with. Guarded by this, like the flag below. */
+    private ClientTerrainSampler provisional;
+    private boolean provisionalPending;
     private volatile boolean closed;
 
     FreeTerraForgedTerrainSampler(DimensionProfile profile, NoiseBasedChunkGenerator generator,
@@ -36,11 +64,18 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             var api = new FreeTerraForgedCompat.Api(randomState.getClass().getClassLoader(),
                     FreeTerraForgedCompat.variant(randomState));
             Object context = api.context.invoke(randomState);
+            terrainContext = context;
             cells = context == null ? null : new FreeTerraForgedCells(context);
+            decidesLater = context != null && FreeTerraForgedCompat.decidesLater(context);
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
+            previewCells = water != null && water.hydrology() ? LegacyRtfDecidedCells.of(context) : null;
+            featureGuard = context == null ? null : LegacyRtfFeatureGuard.of(context);
+            forests = context == null ? null : LegacyRtfForests.of(this, context);
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
+            ownIce = context == null ? null : LegacyRtfIce.of(context, water);
+            if (context != null) api.biomeSource(randomState, new StoredBiomes());
             dev.xantha.vss.common.VSSLogger.info("VSS FreeTerraForged adapter ready: dimension="
                     + profile.dimension() + ", filteredTerrain=" + (cells != null)
                     + ", storage=" + (cells == null ? "inactive" : cells.tiled() ? "tile" : "chunk"));
@@ -49,8 +84,59 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         }
     }
 
+    /**
+     * Has a thread of its own build what {@link #provisional} returns, if this generator decides terrain as time goes on. That
+     * takes as long as building this sampler did, so nobody waits for it. This sampler closes the result.
+     */
+    void prepareProvisional(java.util.function.Supplier<ClientTerrainSampler> factory) {
+        synchronized (this) {
+            if (!decidesLater || closed || provisionalPending || provisional != null) return;
+            provisionalPending = true;
+        }
+        var thread = new Thread(() -> buildProvisional(factory), "vss-provisional-terrain");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        thread.start();
+    }
+
+    private void buildProvisional(java.util.function.Supplier<ClientTerrainSampler> factory) {
+        ClientTerrainSampler built = null;
+        try {
+            built = factory.get();
+        } catch (RuntimeException | Error failure) {
+            dev.xantha.vss.common.VSSLogger.warn("Predicted terrain of " + profile().dimension() + " stays empty where ReTerraForged has "
+                    + "not decided its rivers and lakes: its sampler without them could not be built", failure);
+        }
+        synchronized (this) {
+            provisionalPending = false;
+            if (!closed) {
+                provisional = built;
+                return;
+            }
+        }
+        if (built != null) built.close();
+    }
+
+    @Override synchronized ClientTerrainSampler provisional() {
+        if (closed) throw new java.util.concurrent.CancellationException();
+        if (provisionalPending) throw new PredictionWorkDeferred();
+        return provisional;
+    }
+
+    @Override boolean decided(int minX, int minZ, int maxX, int maxZ) {
+        return previewCells == null || previewCells.decided(minX, minZ, maxX, maxZ);
+    }
+
     private Object prepare(int blockX, int blockZ) {
         return cells == null || FreeTerraForgedDensity.coarse() ? null : cells.cellAt(blockX, blockZ);
+    }
+
+    /** The biomes the biome stage stores. RTF reads them around the chunk whose water it places, to decide its ice. */
+    private final class StoredBiomes extends BiomeSource {
+        @Override protected MapCodec<? extends BiomeSource> codec() { return MapCodec.unit(this); }
+        @Override protected Stream<Holder<Biome>> collectPossibleBiomes() { return biomeSourceContext().possibleBiomes().stream(); }
+        /** RTF's climate reads every cell from its terrain tile. So does this sampler, which also remembers its answers. */
+        @Override public Holder<Biome> getNoiseBiome(int x, int y, int z, Climate.Sampler climate) { return noiseBiome(x, y, z); }
     }
 
     private synchronized FreeTerraForgedExterior exterior() {
@@ -132,7 +218,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
 
     @Override public ClientColumnSample samplePreview(int x, int z) {
         return previewSamples.get(x, z, () -> FreeTerraForgedDensity.coarse(true, () -> previewRules == null
-                ? super.samplePreview(x,z) : previewRules.preview(() -> super.samplePreview(x,z))));
+                ? withOwnIce(super.samplePreview(x,z), x, z) : previewRules.preview(() -> super.samplePreview(x,z))));
     }
 
     @Override boolean supportsLodGrid() { return true; }
@@ -167,19 +253,93 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         return FreeTerraForgedDensity.coarse(preview, () -> super.waterTintForLod(x,y,z,preview));
     }
 
+    /**
+     * A column whose density ends at groundY and whose sea, if any, ends at fluidY, with the generator's own water up to waterY;
+     * null where that water does not show. A narrow rill replaces both. Its neighbours, and the slope its surface rules read
+     * through the terrain function, keep the density's ground: in RTF's chunk the rill's water stands there, not its bed.
+     */
+    private WaterColumn waterColumn(Object cell, int waterY, int groundY, int fluidY) throws ReflectiveOperationException {
+        int rillY = water.rillGroundY(cell);
+        if (rillY != Integer.MIN_VALUE) return new WaterColumn(rillY, waterY);
+        return waterY > groundY && waterY > fluidY ? new WaterColumn(groundY, waterY) : null;
+    }
+
+    @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) {
+        Object cell = previewCells == null ? null : previewCells.cellAt(x, z);
+        if (cell == null) return null;
+        try {
+            return waterColumn(cell, Math.min(profile().minY() + profile().height(), water.surfaceY(cell)), groundY, fluidY);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("FreeTerraForged preview water sampling failed", failure);
+        }
+    }
+
+    @Override boolean refusesFeature(ConfiguredFeature<?, ?> feature, BlockPos origin) {
+        return featureGuard != null && featureGuard.refuses(feature, origin);
+    }
+
+    @Override PredictionOwnForests ownForests() { return forests; }
+
+    @Override boolean decidesIce(int blockX, int blockZ) {
+        Object cell = ownIce == null ? null : prepare(blockX, blockZ);
+        return cell != null && ownIce.decides(cell);
+    }
+
+    /** A resolved sample has ice wherever the temperature allows it. On RTF's own water RTF's rule has the last word. */
+    private ClientColumnSample withOwnIce(ClientColumnSample sample, int x, int z) {
+        if (ownIce == null || !sample.ice()) return sample;
+        boolean coarse = FreeTerraForgedDensity.coarse();
+        if (coarse && previewCells == null) return sample;
+        var top = new BlockPos(x, sample.fluidY() - 1, z);
+        var exposed = coarse ? previewBiome(x, sample.fluidY(), z) : blockBiomes.getBiome(top.above());
+        // The cell last: RTF clears it once its tile leaves the cache, and the biome's own cells can push it out.
+        Object cell = coarse ? previewCells.cellAt(x, z) : prepare(x, z);
+        return cell != null && ownIce.keepsLiquid(cell, exposed.value(), top)
+                ? sample.withFlags(sample.flags() & ~(ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE)) : sample;
+    }
+
+    private LegacyRtfErosion erosion() {
+        if (!erosionBound) synchronized (this) {
+            if (!erosionBound) {
+                // Without cells the generator is not RTF's: the feature is in the biome lists of every dimension.
+                erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext(), terrainContext);
+                erosionBound = true;
+            }
+        }
+        return erosion;
+    }
+
+    @Override void finishGround(ProtoChunk chunk, BiomeManager biomes) {
+        var decorator = erosion();
+        if (decorator != null) decorator.apply(this, chunk, biomes);
+    }
+
+    @Override boolean finishesGround(PlacedFeature feature) { return LegacyRtfErosion.covers(feature); }
+
+    @Override boolean finishesSoil() {
+        var decorator = erosion();
+        return decorator != null && decorator.changesSoil();
+    }
+
+    @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
+        var decorator = erosion();
+        return decorator == null ? soil : decorator.soil(top, soil, biome, heights);
+    }
+
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {
         if (water != null && !FreeTerraForgedDensity.coarse()) {
             try {
                 Object cell = prepare(x, z);
                 int waterY = cell == null ? Integer.MIN_VALUE : Math.min(
                         profile().minY() + profile().height(), water.surfaceY(cell));
-                if (waterY > sample.surfaceY() && waterY > sample.fluidY()) {
+                var column = cell == null ? null : waterColumn(cell, waterY, sample.surfaceY(), sample.fluidY());
+                if (column != null) {
                     int flags = sample.flags() & ~(ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE);
                     if (noiseBiome(x >> 2, (waterY - 1) >> 2, z >> 2).value().coldEnoughToSnow(
                             new net.minecraft.core.BlockPos(x, waterY - 1, z))) {
                         flags |= ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE;
                     }
-                    sample = new ClientColumnSample(sample.surfaceY(), waterY, sample.biomeIndex(), sample.topBlockIndex(),
+                    sample = new ClientColumnSample(column.groundY(), waterY, sample.biomeIndex(), sample.topBlockIndex(),
                             sample.structureIndex(), sample.treeKind(), sample.treeDensity(), sample.treeHeight(), 1, flags,
                             sample.groundFeatureKind(), sample.underBlockIndex(), sample.deepBlockIndex(),
                             sample.surfaceBottom(), sample.lowerTop(), sample.lowerBottom(), sample.spanFloor());
@@ -188,17 +348,20 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             catch (Throwable failure) { throw new IllegalStateException("FreeTerraForged surface water sampling failed", failure); }
         }
         long started = System.nanoTime();
-        try { return super.resolveSurface(sample, x, z, terrain); }
+        try { return withOwnIce(super.resolveSurface(sample, x, z, terrain), x, z); }
         finally { surfaceRuleNanos.add(System.nanoTime() - started); }
     }
 
     @Override public void close() {
+        ClientTerrainSampler companion;
         synchronized (this) {
             closed = true;
+            companion = provisional;
+            provisional = null;
             exactSamples.close(); previewSamples.close();
             if (exterior != null) exterior.close();
         }
-        try {
+        try (companion) {
             if (runtimeOwner != null) runtimeOwner.close();
             else if (cells != null) cells.close();
         }

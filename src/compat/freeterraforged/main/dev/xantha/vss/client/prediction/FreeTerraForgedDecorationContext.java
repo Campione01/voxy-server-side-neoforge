@@ -1,5 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
+import dev.xantha.vss.client.prediction.feature.FeatureStampLevel;
 import java.io.ByteArrayInputStream;
 import java.lang.reflect.Proxy;
 import java.util.List;
@@ -27,15 +28,24 @@ public final class FreeTerraForgedDecorationContext {
         return ((WorldGenLevel) world).getLevel().getChunkSource().randomState();
     }
 
+    /**
+     * The state for a question about the place a feature stands on. Null while a tree model or template is built: its
+     * synthetic origin is no place of the world, and the planted copy is asked about its own.
+     */
+    public static Object positionState(Object world) {
+        return world instanceof FeatureStampLevel stamp && !stamp.atWorldPositions() ? null : randomState(world);
+    }
+
     public static Object templateServer(Object world, Class<?> api) {
         var owner = context(world);
-        if (owner != null) {
-            synchronized (TEMPLATES) {
-                return TEMPLATES.computeIfAbsent(owner, ignored -> new java.util.HashMap<>())
-                        .computeIfAbsent(api, key -> createTemplateServer(owner.structureTemplates(), key));
-            }
+        return owner != null ? templateServer(owner, api) : ((WorldGenLevel) world).getServer();
+    }
+
+    static Object templateServer(ClientTerrainSampler owner, Class<?> api) {
+        synchronized (TEMPLATES) {
+            return TEMPLATES.computeIfAbsent(owner, ignored -> new java.util.HashMap<>())
+                    .computeIfAbsent(api, key -> createTemplateServer(owner.structureTemplates(), key));
         }
-        return ((WorldGenLevel) world).getServer();
     }
 
     private static ClientTerrainSampler context(Object world) {
