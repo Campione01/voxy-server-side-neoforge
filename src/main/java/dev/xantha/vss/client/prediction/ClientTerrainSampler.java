@@ -782,7 +782,7 @@ public class ClientTerrainSampler implements AutoCloseable {
 
     /**
      * The generator's own water in a preview column whose density ends at groundY and whose sea, if any, ends at fluidY. Null
-     * leaves the column as it is, also when the answer would take a wait: a preview reads what is decided and starts nothing.
+     * leaves the column as it is. Where the answer is not known yet, this waits or yields like the read of the column's ground.
      */
     WaterColumn previewWater(int x, int z, int groundY, int fluidY) { return null; }
 

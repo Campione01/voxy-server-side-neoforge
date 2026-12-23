@@ -8,9 +8,9 @@ import java.lang.invoke.MethodType;
 import java.lang.invoke.WrongMethodTypeException;
 
 /**
- * Single cells of RTF 0.0.9's REALISTIC hydrology for previews, which make no terrain tile and wait for no landmass. RTF
- * answers from a tile when it has one and from its terrain function otherwise. Only a tile of the same column that is being
- * made at that moment is waited for, as in the preview's own reads of that column's height and biome.
+ * Single cells of RTF 0.0.9's REALISTIC hydrology for previews, which make no terrain tile for them. RTF answers from a tile
+ * when it has one, like the ground of the preview, and from its terrain function otherwise. A tile of the same column that is
+ * being made at that moment is waited for, as in the preview's own reads of that column's height and biome.
  */
 final class LegacyRtfDecidedCells {
     private final MethodHandle retain, ready, owns, cell, read;
@@ -69,13 +69,14 @@ final class LegacyRtfDecidedCells {
     }
 
     /**
-     * The cell of a block column that a decided landmass owns, for this caller alone. Null elsewhere, where RTF places no
-     * water above the sea, and while anything that can affect the column is undecided.
+     * The cell of a block column, for this caller alone. Null where no landmass owns the column, so that RTF places no water
+     * above the sea there. RTF forgets a landmass long before the tiles made from it, so one that is not in memory says nothing
+     * about water. The column is read then too, and takes what its ground took: a tile, or the wait for the landmass.
      */
     Object cellAt(int x, int z) {
         // The lease keeps what ready() saw in memory until the cell is read.
         try (var lease = (AutoCloseable) retain.invokeExact(x, z, x, z)) {
-            if (!(boolean) ready.invokeExact(x, z, x, z) || !(boolean) owns.invokeExact((float) x, (float) z)) return null;
+            if ((boolean) ready.invokeExact(x, z, x, z) && !(boolean) owns.invokeExact((float) x, (float) z)) return null;
             Object column = (Object) cell.invokeExact();
             read.invokeExact(column, x, z);
             return column;

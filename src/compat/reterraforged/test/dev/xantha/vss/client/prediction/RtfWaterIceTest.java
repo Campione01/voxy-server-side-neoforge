@@ -12,6 +12,8 @@ import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -102,18 +104,21 @@ class RtfWaterIceTest {
             return TerrainPredictionFixtures.access().registryOrThrow(Registries.BIOME).getHolderOrThrow(key);
         }
 
-        private record Landscape(Object levels) implements InvocationHandler {
+        private record Landscape(Object levels, AtomicBoolean inMemory) implements InvocationHandler {
             private float height(int block) throws Exception { return (float) levels.getClass().getMethod("scale", int.class).invoke(levels, block); }
+
+            /** What the prediction add-on makes of a read for which RTF would wait. */
+            private void require() { if (!inMemory.get()) throw PredictionWorkDeferred.awaiting(0); }
 
             @Override public Object invoke(Object proxy, Method method, Object[] arguments) throws Throwable {
                 switch (method.getName()) {
                     case "hashCode": return System.identityHashCode(proxy);
                     case "equals": return proxy == arguments[0];
                     case "toString": return "test landscape";
-                    case "ready": return true;
-                    case "owns": return Math.abs((float) arguments[0] - X0) <= OWNED && Math.abs((float) arguments[1] - Z0) <= OWNED;
-                    case "mark": mark(arguments[0], (int) (float) arguments[1], (int) (float) arguments[2]); return null;
-                    case "compose": compose(arguments[0], Row.at((int) (float) arguments[2] - Z0)); return true;
+                    case "ready": return inMemory.get();
+                    case "owns": require(); return Math.abs((float) arguments[0] - X0) <= OWNED && Math.abs((float) arguments[1] - Z0) <= OWNED;
+                    case "mark": require(); mark(arguments[0], (int) (float) arguments[1], (int) (float) arguments[2]); return null;
+                    case "compose": require(); compose(arguments[0], Row.at((int) (float) arguments[2] - Z0)); return true;
                     default: return InvocationHandler.invokeDefault(proxy, method, arguments);
                 }
             }
@@ -170,7 +175,7 @@ class RtfWaterIceTest {
         record Rtf(Object preset, Object overlay, NoiseGeneratorSettings settings) { }
 
         /** The overlay must be held as long as it is read because RTF's registry holds it weakly. */
-        private record World(Object context, Object overlay, RandomState state, FreeTerraForgedTerrainSampler sampler) { }
+        private record World(Object context, Object overlay, RandomState state, Supplier<FreeTerraForgedTerrainSampler> samplers) { }
 
         static Rtf rtf(boolean realistic) throws Exception {
             TerrainPredictionFixtures.bootstrap();
@@ -185,7 +190,7 @@ class RtfWaterIceTest {
                 Object rivers = call(preset.getClass(), preset, "rivers");
                 var mode = rivers.getClass().getField("hydrologyMode");
                 mode.set(rivers, mode.getType().getField("REALISTIC").get(null));
-                var landscape = new Landscape(type("cell.heightmap.Levels").getConstructor(int.class, int.class).newInstance(resolution, SEA));
+                var landscape = new Landscape(type("cell.heightmap.Levels").getConstructor(int.class, int.class).newInstance(resolution, SEA), new AtomicBoolean(true));
                 Class<?> overlayType = type("cell.fluvial.FluvialOverlay"), registry = type("cell.fluvial.FluvialOverlayRegistry");
                 overlay = Proxy.newProxyInstance(loader, new Class<?>[]{overlayType, type("cell.fluvial.FluvialOverlay$Lazy")}, landscape);
                 registry.getMethod("register", overlayType, long.class, String.class, preset.getClass(), Object.class)
@@ -202,7 +207,7 @@ class RtfWaterIceTest {
             var vanilla = TerrainPredictionFixtures.access();
             var state = FreeTerraForgedCompat.create(true, true, LegacyRtfRuntimeTest.snapshot(Scene.class.getClassLoader(), rtf.preset), "reterraforged",
                     rtf.settings, true, () -> RandomState.create(rtf.settings, vanilla.lookupOrThrow(Registries.NOISE), SEED));
-            return new World(context(state), rtf.overlay, state, new FreeTerraForgedTerrainSampler(PROFILE,
+            return new World(context(state), rtf.overlay, state, () -> new FreeTerraForgedTerrainSampler(PROFILE,
                     new NoiseBasedChunkGenerator(new Bands(), Holder.direct(rtf.settings)), state, LevelHeightAccessor.create(MIN_Y, HEIGHT), null, vanilla));
         }
 
@@ -224,7 +229,7 @@ class RtfWaterIceTest {
 
         static void ice() throws Exception {
             var world = open(true);
-            var sampler = world.sampler;
+            var sampler = world.samplers.get();
             Class<?> placement = type("surface.fluvial.FluvialWaterPlacement");
             BlockState stone = Blocks.STONE.defaultBlockState();
             // What RTF's hook in the surface stage calls. A sparse stage knows no biome around the columns it builds.
@@ -260,13 +265,25 @@ class RtfWaterIceTest {
             assertEquals(16, ice.get(Row.TARN_CREEK));
             assertEquals(32, ice.get(Row.LAKE));
             assertEquals(24, ice.get(Row.RIVER), 10, "the snowy half of three rows");
+
+            // RTF forgets a landmass long before the tiles made from it. That must not freeze what it keeps liquid.
+            ((Landscape) Proxy.getInvocationHandler(world.overlay)).inMemory.set(false);
+            var later = world.samplers.get();
+            for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++) {
+                Row row = Row.at(dz);
+                if (!row.ownWater() || row == Row.RIVER && Math.abs(dx - HILLS) <= 4) continue;
+                var preview = later.samplePreview(X0 + dx, Z0 + dz);
+                assertEquals(WATER + 1, preview.fluidY(), "water without the landscape, " + row + " " + dx);
+                assertEquals(chunk.getBlockState(new BlockPos(X0 + dx, WATER, Z0 + dz)).is(Blocks.ICE), preview.ice(), "ice without the landscape, " + row + " " + dx);
+            }
+            ((Landscape) Proxy.getInvocationHandler(world.overlay)).inMemory.set(true);
             var land = new BlockPos(X0 + 2, LAND + 1, Z0);
             assertTrue(placed.get(land) != null && placed.get(land).is(Blocks.SNOW), "the freeze step ran: " + placed.get(land));
             seaFreezesByTemperature(sampler);
         }
 
         static void sea() throws Exception {
-            var sampler = open(false).sampler;
+            var sampler = open(false).samplers.get();
             var frozen = new TreeSet<Boolean>();
             for (int dx = -512; dx < 512; dx += 16) for (int dz = -512; dz < 512; dz += 16) {
                 var sample = sampler.sampleSurface(X0 + dx, Z0 + dz);

@@ -10,7 +10,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.zip.ZipFile;
 import net.minecraft.core.BlockPos;
@@ -57,7 +56,7 @@ class RtfFluvialColumnsTest {
         RtfPreviewNoiseTest.inGame(Scene.class, "exact", false);
     }
 
-    @Test void previewsShowTheWaterThatIsDecidedAndStartNothing() throws Exception {
+    @Test void previewsShowTheWaterOfTheirGroundAndNeverTakeAnUnknownPlaceForDry() throws Exception {
         Assumptions.assumeTrue(realistic(), "this release has no REALISTIC hydrology");
         RtfPreviewNoiseTest.inGame(Scene.class, "preview", false);
     }
@@ -103,10 +102,11 @@ class RtfFluvialColumnsTest {
         /** A landscape that owns a square around the chunk and sets every height in it. */
         static final class Landscape implements InvocationHandler {
             private final Object levels;
-            private volatile boolean decided = true;
-            /** Reads that would wait for an undecided landmass. */
-            private final AtomicInteger reads = new AtomicInteger();
+            private volatile boolean inMemory = true;
             Landscape(Object levels) { this.levels = levels; }
+
+            /** What the prediction add-on makes of a read for which RTF would wait. */
+            private void require() { if (!inMemory) throw PredictionWorkDeferred.awaiting(0); }
 
             private float height(int block) throws Exception { return (float) levels.getClass().getMethod("scale", int.class).invoke(levels, block); }
 
@@ -115,10 +115,10 @@ class RtfFluvialColumnsTest {
                     case "hashCode": return System.identityHashCode(proxy);
                     case "equals": return proxy == arguments[0];
                     case "toString": return "test landscape";
-                    case "ready": return decided;
-                    case "owns": reads.incrementAndGet(); return owns((float) arguments[0], (float) arguments[1]);
-                    case "mark": mark(arguments[0], (float) arguments[1], (float) arguments[2]); return null;
-                    case "compose": compose(arguments[0], (float) arguments[1], (float) arguments[2]); return true;
+                    case "ready": return inMemory;
+                    case "owns": require(); return owns((float) arguments[0], (float) arguments[1]);
+                    case "mark": require(); mark(arguments[0], (float) arguments[1], (float) arguments[2]); return null;
+                    case "compose": require(); compose(arguments[0], (float) arguments[1], (float) arguments[2]); return true;
                     default: return InvocationHandler.invokeDefault(proxy, method, arguments);
                 }
             }
@@ -251,21 +251,31 @@ class RtfFluvialColumnsTest {
                 assertEquals(site.rillBed == NONE ? NONE : site.rillBed + 1, water.rillGroundY(cell), "rill bed of row " + dz);
             }
             assertNull(cells.cellAt(X0 + OWNED + 1, Z0 + CREEK), "land no landmass owns");
-            world.landscape.decided = false;
-            int reads = world.landscape.reads.get();
-            assertNull(cells.cellAt(X0, Z0 + CREEK), "an undecided landmass");
-            assertEquals(reads, world.landscape.reads.get(), "a read that would wait for the landmass");
             assertFalse(tile(world.context, X0, Z0), "none of these reads made a terrain tile");
 
-            var undecided = world.samplers.get();
-            for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++)
-                assertEquals(site(dx, dz).ground + "/" + NONE, column(undecided.samplePreview(X0 + dx, Z0 + dz)), "undecided " + dx + "," + dz);
-            world.landscape.decided = true;
             var sampler = world.samplers.get();
-            for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++) {
-                var preview = sampler.samplePreview(X0 + dx, Z0 + dz);
+            var exact = new String[256];
+            for (int i = 0; i < exact.length; i++) exact[i] = column(sampler.sampleSurface(X0 + (i & 15), Z0 + (i >> 4)));
+            // RTF forgets a landmass long before the tiles made from it. The ground still comes from the tile then.
+            world.landscape.inMemory = false;
+            previews(sampler, exact);
+            int x = X0 + 80, z = Z0 + RIVER;
+            assertFalse(tile(world.context, x, z));
+            assertThrows(PredictionWorkDeferred.class, () -> sampler.previewWater(x, z, NONE, NONE), "nothing knows whether a river runs here");
+            assertFalse(tile(world.context, x, z), "a question about water made a terrain tile");
+
+            world.landscape.inMemory = true;
+            assertEquals(site(x - X0, RIVER).water + 1, sampler.previewWater(x, z, NONE, NONE).waterY());
+            assertNull(sampler.previewWater(x, Z0, NONE, NONE), "dry land");
+            previews(sampler, exact);
+            previews(world.samplers.get(), exact);
+        }
+
+        private static void previews(ClientTerrainSampler sampler, String[] exact) {
+            for (int i = 0; i < exact.length; i++) {
+                var preview = sampler.samplePreview(X0 + (i & 15), Z0 + (i >> 4));
                 assertTrue(preview.approximate());
-                assertEquals(column(sampler.sampleSurface(X0 + dx, Z0 + dz)), column(preview), "preview and exact column " + dx + "," + dz);
+                assertEquals(exact[i], column(preview), "preview and exact column " + (i & 15) + "," + (i >> 4));
             }
         }
 

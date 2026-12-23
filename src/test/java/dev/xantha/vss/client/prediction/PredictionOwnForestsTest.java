@@ -70,6 +70,8 @@ class PredictionOwnForestsTest {
         final ConfiguredFeature<?, ?> empty = new ConfiguredFeature<>(new Feature<NoneFeatureConfiguration>(NoneFeatureConfiguration.CODEC) {
             @Override public boolean place(net.minecraft.world.level.levelgen.feature.FeaturePlaceContext<NoneFeatureConfiguration> context) { return false; }
         }, NoneFeatureConfiguration.INSTANCE);
+        /** The generator does not know its rivers at the moment. */
+        boolean riversUnknown;
 
         @Override public boolean covers(PlacedFeature feature) { return feature.placement().stream().anyMatch(Spread.class::isInstance); }
         @Override public OptionalDouble mean(PlacementModifier modifier) { return modifier instanceof Spread ? OptionalDouble.of(4) : OptionalDouble.empty(); }
@@ -112,7 +114,10 @@ class PredictionOwnForestsTest {
             @Override Holder<Biome> noiseBiome(int x, int y, int z) { return forest; }
             @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("terrain read for a tree"); }
             @Override PredictionOwnForests ownForests() { return forests; }
-            @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) { return x == riverX ? new WaterColumn(GROUND - 3, GROUND) : null; }
+            @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) {
+                if (forests.riversUnknown) throw PredictionWorkDeferred.awaiting(0);
+                return x == riverX ? new WaterColumn(GROUND - 3, GROUND) : null;
+            }
             @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
                 assertEquals(GROUND, heights.at(top.getX(), top.getZ()));
                 assertSame(forest, biome);
@@ -135,6 +140,16 @@ class PredictionOwnForestsTest {
         var feature = new PlacedFeature(Holder.direct(forests.selector), List.of(new Spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE)));
         var catalog = catalog(forests, feature, tile.baseX() + RIVER, tile.baseZ() + ROCK * 2);
         assertTrue(catalog.replaced.contains(feature));
+        forests.riversUnknown = true;
+        assertThrows(PredictionWorkDeferred.class, () -> roots(catalog, tile, ground), "a tree could stand in a river");
+        forests.riversUnknown = false;
+        var expected = new TreeSet<Long>();
+        for (int dx = 0; dx < tile.span(); dx += EVERY) for (int dz = 0; dz < tile.span(); dz += 2 * EVERY)
+            if (dx != RIVER && dz != ROCK * 2) expected.add(BlockPos.asLong(tile.baseX() + dx, 0, tile.baseZ() + dz));
+        assertEquals(expected, roots(catalog, tile, ground));
+    }
+
+    private static TreeSet<Long> roots(PredictionFarDecoration catalog, PredictionVoxySource.Tile tile, ClientColumnSample[] ground) {
         var session = catalog.session();
         var roots = new TreeSet<Long>();
         try (var scope = session.enter(() -> true, chunk -> false, tile)) {
@@ -146,10 +161,7 @@ class PredictionOwnForestsTest {
                     assertTrue(roots.add(BlockPos.asLong(root.x(), 0, root.z())));
             }
         }
-        var expected = new TreeSet<Long>();
-        for (int dx = 0; dx < tile.span(); dx += EVERY) for (int dz = 0; dz < tile.span(); dz += 2 * EVERY)
-            if (dx != RIVER && dz != ROCK * 2) expected.add(BlockPos.asLong(tile.baseX() + dx, 0, tile.baseZ() + dz));
-        assertEquals(expected, roots);
+        return roots;
     }
 
     @Test void aForestThatCannotBeReplayedStaysOut() {
