@@ -983,10 +983,11 @@ public final class LodRequestManager {
         }
     }
 
+    /** Final: a column still being processed is refused afterwards. The caller saves the presence cache. */
     public synchronized void disconnect() {
         cacheOnlyReload.clear();
         resetRequestState();
-        ClientLodPresenceCache.flush();
+        sessionConfig = null;
     }
 
     public synchronized void forceResync() {
