@@ -1101,7 +1101,9 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!effectivelyDesired(key) || failedAt.containsKey(key) || scheduledOccluded.contains(key)
                 || PredictionWorkOrder.scoped(key,layout,buildFocus) || occludedWork(key)
                 || classifyView(key)!=PredictionWorkView.VISIBLE) return false;
-        return !ready.containsKey(key) || firstPreviewRing(key)==1 && awaitsPlants(key);
+        // A parent that is only borrowed for its plants shows no terrain of its own.
+        if (!ready.containsKey(key)) return voxyDetail(key) || desiredKeys.contains(key);
+        return firstPreviewRing(key)==1 && awaitsPlants(key);
     }
 
     private List<PredictionTileKey> firstRingGaps() {
