@@ -9,6 +9,7 @@ import dev.xantha.vss.client.prediction.PredictionTileManager.*;
 import dev.xantha.vss.client.prediction.PredictionVoxySource.*;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import dev.xantha.vss.testutil.VssLogLines;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
@@ -118,19 +119,27 @@ class PredictionV13RestoreTest {
         return bytes.toByteArray();
     }
 
+    /** Our own record as it was written before the marker: version 13 without the bit. */
+    private static byte[] beforeTheMarker(byte[] ours) {
+        final int version = 4, settings = 36;
+        var old = ByteBuffer.wrap(ours.clone()).putInt(version, 13);
+        return old.putInt(settings, old.getInt(settings) & ~PredictionVoxelCache.SPLIT_SAMPLE_FLAGS).array();
+    }
+
+    /** Version 12 plus the template step and count, both ahead of the bounds. */
+    private static byte[] inTheOtherLayout(byte[] old, boolean catalog) {
+        int bounds = catalog ? 82 + 32 : 82;
+        return ByteBuffer.allocate(old.length + 8).put(old, 0, bounds).putInt(8).putInt(1)
+                .put(old, bounds, old.length - bounds).array();
+    }
+
     @Test void finishedTemplatesWrittenByTheOtherLayoutOfThirteenAreAColdRead() throws Exception {
-        final int version = 4, settings = 36, bounds = 82;
         var dir = directory.resolve("other");
         var exact = PredictionVoxelCacheTest.tile(KEY, 8, true);
         write(dir, exact);
         try (var disk = new PredictionDiskCache(dir, 77); var lease = disk.lease(record())) {
-            var ours = inflate(PredictionCacheTestFiles.read(disk, record()));
-            var old = ByteBuffer.wrap(ours).putInt(version, 13);
-            old.putInt(settings, old.getInt(settings) & ~PredictionVoxelCache.SPLIT_SAMPLE_FLAGS);
-            // Version 12 plus the template step and count, both ahead of the bounds.
-            var other = ByteBuffer.allocate(ours.length + 8).put(ours, 0, bounds).putInt(8).putInt(1)
-                    .put(ours, bounds, ours.length - bounds).array();
-            PredictionCacheTestFiles.write(disk, record(), deflate(other));
+            var ours = beforeTheMarker(inflate(PredictionCacheTestFiles.read(disk, record())));
+            PredictionCacheTestFiles.write(disk, record(), deflate(inTheOtherLayout(ours, false)));
             for (boolean templates : new boolean[]{true, false}) assertNull(disk.readVoxels(lease, KEY, 3, ID, templates));
             assertTrue(disk.startupSummary().contains("layout=2}, errors=0"), disk.startupSummary());
             // Without them it is our own record from before the marker, and still readable.
@@ -138,6 +147,34 @@ class PredictionV13RestoreTest {
             var saved = disk.readVoxels(lease, KEY, 3, ID);
             assertEquals(exact.data().voxyTile.features(), saved.voxels().features());
             assertTrue(saved.voxels().surfaceComplete());
+        }
+    }
+
+    /** New feature numbers leave the terrain of our records usable. A record in the other layout has none to keep. */
+    @Test void newFeatureNumbersKeepOurTerrainAndStillReadTheOtherLayoutCold() throws Exception {
+        String templates = "a".repeat(64), kept = "keeps the saved distant terrain";
+        var dir = directory.resolve("renumbered");
+        var exact = PredictionVoxelCacheTest.tile(KEY, 8, true);
+        try (var disk = new PredictionDiskCache(dir, 77, null, PredictionVoxelCache.plantIdentity(templates, "1".repeat(64)));
+             var lease = disk.lease(record())) {
+            assertTrue(disk.writeVoxelsLater(lease, exact, 3, ID).get(5, TimeUnit.SECONDS));
+        }
+        try (var disk = new PredictionDiskCache(dir, 77, null, PredictionVoxelCache.plantIdentity(templates, "2".repeat(64)));
+             var lease = disk.lease(record()); var log = new VssLogLines()) {
+            var current = inflate(PredictionCacheTestFiles.read(disk, record()));
+            var ours = beforeTheMarker(current);
+            PredictionCacheTestFiles.write(disk, record(), deflate(inTheOtherLayout(ours, true)));
+            assertNull(disk.readVoxels(lease, KEY, 3, ID));
+            assertTrue(disk.startupSummary().contains("layout=1}, errors=0"), disk.startupSummary());
+            assertEquals(List.of(), log.containing(kept), "nothing was kept yet");
+            for (var record : List.of(ours, current)) {
+                PredictionCacheTestFiles.write(disk, record(), deflate(record));
+                var saved = disk.readVoxels(lease, KEY, 3, ID).voxels();
+                assertArrayEquals(exact.data().voxyTile.columns(), saved.columns());
+                assertEquals(exact.data().voxyTile.features().subList(0, 1), saved.features(), "only the structure stays");
+                assertFalse(saved.surfaceComplete(), "the plants have to be placed again");
+            }
+            assertEquals(1, log.containing(kept).size());
         }
     }
 

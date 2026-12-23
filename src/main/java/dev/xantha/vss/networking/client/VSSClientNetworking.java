@@ -302,12 +302,7 @@ public final class VSSClientNetworking {
         } else {
             predictionOptionKnown = false;
             lastPredictionActive = false;
-            ModCompat.onDisconnect();
-            LodRequestManager manager = requestManager;
-            requestManager = null;
-            if (manager != null) {
-                manager.disconnect();
-            }
+            retireRequestManager();
             FarPlayerClientRenderer.clear();
             COLUMN_PROCESSOR.shutdown();
         }
@@ -585,7 +580,7 @@ public final class VSSClientNetworking {
         WORLDGEN_ASSEMBLY.clear();
         dev.xantha.vss.compat.StrictLodVisibility.reset();
         ClientPredictionState.clear();
-        ModCompat.onDisconnect();
+        retireRequestManager();
         serverEnabled = false;
         serverLodDistance = 0;
         serverCapabilities = 0;
@@ -596,7 +591,6 @@ public final class VSSClientNetworking {
         PREDICTION_CAPABILITY_SYNC.reset();
         predictionOptionKnown = false;
         lastPredictionActive = false;
-        requestManager = null;
         if (!VSSClientConfig.CONFIG.receiveServerLods) {
             return;
         }
@@ -795,6 +789,20 @@ public final class VSSClientNetworking {
         return level != null && player != null && !player.isRemoved();
     }
 
+    /**
+     * The manager stops accepting columns first, then the Voxy reset forgets the received columns Voxy has not finished,
+     * and only then the presence cache is saved.
+     */
+    private static void retireRequestManager() {
+        LodRequestManager manager = requestManager;
+        requestManager = null;
+        if (manager != null) {
+            manager.disconnect();
+        }
+        ModCompat.onDisconnect();
+        ClientLodPresenceCache.flush();
+    }
+
     private static void discardSession() {
         stopClientSession(false);
     }
@@ -808,9 +816,7 @@ public final class VSSClientNetworking {
         lastPredictionActive = false;
         dev.xantha.vss.compat.StrictLodVisibility.reset();
         ClientPredictionState.clear();
-        ModCompat.onDisconnect();
-        LodRequestManager manager = requestManager;
-        requestManager = null;
+        retireRequestManager();
         serverEnabled = false;
         serverLodDistance = 0;
         serverCapabilities = 0;
@@ -818,10 +824,6 @@ public final class VSSClientNetworking {
         waitingForHandshake = false;
         handshakeSent = false;
         handshakeRetryTicks = 0;
-        if (manager != null) {
-            manager.disconnect();
-        }
-        ClientLodPresenceCache.flush();
         FarPlayerClientRenderer.clear();
         COLUMN_PROCESSOR.shutdown();
         if (resetStats) {

@@ -3,6 +3,7 @@ package dev.xantha.vss.compat;
 import java.util.IdentityHashMap;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.ArrayList;
@@ -19,6 +20,10 @@ public final class VoxyIngestTracker {
     private static final Map<Long, Integer> UNSCOPED_COLUMNS = new HashMap<>();
     private static final ThreadLocal<RawScope> RAW = new ThreadLocal<>();
     private static final ThreadLocal<WorkerScope> WORKER = new ThreadLocal<>();
+    /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
+    private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
+    private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
+    private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
     private static long authorityGeneration;
 
@@ -126,7 +131,11 @@ public final class VoxyIngestTracker {
         } finally {
             if (previous == null) RAW.remove(); else RAW.set(previous);
             // Includes TRUE-without-job cap drops and all pre-publication exits.
-            if (!accepted || !ticket.bound) complete(ticket, false);
+            if (!accepted || !ticket.bound) {
+                // A refusal reaches the caller; a drop reported as accepted does not.
+                if (accepted) unsettled(ticket);
+                complete(ticket, false);
+            }
         }
     }
 
@@ -155,7 +164,48 @@ public final class VoxyIngestTracker {
     public static void discarded(Object task) {
         Ticket ticket;
         synchronized (LOCK) { ticket = TASKS.get(task); PUBLICATIONS.remove(task); }
+        unsettled(ticket);
         complete(ticket, false);
+    }
+
+    private static void unsettled(Ticket ticket) {
+        if (ticket != null) synchronized (LOCK) { if (!ticket.done) UNSETTLED.add(ticket.column); }
+    }
+
+    /**
+     * Receives, once per world reset, the packed positions of columns Voxy accepted but was not seen to finish, and of those
+     * with an open {@link UnfinishedColumn}. Voxy drops its queue when it shuts down, so such a column may be incomplete in
+     * its storage.
+     */
+    public static void onUnsettledColumns(Consumer<long[]> listener) { unsettledListener = listener; }
+
+    /** One owner's note that a received column still lacks sections; see {@link #columnUnfinished}. */
+    public static final class UnfinishedColumn {
+        private final long column;
+        private UnfinishedColumn(long column) { this.column = column; }
+    }
+
+    /**
+     * For a mod that takes a column from VSS but hands some of its sections to Voxy later. VSS counts the column as received
+     * at once. If the note is still open when the client leaves the world, VSS forgets the column and asks for it again next
+     * time. Open the note before the column is reported as accepted. Client side, any thread.
+     *
+     * @param x chunk X
+     * @param z chunk Z
+     * @return never null; close it with {@link #columnFinished}
+     */
+    public static UnfinishedColumn columnUnfinished(int x, int z) {
+        UnfinishedColumn note = new UnfinishedColumn(column(x, z));
+        UNFINISHED.add(note);
+        return note;
+    }
+
+    /** Every section of the column is in Voxy. Null, a second call, and a note from an earlier world do nothing. */
+    public static void columnFinished(UnfinishedColumn note) { if (note != null) UNFINISHED.remove(note); }
+
+    /** Takes no lock. COLUMNS first: a reset copies it into UNSETTLED before clearing it. */
+    static boolean hasUnsettledColumns() {
+        return !COLUMNS.isEmpty() || !UNFINISHED.isEmpty() || !UNSETTLED.isEmpty();
     }
 
     /** Native local and VSS submissions share the same world-session lifetime. */
@@ -217,6 +267,7 @@ public final class VoxyIngestTracker {
         try {
             Ticket ticket;
             synchronized (LOCK) { ticket = TASKS.get(scope.task); }
+            if (!successful || !scope.committed) unsettled(ticket);
             complete(ticket, successful && scope.committed);
             synchronized (LOCK) { PUBLICATIONS.remove(scope.task); }
         } finally {
@@ -263,6 +314,7 @@ public final class VoxyIngestTracker {
             generation++;
             retired = new ArrayList<>(ACTIVE_TICKETS.keySet());
             for (Ticket ticket : retired) { ticket.done = true; ticket.task = null; }
+            UNSETTLED.addAll(COLUMNS.keySet());
             ACTIVE_TICKETS.clear();
             TASKS.clear(); SECTIONS.clear(); COLUMNS.clear(); ENGINE_COLUMNS.clear(); UNSCOPED_COLUMNS.clear();
         }
@@ -280,6 +332,15 @@ public final class VoxyIngestTracker {
             VoxyRealCoveragePersistence.reset();
         }
         reset();
+        for (UnfinishedColumn note : UNFINISHED) { UNSETTLED.add(note.column); UNFINISHED.remove(note); }
+        long[] columns;
+        synchronized (LOCK) {
+            columns = UNSETTLED.stream().mapToLong(Long::longValue).toArray();
+            UNSETTLED.clear();
+        }
+        Consumer<long[]> listener = unsettledListener;
+        if (listener != null && columns.length != 0) listener.accept(columns);
+        VoxyStorageRun.endIfSettled();
     }
 
     private static long column(int x, int z) {

@@ -1,6 +1,7 @@
 package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import dev.xantha.vss.config.VSSClientConfig;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -17,7 +18,6 @@ import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.BlockTags;
-import net.minecraft.world.level.biome.FeatureSorter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.GenerationStep;
@@ -59,6 +59,9 @@ final class PredictionVegetation {
     private static final int CANOPY_SETTINGS_VERSION = 1 << 25;
     // Old stamps and derived voxel tiles may have filtered saplings against synthetic snow.
     private static final int PLACEMENT_SOIL_SETTINGS_VERSION = 1 << 26;
+    // Old placements lack the features biome modifiers add and used the client's own feature numbers.
+    // The voxel record header owns bits 27 to 29.
+    private static final int SERVER_FEATURES_SETTINGS_VERSION = 1 << 30;
     private static final int DIMENSION_FILTER_SETTINGS = ModList.get() != null
             && (ModList.get().isLoaded("freeterraforged") || ModList.get().isLoaded("reterraforged"))
             ? DIMENSION_FILTER_SETTINGS_VERSION : 0;
@@ -129,7 +132,7 @@ final class PredictionVegetation {
     static int predicateSettings() { return PREDICATE_SETTINGS; }
 
     static int runtimeSettings() {
-        return PLACEMENT_SOIL_SETTINGS_VERSION | CANOPY_SETTINGS_VERSION | FORMAL_FREEZE_SETTINGS_VERSION | CAPTURED_GROUND_SETTINGS_VERSION
+        return SERVER_FEATURES_SETTINGS_VERSION | PLACEMENT_SOIL_SETTINGS_VERSION | CANOPY_SETTINGS_VERSION | FORMAL_FREEZE_SETTINGS_VERSION | CAPTURED_GROUND_SETTINGS_VERSION
                 | STRUCTURE_RUNTIME_SETTINGS_VERSION | REGISTRY_CONTEXT_SETTINGS_VERSION
                 | STABLE_GROUND_SETTINGS_VERSION | PREDICATE_SETTINGS | DIMENSION_FILTER_SETTINGS
                 | TEMPLATE_FOOTPRINT_SETTINGS_VERSION | TREE_HEIGHT_SETTINGS_VERSION | WWOO_SURFACE_SETTINGS_VERSION
@@ -191,10 +194,7 @@ final class PredictionVegetation {
         if (context.generatorContext() != null && context.randomStateContext() != null && access != null) {
             try {
                 var generator = context.generatorContext();
-                var steps = FeatureSorter.buildFeaturesPerStep(
-                        List.copyOf(generator.getBiomeSource().possibleBiomes()),
-                        biome -> generator.getBiomeGenerationSettings(biome).features(), true);
-                found = steps.stream().map(step -> List.copyOf(step.features())).toList();
+                found = WorldgenFeatureSteps.of(generator).stream().map(step -> List.copyOf(step.features())).toList();
             } catch (RuntimeException failure) {
                 if (VSSClientConfig.CONFIG.debugLogging) {
                     VSSLogger.debug("VSS vegetation placement context unavailable: " + failure);

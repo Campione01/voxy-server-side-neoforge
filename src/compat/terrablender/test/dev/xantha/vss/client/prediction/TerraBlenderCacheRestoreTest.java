@@ -107,7 +107,7 @@ class TerraBlenderCacheRestoreTest {
             try (var disk = storage.open(full)) { assertNotNull(disk); }
             try (var warm = new PredictionCacheSampler.Warmup(storage, 0, 0)) {
                 PredictionCacheSampler.Warmup.terraBlender(true);
-                PredictionCacheSampler.Warmup.routed(profile, source, new JsonObject(), generator, registries);
+                PredictionCacheSampler.Warmup.routed(profile, source, new JsonObject(), generator, registries, null);
                 full.bindPredictionBackend("terrablender", "different-effective-surface");
                 PredictionCacheSampler.Warmup.verified(full, (dimension, draft) -> fail("mismatched cache escaped"));
             }

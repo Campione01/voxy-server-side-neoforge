@@ -2,6 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import static dev.xantha.vss.client.prediction.PredictionFarDecoration.*;
 
+import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.*;
@@ -13,7 +14,6 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
-import net.minecraft.world.level.biome.FeatureSorter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.*;
@@ -133,6 +133,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
         final IdentityHashMap<ConfiguredFeature<?,?>,List<Branch>> branches = new IdentityHashMap<>();
         final IdentityHashMap<Biome,Integer> indices = new IdentityHashMap<>();
+        private final Set<PlacedFeature> failed = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
         private final Map<Integer,Plan[]> byBiome = new HashMap<>();
         private final Map<Integer,List<Rule>> grid = new HashMap<>();
 
@@ -158,11 +159,9 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             if (!order.isEmpty()) return;
             var generator = context.generatorContext();
             if (generator == null) return;
-            // Use the same local numbering as PredictionVegetation, including
-            // slots occupied by non-tree features. No server order is assumed.
+            // Same numbering as PredictionVegetation, including slots occupied by non-tree features.
             try {
-                var steps = FeatureSorter.buildFeaturesPerStep(List.copyOf(generator.getBiomeSource().possibleBiomes()),
-                        biome -> generator.getBiomeGenerationSettings(biome).features(), true);
+                var steps = WorldgenFeatureSteps.of(generator);
                 if (steps.size() <= 9) return;
                 var plants = steps.get(9).features();
                 for (int i=0; i<plants.size(); i++) order.put(plants.get(i),i);
@@ -174,12 +173,15 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         void register(Rule rule, PlacedFeature feature) {
             Integer index = order.get(feature);
             if (index == null) return;
-            boolean square = false, height = false;
+            // Filters and counts never move a site sideways. Without in_square every attempt
+            // stays at the chunk's corner, where the spatial grid would scatter it.
+            boolean square = false, height = false, corner = true;
             for (var modifier : feature.placement()) {
                 if (modifier instanceof InSquarePlacement) square = true;
                 if (modifier instanceof HeightmapPlacement) height = true;
+                else if (!(modifier instanceof PlacementFilter || modifier instanceof RepeatingPlacement)) corner = false;
             }
-            if (square && height) plans.put(rule,new Plan(feature,index,rule.salt()));
+            if (height && (square || corner)) plans.put(rule,new Plan(feature,index,rule.salt()));
         }
     }
 
@@ -272,6 +274,14 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         try {
             visit(rule.feature,origin);
             if (trace!=null) trace.finish();
+        } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure passed) {
+            throw passed;
+        } catch (RuntimeException | LinkageError failure) {
+            // The chunk's other rules seed themselves. What this one planted before it failed is the same every time.
+            if (catalog.failed.add(rule.feature)) {
+                var id = session.context.decorationAccess().registryOrThrow(net.minecraft.core.registries.Registries.PLACED_FEATURE).getKey(rule.feature);
+                dev.xantha.vss.common.VSSLogger.warn("VSS leaves out distant plants of " + id + " where its placement fails", failure);
+            }
         } finally { trace=null; }
     }
 

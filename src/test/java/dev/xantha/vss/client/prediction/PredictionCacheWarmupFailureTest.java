@@ -41,7 +41,7 @@ class PredictionCacheWarmupFailureTest {
     private static void route() {
         var plains = lookup.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
         PredictionCacheSampler.Warmup.terraBlender(true);
-        PredictionCacheSampler.Warmup.routed(PROFILE, new FixedBiomeSource(plains), new JsonObject(), null, null);
+        PredictionCacheSampler.Warmup.routed(PROFILE, new FixedBiomeSource(plains), new JsonObject(), null, null, null);
     }
 
     @Test void aFailedPreparationIsReportedInsteadOfLookingLikeACacheMiss() throws Exception {

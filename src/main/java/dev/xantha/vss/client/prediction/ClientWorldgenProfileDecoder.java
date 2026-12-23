@@ -6,6 +6,7 @@ import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
 import dev.xantha.vss.common.processing.LodByteCompression;
 import dev.xantha.vss.common.worldgen.BlueprintSnapshotEncoding;
+import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.io.IOException;
@@ -203,6 +204,7 @@ final class ClientWorldgenProfileDecoder {
                         BiomeSource biomeSource = decodeBiomeSource(profile, generatorRoot, registries);
                         if (cacheReady != null && !generatorRoot.has(dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.FIELD)) {
                             var cacheSampler = new PredictionCacheSampler(profile, biomeSource, registries.templates());
+                            cacheSampler.bindFeatureNumbering(WorldgenFeatureSteps.identity(generatorRoot, biomeSource, registries.access()));
                             try {
                                 publish(profile, cacheSampler, generatorRoot, registryRoot, legacyIdentity, active, cacheReady);
                             } catch (RuntimeException failure) {
@@ -383,6 +385,7 @@ final class ClientWorldgenProfileDecoder {
                     () -> RandomState.create(settings, registries.noiseLookup(), profile.seed()));
             dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.restore(generatorRoot, generator.getBiomeSource(),
                     registries.ops(), registries.access(), settings, randomState, profile.seed());
+            String featureNumbering = WorldgenFeatureSteps.restore(generatorRoot, generator, registries.access());
             if (epochBased) {
                 var type = net.minecraft.world.level.dimension.DimensionType.DIRECT_CODEC
                         .parse(registries.ops(), generatorRoot.get("vss_dimension_type")).getOrThrow();
@@ -393,7 +396,7 @@ final class ClientWorldgenProfileDecoder {
             }
             try {
                 if (registries != null) PredictionCacheSampler.Warmup.routed(profile, generator.getBiomeSource(),
-                        registries.templates(), generatorRoot, registries.snapshotRoot());
+                        registries.templates(), generatorRoot, registries.snapshotRoot(), featureNumbering);
             } catch (RuntimeException | LinkageError unavailable) {
                 warn(profile.levelKey(), "early-cache", "continuing without read-ahead", unavailable);
             }
@@ -405,6 +408,7 @@ final class ClientWorldgenProfileDecoder {
                     profile, generator, randomState, heights, registries, clientRegistries, owner) : new ClientTerrainSampler(
                     profile.seed(), profile, generator, randomState, heights, settings.seaLevel(),
                     registries, clientRegistries);
+            sampler.bindFeatureNumbering(featureNumbering);
             sampler.bindDimensionType(generatorRoot);
             // Epic Terrain uses height-dependent cache_2d nodes. Its surface needs
             // NoiseChunk's evaluation order, including when no native library loads.

@@ -64,6 +64,9 @@ final class PredictionVoxelCache {
     private static final short STAMP = (short) 0x5653;
     private static final int PART_BYTES = 3;
     private static final Set<Object> WARNED = Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<PredictionDiskCache> RENUMBERED = Collections.newSetFromMap(new WeakHashMap<>());
+    // First half of the 32-byte catalog field. The second half holds the feature numbering.
+    private static final int TEMPLATE_BYTES = 16;
 
     static byte[] identity(ClientTerrainSampler sampler) {
         try {
@@ -152,6 +155,30 @@ final class PredictionVoxelCache {
             if (!Arrays.equals(stored,start,end,expected,start,end)) differences.add(PARTS[i]);
         }
         return differences.length() == 0 ? "combined" : differences.toString();
+    }
+
+    /**
+     * Client: the catalog field of the records that contain plants. A change of the numbering alone can be told from one
+     * of the templates, because only then does the terrain in a voxel record stay in use.
+     * @param catalog SHA-256 of the template catalog in hex, or null without one
+     * @param numbering SHA-256 of the server's feature numbering in hex, or null when the client sorts for itself
+     * @return 64 hex digits: the catalog itself without a numbering. Null when there is neither
+     */
+    static String plantIdentity(String catalog, String numbering) {
+        if (numbering == null) return catalog;
+        int digits = 2 * TEMPLATE_BYTES;
+        return (catalog == null ? "0".repeat(digits) : catalog.substring(0, digits)) + numbering.substring(0, 64 - digits);
+    }
+
+    private static byte[] templateHalf(byte[] catalog) {
+        return catalog == null ? new byte[TEMPLATE_BYTES] : Arrays.copyOf(catalog, TEMPLATE_BYTES);
+    }
+
+    /** A server may number its features differently each time it starts, so this is no fault: one line for each opened cache. */
+    private static void reportRenumbered(PredictionDiskCache disk, PredictionTileKey key) {
+        synchronized (RENUMBERED) { if (!RENUMBERED.add(disk)) return; }
+        VSSLogger.info("VSS keeps the saved distant terrain and plants it again, because the numbers of the server's features changed: dimension="
+                + key.dimension().location());
     }
 
     private static void mismatch(PredictionDiskCache disk, PredictionTileKey key, String component) {
@@ -638,7 +665,8 @@ final class PredictionVoxelCache {
             throw new Incompatible("voxel world or tag identity changed", Mismatch.WORLD);
         }
         byte[] storedCatalog = in.readBoolean() ? in.readNBytes(32) : null;
-        if (!Arrays.equals(catalog, storedCatalog)) {
+        boolean renumbered = !Arrays.equals(catalog, storedCatalog);
+        if (renumbered && !Arrays.equals(templateHalf(catalog), templateHalf(storedCatalog))) {
             mismatch(disk, key, "catalog");
             throw new Incompatible("voxel template catalog changed", Mismatch.CATALOG);
         }
@@ -665,6 +693,7 @@ final class PredictionVoxelCache {
             mismatch(disk, key, "settings");
             throw new Incompatible("voxel settings changed", Mismatch.SETTINGS);
         }
+        terrainOnly |= renumbered;
         if (approximate) cities = ~cities;
         var bounds = new PredictionDepthBound(in.readInt(), in.readInt());
         if (bounds.maxY() < bounds.minY()) throw new IOException("voxel bounds invalid");
@@ -758,6 +787,12 @@ final class PredictionVoxelCache {
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
         }
         if (in.read() != -1) throw new IOException("voxel record has trailing data");
+        if (renumbered) {
+            reportRenumbered(disk, key);
+            // The plants that decided where snow lies are not kept.
+            Arrays.asList(samples).replaceAll(PredictionSnowCover::terrainSample);
+            if (refinement != null) Arrays.asList(refinement).replaceAll(PredictionSnowCover::terrainSample);
+        }
         if (terrainOnly) {
             // Keep the structure prefix, terrain and refinement progress. No staged
             // preview, placement proof or digest of the discarded body may escape.

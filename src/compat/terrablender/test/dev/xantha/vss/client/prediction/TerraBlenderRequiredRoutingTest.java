@@ -42,6 +42,26 @@ class TerraBlenderRequiredRoutingTest {
         assertTrue(failure.getMessage().contains("requires the End biome source"));
     }
 
+    @Test void possibleBiomesKeepTheOrderOfTheRegions() {
+        var expected = List.of("minecraft:plains", "minecraft:desert", "minecraft:taiga", "minecraft:swamp", "minecraft:jungle",
+                "minecraft:savanna", "minecraft:badlands", "minecraft:beach");
+        var groups = new JsonArray();
+        for (String biome : expected.subList(1, expected.size())) {
+            var point = new JsonArray();
+            for (int coordinate = 0; coordinate < 13; coordinate++) point.add(0);
+            var points = new JsonArray(); points.add(point);
+            var group = new JsonObject(); group.addProperty("biome", biome); group.add("points", points); groups.add(group);
+        }
+        var region = new JsonObject();
+        region.addProperty("base", false); region.addProperty("weight", 1); region.addProperty("weighted", true); region.add("groups", groups);
+        var regions = new JsonArray(); regions.add(region);
+        var section = new JsonObject(); section.addProperty("region_size", 4); section.add("regions", regions);
+        var access = TerrainPredictionFixtures.access();
+        var source = TerraBlenderBackend.buildRoutingSource(section, TerrainPredictionFixtures.noise().getBiomeSource(), 42,
+                ClientWorldgenRegistries.decode(TerrainPredictionFixtures.emptyRegistries(), access));
+        assertEquals(expected, source.possibleBiomes().stream().map(net.minecraft.core.Holder::getRegisteredName).toList());
+    }
+
     @Test void liveRoutedProfilePublishesAfterAnOptionalBackendCancels() throws Exception {
         var terraBlender = new TerraBlenderBackend();
         String id = "test:cancelled-terrain-backend";

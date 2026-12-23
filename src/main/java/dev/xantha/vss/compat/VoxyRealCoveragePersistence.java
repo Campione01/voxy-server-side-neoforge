@@ -41,6 +41,7 @@ public final class VoxyRealCoveragePersistence {
 
     /** Called at native client storage creation, before WorldEngine loads any sections. */
     public static void register(Object storage, Object instance, Object identifier) {
+        VoxyStorageRun.opened(storage);
         try {
             Object base;
             try { base = instance.getClass().getMethod("getStorageBasePath").invoke(instance); }
@@ -262,6 +263,7 @@ public final class VoxyRealCoveragePersistence {
     }
 
     public static void completeBatch(Object batch, boolean success) {
+        if (!success) VoxyStorageRun.saveFailed();
         Batch tracked;
         synchronized (STORAGES) { tracked = BATCHES.get(batch); }
         if (tracked == null) return;
