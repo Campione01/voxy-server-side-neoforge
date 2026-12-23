@@ -92,23 +92,28 @@ public final class WorldgenFeatureSteps {
      */
     public static String restore(JsonObject root, ChunkGenerator generator, RegistryAccess access) {
         if (!root.has(FIELD)) return null;
-        var unknown = new ArrayList<String>();
-        List<FeatureSorter.StepFeatureData> numbering;
+        Numbering numbering;
         try {
-            numbering = read(root.get(FIELD), generator.getBiomeSource(), access, unknown);
+            numbering = read(root.get(FIELD), generator.getBiomeSource(), access);
         } catch (RuntimeException unusable) {
             VSSLogger.warn("VSS cannot use the server's feature order; this client sorts the features itself,"
                     + " so distant plants can differ from the server's: " + unusable);
             return null;
         }
+        var unknown = numbering.unknown();
+        var missing = new ArrayList<String>();
+        if (numbering.unnumbered() > 0)
+            missing.add("no number for " + numbering.unnumbered() + " unnamed features of its biomes; distant terrain cannot place them as the server does");
         if (!unknown.isEmpty()) {
             int more = unknown.size() - NAMES_IN_LOG;
-            VSSLogger.info("VSS has no entry for " + unknown.size() + " features this server numbers; distant terrain shows none of them: "
+            missing.add("no entry for " + unknown.size() + " features this server numbers; distant terrain shows none of them: "
                     + String.join(", ", unknown.subList(0, Math.min(unknown.size(), NAMES_IN_LOG))) + (more > 0 ? " and " + more + " more" : ""));
         }
+        if (!missing.isEmpty()) VSSLogger.info("VSS has " + String.join(". VSS has ", missing));
+        var steps = numbering.steps();
         try {
             // ChunkGenerator.refreshFeaturesPerStep expects a Lazy.
-            STEPS.set(generator, Lazy.of(() -> numbering));
+            STEPS.set(generator, Lazy.of(() -> steps));
         } catch (IllegalAccessException impossible) { throw new AssertionError(impossible); }
         return WorldgenJson.sha256(root.get(FIELD));
     }
@@ -117,19 +122,24 @@ public final class WorldgenFeatureSteps {
     public static String identity(JsonObject root, BiomeSource source, RegistryAccess access) {
         if (!root.has(FIELD)) return null;
         try {
-            read(root.get(FIELD), source, access, new ArrayList<>());
+            read(root.get(FIELD), source, access);
             return WorldgenJson.sha256(root.get(FIELD));
         } catch (RuntimeException reportedByRestore) { return null; }
     }
 
     /**
-     * @param unknown receives the names that have no feature here
-     * @throws RuntimeException when the text is damaged or a feature of these biomes would be left without a number
+     * What a client makes of the names a server sent.
+     * @param unknown the names that have no feature here
+     * @param unnumbered how many unnamed features these biomes list for which there is no number
      */
-    private static List<FeatureSorter.StepFeatureData> read(JsonElement sent, BiomeSource source, RegistryAccess access, List<String> unknown) {
+    private record Numbering(List<FeatureSorter.StepFeatureData> steps, List<String> unknown, int unnumbered) { }
+
+    /** @throws RuntimeException when the text is damaged or a registered feature of these biomes would be left without a number */
+    private static Numbering read(JsonElement sent, BiomeSource source, RegistryAccess access) {
         var placed = access.registryOrThrow(Registries.PLACED_FEATURE);
         var biomes = access.registryOrThrow(Registries.BIOME);
         var steps = new ArrayList<FeatureSorter.StepFeatureData>();
+        var unknown = new ArrayList<String>();
         for (var names : sent.getAsJsonArray()) {
             var features = new ArrayList<PlacedFeature>();
             for (var name : names.getAsJsonArray()) {
@@ -143,17 +153,18 @@ public final class WorldgenFeatureSteps {
             }
             steps.add(new FeatureSorter.StepFeatureData(List.copyOf(features), Util.createIndexIdentityLookup(features)));
         }
+        int unnumbered = 0;
         for (var biome : source.possibleBiomes()) {
             var lists = biome.value().getGenerationSettings().features();
             for (int step = 0; step < lists.size(); step++) for (var feature : lists.get(step)) {
+                if (step < steps.size() && steps.get(step).indexMapping().applyAsInt(feature.value()) >= 0) continue;
                 // One feature written into several biomes is a separate copy in each here; only the first has the number.
-                if (feature.unwrapKey().isEmpty()) continue;
-                if (step >= steps.size() || steps.get(step).indexMapping().applyAsInt(feature.value()) < 0)
-                    throw new IllegalArgumentException("no number for " + feature.getRegisteredName() + " of "
-                            + biome.getRegisteredName() + " in generation step " + step);
+                if (feature.unwrapKey().isEmpty()) { unnumbered++; continue; }
+                throw new IllegalArgumentException("no number for " + feature.getRegisteredName() + " of "
+                        + biome.getRegisteredName() + " in generation step " + step);
             }
         }
-        return List.copyOf(steps);
+        return new Numbering(List.copyOf(steps), List.copyOf(unknown), unnumbered);
     }
 
     /** A feature written directly into a biome has no id: name it by its first place, or by its number when no biome lists it. */

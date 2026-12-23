@@ -216,6 +216,19 @@ class WorldgenFeatureStepsTest {
         }
     }
 
+    /** One feature that a rule writes into three biomes is one object on the server. Here each biome has its own copy, and one number is not enough. */
+    @Test void copiesOfAnUnnamedFeatureAreCounted() throws Exception {
+        var server = new Server();
+        var oak = server.access.registryOrThrow(Registries.CONFIGURED_FEATURE).getHolderOrThrow(TreeFeatures.OAK);
+        Holder<PlacedFeature> shared = Holder.direct(new PlacedFeature(oak, List.of(BiomeFilter.biome())));
+        for (var biome : List.of(Biomes.PLAINS, Biomes.SWAMP, Biomes.JUNGLE)) server.add(biome, List.of(shared), GenerationStep.Decoration.RAW_GENERATION);
+        var numbers = names(server.access, features(WorldgenFeatureSteps.of(server.generator)));
+        try (var log = new VssLogLines(); var client = new Client(server, server.snapshot())) {
+            assertEquals(numbers, names(client.access, features(WorldgenFeatureSteps.of(client.generator()))));
+            assertEquals(1, log.containing("no number for 2 unnamed features").size(), () -> log.containing("").toString());
+        }
+    }
+
     @Test void aNumberedFeatureThatNoBiomeListsKeepsItsNumber() throws Exception {
         var server = new Server();
         var steps = new ArrayList<>(WorldgenFeatureSteps.of(server.generator));
