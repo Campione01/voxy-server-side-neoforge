@@ -6241,6 +6241,12 @@ public final class PredictionTileManager implements AutoCloseable {
         return Math.max(tile.step(), tile.approximateDecorations() ? tile.decorationStep() : 0);
     }
 
+    // Templates stand on the tile's own grid. Without exact placement a finish reads no further than its preview did.
+    private static int arrivalMargin(PredictionTile tile) {
+        var voxels = tile.data().voxyTile;
+        return arrivalMargin(tile.data().templatesOnly ? PredictionFarDecorations.asPreview(voxels) : voxels);
+    }
+
     static boolean arrivalTouches(int tx, int tz, int span, int margin, long column) {
         long dx = (column >> 32) * 16 - (long) tx * span;
         long dz = (int) column * 16L - (long) tz * span;
@@ -6267,13 +6273,15 @@ public final class PredictionTileManager implements AutoCloseable {
         suspendedSamples.discardAll(affected);
         affected.removeIf(key -> !ready.containsKey(key) && !pending.contains(key));
         long now = System.nanoTime();
+        boolean dated = false;
         for (PredictionTileKey key : affected) {
             var resident = ready.get(key);
             // In-flight work can still be reading the larger grid or stamping
             // formal vegetation. Never exempt it, edits, or a version refresh.
             if (arrival && resident != null && !pending.contains(key)
                     && !arrivalTouches(key.tileX(), key.tileZ(), resident.spanBlocks(),
-                            arrivalMargin(resident.data().voxyTile), columns.iterator().nextLong())) continue;
+                            arrivalMargin(resident), columns.iterator().nextLong())) continue;
+            dated = true;
             captureEpochs.merge(key, 1L, Long::sum);
             storedTiles.remove(key);
             boolean groundOnly = arrival && (captureRefresh.strip(key) || !urgentDirty(key));
@@ -6300,7 +6308,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (pending.contains(key) || captureHandoff.blocked(key) || resident.data().voxyTile == null) continue;
             // A covered resident can skip dirtying even when its inputs changed.
             // Restore only records outside every changed column's sampling and placement halo.
-            int margin = Math.max(worldEdit && !arrival ? 64 : 0, arrivalMargin(resident.data().voxyTile));
+            int margin = Math.max(worldEdit && !arrival ? 64 : 0, arrivalMargin(resident));
             boolean independent = true;
             for (long column : columns) {
                 if (arrivalTouches(key.tileX(), key.tileZ(), resident.spanBlocks(), margin, column)) {
@@ -6312,7 +6320,7 @@ public final class PredictionTileManager implements AutoCloseable {
             persistVoxels(resident, meshRevision.get(), captureEpochs.getOrDefault(key,0L),
                     surfaceSettings, voxelContentIdentity());
         }
-        if (!affected.isEmpty()) {
+        if (dated) {
             invalidateLoadingWork();
             scheduleSoon |= worldEdit && !arrival;
         }
