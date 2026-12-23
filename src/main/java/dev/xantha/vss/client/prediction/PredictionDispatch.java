@@ -96,6 +96,8 @@ final class PredictionDispatch<K> {
         private long turn;
         Waits(int limit) { this.limit = limit; }
         void nextTurn() { turn++; }
+        /** Number of the current admission pass, for a value that holds during one pass. */
+        long turn() { return turn; }
         void clear() { blocked.clear(); }
         void admitted(K key) { blocked.remove(key); }
         boolean blocked(K key, Stage stage) { return blocked(key, stage, false); }

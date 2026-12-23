@@ -1,6 +1,11 @@
 package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 
 /** Camera-independent surface eligibility and bounded, near-first work bands. */
 final class PredictionWorkOrder {
@@ -87,6 +92,20 @@ final class PredictionWorkOrder {
         double dx = Math.max(0, Math.max(key.tileX() * span - x, x - (key.tileX() + 1) * span));
         double dz = Math.max(0, Math.max(key.tileZ() * span - z, z - (key.tileZ() + 1) * span));
         return dx * dx + dz * dz;
+    }
+
+    /** Tiles of one level whose nearest edge is less than radiusBlocks from the camera, nearest first. */
+    static List<PredictionTileKey> closeTiles(ResourceKey<Level> dimension, VssLodLayout layout, int lod,
+                                              double x, double z, int radiusBlocks) {
+        double span = layout.tileBlocks(lod);
+        var tiles = new ArrayList<PredictionTileKey>();
+        for (int tz = (int) Math.floor((z - radiusBlocks) / span); tz * span < z + radiusBlocks; tz++)
+            for (int tx = (int) Math.floor((x - radiusBlocks) / span); tx * span < x + radiusBlocks; tx++) {
+                var key = new PredictionTileKey(dimension, tx, tz, lod);
+                if (distanceSquared(key, layout, x, z) < (double) radiusBlocks * radiusBlocks) tiles.add(key);
+            }
+        tiles.sort(Comparator.comparingDouble(key -> distanceSquared(key, layout, x, z)));
+        return tiles;
     }
 
     static int surfaceRadius(double x, double z, int vanillaRadius, int extension, int horizon,

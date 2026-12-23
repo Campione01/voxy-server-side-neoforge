@@ -306,7 +306,7 @@ class PredictionFirstRingHoldTest {
         open();
         covered(8);
         var work=new ArrayList<PredictionTileKey>();
-        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(bare(at(x,z,4)));
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(planted(at(x,z,4)));
         for (var key:work) assertEquals("DEFERRED",offer(key));
         var base=want(at(0,5,2));
         work.add(base);

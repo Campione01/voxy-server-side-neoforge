@@ -803,8 +803,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private void resetPreviews() {
         firstLayers.clear();
-        outerUpgrades.clear();
-        heldCoverage=null;
+        forgetHeldGrids();
         firstWaits = null;
         bareGrids.clear();
         gridOrder.clear();
@@ -1031,6 +1030,8 @@ public final class PredictionTileManager implements AutoCloseable {
     // Deferred admissions, not additional demand. Revalidate at the ordinary
     // renderer turn and retain first-refusal order across queue replacements.
     private final java.util.LinkedHashSet<PredictionTileKey> outerUpgrades = new java.util.LinkedHashSet<>();
+    // The same for full grids that wait for the first ring only, not for coverage.
+    private final java.util.LinkedHashSet<PredictionTileKey> nearUpgrades = new java.util.LinkedHashSet<>();
 
     // Full grids that already run keep their seats for about two minutes in a first view
     // (P95 124 s), and coverage can stand still until they finish. If it stands still for
@@ -1039,20 +1040,104 @@ public final class PredictionTileManager implements AutoCloseable {
     private PredictionLoadingProgress heldCoverage;
     private long heldSinceNanos;
 
-    private boolean outerFull(PredictionTileKey key) {
-        // The player is looking straight at a telescope target, so it never waits for coverage.
-        if (!unifiedVoxy || key.lod()!=4 || layout.levelCount()<=4
-                || PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)<2048D*2048
-                || PredictionWorkOrder.scoped(key,layout,buildFocus))
-            return false;
+    // Visible level 3 tiles of the first ring without terrain or first plants, nearest first, in the current pass.
+    private List<PredictionTileKey> firstRingGaps = List.of();
+    private long firstRingPass = -1;
+    // Fewest gaps since full grids began to wait for the ring, 0 while none do.
+    private int ringBest;
+    private boolean ringCovered;
+    private long ringSinceNanos;
+
+    private void forgetHeldGrids() {
+        outerUpgrades.clear();
+        nearUpgrades.clear();
+        heldCoverage=null;
+        ringBest=0;
+        firstRingPass=-1;
+    }
+
+    /** Whether the next terrain job of this resident samples its final grid. From level 3 up that can take minutes. */
+    private boolean fullGrid(PredictionTileKey key) {
+        if (!unifiedVoxy || key.lod()<3) return false;
         var tile=ready.get(key);
-        return tile!=null && !tile.scopeOnly() && tile.cellAxis()<layout.cellAxis(4)
-                && terrainCellAxis(key,tile,targetCellAxis(key))==layout.cellAxis(4);
+        return tile!=null && terrainCellAxis(key,tile,targetCellAxis(key))==layout.cellAxis(key.lod());
+    }
+
+    private boolean outerFull(PredictionTileKey key) {
+        // The player is looking straight at a telescope target, so it never waits.
+        if (!fullGrid(key) || PredictionWorkOrder.scoped(key,layout,buildFocus)) return false;
+        var tile=ready.get(key);
+        return !tile.scopeOnly() && tile.cellAxis()<layout.cellAxis(key.lod());
+    }
+
+    private boolean distantGrid(PredictionTileKey key) {
+        return key.lod()>=4
+                && PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)>=2048D*2048;
+    }
+
+    /** A visible level 3 tile that can still get its first plants from the preview lane. */
+    private boolean awaitsPlants(PredictionTileKey key) {
+        return key.lod()==3 && firstPreviewRing(key)!=0 && previewDemand(key) && decorationAllowed(key)
+                && !surfaceReady.contains(key) && !failedAt.containsKey(key);
+    }
+
+    private boolean firstRingGap(PredictionTileKey key) {
+        if (!effectivelyDesired(key) || failedAt.containsKey(key) || scheduledOccluded.contains(key)
+                || PredictionWorkOrder.scoped(key,layout,buildFocus) || occludedWork(key)
+                || classifyView(key)!=PredictionWorkView.VISIBLE) return false;
+        return !ready.containsKey(key) || firstPreviewRing(key)==1 && awaitsPlants(key);
+    }
+
+    private List<PredictionTileKey> firstRingGaps() {
+        if (firstRingPass!=waits.turn()) refreshFirstRing();
+        return firstRingGaps;
+    }
+
+    // Do not take the planner's list. It has no gaps before coverage is established,
+    // and an empty list would look like a finished ring.
+    private void refreshFirstRing() {
+        firstRingPass=waits.turn();
+        var gaps=new ArrayList<PredictionTileKey>();
+        if (unifiedVoxy && workView!=null && layout.levelCount()>3 && !dimension.equals(Level.END))
+            for (var key:PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,
+                    PredictionFarPolicy.FIRST_RING_BLOCKS)) if (firstRingGap(key)) gaps.add(key);
+        firstRingGaps=gaps;
+        trackRing();
+    }
+
+    // Timed like the coverage hold: from the first refusal, and only a new best restarts it.
+    // The ring can ask for all its plants once coverage is established, so that restarts it once too.
+    private void trackRing() {
+        int gaps=firstRingGaps.size();
+        boolean covered=coverageEstablished();
+        if (gaps==0) ringBest=0;
+        else if (ringBest==0 ? !outerUpgrades.isEmpty() || !nearUpgrades.isEmpty()
+                : gaps<ringBest || covered && !ringCovered) {
+            ringCovered=covered || ringBest!=0 && ringCovered;
+            ringBest=gaps;
+            ringSinceNanos=System.nanoTime();
+        }
+    }
+
+    private boolean ringWaits() {
+        return !firstRingGaps().isEmpty()
+                && (ringBest==0 || System.nanoTime()-ringSinceNanos<COVERAGE_STALL_NANOS);
+    }
+
+    private boolean coverageOpen(PredictionTileKey key) {
+        return coverageAllowsFinePriority(key)
+                || heldCoverage!=null && System.nanoTime()-heldSinceNanos>=COVERAGE_STALL_NANOS;
     }
 
     private boolean outerOpen(PredictionTileKey key) {
-        return coverageAllowsFinePriority(key)
-                || heldCoverage!=null && System.nanoTime()-heldSinceNanos>=COVERAGE_STALL_NANOS;
+        if (awaitsPlants(key)) {
+            // The preview starts after the repair, so the ring would wait for itself.
+            if (dirtyTiles.contains(key)) return true;
+            // Within the exact distance a full grid ends the wide preview and discards its paid regions.
+            if (!farRegion(key) && (parkedPreviews.containsKey(key)
+                    || System.nanoTime()-ready.get(key).generatedAtNanos()<COVERAGE_STALL_NANOS)) return false;
+        }
+        return !ringWaits() && (!distantGrid(key) || coverageOpen(key));
     }
 
     private boolean holdOuter(PredictionTileKey key) {
@@ -1060,9 +1145,17 @@ public final class PredictionTileManager implements AutoCloseable {
                 && (gridWait==null || !gridWait.parked.containsKey(key));
     }
 
+    // Scans pass over a grid that is still held, instead of taking it through every admission gate again.
+    private boolean stillHeld(PredictionTileKey key) {
+        return (nearUpgrades.contains(key) || outerUpgrades.contains(key)) && holdOuter(key);
+    }
+
     private void deferOuter(PredictionTileKey key) {
-        outerUpgrades.add(key);
+        boolean distant=distantGrid(key);
+        (distant ? nearUpgrades : outerUpgrades).remove(key);
+        (distant ? outerUpgrades : nearUpgrades).add(key);
         trackHold();
+        trackRing();
         seatRefusal(key,PredictionSeatTrace.COVERAGE);
     }
 
@@ -1080,7 +1173,28 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
+    private boolean canStart(PredictionTileKey key) {
+        return retryReady(key) && !captureHandoff.blocked(key) && !deferBackground(key,false)
+                && !cachedUpgrade(key) && !waits.refused(key,Stage.TERRAIN);
+    }
+
+    // The nearest near grid that can start, then the distant ones in the order of their first refusal.
     private PredictionTileKey firstOuter() {
+        PredictionTileKey near=null;
+        double closest=Double.MAX_VALUE;
+        for (var it=nearUpgrades.iterator(); it.hasNext(); ) {
+            var key=it.next();
+            if (pending.contains(key) || !effectivelyDesired(key) || !outerFull(key)) {
+                it.remove();
+                continue;
+            }
+            double distance=PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ);
+            if (distance<closest && outerOpen(key) && canStart(key)) {
+                near=key;
+                closest=distance;
+            }
+        }
+        if (near!=null) return near;
         while (!outerUpgrades.isEmpty()) {
             var head=outerUpgrades.getFirst();
             if (!pending.contains(head) && effectivelyDesired(head) && outerFull(head)) return head;
@@ -1091,15 +1205,15 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Like the other reserved turns, holes and held grids do not go ahead of a telescope view.
     private Admission outerCoverageHole(int cx, int cz, long until) {
-        return buildFocus!=null || outerUpgrades.isEmpty() || outerOpen(outerUpgrades.getFirst())
+        return buildFocus!=null || outerUpgrades.isEmpty() || coverageOpen(outerUpgrades.getFirst())
                 ? Admission.DEFERRED : uncoveredBeforeWide(cx,cz,until);
     }
 
     private Admission repayOuter(int cx, int cz, long until) {
-        if (buildFocus!=null || outerUpgrades.isEmpty() || !outerOpen(outerUpgrades.getFirst())
+        if (buildFocus!=null || outerUpgrades.isEmpty() && nearUpgrades.isEmpty() || ringWaits()
                 || System.nanoTime()>=until || startupCacheActive()) return Admission.DEFERRED;
         var head=firstOuter();
-        if (head==null || !retryReady(head) || captureHandoff.blocked(head)
+        if (head==null || !outerOpen(head) || !retryReady(head) || captureHandoff.blocked(head)
                 || deferBackground(head,false) || waits.blocked(head,Stage.TERRAIN)) return Admission.DEFERRED;
         var gap=uncoveredBeforeWide(cx,cz,until);
         if (gap!=Admission.DEFERRED || System.nanoTime()>=until) return gap;
@@ -1121,6 +1235,11 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (pending.contains(key)) { deferred.add(key); continue; }
                 boolean surface=surfaceBuildReady(key) && (!terrainBuildNeeded(key) || farTemplatePreview(key));
                 if (!surface && !terrainBuildNeeded(key)) continue;
+                if (stillHeld(key) && (!surface || horizonKey(key) && activeFarPreviews.get()!=0)) {
+                    deferred.add(key);
+                    checked--;
+                    continue;
+                }
                 var admission=enqueue(key,cx,cz,surface);
                 if (admission == Admission.QUEUED) return admission;
                 if (admission == Admission.CPU_BUSY) {
@@ -2581,7 +2700,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 work.addLast(key);
                 continue;
             }
-            var admission = pending.contains(key) ? Admission.DEFERRED : enqueue(key, cx, cz, false);
+            var admission = pending.contains(key) || stillHeld(key) ? Admission.DEFERRED : enqueue(key, cx, cz, false);
             if (admission == Admission.CPU_BUSY) {
                 work.addFirst(key);
                 return admission;
@@ -3510,8 +3629,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private synchronized void abandonOldViewWork() {
         secondOwner=null;
         nextSecondTurn=generationEnqueues;
-        outerUpgrades.clear();
-        heldCoverage=null;
+        forgetHeldGrids();
         firstWaits = null;
         horizonRepairs.clear(); coarseRepairs.clear(); repairing = null;
         flight.reset(); flightWork=List.of(); nextFlightTurn=generationEnqueues;
@@ -3874,6 +3992,7 @@ public final class PredictionTileManager implements AutoCloseable {
         loadingDisplayProgress = result.progress(); loadingDisplayAt = request.scheduling().now(); loadingDisplayCommits++;
         loadingDisplayCurrent = false;
         trackHold();
+        refreshFirstRing();
         // Display is a dated observation. Only exact evidence may release the
         // foreground turn, replace display goals or change hidden scheduling.
         if (!PredictionPlanningValidity.loading(request, current, scheduledPlan,
@@ -4942,6 +5061,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private void releaseTileResources(PredictionTileKey key) {
         firstLayers.remove(key);
         outerUpgrades.remove(key);
+        nearUpgrades.remove(key);
         if (gridWait != null) gridWait.cancel(key);
         if (schedulingCounts != null) schedulingCounts.finishDirty(key, "retired");
         horizonRepairs.remove(key);
@@ -7071,16 +7191,14 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!cacheOnly && !localWorkAllowed(key, surface)) return deferAdmission(key, stage, Wait.TERRAIN);
         if (surface && !surfaceBuildReady(key)) return deferAdmission(key, stage, Wait.SURFACE);
         if (!cacheOnly && !surface && !terrainBuildNeeded(key)) return Admission.DEFERRED;
-        if (!surface && !cacheOnly && resume==null && key.lod()==4 && outerFull(key)) {
+        if (!surface && !cacheOnly && resume==null && outerFull(key)) {
             if (!outerOpen(key)) {
                 deferOuter(key);
                 return Admission.DEFERRED;
             }
             // Keep the turn only for a head that can still take a generation seat in it.
-            var head=firstOuter();
-            if (head!=null && !head.equals(key) && reclaimAdmissionTarget==null
-                    && retryReady(head) && !captureHandoff.blocked(head) && !deferBackground(head,false)
-                    && !cachedUpgrade(head) && !waits.refused(head,Stage.TERRAIN)) {
+            var head=distantGrid(key) ? firstOuter() : null;
+            if (head!=null && !head.equals(key) && reclaimAdmissionTarget==null && canStart(head)) {
                 seatRefusal(key,PredictionSeatTrace.TURN);
                 return Admission.DEFERRED;
             }
@@ -7284,7 +7402,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         || PredictionWorkOrder.scoped(key, tileLayout, buildFocus));
                 // A queued grid may have crossed a view change. Recheck only
                 // before taking the first lease, never inside a running grid.
-                if (!cacheOnly && !surface && key.lod()==4 && !cpuReservation.gridResume) {
+                if (!cacheOnly && !surface && key.lod()>=3 && !cpuReservation.gridResume) {
                     synchronized (this) {
                         if (effectivelyDesired(key) && holdOuter(key)) {
                             deferOuter(key);
@@ -7966,7 +8084,10 @@ public final class PredictionTileManager implements AutoCloseable {
             if (!cacheOnly && resume==null && !watchedTiles.isEmpty() && VSSClientConfig.CONFIG.farDiagnostics)
                 ordinaryWinner=key;
             if (!cacheOnly && resume == null) generationEnqueues++;
-            if (!surface && !cacheOnly && key.lod()==4) outerUpgrades.remove(key);
+            if (!surface && !cacheOnly) {
+                outerUpgrades.remove(key);
+                nearUpgrades.remove(key);
+            }
             if (surface) {
                 surfaceHandoffs.remove(key);
                 visibleSurfaceWork.remove(key);
