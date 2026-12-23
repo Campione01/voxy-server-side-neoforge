@@ -6,8 +6,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import dev.xantha.vss.client.prediction.PredictionTileManager.*;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.lang.reflect.Proxy;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
@@ -118,7 +120,35 @@ class PredictionFirstRingHoldTest {
         lane.clear();
         lane.addAll(List.of(work));
     }
+    @SuppressWarnings("unchecked")
+    private void prepare(PredictionTileKey... work) throws Exception {
+        var lane=(Collection<PredictionSchedulePreparation.Request>)get(manager,"preparedWork");
+        for (var key:work) lane.add(new PredictionSchedulePreparation.Request(key,false,0,0));
+    }
     private void hint(PredictionTileKey key) throws Exception { invoke(manager,"queueSurfaceCompletion",key); }
+
+    /** This full grid gave its seat back to wait for a tile of the terrain mod, and the tile has come. */
+    private LegacyGridWait.Ticket pause(PredictionTileKey key) throws Exception {
+        // Here the producer is only told to forget a ticket.
+        var waits=new LegacyGridWait((LegacyGridWait.Producer)Proxy.newProxyInstance(LegacyGridWait.class.getClassLoader(),
+                new Class<?>[]{LegacyGridWait.Producer.class},(proxy,method,args)->null));
+        set(manager,"gridWait",waits);
+        var stamp=new LegacyGridWait.Stamp(key,(ClientTerrainSampler)get(manager,"sampler"),manager.layout(),
+                (long)get(manager,"navigationGeneration"),((AtomicLong)get(manager,"meshRevision")).get(),0,
+                (int)get(manager,"surfaceSettings"),residents(manager).get(key).revision(),
+                64,manager.layout().tileBlocks(key.lod())/64,false,false);
+        var samples=new ClientColumnSample[1];
+        var hold=((PredictionSuspendedSamples)get(manager,"suspendedSamples")).reserveGrid(
+                (PredictionCpuBudget)get(manager,"cpuBudget"),(PredictionMemoryBudget)get(manager,"memoryBudget"),samples,false);
+        var mailbox=new LegacyGridWait.Mailbox(waits.notified);
+        var ticket=new LegacyGridWait.Ticket(stamp,0,0,true,0,null,samples,hold,mailbox);
+        ticket.subscription=new LegacyGridWait.Notice(null,"PENDING",mailbox.id,1,1,1);
+        invoke(manager,"releaseGrid",ticket);
+        mailbox.accept(new LegacyGridWait.Notice(null,"READY",mailbox.id,1,1,1));
+        invoke(manager,"drainGrids",Long.MAX_VALUE);
+        assertTrue(ticket.ready);
+        return ticket;
+    }
 
     private PredictionTask take(PredictionTileKey expected) throws Exception {
         assertEquals(1,pool.getQueue().size());
@@ -332,6 +362,44 @@ class PredictionFirstRingHoldTest {
         drop(running);
         assertEquals("QUEUED",rendererLane());
         take(work.get(1));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void aPausedGridWhoseTileCameTakesTheNextPlace() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(3)); // one full grid at a time
+        var running=planted(at(-1,5,4));
+        assertEquals("QUEUED",offer(running));
+        // These have not started. There is one in each place where a turn looks for work.
+        var ring=want(at(0,2,3));
+        assertEquals("DEFERRED",offer(planted(at(0,4,4))));
+        planted(ring);
+        var near=planted(at(0,4,3));
+        ((Collection<PredictionTileKey>)get(manager,"nearbyRendererGridWork")).add(near);
+        queue(planted(at(0,5,4)));
+        prepare(planted(at(-1,3,4)));
+
+        var paused=planted(at(-1,4,4));
+        var ticket=pause(paused);
+        assertEquals(false,generationTurn(),"it takes no seat of the short work");
+        drop(running);
+        assertEquals(true,generationTurn());
+        var resumed=take(paused);
+        assertEquals(false,generationTurn());
+        assertSame(ticket,((LegacyGridWait)get(manager,"gridWait")).take(ticket.stamp));
+        resumed.releaseAdmission();
+        assertEquals(true,generationTurn());
+        take(near);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void aPausedGridInItsBackoffLendsItsPlace() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(3));
+        var paused=bare(at(0,3,4));
+        var other=bare(at(0,4,4));
+        pause(paused);
+        assertEquals("DEFERRED",offer(other));
+        ((Map<PredictionTileKey,Long>)get(manager,"deferredUntil")).put(paused,System.nanoTime()+TimeUnit.MINUTES.toNanos(1));
+        assertEquals("QUEUED",offer(other));
     }
 
     @Test void aHeldNearGridReservesNoDetailSlot() throws Exception {

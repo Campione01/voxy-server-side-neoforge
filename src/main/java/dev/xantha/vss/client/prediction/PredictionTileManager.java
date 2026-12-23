@@ -1065,13 +1065,20 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private final AtomicInteger activeFullGrids = new AtomicInteger();
 
-    private boolean roomForFullGrid() {
-        return activeFullGrids.get()<PredictionWorkOrder.fullGridLimit(cpuBudget.predictionSeats());
+    private int freeFullGridSeats() {
+        return PredictionWorkOrder.fullGridLimit(cpuBudget.predictionSeats())-activeFullGrids.get();
     }
 
+    private boolean roomForFullGrid() { return freeFullGridSeats()>0; }
+
     // A telescope target takes one of these seats, but is never refused one.
+    // Paused grids that can go on have the first claim on a free one: some lanes ask before repayOuter offers it to them.
     private boolean fullGridCapped(PredictionTileKey key) {
-        return fullGrid(key) && !roomForFullGrid() && !PredictionWorkOrder.scoped(key,layout,buildFocus);
+        if (!fullGrid(key) || PredictionWorkOrder.scoped(key,layout,buildFocus)) return false;
+        int free=freeFullGridSeats();
+        if (gridWait!=null && !gridWait.parked.containsKey(key))
+            for (var ticket:gridWait.parked.values()) if (free>0 && canResume(ticket)) free--;
+        return free<=0;
     }
 
     /** Whether this key's next terrain job is a full grid that cannot start now, however many seats are free. */
@@ -1225,6 +1232,17 @@ public final class PredictionTileManager implements AutoCloseable {
         return null;
     }
 
+    /** The first paused full grid that can go on now, because its tile has come. */
+    private PredictionTileKey firstPaused() {
+        if (gridWait!=null) for (var ticket:gridWait.parked.values()) if (canResume(ticket)) return ticket.stamp.key();
+        return null;
+    }
+
+    private boolean canResume(LegacyGridWait.Ticket ticket) {
+        var key=ticket.stamp.key();
+        return ticket.ready && !pending.contains(key) && fullGrid(key) && canStart(key);
+    }
+
     // Like the other reserved turns, holes and held grids do not go ahead of a telescope view.
     private Admission outerCoverageHole(int cx, int cz, long until) {
         return buildFocus!=null || outerUpgrades.isEmpty() || coverageOpen(outerUpgrades.getFirst())
@@ -1246,11 +1264,14 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private Admission repayOuter(int cx, int cz, long until) {
-        if (buildFocus!=null || outerUpgrades.isEmpty() && nearUpgrades.isEmpty() || ringWaits() || !roomForFullGrid()
+        if (buildFocus!=null || ringWaits() || !roomForFullGrid()
                 || System.nanoTime()>=until || startupCacheActive()) return Admission.DEFERRED;
-        var head=firstOuter();
-        if (head==null || !outerOpen(head) || !retryReady(head) || captureHandoff.blocked(head)
-                || deferBackground(head,false) || waits.blocked(head,Stage.TERRAIN)) return Admission.DEFERRED;
+        var head=firstPaused();
+        if (head==null) {
+            head=firstOuter();
+            if (head==null || !outerOpen(head) || !retryReady(head) || captureHandoff.blocked(head)
+                    || deferBackground(head,false) || waits.blocked(head,Stage.TERRAIN)) return Admission.DEFERRED;
+        }
         var gap=uncoveredBeforeWide(cx,cz,until);
         if (gap!=Admission.DEFERRED || System.nanoTime()>=until) return gap;
         return enqueue(head,cx,cz,false,false);
