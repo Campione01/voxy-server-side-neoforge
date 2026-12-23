@@ -10,6 +10,8 @@ import java.util.Map;
 /** Worker-only authoritative fallback. Immutable columns and area mips share a bounded decode cache. */
 final class PredictionCapturedTerrain {
     static final int LEVELS = 12;
+    /** Grids at this step or above read area mips of whole chunks, finer ones exact columns. */
+    static final int MIP_STEP_BLOCKS = 16;
     static final long MAX_BYTES = 16L * 1024 * 1024;
     static final int MAX_ENTRIES = 4096;
     private final PredictionDiskCache disk;
@@ -212,7 +214,7 @@ final class PredictionCapturedTerrain {
         if ((step & (step - 1)) != 0 || step > (16 << LEVELS)) return fallback;
         long area = (long) step * step;
         Summary summary;
-        if (step < 16) {
+        if (step < MIP_STEP_BLOCKS) {
             Node leaf = reader == null ? get(key(x >> 4, z >> 4, 0)) : reader.read(x, z);
             if (leaf == null) return fallback;
             int sx = Math.floorMod(Math.floorDiv(x, step) * step, 16);

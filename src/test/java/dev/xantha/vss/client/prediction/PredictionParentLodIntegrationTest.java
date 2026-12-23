@@ -82,6 +82,66 @@ class PredictionParentLodIntegrationTest {
         }
     }
     @SuppressWarnings("unchecked")
+    @Test void aSiblingThatSettlesUnchangedLetsTheParentFollowTheOthers() throws Exception {
+        var parent=new PredictionTileKey(Level.OVERWORLD,0,0,1);
+        var changed=new PredictionTileKey(Level.OVERWORLD,0,0,0);
+        var unchanged=new PredictionTileKey(Level.OVERWORLD,1,0,0);
+        var height=new AtomicInteger(64);
+        var sampler=new ClientTerrainSampler(42,PredictionDecorationQueryTest.PROFILE) {
+            @Override int initialTerrainCellAxis(int lod) { return 8; }
+            @Override public ClientColumnSample sample(int x,int z) {
+                return PredictionVoxelFixtures.sample(x>=16 && x<32 && z>=16 && z<32 ? height.get() : 64);
+            }
+            @Override public ClientColumnSample sampleForLod(int x,int z,int step) { return sample(x,z); }
+            @Override public ClientColumnSample samplePreview(int x,int z,int step) { return sample(x,z); }
+            @Override public int surfaceColor(int x,int y,int z) { return 0xff70aa30; }
+            @Override public int foliageColor(int x,int y,int z) { return 0xff70aa30; }
+        };
+        try(var manager=(PredictionTileManager)coverage("manager",ClientTerrainSampler.class,PredictionDiskCache.class).invoke(null,sampler,null)) {
+            var ready=(Map<PredictionTileKey,PredictionTile>)field("ready").get(manager);
+            var dirty=(Set<PredictionTileKey>)field("dirtyTiles").get(manager);
+            var epochs=(Map<PredictionTileKey,Long>)field("captureEpochs").get(manager);
+            // A missing tile waits for its parent, so an older parent is resident before the children.
+            ready.put(parent,PredictionParentLodTest.tile(parent,10,64));
+            coverage("desire",PredictionTileManager.class,PredictionTileKey.class,boolean.class).invoke(null,manager,parent,false);
+            for(var child:PredictionParentLodTest.children(parent).keySet()) {
+                build(manager,child);
+                assertNotNull(ready.get(child));
+            }
+            build(manager,parent);
+            assertNotNull(ready.get(parent).data().parentLod);
+            assertEquals(64,ready.get(parent).depthBound().maxY());
+
+            height.set(90);
+            dirty.add(changed);dirty.add(unchanged);
+            long revision=ready.get(unchanged).terrainRevision();
+            build(manager,changed);
+            assertFalse(dirty.contains(parent),"the parent cannot be reduced while one child is dirty");
+            build(manager,unchanged);
+            assertEquals(revision,ready.get(unchanged).terrainRevision());
+            assertTrue(dirty.contains(parent),"the child that settles last must report the one that changed before");
+            build(manager,parent);
+            assertEquals(90,ready.get(parent).depthBound().maxY());
+            assertTrue(dirty.isEmpty());
+
+            long epoch=epochs.get(parent);
+            dirty.add(unchanged);epochs.merge(unchanged,1L,Long::sum);
+            build(manager,unchanged);
+            assertTrue(dirty.isEmpty(),"nothing changed below, so the parent has nothing to do");
+            assertEquals(epoch,epochs.get(parent));
+        }
+    }
+
+    private static java.lang.reflect.Method coverage(String name,Class<?>... types) throws Exception {
+        var m=PredictionFirstCoverageTest.class.getDeclaredMethod(name,types);m.setAccessible(true);return m;
+    }
+    /** Through the production queue: one admission, its worker and its publication. */
+    private static void build(PredictionTileManager manager,PredictionTileKey key) throws Exception {
+        coverage("desire",PredictionTileManager.class,PredictionTileKey.class,boolean.class).invoke(null,manager,key,false);
+        coverage("enqueue",PredictionTileManager.class,PredictionTileKey.class).invoke(null,manager,key);
+        coverage("awaitIdle",PredictionTileManager.class).invoke(null,manager);
+    }
+    @SuppressWarnings("unchecked")
     @Test void reclamationKeepsParentInputsAndStillReleasesUnrelatedCoveredDetail() throws Exception {
         var samplerMethod=PredictionFirstCoverageTest.class.getDeclaredMethod("sampler",AtomicInteger.class,
                 java.util.concurrent.CountDownLatch.class,java.util.concurrent.CountDownLatch.class);

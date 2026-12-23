@@ -1664,7 +1664,11 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     private static void addAffectedTerrain(Set<Key> keys, int chunkX, int chunkZ, boolean capture) {
-        for (int lod = 0; lod <= PredictionTileManager.MAX_LOD_LEVEL; lod++) {
+        addAffectedTerrain(keys, chunkX, chunkZ, capture, PredictionTileManager.MAX_LOD_LEVEL + 1);
+    }
+
+    private static void addAffectedTerrain(Set<Key> keys, int chunkX, int chunkZ, boolean capture, int levels) {
+        for (int lod = 0; lod < levels; lod++) {
             long spacing = 1L << lod, span = 64 * spacing, margin = Math.max(16, span / 8);
             for (long z = Math.floorDiv(chunkZ * 16L - margin, span); z <= Math.floorDiv(chunkZ * 16L + 15 + margin, span); z++) {
                 for (long x = Math.floorDiv(chunkX * 16L - margin, span); x <= Math.floorDiv(chunkX * 16L + 15 + margin, span); x++) {
@@ -1733,19 +1737,20 @@ final class PredictionDiskCache implements AutoCloseable {
     }
 
     Set<Key> invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns) {
-        return invalidateChunks(columns, null);
+        return invalidateChunks(columns, null, PredictionTileManager.MAX_LOD_LEVEL + 1);
     }
 
-    Set<Key> invalidateArrival(long column) {
-        return invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(column), column);
+    /** Revokes what a column's first capture changes: records of the first {@code levels} levels, and its plants. */
+    Set<Key> invalidateArrival(long column, int levels) {
+        return invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(column), column, levels);
     }
 
-    private Set<Key> invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns, Long arrival) {
+    private Set<Key> invalidateChunks(it.unimi.dsi.fastutil.longs.LongSet columns, Long arrival, int levels) {
         var terrain = new HashSet<Key>();
         var surfaces = new HashSet<Long>();
         for (long column : columns) {
             int x = (int)(column >> 32), z = (int)column;
-            addAffectedTerrain(terrain,x,z,false);
+            addAffectedTerrain(terrain,x,z,false,levels);
             for (int dz=-2;dz<=2;dz++) for (int dx=-2;dx<=2;dx++)
                 surfaces.add((long)(x+dx) << 32 | (z+dz) & 0xffffffffL);
         }
