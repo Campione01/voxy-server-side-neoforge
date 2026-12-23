@@ -358,7 +358,9 @@ final class PredictionFarDecoration {
     }
 
     private void initializeBiomes() {
-        var registry=context.decorationAccess().registryOrThrow(Registries.PLACED_FEATURE);
+        // Missing when this client cannot read one of the server's features. Then its biomes list no plants either.
+        var registry=context.decorationAccess().registry(Registries.PLACED_FEATURE).orElse(null);
+        if (registry == null) return;
         plantingCatalog.index(context);
         var names=context.cacheBiomes();
         // Let independent features request their templates in parallel. Completed rules
