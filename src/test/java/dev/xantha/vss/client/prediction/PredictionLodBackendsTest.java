@@ -153,7 +153,7 @@ class PredictionLodBackendsTest {
         return TerrainPredictionFixtures.access().registryOrThrow(
                 net.minecraft.core.registries.Registries.BIOME).getHolderOrThrow(key);
     }
-    private static PredictionLodContext noiseContext(JsonObject root) {
+    static PredictionLodContext noiseContext(JsonObject root) {
         var access = TerrainPredictionFixtures.access();
         var noise = TerrainPredictionFixtures.noise();
         var ops = net.minecraft.resources.RegistryOps.create(com.mojang.serialization.JsonOps.INSTANCE, access);

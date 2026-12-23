@@ -581,6 +581,9 @@ public class ClientTerrainSampler implements AutoCloseable {
                 : PredictionBiomeCache.sample(source, state.sampler(), quartX, quartY, quartZ);
     }
 
+    /** Kept answers of noiseBiome for crown snow. Null when its answers do not come from this sampler's own cached source. */
+    PredictionCrownBiomes crownBiomes() { return biomeCache == null ? null : biomeCache.crowns; }
+
     ClientTerrainSampler decorationContext() { return this; }
 
     ClientColumnSample wallEvidence(int x, int z, ClientColumnSample sample) {
