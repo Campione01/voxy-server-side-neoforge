@@ -60,6 +60,14 @@ final class LegacyRtfDecidedCells {
                 .asType(MethodType.methodType(void.class, Object.class, int.class, int.class));
     }
 
+    /** Whether everything that can affect a rectangle of blocks, edges included, is decided and in memory. Asks RTF for nothing. */
+    boolean decided(int minX, int minZ, int maxX, int maxZ) {
+        try (var lease = (AutoCloseable) retain.invokeExact(minX, minZ, maxX, maxZ)) {
+            return (boolean) ready.invokeExact(minX, minZ, maxX, maxZ);
+        } catch (RuntimeException | Error failure) { throw failure; }
+        catch (Throwable failure) { throw new IllegalStateException("RTF hydrology query failed", failure); }
+    }
+
     /**
      * The cell of a block column that a decided landmass owns, for this caller alone. Null elsewhere, where RTF places no
      * water above the sea, and while anything that can affect the column is undecided.

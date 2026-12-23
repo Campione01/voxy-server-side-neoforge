@@ -84,5 +84,6 @@ final class PredictionSurfaceTerrainSampler extends ClientTerrainSampler {
     @Override boolean interiorTerrain(){return true;}
     @Override ClientTerrainSampler decorationContext(){return source;}
     @Override ClientTerrainSampler provisional(){return source.provisional();}
+    @Override boolean decided(int minX,int minZ,int maxX,int maxZ){return source.decided(minX,minZ,maxX,maxZ);}
     @Override public void close(){surfaces.close();source.close();}
 }

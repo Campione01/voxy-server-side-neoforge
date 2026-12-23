@@ -12,6 +12,8 @@ public final class PredictionVoxelData {
     int retainedSampleObjects = -1;
     long retainedVolumeBytes;
     boolean hintedTerrain;
+    /** Set if columns of this tile stand in for terrain that the generator had not decided. Null for the generator's own. */
+    PredictionProvisionalTerrain.Look provisional;
     // The resident terrain is fully covered by templates, but exact placement has not run.
     boolean templatesOnly;
     // Task-owned grid becomes immutable on publication; retains progress including the halo.

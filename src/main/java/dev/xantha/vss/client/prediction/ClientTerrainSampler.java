@@ -600,6 +600,13 @@ public class ClientTerrainSampler implements AutoCloseable {
     ClientTerrainSampler provisional() { return null; }
 
     /**
+     * Whether everything that {@link #provisional} leaves out is known in a rectangle of blocks, edges included, so that columns
+     * there can be read without being put off. It may be forgotten again before they are. Asks the generator for nothing and does
+     * not wait. Any worker may call this.
+     */
+    boolean decided(int minX, int minZ, int maxX, int maxZ) { return true; }
+
+    /**
      * Whether the generator's own hook in ConfiguredFeature.place refuses this feature at a world position. For trees
      * planted without that call. May wait for the terrain of that place, like exact placement.
      */

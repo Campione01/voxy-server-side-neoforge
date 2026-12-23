@@ -115,6 +115,10 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         return provisional;
     }
 
+    @Override boolean decided(int minX, int minZ, int maxX, int maxZ) {
+        return previewCells == null || previewCells.decided(minX, minZ, maxX, maxZ);
+    }
+
     private Object prepare(int blockX, int blockZ) {
         return cells == null || FreeTerraForgedDensity.coarse() ? null : cells.cellAt(blockX, blockZ);
     }

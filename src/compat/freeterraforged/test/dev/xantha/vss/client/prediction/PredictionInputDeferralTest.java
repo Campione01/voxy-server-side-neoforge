@@ -123,7 +123,7 @@ class PredictionInputDeferralTest {
         try (var scope = LegacyGridWait.install((cache, x, z, index, surrender) -> null)) {
             var deferred = assertThrows(PredictionWorkDeferred.class,
                     () -> rivers.sampleLodGridRequest(-16, -16, 16, 18, target, false, () -> true));
-            assertEquals(5 * SECOND, deferred.retryNanos, "the tile is complete only after its longest wait");
+            assertEquals(SECOND / 4, deferred.retryNanos, "the tile has waited only since the last of its inputs was asked for");
             assertTrue(LegacyGridWait.active(), "the waiting column must be closed");
         }
         assertEquals(18 * 18 - 32, Arrays.stream(target).filter(Objects::nonNull).count());
@@ -132,6 +132,20 @@ class PredictionInputDeferralTest {
         rivers.waits = (x, z) -> null;
         assertTrue(rivers.sampleLodGridRequest(-16, -16, 16, 18, target, false, () -> true));
         assertEquals(32, rivers.gridReads.size());
+        for (var sample : target) assertNotNull(sample);
+    }
+
+    @Test void coarseGridFindsOutOncePerInputSquare() {
+        var target = new ClientColumnSample[18 * 18];
+        rivers.waits = (x, z) -> x < 1024 && z < 1024 ? 60 * SECOND : null;
+        // Points every 128 blocks from 0 to 2,176: four squares of 1,024 blocks have 64 points each.
+        assertThrows(PredictionWorkDeferred.class, () -> rivers.sampleLodGridRequest(0, 0, 128, 18, target, false, () -> true));
+        assertEquals(18 * 18 - 63, rivers.gridReads.size());
+        assertEquals(18 * 18 - 64, Arrays.stream(target).filter(Objects::nonNull).count());
+        rivers.gridReads.clear();
+        rivers.waits = (x, z) -> null;
+        assertTrue(rivers.sampleLodGridRequest(0, 0, 128, 18, target, false, () -> true));
+        assertEquals(64, rivers.gridReads.size());
         for (var sample : target) assertNotNull(sample);
     }
 
