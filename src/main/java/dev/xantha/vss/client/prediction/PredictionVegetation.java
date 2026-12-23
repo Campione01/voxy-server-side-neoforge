@@ -674,7 +674,7 @@ final class PredictionVegetation {
     }
 
     private boolean enabled(int step, PlacedFeature feature, boolean trees, boolean structures) {
-        return surfaceFeature(step,feature,context.profile().dimension().equals(net.minecraft.world.level.Level.NETHER.location()),
+        return !context.finishesGround(feature) && surfaceFeature(step,feature,context.profile().dimension().equals(net.minecraft.world.level.Level.NETHER.location()),
                 trees, structures, featureIds.get(feature));
     }
 

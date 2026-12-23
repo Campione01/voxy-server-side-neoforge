@@ -595,6 +595,14 @@ public class ClientTerrainSampler implements AutoCloseable {
      */
     boolean refusesFeature(ConfiguredFeature<?, ?> feature, net.minecraft.core.BlockPos origin) { return false; }
 
+    /**
+     * Runs the generator's own features that rewrite the ground, on a chunk of the surface stage whose surface rules are
+     * done. The chunk may hold only the columns that were asked for, with the others empty.
+     */
+    void finishGround(net.minecraft.world.level.chunk.ProtoChunk chunk, net.minecraft.world.level.biome.BiomeManager biomes) { }
+    /** Whether {@link #finishGround} stands for this feature. Decoration must then leave it out. */
+    boolean finishesGround(net.minecraft.world.level.levelgen.placement.PlacedFeature feature) { return false; }
+
     ClientColumnSample wallEvidence(int x, int z, ClientColumnSample sample) {
         if (generatorContext() == null || randomStateContext() == null) return sample;
         var column = generatorContext().getBaseColumn(x, z,

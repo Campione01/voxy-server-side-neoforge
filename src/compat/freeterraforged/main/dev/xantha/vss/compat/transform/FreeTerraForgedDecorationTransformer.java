@@ -13,7 +13,10 @@ public final class FreeTerraForgedDecorationTransformer {
             "raccoonman/reterraforged/", "com/pandaismyname1/ultraterraforged/");
     private static final Set<String> STATE_READERS = Set.of("feature/placement/poisson/FastPoissonModifier",
             "feature/placement/UndergroundFeatureEnclosure", "feature/RiverGasketFeature", "feature/DecorateSnowFeature",
-            "feature/ScreeFeature");
+            "feature/ScreeFeature", "feature/ErodeFeature");
+    /** The chance of a branch of ReTerraForged's forests, from the terrain under the tree. */
+    private static final Set<String> PLACE_READERS = Set.of("feature/chance/BiomeEdgeChanceModifier",
+            "feature/chance/ElevationChanceModifier");
 
     private FreeTerraForgedDecorationTransformer() { }
 
@@ -22,13 +25,16 @@ public final class FreeTerraForgedDecorationTransformer {
         for (String prefix : PREFIXES) if (node.name.startsWith(prefix + "world/worldgen/"))
             suffix = node.name.substring((prefix + "world/worldgen/").length());
         if (suffix == null) return 0;
-        boolean template = suffix.equals("feature/template/TemplateFeature");
-        if (!template && !STATE_READERS.contains(suffix)) return 0;
+        String worldgen = node.name.substring(0, node.name.length() - suffix.length());
+        boolean template = suffix.equals("feature/template/TemplateFeature"), chance = PLACE_READERS.contains(suffix);
+        if (!template && !chance && !STATE_READERS.contains(suffix)) return 0;
         int changed = template ? templates(node) : 0;
         for (var names : List.of(Names.NAMED, Names.INTERMEDIARY))
             for (var method : node.methods) {
                 boolean placement = template
                         ? method.name.equals("standsInRiver") && method.desc.equals("(L" + names.level + ";" + names.pos + "[J)Z")
+                        : chance
+                        ? method.name.equals("getValue") && method.desc.equals("(L" + worldgen + "feature/chance/ChanceContext;" + names.feature + ")F")
                         : suffix.endsWith("FastPoissonModifier")
                         ? method.name.equals(names.positions) && method.desc.equals("(" + names.placement
                                 + names.random + names.pos + ")Ljava/util/stream/Stream;")
@@ -36,8 +42,8 @@ public final class FreeTerraForgedDecorationTransformer {
                         ? method.name.equals("create") && method.desc.equals("(" + names.placement + ")Ljava/util/Optional;")
                         : method.name.equals(names.place) && method.desc.equals("(" + names.feature + ")Z");
                 if (!placement) continue;
-                // A template's river test is about the place it stands on; the other readers only need the generator's noise.
-                changed += states(method, names, template ? "positionState" : "randomState");
+                // These two ask about the place they stand on; the other readers only need the generator's noise.
+                changed += states(method, names, template || chance ? "positionState" : "randomState");
             }
         return changed;
     }

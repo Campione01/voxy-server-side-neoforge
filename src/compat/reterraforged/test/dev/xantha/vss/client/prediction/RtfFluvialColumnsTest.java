@@ -148,7 +148,7 @@ class RtfFluvialColumnsTest {
         }
 
         /** RTF's height density alone: the noise router's DEPTH, without caves. */
-        private static NoiseRouter router(int resolution) throws Exception {
+        static NoiseRouter router(int resolution) throws Exception {
             var loader = Scene.class.getClassLoader();
             var marked = LegacyRtfRuntimeTest.markedRouter(loader);
             var height = (DensityFunction) type("densityfunction.ClampToNearestUnit").getConstructor(DensityFunction.class, int.class)
