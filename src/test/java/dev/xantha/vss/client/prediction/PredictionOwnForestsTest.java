@@ -1,0 +1,163 @@
+package dev.xantha.vss.client.prediction;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.mojang.serialization.Lifecycle;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import dev.xantha.vss.testutil.TerrainPredictionFixtures;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.OptionalDouble;
+import java.util.TreeSet;
+import java.util.stream.Stream;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.worldgen.features.TreeFeatures;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeGenerationSettings;
+import net.minecraft.world.level.biome.BiomeSpecialEffects;
+import net.minecraft.world.level.biome.FixedBiomeSource;
+import net.minecraft.world.level.biome.MobSpawnSettings;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.GenerationStep;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.configurations.NoneFeatureConfiguration;
+import net.minecraft.world.level.levelgen.placement.HeightmapPlacement;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.levelgen.placement.PlacementContext;
+import net.minecraft.world.level.levelgen.placement.PlacementModifier;
+import net.minecraft.world.level.levelgen.placement.PlacementModifierType;
+import org.junit.jupiter.api.Test;
+
+/** Distant planting of a generator that spreads and chooses trees with feature types of its own. */
+class PredictionOwnForestsTest {
+    private static final int GROUND = 64, EVERY = 8;
+    private static final int RIVER = 40, ROCK = 104;
+
+    /** A modifier only the generator can place; asked itself, it would need a live world. */
+    private static final class Spread extends PlacementModifier {
+        @Override public Stream<BlockPos> getPositions(PlacementContext context, RandomSource random, BlockPos origin) { throw new AssertionError("asked for a live world"); }
+        @Override public PlacementModifierType<?> type() { return null; }
+    }
+
+    private static ConfiguredFeature<?, ?> own() {
+        return new ConfiguredFeature<>(new Feature<NoneFeatureConfiguration>(NoneFeatureConfiguration.CODEC) {
+            @Override public boolean place(net.minecraft.world.level.levelgen.feature.FeaturePlaceContext<NoneFeatureConfiguration> context) {
+                throw new AssertionError("built by the generator");
+            }
+        }, NoneFeatureConfiguration.INSTANCE);
+    }
+
+    /** Every eighth column of a chunk; a birch in one row and, in the next, a model that has no blocks. */
+    private static final class Forests implements PredictionOwnForests {
+        final ConfiguredFeature<?, ?> selector = own(), birch = own(), missing = own();
+        final PlacedFeature birches = new PlacedFeature(Holder.direct(birch), List.of()), nothing = new PlacedFeature(Holder.direct(missing), List.of());
+        final ConfiguredFeature<?, ?> tree = TerrainPredictionFixtures.access().registryOrThrow(Registries.CONFIGURED_FEATURE).getOrThrow(TreeFeatures.BIRCH);
+        final ConfiguredFeature<?, ?> empty = new ConfiguredFeature<>(new Feature<NoneFeatureConfiguration>(NoneFeatureConfiguration.CODEC) {
+            @Override public boolean place(net.minecraft.world.level.levelgen.feature.FeaturePlaceContext<NoneFeatureConfiguration> context) { return false; }
+        }, NoneFeatureConfiguration.INSTANCE);
+
+        @Override public boolean covers(PlacedFeature feature) { return feature.placement().stream().anyMatch(Spread.class::isInstance); }
+        @Override public OptionalDouble mean(PlacementModifier modifier) { return modifier instanceof Spread ? OptionalDouble.of(4) : OptionalDouble.empty(); }
+        @Override public List<BlockPos> places(PlacementModifier modifier, BlockPos origin) {
+            if (!(modifier instanceof Spread)) return null;
+            var result = new ArrayList<BlockPos>();
+            for (int dx = 0; dx < 16; dx += EVERY) for (int dz = 0; dz < 16; dz += EVERY) result.add(new BlockPos(origin.getX() + dx, 0, origin.getZ() + dz));
+            return result;
+        }
+        @Override public List<Option> options(ConfiguredFeature<?, ?> feature) {
+            return feature == selector ? List.of(new Option(birches, .5f), new Option(nothing, .5f)) : null;
+        }
+        @Override public PlacedFeature choose(ConfiguredFeature<?, ?> selector, RandomSource random, BlockPos pos) {
+            assertEquals(GROUND, pos.getY());
+            return (pos.getZ() & EVERY) == 0 ? birches : nothing;
+        }
+        @Override public List<ConfiguredFeature<?, ?>> models(ConfiguredFeature<?, ?> feature) {
+            return feature == birch ? List.of(tree) : feature == missing ? List.of(empty) : null;
+        }
+        @Override public int grow(ConfiguredFeature<?, ?> tree, WorldGenLevel level, RandomSource random, BlockPos pos) {
+            return level.getBlockState(pos.below()).is(BlockTags.DIRT) ? 0 : -1;
+        }
+    }
+
+    private static PredictionFarDecoration catalog(Forests forests, PlacedFeature feature, int riverX, int rockZ) {
+        var registry = new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE, Lifecycle.stable());
+        Registry.register(registry, ResourceLocation.parse("test:own"), feature);
+        var access = new RegistryAccess.ImmutableRegistryAccess(List.of(registry.freeze()));
+        var features = new BiomeGenerationSettings.PlainBuilder().addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, Holder.direct(feature));
+        var forest = Holder.direct(new Biome.BiomeBuilder().hasPrecipitation(true).temperature(.6f).downfall(.6f)
+                .specialEffects(new BiomeSpecialEffects.Builder().fogColor(0).waterColor(0).waterFogColor(0).skyColor(0).build())
+                .mobSpawnSettings(MobSpawnSettings.EMPTY).generationSettings(features.build()).build());
+        var generator = new NoiseBasedChunkGenerator(new FixedBiomeSource(forest), TerrainPredictionFixtures.noise().generatorSettings());
+        long seed = 20261216;
+        var catalog = new PredictionFarDecoration(new ClientTerrainSampler(seed, new DimensionProfile(Level.OVERWORLD.location(), seed, -64, 384, "noise", "overworld", 1)) {
+            @Override NoiseBasedChunkGenerator generatorContext() { return generator; }
+            @Override RegistryAccess decorationAccess() { return access; }
+            @Override List<String> cacheBiomes() { return List.of("test:forest"); }
+            @Override Holder<Biome> cacheBiomeHolder(int i) { return forest; }
+            @Override Holder<Biome> noiseBiome(int x, int y, int z) { return forest; }
+            @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("terrain read for a tree"); }
+            @Override PredictionOwnForests ownForests() { return forests; }
+            @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) { return x == riverX ? new WaterColumn(GROUND - 3, GROUND) : null; }
+            @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
+                assertEquals(GROUND, heights.at(top.getX(), top.getZ()));
+                assertSame(forest, biome);
+                return top.getZ() == rockZ ? Blocks.STONE.defaultBlockState() : soil;
+            }
+        }, true, 8);
+        catalog.initialize(() -> true);
+        return catalog;
+    }
+
+    @Test void treesStandWhereTheGeneratorPutsThemExceptInItsWaterAndOnBareGround() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64, GROUND, Blocks.GRASS_BLOCK.defaultBlockState())), "test:forest"));
+        var tile = PredictionFirstPreviewTest.terrain(2, columns);
+        var ground = new ClientColumnSample[81];
+        Arrays.fill(ground, PredictionVoxelFixtures.sample(GROUND));
+        var forests = new Forests();
+        var feature = new PlacedFeature(Holder.direct(forests.selector), List.of(new Spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE)));
+        var catalog = catalog(forests, feature, tile.baseX() + RIVER, tile.baseZ() + ROCK * 2);
+        assertTrue(catalog.replaced.contains(feature));
+        var session = catalog.session();
+        var roots = new TreeSet<Long>();
+        try (var scope = session.enter(() -> true, chunk -> false, tile)) {
+            session.usePreviewGround(ground);
+            for (var root : session.generate(tile.baseX(), tile.baseZ(), tile.span(), 16, true).anchors()) {
+                assertEquals(GROUND, root.y());
+                assertTrue(root.model().woody());
+                if (root.x() >= tile.baseX() && root.x() < tile.baseX() + tile.span() && root.z() >= tile.baseZ() && root.z() < tile.baseZ() + tile.span())
+                    assertTrue(roots.add(BlockPos.asLong(root.x(), 0, root.z())));
+            }
+        }
+        var expected = new TreeSet<Long>();
+        for (int dx = 0; dx < tile.span(); dx += EVERY) for (int dz = 0; dz < tile.span(); dz += 2 * EVERY)
+            if (dx != RIVER && dz != ROCK * 2) expected.add(BlockPos.asLong(tile.baseX() + dx, 0, tile.baseZ() + dz));
+        assertEquals(expected, roots);
+    }
+
+    @Test void aForestThatCannotBeReplayedStaysOut() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var forests = new Forests();
+        var catalog = catalog(forests, new PlacedFeature(Holder.direct(forests.selector), List.of(new Spread())), 0, 0);
+        assertTrue(catalog.replaced.isEmpty(), "no height to plant at");
+        assertTrue(catalog.biomeRules.get(0).isEmpty(), "the grid would scatter it anywhere");
+    }
+}

@@ -93,7 +93,7 @@ final class LegacyRtfErosion {
         private final int lowest;
         private final float unit;
         private final Class<?> tileType;
-        private final MethodHandle cell, heightOf, height, slope, material;
+        private final MethodHandle cell, height, slope, material;
 
         /** Null where RTF changed one of the types; planted trees then also stand on slopes that it strips. */
         static Slopes of(Object context, Object config, NoiseBasedChunkGenerator generator) {
@@ -126,7 +126,6 @@ final class LegacyRtfErosion {
             tileType = types.of("densityfunction.tile.filter.Filterable");
             var cellType = types.of("cell.Cell");
             cell = types.create(cellType);
-            heightOf = types.field(cellType, "height", float.class);
             height = types.lookup(cellType).findSetter(cellType, "height", float.class).asType(MethodType.methodType(void.class, Object.class, float.class));
             slope = types.method(steepness.getClass(), "visit", void.class, tileType, cellType, int.class, int.class);
             material = types.method(types.of("feature.ErodeFeature"), "getMaterial", BlockState.class,

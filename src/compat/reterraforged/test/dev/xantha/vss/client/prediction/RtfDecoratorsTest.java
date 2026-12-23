@@ -82,7 +82,7 @@ class RtfDecoratorsTest {
 
     @Test void firForestAndErosionAreTheServers() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "grove", false); }
 
-    @Test void distantTemplatesAskNoTerrainForAChance() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "templates", false); }
+    @Test void distantTemplatesOfAChanceForestTakeNoTerrain() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "templates", false); }
 
     static final class Scene {
         private static final String RTF = "raccoonman.reterraforged.";
@@ -153,16 +153,15 @@ class RtfDecoratorsTest {
             assertEquals(filled, asked[0]);
         }
 
-        /** Templates of distant trees are captured at an origin that is no place of the world, where a chance has no answer. */
+        /** Templates of distant trees are captured at an origin that is no place of the world, where RTF has no chance to ask for. */
         static void templates() throws Exception {
             var world = open(Biomes.WINDSWEPT_HILLS);
             var forest = world.generator.getBiomeSource().possibleBiomes().iterator().next().value().getGenerationSettings()
                     .features().get(GenerationStep.Decoration.VEGETAL_DECORATION.ordinal()).get(0).value();
             var far = new PredictionFarDecoration(world.sampler, false, 4);
             far.initialize(() -> true);
-            assertFalse(far.replaced.contains(forest), "the forest stays with exact placement");
-            assertTrue(far.templates.getOrDefault(forest.feature().value(), List.of()).isEmpty());
-            assertTrue(far.templateFailures > 0, "a capture that asked for a chance");
+            assertTrue(far.replaced.contains(forest), "the forest has templates");
+            assertEquals(0, far.templateFailures);
             Object cache = world.context.getClass().getField("cache").get(world.context);
             assertNull(cache.getClass().getMethod("provideAtChunkIfPresent", int.class, int.class).invoke(cache, 0, 0), "a capture made a terrain tile");
         }

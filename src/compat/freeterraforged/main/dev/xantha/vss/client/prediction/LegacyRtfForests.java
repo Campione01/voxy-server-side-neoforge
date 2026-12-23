@@ -210,7 +210,8 @@ final class LegacyRtfForests implements PredictionOwnForests {
         long total = 0;
         if (poisson.isInstance(modifier)) {
             for (int i = 0; i < SAMPLED_CHUNKS; i++) total += places(modifier, new BlockPos(i % 4 * 1024, 0, i / 4 * 1024)).size();
-            return OptionalDouble.of((double) total / SAMPLED_CHUNKS);
+            // A forest too thin for these chunks still grows somewhere.
+            return OptionalDouble.of((double) Math.max(1, total) / SAMPLED_CHUNKS);
         }
         if (!countExtra.isInstance(modifier)) return OptionalDouble.empty();
         var random = RandomSource.create(POISSON_SEED);
@@ -294,7 +295,7 @@ final class LegacyRtfForests implements PredictionOwnForests {
         float total = 0;
         for (var choice : choices) total += choice.chance;
         var result = new ArrayList<Option>();
-        for (var choice : choices) result.add(new Option(choice.feature, choice.chance / total));
+        for (var choice : choices) result.add(new Option(choice.feature, total > 0 ? choice.chance / total : 0));
         return result;
     }
 
