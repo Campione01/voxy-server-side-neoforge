@@ -72,6 +72,9 @@ public final class PredictionCpuBudget {
 
     private int limit() { return Math.max(1, configuredLimit.getAsInt()); }
 
+    /** Worker seats that prediction can hold now: the limit without the share of local generation, at least one. */
+    synchronized int predictionSeats() { return Math.max(1, limit() - localGeneration()); }
+
     private int detailLimit() {
         int cap = limit();
         return keepCoverageLane && cap > 1 ? cap - 1 : cap;
