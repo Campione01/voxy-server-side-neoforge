@@ -12,6 +12,7 @@ import static dev.xantha.vss.client.prediction.PredictionTileResidencyPolicy.sho
 
 import dev.xantha.vss.client.prediction.PredictionDispatch.Wait;
 import dev.xantha.vss.client.prediction.PredictionDispatch.Stage;
+import dev.xantha.vss.client.prediction.PredictionTickRound.Job;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -264,7 +265,8 @@ public final class PredictionTileManager implements AutoCloseable {
         var demand = update == null ? null : update.details();
         if (update != null && rendererDemand != update.rendererDemand()) {
             rendererDemand = update.rendererDemand();
-            voxyDemandRefill = true;
+            // This changes with every node the renderer asks for. A spread tick leaves it to the next periodic refill.
+            voxyDemandRefill |= !tickRound.spread();
         }
         if(!voxyDemand.pending())voxyDemand.request(new PredictionVoxySource.DetailInput(cameraBlockX,cameraBlockZ,
                 layout,workView,dimension,buildFocus,sampler.profile().minY(),sampler.profile().minY()+sampler.profile().height(),
@@ -272,7 +274,8 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean changed = demand != null && synchronizeVoxyDemand(demand);
         voxyDemandRefill |= changed;
         publishVoxyWork();
-        if ((changed || voxyDemandRefill) && !planning.details.pending()) {
+        if (voxyDemandRefill) tickRound.ask(Job.DEMAND);
+        if (voxyDemandRefill && !planning.details.pending() && tickRound.take(Job.DEMAND)) {
             voxyDemandRefill=false;
             planning.details.request(new PredictionVoxyWorkPreparation.Input(layout,buildFocus,workView,
                     cameraBlockX,cameraBlockY,cameraBlockZ,schedulingPixels,sampler.profile().minY(),
@@ -1160,10 +1163,19 @@ public final class PredictionTileManager implements AutoCloseable {
         return standIns;
     }
 
+    private record NearTiles(VssLodLayout layout, double x, double z, List<PredictionTileKey> keys) { }
+    private final Map<Integer, NearTiles> nearTiles = new java.util.HashMap<>(); // by radius, for a camera at rest
+
     /** The level 3 tiles nearer than this, nearest first. None in the End, where full grids never wait for a ring. */
     private List<PredictionTileKey> nearestParents(int radiusBlocks) {
-        return unifiedVoxy && workView!=null && layout.levelCount()>3 && !dimension.equals(Level.END)
-                ? PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,radiusBlocks) : List.of();
+        if (!unifiedVoxy || workView==null || layout.levelCount()<=3 || dimension.equals(Level.END)) return List.of();
+        var near=nearTiles.get(radiusBlocks);
+        if (near==null || near.x()!=cameraBlockX || near.z()!=cameraBlockZ || !near.layout().equals(layout)) {
+            near=new NearTiles(layout,cameraBlockX,cameraBlockZ,
+                    PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,radiusBlocks));
+            nearTiles.put(radiusBlocks,near);
+        }
+        return near.keys();
     }
 
     // Do not take the planner's list. It has no gaps before coverage is established,
@@ -3416,10 +3428,24 @@ public final class PredictionTileManager implements AutoCloseable {
     private volatile boolean paused;
     private final Set<Thread> activeBuildThreads = ConcurrentHashMap.newKeySet();
     private int selectionTicks;
+    private final PredictionTickRound tickRound = new PredictionTickRound();
+    private long tickStartedNanos;
+    // Admission takes what the other work of a spread tick leaves of the first, but always gets the second.
+    private static final long SPREAD_TICK_NANOS = 1_200_000L, LEAST_ADMISSION_NANOS = 250_000L;
+    private boolean scheduleSoon; // The next schedule must not wait for its periodic turn.
+    // Camera of the last plan request, and whether the round after it went without one.
+    private double plannedX, plannedY, plannedZ;
+    private PredictionWorkView plannedView;
+    private boolean planSkipped;
     private final PredictionCpuCachePolicy cpuCachePolicy = new PredictionCpuCachePolicy(Runtime.getRuntime().maxMemory());
     private long nextCacheMaintenance, coldCacheBytes, coldCacheEvictions, coldCacheReleasedBytes;
     private java.util.Iterator<PredictionTile> cacheScan, retirementScan;
     private long retirementChecks;
+    // What comes due with its age alone can wait this long after a whole scan that found nothing to retire.
+    private static final long RETIREMENT_REST_NANOS = 2_000_000_000L;
+    private boolean retirementFound, retirementRests;
+    private long retirementRestedAt;
+    private int retirementChunkX, retirementChunkZ;
     private java.util.Iterator<Map.Entry<PredictionTileKey, Long>> deferredCleanup, cacheMissCleanup;
     private long cacheScanBytes, cacheScanSlices;
     private final java.util.PriorityQueue<PredictionTile> cacheScanCandidates = new java.util.PriorityQueue<>(
@@ -3727,7 +3753,10 @@ public final class PredictionTileManager implements AutoCloseable {
                      double pixelsPerBlock, VssLodFocus focus, int vanillaRadius) {
         long timingStart = PredictionRenderTimings.start();
         try { tickWork(cameraX, cameraY, cameraZ, pixelsPerBlock, focus, vanillaRadius); }
-        finally { PredictionRenderTimings.end(PredictionRenderTimings.Stage.CLIENT_SCHEDULE, timingStart); }
+        finally {
+            tickRound.end();
+            PredictionRenderTimings.end(PredictionRenderTimings.Stage.CLIENT_SCHEDULE, timingStart);
+        }
     }
 
     private synchronized void tickWork(double cameraX, double cameraY, double cameraZ,
@@ -3737,6 +3766,7 @@ public final class PredictionTileManager implements AutoCloseable {
             return;
         }
         if (closed) return;
+        tickStartedNanos = System.nanoTime();
         refreshDecorations(cameraX, cameraZ);
         if (paused) {
             return;
@@ -3795,20 +3825,39 @@ public final class PredictionTileManager implements AutoCloseable {
         flightWork=flying ? flight.corridor(dimension,layout,cameraX,cameraZ,mediumCoverageLevelBias) : List.of();
         voxySource.flightLead(flying ? flight.publicationLead(layout) : dev.xantha.vss.compat.VoxyPredictionBridge.FlightLead.NONE);
         if (changed && !unifiedVoxy) refreshFarSurfaces();
+        // Once the view has its coverage, every periodic job gets a tick of its own, and a new plan is work enough for
+        // the tick it arrives in. The opening, a jump and changed settings do everything at once.
+        boolean spread = coverageEstablished() && !changed && !relocated && !scheduledPlan.isEmpty();
+        if (spread) tickRound.begin(flying ? 2 : planChanged ? 0 : 1);
+        else tickRound.end();
+        if (periodic && (!spread || planDue()) || changed || relocated || ownershipChanged || scheduledPlan.isEmpty())
+            tickRound.ask(Job.PLAN);
         refreshVoxyDetails(periodic || planChanged || relocated);
+        boolean reschedule = planChanged || demandChanged || periodic || priorityChanged && !spread;
+        if (reschedule) tickRound.ask(Job.SCHEDULE);
+        if (periodic || reschedule && !spread) tickRound.ask(Job.CLEANUP);
         reportScheduling(now);
         if (!unifiedVoxy) offerRestoredSnow();
-        if (periodic || changed || relocated || ownershipChanged || scheduledPlan.isEmpty()) requestPlan(vanillaRadius, now);
+        boolean planTick = tickRound.take(Job.PLAN);
+        if (planTick) requestPlan(vanillaRadius, now);
+        int cx = Math.floorDiv((int) Math.floor(cameraX), 16), cz = Math.floorDiv((int) Math.floor(cameraZ), 16);
         if (scheduledPlan.isEmpty()) {
-            pruneReady(Math.floorDiv((int)Math.floor(cameraX),16),Math.floorDiv((int)Math.floor(cameraZ),16));
+            pruneReady(cx, cz);
             servicePreparedWork(now); return;
         }
         if (workView != null && workView.changedFrom(lastScheduledView)) requestViewWork(now);
-        if (planChanged || demandChanged || priorityChanged || periodic) {
-            scheduleWork(scheduledPlan, cameraX, cameraZ, now, planChanged);
-        }
-        pruneReady(Math.floorDiv((int) Math.floor(cameraX), 16), Math.floorDiv((int) Math.floor(cameraZ), 16));
+        scheduleWork(scheduledPlan, cameraX, cameraZ, now, planChanged);
+        if (!spread) pruneReady(cx, cz);
+        else if (!planTick) retireTiles(cx, cz, now, planChanged);
         servicePreparedWork(now);
+    }
+
+    /** At rest only new real terrain changes the plan, and looking for that is most of a request: every second round. */
+    private boolean planDue() {
+        boolean rests = cameraBlockX == plannedX && cameraBlockY == plannedY && cameraBlockZ == plannedZ
+                && (workView == null ? plannedView == null : !workView.changedFrom(plannedView));
+        planSkipped = rests && !planSkipped;
+        return !planSkipped;
     }
 
     /** Navigation invalidates demand, never resident geometry or its content revision. */
@@ -3882,6 +3931,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private void requestPlan(int vanillaRadius, long now) {
         if (planning.plan.pending()) return;
+        plannedX = cameraBlockX; plannedY = cameraBlockY; plannedZ = cameraBlockZ; plannedView = workView;
         var residents = renderSnapshot();
         var candidates = planningCandidates.snapshot(inputSnapshots.set(pending),
                 inputSnapshots.set(fallbackKeys), inputSnapshots.keys(desiredGrace));
@@ -4110,11 +4160,11 @@ public final class PredictionTileManager implements AutoCloseable {
             startupCacheStarted = now;
             startupCacheState = "restoring";
         }
-        maintainCpuCache(cx, cz, now); maintainRetryMetadata(now);
+        if (tickRound.take(Job.CLEANUP)) { maintainCpuCache(cx, cz, now); maintainRetryMetadata(now); }
         if (planChanged) { serviceFallbacks(cx, cz, now); pruneCaptureEpochs(); }
         if (diskCache != null && planChanged) probeNearbyCache(plan);
-        if (planning.schedule.pending()) { scheduleAgain = true; return; }
-        requestScheduledWork(now);
+        // A request that finds the worker busy keeps waiting for servicePreparedWork.
+        if (!planning.schedule.pending() && tickRound.take(Job.SCHEDULE)) requestScheduledWork(now);
     }
 
     private void maintainRetryMetadata(long now) {
@@ -4141,7 +4191,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!planning.loading.pending()) {
             planning.loading.request(loadingInput(scheduling));
         }
-        scheduleAgain = false;
+        scheduleAgain = scheduleSoon = false;
     }
 
     private PredictionSchedulePreparation.Input schedulingInput(long now) {
@@ -4384,7 +4434,7 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         anticipatePreviews(now);
-        if (planning.schedule.discards() != discarded) scheduleAgain = true;
+        if (planning.schedule.discards() != discarded) scheduleAgain = scheduleSoon = true;
         if ((!generationReady || startupCacheActive()) && diskCache != null && restoreQueueEmpty()) {
             long revision = diskCache.readyProbeRevision();
             if (scheduledProbeRevision != revision) {
@@ -4392,9 +4442,13 @@ public final class PredictionTileManager implements AutoCloseable {
                 scheduleAgain = true;
             }
         }
-        if (scheduleAgain && !planning.schedule.pending()) requestScheduledWork(now);
+        // Every published tile asks for a new schedule. A spread tick leaves that to the next periodic one.
+        if (scheduleAgain && (scheduleSoon || !tickRound.spread())) tickRound.ask(Job.SCHEDULE);
+        if (!planning.schedule.pending() && tickRound.take(Job.SCHEDULE)) requestScheduledWork(now);
         int cx = Math.floorDiv((int) Math.floor(cameraBlockX), 16), cz = Math.floorDiv((int) Math.floor(cameraBlockZ), 16);
-        long until = System.nanoTime() + 1_000_000L;
+        long admission = System.nanoTime(), until = admission + 1_000_000L;
+        if (tickRound.spread()) until = Math.max(admission + LEAST_ADMISSION_NANOS,
+                Math.min(until, tickStartedNanos + SPREAD_TICK_NANOS));
         synchronized (this) {
             refreshQueuedWork();
             waits.nextTurn();
@@ -6214,7 +6268,10 @@ public final class PredictionTileManager implements AutoCloseable {
             persistVoxels(resident, meshRevision.get(), captureEpochs.getOrDefault(key,0L),
                     surfaceSettings, voxelContentIdentity());
         }
-        if (!affected.isEmpty()) invalidateLoadingWork();
+        if (!affected.isEmpty()) {
+            invalidateLoadingWork();
+            scheduleSoon |= worldEdit && !arrival;
+        }
     }
 
     private Set<PredictionTileKey> captureDependencies(it.unimi.dsi.fastutil.longs.LongSet columns) {
@@ -8850,8 +8907,20 @@ public final class PredictionTileManager implements AutoCloseable {
         return true;
     }
 
+    /** Repeats the scan of the residents, except for a while after one that found nothing. */
+    private void retireTiles(int centerChunkX, int centerChunkZ, long now, boolean planChanged) {
+        if (planChanged || centerChunkX != retirementChunkX || centerChunkZ != retirementChunkZ
+                || memoryBudget.reclaimTargetBytes() > 0) {
+            retirementFound = true; // Also for the part of a running scan that is behind it.
+            retirementRests = false;
+        }
+        retirementChunkX = centerChunkX; retirementChunkZ = centerChunkZ;
+        if (retirementScan == null && retirementRests && now - retirementRestedAt < RETIREMENT_REST_NANOS) return;
+        pruneReady(centerChunkX, centerChunkZ);
+    }
+
     private synchronized void pruneReady(int centerChunkX, int centerChunkZ) {
-        if (retirementScan == null) retirementScan = ready.values().iterator();
+        if (retirementScan == null) { retirementScan = ready.values().iterator(); retirementFound = false; }
         long now = System.nanoTime(), until = now + 1_000_000L;
         int checked = 0, retired = 0;
         while (retirementScan.hasNext() && checked++ < 64 && retired < 64 && System.nanoTime() < until) {
@@ -8866,7 +8935,10 @@ public final class PredictionTileManager implements AutoCloseable {
             if (!pinned && !desiredKeys.contains(key) && outOfRetirementRange(key, layout, centerChunkX * 16, centerChunkZ * 16)
                     && key.lod() < layout.levelCount() - 1) {
                 var fallback = firstMissingAncestor(key, ready.keySet(), layout);
-                if (fallback != null) { queueFallbackAncestors(fallback, centerChunkX, centerChunkZ); retainedForFallback.incrementAndGet(); }
+                if (fallback != null) {
+                    queueFallbackAncestors(fallback, centerChunkX, centerChunkZ); retainedForFallback.incrementAndGet();
+                    retirementFound = true;
+                }
             }
             long lastUse = Math.max(tile.generatedAtNanos(), desiredGrace.getOrDefault(key, 0L));
             boolean outside = beyondHorizon(tile.baseBlockX(), tile.baseBlockZ(), tile.spanBlocks(),
@@ -8882,7 +8954,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     && !voxySource.retiring() && redundantPreview(tile);
             if ((pinned || stored || pressure || covered) && !holdsSeamCover(key)) {
                 removeTile(retiring(key,pinned?"out-of-range":stored?"stored":pressure?"memory-pressure":"finer-cover"));
-                fallbackKeys.remove(key); retired++; if (pinned) retiredOutOfRange.incrementAndGet();
+                fallbackKeys.remove(key); retired++; retirementFound = true; if (pinned) retiredOutOfRange.incrementAndGet();
                 if (covered) {
                     coveredPreviewsRetired++;
                     break; // At most one extra source invalidation per tick.
@@ -8890,7 +8962,7 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         retirementChecks += checked;
-        if (!retirementScan.hasNext()) retirementScan = null;
+        if (!retirementScan.hasNext()) { retirementScan = null; retirementRests = !retirementFound; retirementRestedAt = now; }
     }
 
     /** Scan and retirement both share a bounded client-tick time slice. */
