@@ -588,6 +588,8 @@ public class ClientTerrainSampler implements AutoCloseable {
      * planted without that call. May wait for the terrain of that place, like exact placement.
      */
     boolean refusesFeature(ConfiguredFeature<?, ?> feature, net.minecraft.core.BlockPos origin) { return false; }
+    /** The generator's own forests for distant planting; null when vanilla's placement and features say all. */
+    PredictionOwnForests ownForests() { return null; }
 
     /**
      * Runs the generator's own features that rewrite the ground, on a chunk of the surface stage whose surface rules are

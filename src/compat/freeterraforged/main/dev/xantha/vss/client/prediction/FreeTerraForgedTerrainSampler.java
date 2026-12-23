@@ -23,6 +23,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private final LegacyRtfDecidedCells previewCells;
     /** Null where the generator has no hook of its own that refuses a feature's place. */
     private final LegacyRtfFeatureGuard featureGuard;
+    /** Null where the generator has no forests of its own for distant planting. */
+    private final LegacyRtfForests forests;
     private final FreeTerraForgedSurfaceRules previewRules;
     private final FreeTerraForgedSamples exactSamples = new FreeTerraForgedSamples(32768);
     // Neighbouring tiles and their refinement grids revisit these small, surface-only samples.
@@ -52,6 +54,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             water = context == null ? null : new FreeTerraForgedWater(context);
             previewCells = water != null && water.hydrology() ? LegacyRtfDecidedCells.of(context) : null;
             featureGuard = context == null ? null : LegacyRtfFeatureGuard.of(context);
+            forests = context == null ? null : LegacyRtfForests.of(this, context);
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
             dev.xantha.vss.common.VSSLogger.info("VSS FreeTerraForged adapter ready: dimension="
@@ -204,6 +207,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override boolean refusesFeature(ConfiguredFeature<?, ?> feature, BlockPos origin) {
         return featureGuard != null && featureGuard.refuses(feature, origin);
     }
+
+    @Override PredictionOwnForests ownForests() { return forests; }
 
     private synchronized LegacyRtfErosion erosion() {
         if (!erosionBound) {
