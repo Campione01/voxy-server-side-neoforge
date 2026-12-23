@@ -380,6 +380,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
         biomeFallbacks.increment();
         return context.noiseBiome(x,y,z);
     }
+    private final PredictionSurfaceProgram surfaceProgram = PredictionSurfaceProgram.nested();
     private static final DensityFunctions.BeardifierOrMarker NO_STRUCTURES=new DensityFunctions.BeardifierOrMarker() {
         @Override public double compute(DensityFunction.FunctionContext position){return 0;}
         @Override public double minValue(){return 0;}
@@ -388,14 +389,20 @@ final class PredictionSurfaceStage implements AutoCloseable {
     private void apply(ProtoChunk chunk, BiomeManager biomeManager) {
         var generator=context.generatorContext();var random=context.randomStateContext();
         var settings = freeTerraForged == null ? generator.generatorSettings().value() : freeTerraForged.settings();
-        var fluid = new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());
-        var noise = FreeTerraForgedCompat.withSurfaceChunk(random, chunk,
-                () -> NoiseChunk.forChunk(chunk, random, NO_STRUCTURES, settings, (x, y, z) -> fluid, Blender.empty()));
+        // As in the level, the NoiseChunk that filled the terrain also answers the rules' preliminary heights.
+        // FreeTerraForged's surface plan has noise settings of its own.
+        var noise = freeTerraForged == null ? chunk.getOrCreateNoiseChunk(unfilled -> noiseChunk(chunk, random, settings))
+                : noiseChunk(chunk, random, settings);
         random.surfaceSystem().buildSurface(random, biomeManager,
                 context.decorationAccess().registryOrThrow(Registries.BIOME), settings.useLegacyRandomSource(),
                 new WorldGenerationContext(generator, heights), chunk, noise,
-                freeTerraForged == null ? settings.surfaceRule() : freeTerraForged.rules());
+                surfaceProgram.prepare(freeTerraForged == null ? settings.surfaceRule() : freeTerraForged.rules()));
         if (freeTerraForged != null) freeTerraForged.applyColumns(context, chunk, biomeManager);
+    }
+    private static NoiseChunk noiseChunk(ProtoChunk chunk, RandomState random, NoiseGeneratorSettings settings) {
+        var fluid = new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());
+        return FreeTerraForgedCompat.withSurfaceChunk(random, chunk,
+                () -> NoiseChunk.forChunk(chunk, random, NO_STRUCTURES, settings, (x, y, z) -> fluid, Blender.empty()));
     }
     long failures(){return failures.sum();}
     @Override public void close() {

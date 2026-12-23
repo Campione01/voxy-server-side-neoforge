@@ -82,6 +82,8 @@ final class PredictionChunkTerrain {
                 work.swapSlices();
             }
         } finally { work.stopInterpolation(); }
+        // The surface stage asks it for preliminary heights; most are known from the aquifer.
+        chunk.getOrCreateNoiseChunk(unfilled -> work);
     }
     private void fillOrdered(ChunkPos pos,ProtoChunk chunk) {
         var cursor=new BlockPos.MutableBlockPos();
