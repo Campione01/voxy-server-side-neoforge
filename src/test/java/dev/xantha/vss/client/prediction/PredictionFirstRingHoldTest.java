@@ -19,7 +19,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Full grids wait for the base grids within 1,024 blocks in view and for the first plants from 512 blocks out,
- * and always leave two seats for short work. When they need not wait, the level 3 tiles nearer than that go first.
+ * and always leave two seats for short work. When they need not wait, the level 3 tiles within 2,048 blocks go first.
  */
 class PredictionFirstRingHoldTest {
     private static final long MARGIN_NANOS = TimeUnit.SECONDS.toNanos(20);
@@ -105,10 +105,12 @@ class PredictionFirstRingHoldTest {
     }
     private PredictionTileKey bare(PredictionTileKey key) throws Exception { return bare(key,0); }
     /** The same grid with its first template plants. */
-    private PredictionTileKey planted(PredictionTileKey key) throws Exception {
-        var parent=PredictionVoxelCacheTest.tile(key,8,true);
+    private PredictionTileKey planted(PredictionTileKey key) throws Exception { return planted(key,8); }
+    /** With 64 cells the tile has its final grid. */
+    private PredictionTileKey planted(PredictionTileKey key,int cells) throws Exception {
+        var parent=PredictionVoxelCacheTest.tile(key,cells,true);
         var raw=parent.data().voxyTile;
-        parent.data().voxyTile=new PredictionVoxySource.Tile(key,raw.baseX(),raw.baseZ(),raw.span(),8,raw.step(),
+        parent.data().voxyTile=new PredictionVoxySource.Tile(key,raw.baseX(),raw.baseZ(),raw.span(),cells,raw.step(),
                 raw.columns(),raw.features(),raw.terrainBytes(),true,1,null,true,raw.step(),1);
         residents(manager).put(key,parent);
         return want(key);
@@ -192,10 +194,20 @@ class PredictionFirstRingHoldTest {
         bare(ring);
         for (var key:grids) assertEquals("DEFERRED",offer(key),"the ring has terrain but no plants");
         assertEquals(0,manager.pendingCount());
-        planted(ring);
+        planted(ring,64); // With fewer cells its own full grid would go before the distant one.
         for (var key:grids) {
             assertEquals("QUEUED",offer(key));
             drop(key);
+        }
+    }
+
+    /** The renderer lane admits these full grids one after the other, and each is published before the next turn. */
+    private void fullGridsFollow(List<PredictionTileKey> order) throws Exception {
+        for (var key:order) {
+            assertEquals("QUEUED",rendererLane());
+            take(key).releaseAdmission();
+            keys(manager,"pending").remove(key);
+            planted(key,64);
         }
     }
 
@@ -209,11 +221,7 @@ class PredictionFirstRingHoldTest {
         for (var key:List.of(first,second,close,closest)) assertEquals("DEFERRED",offer(key));
         assertEquals("DEFERRED",rendererLane());
         planted(ring);
-        for (var key:List.of(closest,close,first,second)) {
-            assertEquals("QUEUED",rendererLane());
-            take(key).releaseAdmission();
-            keys(manager,"pending").remove(key);
-        }
+        fullGridsFollow(List.of(ring,closest,close,first,second));
         assertEquals("DEFERRED",rendererLane());
     }
 
@@ -223,18 +231,20 @@ class PredictionFirstRingHoldTest {
         var near=bare(at(0,0,4)); // The player stands on it.
         var distant=bare(at(0,3,4));
         for (var key:List.of(distant,near)) assertEquals("DEFERRED",offer(key));
-        // 8 and 504 blocks away. No lane has asked for their full grids yet.
+        // 8, 504, 1134, 1528 and 2040 blocks away. No lane has asked for their full grids yet.
         var closest=bare(at(-1,0,3));
         var close=planted(at(0,1,3));
+        var outer=planted(at(1,2,3));
+        var far=bare(at(0,3,3)); // Beyond the exact distance it need not have plants.
+        var last=planted(at(0,4,3));
+        // 1141 blocks away. Within the exact distance its own plants come before its full grid.
+        var unplanted=bare(at(-2,2,3));
         assertEquals("DEFERRED",rendererLane());
         planted(ring);
-        for (var key:List.of(closest,close,near,distant)) {
-            assertEquals("QUEUED",rendererLane());
-            take(key).releaseAdmission();
-            keys(manager,"pending").remove(key);
-            residents(manager).put(key,tile(manager.layout(),key,64));
-        }
+        fullGridsFollow(List.of(closest,close,ring,outer,far,last,near,distant));
         assertEquals("DEFERRED",rendererLane());
+        planted(unplanted);
+        fullGridsFollow(List.of(unplanted));
     }
 
     @SuppressWarnings("unchecked")
@@ -249,12 +259,7 @@ class PredictionFirstRingHoldTest {
         var retries=(Map<PredictionTileKey,Long>)get(manager,"deferredUntil");
         retries.put(closest,System.nanoTime()+TimeUnit.MINUTES.toNanos(1));
         queue(closest);
-        for (var key:List.of(close,near)) {
-            assertEquals("QUEUED",rendererLane());
-            take(key).releaseAdmission();
-            keys(manager,"pending").remove(key);
-            residents(manager).put(key,tile(manager.layout(),key,64));
-        }
+        fullGridsFollow(List.of(close,ring,near));
         assertEquals("DEFERRED",rendererLane());
         assertEquals(List.of(closest),List.copyOf((Deque<PredictionTileKey>)get(manager,"voxyDetailWork")));
         retries.put(closest,System.nanoTime());
@@ -262,18 +267,47 @@ class PredictionFirstRingHoldTest {
         take(closest);
     }
 
-    @Test void nearStandInsDoNotGoFirstWhileTheRingHasAGap() throws Exception {
+    @Test void nearStandInsWaitForTheRingToo() throws Exception {
         open();
         bare(at(0,2,3));
-        bare(at(-1,0,3));
-        planted(at(0,1,3));
+        var closest=bare(at(-1,0,3));
+        var close=planted(at(0,1,3));
         var near=bare(at(0,1,4));
         assertEquals("DEFERRED",offer(near));
         assertEquals("DEFERRED",rendererLane());
         assertEquals(0,manager.pendingCount());
         quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
-        assertEquals("QUEUED",rendererLane());
-        take(near);
+        fullGridsFollow(List.of(closest,close,near));
+    }
+
+    @Test void aDirtyStandInIsRepairedUpToItsFinalGrid() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        var distant=bare(at(0,3,4));
+        assertEquals("DEFERRED",offer(distant));
+        planted(ring,64);
+        var close=planted(at(0,1,3));
+        for (int cells:new int[]{16,32,64}) {
+            keys(manager,"dirtyTiles").add(close); // Another capture came after the last repair.
+            assertEquals("QUEUED",rendererLane());
+            assertEquals(cells,invoke(manager,"terrainCellAxis",close,residents(manager).get(close),64));
+            take(close).releaseAdmission();
+            keys(manager,"pending").remove(close);
+            planted(close,cells);
+        }
+        fullGridsFollow(List.of(distant));
+    }
+
+    @Test void aDirtyTileUnderFinishedChildrenIsNoStandIn() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        var distant=bare(at(0,3,4));
+        assertEquals("DEFERRED",offer(distant));
+        planted(ring,64);
+        var covered=planted(at(0,1,3));
+        keys(manager,"dirtyTiles").add(covered);
+        for (var child:List.of(at(0,2,2),at(1,2,2),at(0,3,2),at(1,3,2))) planted(child,64);
+        fullGridsFollow(List.of(distant));
     }
 
     @Test void anL3TakesItsOwnPlantsBeforeItsFullGrid() throws Exception {
@@ -407,6 +441,32 @@ class PredictionFirstRingHoldTest {
         take(base);
     }
 
+    @Test void theRingRepairsItsDirtyTilesOneAtATimeAfterItsMissingGrids() throws Exception {
+        open();
+        // With templates only, a tile on cells of 16 blocks can still take its preview. The lane for coarse repairs
+        // leaves it alone.
+        set(manager,"nearPreload",new PredictionNearPreload(0,0,16));
+        assertEquals(true,invoke(manager,"templatesOnly"));
+        var missing=want(at(0,2,3)); // 1016 blocks away
+        // 713 and 724 blocks away, still without plants.
+        var first=at(1,1,3);
+        var second=at(-2,1,3);
+        for (var key:List.of(first,second)) {
+            residents(manager).put(want(key),tile(manager.layout(),key,32));
+            keys(manager,"dirtyTiles").add(key);
+        }
+        var fine=bare(at(0,5,2)); // 1272 blocks away
+        queue(fine);
+        for (var key:List.of(missing,first,fine)) {
+            assertEquals(true,generationTurn());
+            take(key);
+        }
+        keys(manager,"dirtyTiles").remove(first);
+        keys(manager,"pending").remove(first);
+        assertEquals(true,generationTurn());
+        take(second);
+    }
+
     @Test void heldGridsDoNotUseUpTheScanWindow() throws Exception {
         open();
         covered(8);
@@ -481,7 +541,7 @@ class PredictionFirstRingHoldTest {
         // of them: a plan that was made while it ran leaves it out.
         var ring=want(at(0,2,3));
         assertEquals("DEFERRED",offer(planted(at(0,4,4))));
-        planted(ring);
+        planted(ring,64);
         var near=planted(at(0,4,3));
         ((Collection<PredictionTileKey>)get(manager,"nearbyRendererGridWork")).add(near);
         queue(planted(at(0,5,4)));

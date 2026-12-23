@@ -12,6 +12,9 @@ final class PredictionFarPolicy {
     static final int FIRST_RING_BLOCKS=1024;
     // Ring 1 begins here for a tile of 512 blocks. Finer levels bring the first plants of nearer ones.
     static final int FIRST_RING_INNER_BLOCKS=512;
+    // When full grids need not wait for that ring, the level 3 tiles this close get theirs before any wider tile does.
+    // One takes seconds, where a level 4 grid takes about a minute.
+    static final int STAND_IN_BLOCKS=2048;
 
     static boolean preview(PredictionVoxySource.Tile tile,double cameraX,double cameraZ,int exactRadius,boolean scoped) {
         // Terrain may still be on its first 8x8 grid. Only LODs with a final step <=16 get templates.
