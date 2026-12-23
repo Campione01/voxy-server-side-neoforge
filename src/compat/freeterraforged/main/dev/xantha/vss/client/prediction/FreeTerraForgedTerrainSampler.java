@@ -41,7 +41,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private final FreeTerraForgedSamples previewSamples = new FreeTerraForgedSamples(32768);
     private volatile FreeTerraForgedExterior exterior;
     private LegacyRtfErosion erosion;
-    private boolean erosionBound;
+    /** Set after the rule, which every planting and surface worker then reads without the lock. */
+    private volatile boolean erosionBound;
     private final boolean decidesLater;
     /** What {@link #provisional} answers with. Guarded by this, like the flag below. */
     private ClientTerrainSampler provisional;
@@ -297,11 +298,13 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
                 ? sample.withFlags(sample.flags() & ~(ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE)) : sample;
     }
 
-    private synchronized LegacyRtfErosion erosion() {
-        if (!erosionBound) {
-            // Without cells the generator is not RTF's: the feature is in the biome lists of every dimension.
-            erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext(), terrainContext);
-            erosionBound = true;
+    private LegacyRtfErosion erosion() {
+        if (!erosionBound) synchronized (this) {
+            if (!erosionBound) {
+                // Without cells the generator is not RTF's: the feature is in the biome lists of every dimension.
+                erosion = cells == null ? null : LegacyRtfErosion.of(generatorContext(), terrainContext);
+                erosionBound = true;
+            }
         }
         return erosion;
     }
@@ -312,6 +315,11 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     }
 
     @Override boolean finishesGround(PlacedFeature feature) { return LegacyRtfErosion.covers(feature); }
+
+    @Override boolean finishesSoil() {
+        var decorator = erosion();
+        return decorator != null && decorator.changesSoil();
+    }
 
     @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
         var decorator = erosion();

@@ -628,6 +628,8 @@ public class ClientTerrainSampler implements AutoCloseable {
      */
     net.minecraft.world.level.block.state.BlockState finishedSoil(net.minecraft.core.BlockPos top,
             net.minecraft.world.level.block.state.BlockState soil, Holder<Biome> biome, GroundHeights heights) { return soil; }
+    /** Whether {@link #finishedSoil} can answer with another block anywhere in this world. Cheap; any thread. */
+    boolean finishesSoil() { return false; }
     /** Whether {@link #finishGround} stands for this feature. Decoration must then leave it out. */
     boolean finishesGround(net.minecraft.world.level.levelgen.placement.PlacedFeature feature) { return false; }
 

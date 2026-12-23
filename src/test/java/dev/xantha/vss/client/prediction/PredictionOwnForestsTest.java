@@ -72,6 +72,9 @@ class PredictionOwnForestsTest {
         }, NoneFeatureConfiguration.INSTANCE);
         /** The generator does not know its rivers at the moment. */
         boolean riversUnknown;
+        /** Whether the generator changes the ground after its surface rules, how often it was asked for that, and biomes looked up. */
+        boolean finishesSoil = true;
+        int soils, biomes;
 
         @Override public boolean covers(PlacedFeature feature) { return feature.placement().stream().anyMatch(Spread.class::isInstance); }
         @Override public OptionalDouble mean(PlacementModifier modifier) { return modifier instanceof Spread ? OptionalDouble.of(4) : OptionalDouble.empty(); }
@@ -111,14 +114,16 @@ class PredictionOwnForestsTest {
             @Override RegistryAccess decorationAccess() { return access; }
             @Override List<String> cacheBiomes() { return List.of("test:forest"); }
             @Override Holder<Biome> cacheBiomeHolder(int i) { return forest; }
-            @Override Holder<Biome> noiseBiome(int x, int y, int z) { return forest; }
+            @Override Holder<Biome> noiseBiome(int x, int y, int z) { forests.biomes++; return forest; }
             @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("terrain read for a tree"); }
             @Override PredictionOwnForests ownForests() { return forests; }
             @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) {
                 if (forests.riversUnknown) throw PredictionWorkDeferred.awaiting(0);
                 return x == riverX ? new WaterColumn(GROUND - 3, GROUND) : null;
             }
+            @Override boolean finishesSoil() { return forests.finishesSoil; }
             @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
+                forests.soils++;
                 assertEquals(GROUND, heights.at(top.getX(), top.getZ()));
                 assertSame(forest, biome);
                 return top.getZ() == rockZ ? Blocks.STONE.defaultBlockState() : soil;
@@ -128,16 +133,24 @@ class PredictionOwnForestsTest {
         return catalog;
     }
 
+    private static PredictionVoxySource.Tile meadow() {
+        var columns = new PredictionVoxySource.Column[64];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64, GROUND, Blocks.GRASS_BLOCK.defaultBlockState())), "test:forest"));
+        return PredictionFirstPreviewTest.terrain(2, columns);
+    }
+
+    private static PlacedFeature spread(Forests forests) {
+        return new PlacedFeature(Holder.direct(forests.selector), List.of(new Spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE)));
+    }
+
     @Test void treesStandWhereTheGeneratorPutsThemExceptInItsWaterAndOnBareGround() {
         TerrainPredictionFixtures.bootstrap();
         FarVanillaTags.bootstrap();
-        var columns = new PredictionVoxySource.Column[64];
-        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64, GROUND, Blocks.GRASS_BLOCK.defaultBlockState())), "test:forest"));
-        var tile = PredictionFirstPreviewTest.terrain(2, columns);
+        var tile = meadow();
         var ground = new ClientColumnSample[81];
         Arrays.fill(ground, PredictionVoxelFixtures.sample(GROUND));
         var forests = new Forests();
-        var feature = new PlacedFeature(Holder.direct(forests.selector), List.of(new Spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE)));
+        var feature = spread(forests);
         var catalog = catalog(forests, feature, tile.baseX() + RIVER, tile.baseZ() + ROCK * 2);
         assertTrue(catalog.replaced.contains(feature));
         forests.riversUnknown = true;
@@ -147,6 +160,25 @@ class PredictionOwnForestsTest {
         for (int dx = 0; dx < tile.span(); dx += EVERY) for (int dz = 0; dz < tile.span(); dz += 2 * EVERY)
             if (dx != RIVER && dz != ROCK * 2) expected.add(BlockPos.asLong(tile.baseX() + dx, 0, tile.baseZ() + dz));
         assertEquals(expected, roots(catalog, tile, ground));
+    }
+
+    /** A biome is looked up for every root whose ground the generator may change, and only then. */
+    @Test void groundThatStaysAsItIsNeedsNoBiome() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var tile = meadow();
+        var ground = new ClientColumnSample[81];
+        Arrays.fill(ground, PredictionVoxelFixtures.sample(GROUND));
+        var forests = new Forests();
+        var expected = roots(catalog(forests, spread(forests), Integer.MIN_VALUE, Integer.MIN_VALUE), tile, ground);
+        int asked = forests.soils, biomes = forests.biomes;
+        assertTrue(asked >= expected.size() && !expected.isEmpty(), asked + " grounds for " + expected.size() + " trees");
+
+        forests.finishesSoil = false;
+        forests.soils = forests.biomes = 0;
+        assertEquals(expected, roots(catalog(forests, spread(forests), Integer.MIN_VALUE, Integer.MIN_VALUE), tile, ground));
+        assertEquals(0, forests.soils);
+        assertEquals(biomes - asked, forests.biomes);
     }
 
     private static TreeSet<Long> roots(PredictionFarDecoration catalog, PredictionVoxySource.Tile tile, ClientColumnSample[] ground) {

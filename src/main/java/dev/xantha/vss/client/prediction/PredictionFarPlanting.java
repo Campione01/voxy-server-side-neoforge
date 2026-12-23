@@ -606,7 +606,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         boolean between = preview == null || preview.interpolated(x,z,s);
         if (between) soil = session.previewSoil(x,z,s.surfaceY(),soil);
         // Low plants do not need the finished ground. Where it is bare, no tree asks for them.
-        if (preview == null || at < 0 || plan.cover || !between && !s.surfacePending()) return soil;
+        if (preview == null || at < 0 || plan.cover || !between && !s.surfacePending() || !session.context.finishesSoil()) return soil;
         if (soils[at] == null) {
             var biome = climate.getBiome(pos);
             soils[at] = session.context.finishedSoil(pos.immutable(),soil,

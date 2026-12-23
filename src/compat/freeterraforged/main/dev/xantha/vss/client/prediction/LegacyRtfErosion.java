@@ -75,6 +75,9 @@ final class LegacyRtfErosion {
                 Slopes.of(context, features.getFirst().feature().value().config(), generator));
     }
 
+    /** Whether {@link #soil} knows RTF's rule and can answer with another block. */
+    boolean changesSoil() { return slopes != null; }
+
     /**
      * What the erosion leaves of the top block of a column without a chunk, by its height and its slope. The scree it lays on
      * some steep columns depends on RTF's terrain tile and stays out.
