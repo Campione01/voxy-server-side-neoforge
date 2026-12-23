@@ -2819,8 +2819,10 @@ public final class PredictionTileManager implements AutoCloseable {
     // The lanes pass over a full grid that cannot start now, so its priority must not choose the lane.
     // Less urgent work behind it would go ahead of the other lanes.
     private BuildRequest generationHead(int lane) {
+        // The first view can hold more than a hundred waiting full grids; stopping among them hides the gaps behind.
+        int scan = 256;
         if (lane == 2) {
-            int count = Math.min(64, preparedWork.size());
+            int count = Math.min(scan, preparedWork.size());
             var waiting=new ArrayList<PredictionSchedulePreparation.Request>();
             try {
                 for (int checked=0; checked<count && !preparedWork.isEmpty(); checked++) {
@@ -2828,7 +2830,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     boolean needed = desiredKeys.contains(key)
                             && (request.surface() ? surfaceBuildReady(key) : terrainBuildNeeded(key));
                     boolean running = pending.contains(key);
-                    if (needed && !running && (request.surface() || !fullGridWaits(key)))
+                    if (needed && !running && (request.surface() || !fullGridWaits(key) || cachedUpgrade(key)))
                         return new BuildRequest(key,request.surface(),workPriority(key,request.surface()),
                                 PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus));
                     preparedWork.removeFirst();
@@ -2837,7 +2839,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 }
             } finally { restoreDeferred(preparedWork,waiting,false); }
         } else {
-            int count = Math.min(64, lane == 0 ? visibleSurfaceWork.size() : voxyDetailWork.size());
+            int count = Math.min(scan, lane == 0 ? visibleSurfaceWork.size() : voxyDetailWork.size());
             var waiting=new ArrayList<PredictionTileKey>();
             try {
                 for (int checked=0; checked<count; checked++) {
@@ -2846,7 +2848,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     boolean surface=lane == 0 || !terrainBuildNeeded(key) && surfaceBuildReady(key);
                     boolean needed=!pending.contains(key) && (lane == 0 ? visibleSurface(key) && surfaceBuildReady(key)
                             : voxyDetail(key) && (terrainBuildNeeded(key) || surfaceBuildReady(key)));
-                    if (needed && (surface || !fullGridWaits(key)))
+                    if (needed && (surface || !fullGridWaits(key) || cachedUpgrade(key)))
                         return new BuildRequest(key,surface,workPriority(key,surface),
                                 PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus));
                     if (lane == 0) visibleSurfaceWork.removeFirst();
