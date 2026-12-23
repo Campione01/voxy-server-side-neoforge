@@ -254,6 +254,59 @@ class LodRequestManagerDeferredProgressTest {
     }
 
     @Test
+    void aReadyColumnIsFoundBehindThousandsThatWait() throws Exception {
+        Fixture f = new Fixture();
+        for (int x = -32; x < 32; x++) for (int z = -32; z < 32; z++) {
+            long p = PositionUtil.packPosition(x, z);
+            f.queue.defer(p); f.misses.add(p);
+        }
+        long probe = f.defer(60, false);
+        int sent = 0;
+        for (int scan = 0; scan < 3 && sent == 0; scan++) sent = f.drain(window(0, 1), 96);
+        assertEquals(1, sent);
+        assertEquals(probe, f.positions[0]);
+        assertTrue(f.probes[0]);
+        assertEquals(4096, f.queue.queuedEntries());
+    }
+
+    @Test
+    void aFreedSlotGoesToTheNearestColumnThatWaited() throws Exception {
+        Fixture f = new Fixture();
+        long far = f.defer(60, true);
+        long near = f.defer(3, true);
+        long middle = f.defer(30, true);
+        for (int scan = 0; scan < 3; scan++) assertEquals(0, f.drain(window(0, 1), 96));
+        assertEquals(1, f.drain(window(1, 1), 96));
+        assertEquals(near, f.positions[0]);
+        assertEquals(2, f.drain(window(2, 1), 96));
+        assertArrayEquals(new long[] {middle, far}, java.util.Arrays.copyOf(f.positions, 2));
+        assertEquals(0, f.queue.queuedEntries());
+    }
+
+    @Test
+    void aCoolingColumnIsSentAfterItsBackoff() throws Exception {
+        Fixture f = new Fixture();
+        long cooling = f.defer(2, true);
+        ((RetryBackoff) field("retryBackoff").get(f.manager)).markBackoff(cooling, false, true);
+        f.now = 0L; // Before the end of the backoff at any machine speed, and an hour later behind it.
+        assertEquals(0, f.drain(window(2, 0), 96));
+        f.now = System.nanoTime() + 3_600_000_000_000L;
+        assertEquals(1, f.drain(window(2, 0), 96));
+        assertEquals(cooling, f.positions[0]);
+    }
+
+    @Test
+    void columnsThatWaitForGenerationAreReadOnceItIsDisabled() throws Exception {
+        Fixture f = new Fixture();
+        long waiting = f.defer(3, true);
+        assertEquals(0, f.drain(window(0, 1), 96));
+        assertFalse(f.manager.onSessionConfig(config(false)));
+        assertEquals(1, f.drain(new RequestWindow(1, 0, 0, 0, 0, 0, 0), 96));
+        assertEquals(waiting, f.positions[0]);
+        assertFalse(f.allowGeneration[0]);
+    }
+
+    @Test
     void stationaryNearGenerationUsesRemainingSlotsWithoutBorrowingOtherBuckets() throws Exception {
         Fixture f = dedicated(8);
         long first = f.defer(1, true), second = f.defer(2, true), third = f.defer(3, true);
@@ -379,6 +432,20 @@ class LodRequestManagerDeferredProgressTest {
         assertEquals(1,f.drain(RequestWindow.shared(1,0,1,1,0),96));
         assertEquals(clipped,f.positions[0]);
         assertFalse(f.allowGeneration[0]);
+    }
+
+    @Test
+    void aClippedColumnIsNotLookedAtAgainBeforeTheAnchorMoves() throws Exception {
+        Fixture f = dedicated(8);
+        f.manager.requireServerAnchor(true);
+        f.manager.onServerAnchor(anchor(-152, -160, -1));
+        long clipped = f.defer(9, false);
+        RequestWindow slots = RequestWindow.shared(2, 0, 2, 2, 0);
+        for (int scan = 0; scan < 3; scan++) assertEquals(0, f.drain(slots, 96));
+        assertEquals(1L, f.manager.nearColumnMetrics().get("clippedCandidates"));
+        f.manager.onServerAnchor(anchor(0, 0, -1));
+        assertEquals(1, f.drain(slots, 96));
+        assertEquals(clipped, f.positions[0]);
     }
 
     @Test

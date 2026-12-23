@@ -33,6 +33,9 @@ final class RetryBackoff {
         return false;
     }
 
+    /** The time from which a column that is cooling down can be tried again. */
+    long retryAfterNanos(long packed) { return retryAfterNanos.get(packed); }
+
     void markBackoff(long packed, boolean dirtyRefresh, boolean generationCandidate) {
         int previousAttempts = retryAttempts.get(packed);
         int attempts = previousAttempts == Integer.MAX_VALUE ? Integer.MAX_VALUE : previousAttempts + 1;

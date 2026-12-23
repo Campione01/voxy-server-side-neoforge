@@ -9,6 +9,7 @@ import dev.xantha.vss.compat.ModCompat;
 import dev.xantha.vss.client.prediction.ClientPredictionState;
 import dev.xantha.vss.client.prediction.PredictionCpuBudget;
 import dev.xantha.vss.config.VSSClientConfig;
+import dev.xantha.vss.networking.client.DeferredColumnQueue.Need;
 import dev.xantha.vss.networking.payloads.LodAnchorS2CPayload;
 import dev.xantha.vss.networking.payloads.BatchChunkRequestC2SPayload;
 import dev.xantha.vss.networking.payloads.SessionConfigS2CPayload;
@@ -244,6 +245,7 @@ public final class LodRequestManager {
         }
 
         primeDirtyRefreshBudget();
+        deferredColumns.reconsider();
         if (previousConfig != null && previousConfig.generationEnabled() != config.generationEnabled()) {
             if (generationAllowed()) {
                 resumeGenerationCandidatesNearPlayer();
@@ -339,6 +341,7 @@ public final class LodRequestManager {
             if (nearGenerationOnly() && columnTimestamps.get(packed) == 0L) columnTimestamps.remove(packed);
         }
         strictUnavailableColumns.clear();
+        deferredColumns.reconsider();
         dev.xantha.vss.compat.StrictLodVisibility.restartOrdering(dimension, playerCx, playerCz);
     }
 
@@ -399,6 +402,7 @@ public final class LodRequestManager {
     synchronized void requireServerAnchor(boolean required) {
         serverAnchorRequired = required;
         if (!required) serverAnchor = null;
+        deferredColumns.reconsider();
     }
 
     synchronized void onServerAnchor(LodAnchorS2CPayload anchor) {
@@ -408,6 +412,7 @@ public final class LodRequestManager {
         anchorUpdates++;
         anchorTicksRemaining = 60; // Three missed heartbeats fail closed, never fall back to local generation.
         if (previous == null || previous.cx() != anchor.cx() || previous.cz() != anchor.cz()) {
+            deferredColumns.reconsider(); // What can be read or generated follows the anchor.
             resumeOverlappingMisses(previous);
         }
         int id = anchor.readMissId();
@@ -508,6 +513,7 @@ public final class LodRequestManager {
         if (serverAnchor != null && --anchorTicksRemaining <= 0) {
             serverAnchor = null;
             anchorExpirations++;
+            deferredColumns.reconsider();
         }
     }
 
@@ -583,6 +589,7 @@ public final class LodRequestManager {
             }
             lastPlayerChunkX = playerCx;
             lastPlayerChunkZ = playerCz;
+            if (nearGenerationOnly()) deferredColumns.reconsider(); // The near window moves with the player.
         }
         if (!filteredSession) {
             if (++mapStableTicks >= 20) auditMap(level, playerCx, playerCz);
@@ -1125,6 +1132,7 @@ public final class LodRequestManager {
         }
         lastEffectiveLodDistance = lodDistance;
         scanTickCounter = SCAN_INTERVAL_TICKS - 1;
+        deferredColumns.reconsider();
     }
 
     private void suspendGenerationCandidates() {
@@ -1496,6 +1504,8 @@ public final class LodRequestManager {
         }
 
         var postponed = new it.unimi.dsi.fastutil.longs.LongArrayList();
+        var waiting = new java.util.ArrayList<WaitingColumn>();
+        var pass = deferredColumns.pass(now);
         int attempts = Math.min(MAX_DEFERRED_CANDIDATES_PER_TICK, deferredColumns.queuedEntries());
         int pollLimit = Math.min(32, Math.min(maxCount - count, requestWindow.remaining()));
         try {
@@ -1507,8 +1517,9 @@ public final class LodRequestManager {
                 // entries even when only one request slot remains.
                 // Avoid detaching 32 ready entries to use one slot. Ramp up only when a
                 // blocked prefix makes us search farther, still charging every candidate.
-                LongList candidates = deferredColumns.pollClosestCandidates(
-                        Math.min(pollLimit, Math.min(attempts, scanBudget.remainingCandidates())));
+                LongList candidates = pass.next(
+                        Math.min(pollLimit, Math.min(attempts, scanBudget.remainingCandidates())),
+                        roomFor(requestWindow));
                 pollLimit = Math.min(32, pollLimit * 2);
                 if (candidates.isEmpty()) break;
                 attempts -= candidates.size();
@@ -1528,7 +1539,7 @@ public final class LodRequestManager {
                         postponed.add(packed);
                         continue;
                     }
-                    if (!deferredColumns.remove(packed)) {
+                    if (!deferredColumns.contains(packed)) {
                         generationDiagnostics.record("deferredNoLongerQueued");
                         continue;
                     }
@@ -1541,6 +1552,7 @@ public final class LodRequestManager {
                     // replacement there too; otherwise prediction waits on an unsendable request.
                     if (ring > lodDistance + (dirtyRefresh ? VSSConstants.LOD_DISTANCE_BUFFER : 0)) {
                         generationDiagnostics.record("deferredOutsideDistance");
+                        deferredColumns.remove(packed);
                         if (!dirtyRefresh) {
                             clearMissState(packed);
                         }
@@ -1550,26 +1562,28 @@ public final class LodRequestManager {
                     // A clipped column has not been read. Preserve its queue entry (including dirty
                     // urgency); never turn a distance rejection into a disk miss or a retry penalty.
                     if (outsideReadWindow(packed)) {
-                        postponed.add(packed);
+                        waiting.add(new WaitingColumn(packed, Need.WINDOW));
                         continue;
                     }
                     if (isCoolingDown(packed, now)) {
                         generationDiagnostics.record("deferredCooldown");
-                        postponed.add(packed);
+                        waiting.add(new WaitingColumn(packed, Need.LATER));
                         continue;
                     }
                     if (!shouldRequestColumn(packed, now)) {
                         generationDiagnostics.record("deferredNotRequestable");
+                        deferredColumns.remove(packed);
                         continue;
                     }
 
                     if (!dirtyRefresh && skipDisabledBands() && ring > VSSConstants.SYNC_NEAR_DISTANCE_CHUNKS
                             && disabledSyncBandEnd(ring) > 0) {
+                        deferredColumns.remove(packed);
                         clearMissState(packed);
                         continue;
                     }
                     if (!dirtyRefresh && outerReadOnly(packed) && outerReadsFull()) {
-                        postponed.add(packed);
+                        waiting.add(new WaitingColumn(packed, Need.READ));
                         continue;
                     }
                     boolean generationCandidate = !dirtyRefresh && isGenerationCandidate(packed);
@@ -1581,16 +1595,19 @@ public final class LodRequestManager {
                             && !cacheProbe
                             && isInsideProtectedSyncWindow(packed, playerCx, playerCz, protectedSyncDistance)) {
                         generationDiagnostics.record("deferredProtectedWindow");
+                        deferredColumns.remove(packed);
                         continue;
                     }
                     if (!requestWindow.canSend(dirtyRefresh, generationCandidate, cacheProbe, ring)) {
                         generationDiagnostics.record(generationCandidate ? "deferredNoGenerationSlot"
                                 : dirtyRefresh ? "deferredNoDirtySlot" : cacheProbe ? "deferredNoProbeSlot"
                                 : "deferredNoSyncSlot");
-                        postponed.add(packed);
+                        waiting.add(new WaitingColumn(packed, generationCandidate ? Need.GENERATION
+                                : dirtyRefresh ? Need.DIRTY : cacheProbe ? Need.PROBE : Need.SYNC));
                         continue;
                     }
 
+                    deferredColumns.remove(packed);
                     count = appendRequest(
                             packed,
                             requestIds,
@@ -1606,9 +1623,31 @@ public final class LodRequestManager {
                 }
             }
         } finally {
+            for (var column : waiting) {
+                boolean urgent = dirtyColumns.contains(column.packed());
+                if (column.need() == Need.LATER)
+                    deferredColumns.parkUntil(column.packed(), urgent, retryBackoff.retryAfterNanos(column.packed()));
+                else deferredColumns.park(column.packed(), urgent, column.need(), now);
+            }
             for (long packed : postponed) requeueDeferredColumn(packed, dirtyColumns.contains(packed));
+            // The passed ones count as looked at, so the scans for new columns get no more of the tick for it.
+            scanBudget.recordCandidates(Math.min(attempts, pass.parked()));
+            generationDiagnostics.add("deferredStillWaiting", pass.parked());
         }
         return count;
+    }
+
+    private record WaitingColumn(long packed, Need need) {
+    }
+
+    private int roomFor(RequestWindow window) {
+        int room = 0;
+        if (window.hasGenerationCapacity()) room |= Need.GENERATION.bit;
+        if (window.hasCacheProbeCapacity()) room |= Need.PROBE.bit;
+        if (window.hasAnySyncCapacity()) room |= Need.SYNC.bit;
+        if (window.canSend(true, false, 0)) room |= Need.DIRTY.bit;
+        if (!outerReadsFull()) room |= Need.READ.bit;
+        return room;
     }
 
     private int scanNewSyncColumns(
@@ -2678,6 +2717,13 @@ public final class LodRequestManager {
         void recordCandidate() {
             remainingCandidates = Math.max(0, remainingCandidates - 1);
             if (parent != null) parent.recordCandidate();
+        }
+
+        /** Never charges the parent more than this slice still had. */
+        void recordCandidates(int count) {
+            int charged = Math.min(count, remainingCandidates);
+            remainingCandidates -= charged;
+            if (parent != null) parent.recordCandidates(charged);
         }
 
         int remainingCandidates() {
