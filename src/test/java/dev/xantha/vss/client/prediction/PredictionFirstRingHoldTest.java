@@ -364,11 +364,29 @@ class PredictionFirstRingHoldTest {
         assertTrue((boolean)get(take(ring),"surface"));
     }
 
-    @SuppressWarnings("unchecked")
-    @Test void aRefusedSeatKeepsThePacing() throws Exception {
-        var cpu=new PredictionCpuBudget(()->2,System::nanoTime); // One of the two is for urgent work only.
+    @Test void urgentWorkWithoutASeatKeepsThePacing() throws Exception {
+        var cpu=PredictionCpuBudget.fixed(1);
         open(Level.OVERWORLD,cpu);
         hint(bare(at(0,2,3)));
+        var base=want(at(0,5,2));
+        queue(base);
+        pacePreviews();
+        try (var busy=cpu.tryAcquire(true)) {
+            assertNotNull(busy);
+            assertEquals(false,generationTurn());
+            assertEquals(3L,get(manager,"nextCanopyTurn"));
+            assertEquals(3,get(manager,"nearGenerationAdmissions"));
+        }
+        assertEquals(true,generationTurn());
+        take(base);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void ordinaryWorkWithoutASeatDoesNotHoldBackThePreviews() throws Exception {
+        var cpu=new PredictionCpuBudget(()->2,System::nanoTime); // One of the two is for urgent work only.
+        open(Level.OVERWORLD,cpu);
+        var ring=bare(at(0,2,3));
+        hint(ring);
         var ordinary=at(0,5,2);
         residents(manager).put(ordinary,tile(manager.layout(),ordinary,8));
         keys(manager,"desiredKeys").add(ordinary);
@@ -380,11 +398,9 @@ class PredictionFirstRingHoldTest {
         try (var detail=cpu.tryAcquire(false)) {
             assertNotNull(detail);
             assertEquals(false,generationTurn());
-            assertEquals(3L,get(manager,"nextCanopyTurn"));
-            assertEquals(3,get(manager,"nearGenerationAdmissions"));
+            assertEquals(true,generationTurn());
+            take(ring);
         }
-        assertEquals(true,generationTurn(),"the waiting work has the next seat");
-        take(ordinary);
     }
 
     @Test void theFarRotationWaitsWithTheGrids() throws Exception {

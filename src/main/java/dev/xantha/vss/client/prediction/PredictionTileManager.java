@@ -1157,14 +1157,14 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean holdOuter(PredictionTileKey key) {
-        return !outerOpen(key) && outerFull(key)
+        return outerFull(key) && !outerOpen(key)
                 && (gridWait==null || !gridWait.parked.containsKey(key));
     }
 
     // Scans pass over a full grid that cannot start now, instead of taking it through every admission gate.
     // A finished copy on disk needs no seat, so it does not wait here.
     private boolean passOver(PredictionTileKey key) {
-        boolean held=(nearUpgrades.contains(key) || outerUpgrades.contains(key)) && holdOuter(key);
+        boolean held=(distantGrid(key) ? outerUpgrades : nearUpgrades).contains(key) && holdOuter(key);
         if (!held && !fullGridCapped(key) || cachedUpgrade(key)) return false;
         seatRefusal(key,held ? PredictionSeatTrace.COVERAGE : PredictionSeatTrace.SLOT);
         return true;
@@ -2623,9 +2623,6 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
-    // Whether this turn found work that only lacked a seat.
-    private boolean seatRefused;
-
     // Reserved turns come due after a number of other admissions. When no other work can start,
     // that number is never reached and the free seats would stay empty until a long job ends.
     private void endPacing() {
@@ -2639,7 +2636,6 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean serviceGenerationTurn(int cx, int cz, long until) {
-        seatRefused=false;
         if (!flightWork.isEmpty() && generationEnqueues>=nextFlightTurn) {
             var ahead=admitFlight(cx,cz,until);
             if (ahead!=Admission.DEFERRED) return ahead==Admission.QUEUED;
@@ -2739,7 +2735,8 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         } finally { fairGenerationAdmission=false; }
-        if (!seatRefused && System.nanoTime()<until) endPacing();
+        // Urgent work that found no seat has returned above, and keeps the pacing.
+        if (System.nanoTime()<until) endPacing();
         return false;
     }
 
@@ -4055,7 +4052,6 @@ public final class PredictionTileManager implements AutoCloseable {
         loadingDisplayProgress = result.progress(); loadingDisplayAt = request.scheduling().now(); loadingDisplayCommits++;
         loadingDisplayCurrent = false;
         trackHold();
-        refreshFirstRing();
         // Display is a dated observation. Only exact evidence may release the
         // foreground turn, replace display goals or change hidden scheduling.
         if (!PredictionPlanningValidity.loading(request, current, scheduledPlan,
@@ -4331,8 +4327,10 @@ public final class PredictionTileManager implements AutoCloseable {
         int inspected = 0;
         for (var key : voxyDetailWork) {
             if (target != null) break;
-            if (inspected++ >= 64 || System.nanoTime() >= until) break;
-            if (!pending.contains(key) && retryReady(key) && !fullGridWaits(key) && terrainBuildNeeded(key)) { target = key; break; }
+            if (inspected >= 64 || System.nanoTime() >= until) break;
+            if (fullGridWaits(key)) continue;
+            inspected++;
+            if (!pending.contains(key) && retryReady(key) && terrainBuildNeeded(key)) { target = key; break; }
         }
         for (var request : preparedWork) {
             if (target != null) break;
@@ -7336,7 +7334,6 @@ public final class PredictionTileManager implements AutoCloseable {
         PredictionCpuBudget.Reservation cpuReservation = cacheOnly ? null
                 : unifiedVoxy ? cpuBudget.tryReserve(urgent) : cpuBudget.tryReserveQueued(urgent, queueLimit);
         if (!cacheOnly && cpuReservation == null) {
-            seatRefused=true;
             detailEvent(key,"cpu-budget");admissionReasons[ADMIT_CPU_BUDGET].increment();
             // Preserve an urgent head across a shared capacity refusal. A refused
             // detail-only lane may still leave a slot for missing coverage.
