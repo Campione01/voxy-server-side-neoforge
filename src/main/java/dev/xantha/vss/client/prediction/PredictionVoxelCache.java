@@ -46,20 +46,24 @@ final class PredictionVoxelCache {
 
     // Only built-in routes binding both full content digests can replace a transport fingerprint.
     private static final String DIGEST = "[0-9a-f]{64}";
-    private static final Pattern CONTENT_ROUTE = Pattern.compile(
-            "session-block-mappings-r1:(?:aquifer-material-r1:density-preview-height-r1:)?"
-            + "(?:ftf-runtime-surface-r1:)?(?:terrain-surface-context-r2:)?"
-            + "(?:worldgen-compat-r2|staged-worldgen-r4):(" + DIGEST + "):(" + DIGEST + ")"
-            // Active biome chains repeat the effective generator and registry digests from the host route.
-            + "(?:[|]vss-biome-chain-cache-128-r2:\\1:\\2"
-            + "[|]vss-rtf-biome-chain-140-r1:java-point-fallback-r1:active:(" + DIGEST + "))?"
-            + "(?:[|]effective-surface-v2-biome-zoom:(" + DIGEST + "))?"
-            + "(?:[|]prediction-detail-r1:(?:low|high|extreme))?(?:[|]prediction-supersample-r1)?"
+    // Settings that change the sampled terrain, and the registry view the digest was taken of, follow the digests.
+    private static final String OUTPUT_ROUTE = "(?:[|]prediction-detail-r1:(?:low|high|extreme))?(?:[|]prediction-supersample-r1)?"
             + "(?:[|]sparse-surface-r2:(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)"
             + "(?:,(?:t1|w1|b1|v[0-9]+d[0-9]+m[0-9]+(?:x[0-9a-f]+)?)){0,3})?"
             + "(?:[|]preview-height-r2:p1)?(?:[|]transition-preview-only-r1)?"
             + "(?:[|]far-height-sampling-r1:(?:precise_low_cost|corner|full))?"
-            + "(?:[|]vss-rtf-terrain-identity-r[12])?");
+            + "(?:[|]vss-rtf-terrain-identity-r[12])?";
+    private static final Pattern CONTENT_ROUTE = Pattern.compile(
+            "session-block-mappings-r1:(?:aquifer-material-r1:density-preview-height-r1:)?"
+            + "(?:ftf-runtime-surface-r1:)?(?:" + PredictionBackendSelection.RTF_FEATURES + ")?(?:terrain-surface-context-r2:)?"
+            + "(?:worldgen-compat-r2|staged-worldgen-r4):(" + DIGEST + "):(" + DIGEST + ")"
+            // Active biome chains repeat the effective generator and registry digests from the host route.
+            + "(?:[|]vss-biome-chain-cache-128-r2:\\1:\\2"
+            + "[|]vss-rtf-biome-chain-140-r1:java-point-fallback-r1:active:(" + DIGEST + "))?"
+            + "(?:[|]effective-surface-v2-biome-zoom:(" + DIGEST + "))?" + OUTPUT_ROUTE);
+    // PredictionLodContext.cacheIdentity ends every LOD source's namespace with the digests of its generator and registries.
+    private static final Pattern LOD_ROUTE = Pattern.compile(
+            "session-block-mappings-r1:.+:capture-palette-r2:.*:-?[0-9]+:[0-9]+:(" + DIGEST + "):(" + DIGEST + ")" + OUTPUT_ROUTE);
     private static final String[] PARTS = {"world", "generatorOrRouting", "registries", "blockTags"};
     private static final short STAMP = (short) 0x5653;
     private static final int PART_BYTES = 3;
@@ -72,7 +76,8 @@ final class PredictionVoxelCache {
         try {
             var p = sampler.profile();
             String namespace = sampler.predictionCacheNamespace();
-            var route = CONTENT_ROUTE.matcher(namespace == null ? "" : namespace);
+            var route = (sampler instanceof PredictionLodSampler ? LOD_ROUTE : CONTENT_ROUTE)
+                    .matcher(namespace == null ? "" : namespace);
             var fields = new com.google.gson.JsonArray();
             fields.add(p.seed()); fields.add(p.dimension().toString());
             fields.add(p.minY()); fields.add(p.height());
@@ -80,13 +85,9 @@ final class PredictionVoxelCache {
             String generator = null;
             byte[] data = p.generatorData();
             if (data.length != 0) {
-                byte[] raw = dev.xantha.vss.common.processing.LodByteCompression.decompress(data,
-                        p.generatorCompression(), p.generatorRawSize(),
-                        dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
-                var json = com.google.gson.JsonParser.parseString(new String(raw, StandardCharsets.UTF_8));
-                generator = WorldgenJson.cacheSha256(json);
-                if (json.isJsonObject() && route.matches()
-                        && contentBound(sampler, json.getAsJsonObject(), generator, route)) {
+                var snapshot = generatorSnapshot(data, p.generatorCompression(), p.generatorRawSize());
+                generator = snapshot.content();
+                if (snapshot.object() && route.matches() && contentBound(sampler, snapshot, route)) {
                     String registry = route.group(2);
                     var routing = new com.google.gson.JsonArray();
                     routing.add(sampler.terrainBackendOverride());
@@ -96,8 +97,7 @@ final class PredictionVoxelCache {
                             HexFormat.of().parseHex(registry), tagIdentity());
                 }
                 // Opaque backends may depend on the exact payload. FTF records bind runtime content.
-                if (!(json.isJsonObject() && json.getAsJsonObject().has("vss_freeterraforged_runtime")))
-                    generator = PredictionCacheStorage.digest(data);
+                if (!snapshot.freeTerraForgedRuntime()) generator = snapshot.payload();
             }
             fields.add(namespace); fields.add(sampler.terrainBackendOverride());
             fields.add(generator); fields.add(p.fingerprint());
@@ -110,23 +110,49 @@ final class PredictionVoxelCache {
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }
 
-    private static boolean contentBound(ClientTerrainSampler sampler, com.google.gson.JsonObject root,
-                                        String generator, java.util.regex.Matcher route) {
+    /**
+     * What an identity needs from a generator snapshot. It follows from the payload alone.
+     * @param payload SHA-256 of the compressed bytes
+     * @param content canonical digest of the JSON
+     * @param surfaceRule digest of settings.surface_rule, or null without one
+     */
+    private record GeneratorSnapshot(String payload, int compression, int rawSizeBytes, String content, boolean object,
+                                     boolean biomeChain, boolean freeTerraForgedRuntime, String surfaceRule) { }
+    // The early cache, the final sampler and the manager ask for the same several MiB one after another.
+    private static volatile GeneratorSnapshot lastGenerator;
+
+    private static GeneratorSnapshot generatorSnapshot(byte[] data, int compression, int rawSizeBytes) throws IOException {
+        String payload = PredictionCacheStorage.digest(data);
+        var last = lastGenerator;
+        if (last != null && last.payload().equals(payload) && last.compression() == compression
+                && last.rawSizeBytes() == rawSizeBytes) return last;
+        byte[] raw = dev.xantha.vss.common.processing.LodByteCompression.decompress(data, compression, rawSizeBytes,
+                dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
+        var json = com.google.gson.JsonParser.parseString(new String(raw, StandardCharsets.UTF_8));
+        var root = json.isJsonObject() ? json.getAsJsonObject() : new com.google.gson.JsonObject();
+        String surfaceRule = root.get("settings") instanceof com.google.gson.JsonObject settings
+                && settings.has("surface_rule") ? WorldgenJson.sha256(settings.get("surface_rule")) : null;
+        last = new GeneratorSnapshot(payload, compression, rawSizeBytes, WorldgenJson.cacheSha256(json), json.isJsonObject(),
+                root.has("vss_biome_chain"), root.has("vss_freeterraforged_runtime"), surfaceRule);
+        lastGenerator = last;
+        return last;
+    }
+
+    private static boolean contentBound(ClientTerrainSampler sampler, GeneratorSnapshot generator,
+                                        java.util.regex.Matcher route) {
         String override = sampler.terrainBackendOverride();
-        if (sampler instanceof PredictionLodSampler || override != null && !override.equals("terrablender"))
-            return false;
+        if (override != null && !override.equals("terrablender")) return false;
         // The separate catalog check covers modern templates, never the old inline format.
         var templates = sampler.decorationContext().structureTemplates();
         if (templates != null && templates.size() != 0 && !templates.has("_vss_catalog")) return false;
+        if (sampler instanceof PredictionLodSampler) return generator.content().equals(route.group(1));
         boolean chain = route.group(3) != null;
-        if (chain != root.has("vss_biome_chain")) return false;
+        if (chain != generator.biomeChain()) return false;
         String surface = route.group(4);
-        if (surface != null && (!(root.get("settings") instanceof com.google.gson.JsonObject settings)
-                || !settings.has("surface_rule") || !WorldgenJson.sha256(settings.get("surface_rule")).equals(surface)))
-            return false;
+        if (surface != null && !surface.equals(generator.surfaceRule())) return false;
         // A chain replaces the wire generator with the canonical generator and its active replay digest.
         // Other host routes must still bind the actual generator.
-        return chain || generator.equals(route.group(1));
+        return chain || generator.content().equals(route.group(1));
     }
 
     // Keep the 32-byte field, including its offset in the retirement reader. Short

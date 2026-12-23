@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 
 class PredictionParentLodIntegrationTest {
     @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
+    @org.junit.jupiter.api.AfterEach void drain() throws Exception { PredictionCacheTestFiles.awaitBackgroundClose(); }
     @SuppressWarnings("unchecked")
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints={0,ClientColumnSample.FLAG_APPROXIMATE,ClientColumnSample.FLAG_DISPLAY,ClientColumnSample.FLAG_CAPTURE_MIP})
@@ -138,6 +139,239 @@ class PredictionParentLodIntegrationTest {
         }
     }
 
+    private static final PredictionTileKey WIDE=new PredictionTileKey(Level.OVERWORLD,0,0,4);
+    /** What a level 4 tile samples by itself, and the real ground its children bring. */
+    private static final int PREDICTED_Y=64, REAL_Y=90;
+
+    /** A manager whose tiles hold complete columns, as with the staged surface sampler, so level 4 reads no captures. */
+    private static final class Wide implements AutoCloseable {
+        final AtomicInteger columns=new AtomicInteger();
+        /** Runs in the worker before its first own column. */
+        volatile Runnable sampling=()->{};
+        final int distance=VSSClientConfig.CONFIG.predictionDistanceBlocks;
+        final ClientTerrainSampler sampler;
+        final PredictionTileManager manager;
+        final Map<PredictionTileKey,PredictionTile> ready;
+        final Set<PredictionTileKey> dirty;
+        final Map<PredictionTileKey,Long> epochs;
+        @SuppressWarnings("unchecked") Wide(java.util.function.Function<ClientTerrainSampler,PredictionDiskCache> disk) throws Exception {
+            VSSClientConfig.CONFIG.predictionDistanceBlocks=8192;
+            int stone=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getId(net.minecraft.world.level.block.Blocks.STONE);
+            sampler=new ClientTerrainSampler(42,PredictionDecorationQueryTest.PROFILE) {
+                @Override int initialTerrainCellAxis(int lod) { return 8; }
+                @Override boolean interiorTerrain() { return true; }
+                @Override boolean basicInteriorTerrain() { return false; }
+                @Override ClientColumnSample sampleInterior(int x,int z) {
+                    if (columns.getAndIncrement()==0) sampling.run();
+                    return PredictionColumnVolume.sample(-64,384,y->y<PREDICTED_Y ? stone : -1,block->0).asSample();
+                }
+                @Override public int surfaceColor(int x,int y,int z) { return 0xff70aa30; }
+                @Override public int foliageColor(int x,int y,int z) { return 0xff70aa30; }
+            };
+            manager=new PredictionTileManager(Level.OVERWORLD,sampler,new PredictionMemoryBudget(
+                    512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,2),disk.apply(sampler));
+            ready=(Map<PredictionTileKey,PredictionTile>)field("ready").get(manager);
+            dirty=(Set<PredictionTileKey>)field("dirtyTiles").get(manager);
+            epochs=(Map<PredictionTileKey,Long>)field("captureEpochs").get(manager);
+            for(int i=0;i<4;i++) {
+                var child=child(WIDE,i);
+                ready.put(child,PredictionParentLodTest.tile(child,i+1,REAL_Y));
+                desire(child);
+            }
+            desire(WIDE);
+        }
+        void desire(PredictionTileKey key) throws Exception {
+            coverage("desire",PredictionTileManager.class,PredictionTileKey.class,boolean.class).invoke(null,manager,key,false);
+        }
+        /** What an arriving capture does to a tile that reads it. */
+        void capture(PredictionTileKey key) { dirty.add(key);epochs.merge(key,1L,Long::sum); }
+        /** The build of this tile has finished with flat ground at this height. */
+        void settle(PredictionTileKey key,long revision,int height) throws Exception {
+            settle(PredictionParentLodTest.tile(key,revision,height));
+        }
+        void settle(PredictionTile tile) throws Exception {
+            var publish=PredictionTileManager.class.getDeclaredMethod("publishTile",PredictionTile.class,PredictionMemoryBudget.Reservation.class,
+                    long.class,long.class,boolean.class,boolean.class,boolean.class,PredictionRelief.class);
+            publish.setAccessible(true);
+            var key=tile.key();
+            var reservation=((PredictionMemoryBudget)field("memoryBudget").get(manager)).tryReserveBuild();
+            assertNotNull(reservation);
+            assertEquals(true,publish.invoke(manager,tile,reservation,0L,epochs.getOrDefault(key,0L),false,true,false,PredictionRelief.of(tile)));
+            reservation.completeBuild(tile.retainedHeapBytes(),0,false);
+            assertFalse(dirty.contains(key));
+        }
+        void build() throws Exception { PredictionParentLodIntegrationTest.build(manager,WIDE); }
+        int top() { return ready.get(WIDE).depthBound().maxY(); }
+        @Override public void close() {
+            try { manager.close(); }
+            finally { VSSClientConfig.CONFIG.predictionDistanceBlocks=distance; }
+        }
+    }
+
+    @Test void aParentThatSampledTheGroundItselfFollowsAChildThatSettledMeanwhile() throws Exception {
+        try(var wide=new Wide(sampler->null)) {
+            var late=child(WIDE,2);
+            wide.ready.put(WIDE,PredictionParentLodTest.tile(WIDE,10,PREDICTED_Y));
+            wide.capture(late);
+            wide.capture(WIDE);
+            var sampling=new java.util.concurrent.CountDownLatch(1);
+            var settled=new java.util.concurrent.CountDownLatch(1);
+            wide.sampling=()->{
+                sampling.countDown();
+                try { assertTrue(settled.await(15,java.util.concurrent.TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            };
+            coverage("enqueue",PredictionTileManager.class,PredictionTileKey.class).invoke(null,wide.manager,WIDE);
+            assertTrue(sampling.await(15,java.util.concurrent.TimeUnit.SECONDS));
+            wide.settle(late,20,REAL_Y+5);
+            settled.countDown();
+            coverage("awaitIdle",PredictionTileManager.class).invoke(null,wide.manager);
+            assertEquals(PREDICTED_Y,wide.top());
+            assertTrue(wide.dirty.contains(WIDE),"its children bring the only real ground on this level");
+            wide.build();
+            assertEquals(REAL_Y+5,wide.top());
+            assertTrue(wide.dirty.isEmpty());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void aStoredParentFollowsItsChildrenOnlyIfOneWasRevised(boolean revised,@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        try(var disk=new PredictionDiskCache(directory,77);var wide=new Wide(sampler->disk)) {
+            var saved=PredictionVoxelCache.persistable(PredictionVoxelCacheTest.tile(WIDE,8,false),new PredictionDecorationRange(false,0,0,0));
+            try(var lease=disk.lease(PredictionDiskCache.Key.voxels(WIDE.tileX(),WIDE.tileZ(),WIDE.lod()))) {
+                assertTrue(disk.writeVoxelsLater(lease,saved,(int)field("surfaceSettings").get(wide.manager),
+                        PredictionVoxelCache.identity(wide.sampler)).get(10,java.util.concurrent.TimeUnit.SECONDS));
+            }
+            // The capture came after the parent was saved, and the child has settled since.
+            if(revised) wide.epochs.put(child(WIDE,1),1L);
+            disk.probeTerrain(List.of(PredictionDiskCache.Key.terrain(WIDE.tileX(),WIDE.tileZ(),WIDE.lod())));
+            disk.flush();
+            var queue=PredictionTileManager.class.getDeclaredMethod("enqueue",PredictionTileKey.class,int.class,int.class,boolean.class,boolean.class);
+            queue.setAccessible(true);
+            queue.invoke(wide.manager,WIDE,0,0,false,true);
+            coverage("awaitIdle",PredictionTileManager.class).invoke(null,wide.manager);
+            assertEquals(0,wide.columns.get(),"the parent must come from disk");
+            assertNull(wide.ready.get(WIDE).data().parentLod);
+            assertEquals(revised,wide.dirty.contains(WIDE));
+            if(revised) {
+                wide.build();
+                assertEquals(REAL_Y,wide.top());
+            }
+            assertTrue(wide.dirty.isEmpty());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void aParentThatIsDirtyOnlyForItsChildrenWaitsForTheUnsettledOne(boolean proof) throws Exception {
+        try(var wide=new Wide(sampler->null)) {
+            var changed=child(WIDE,0);
+            var unsettled=child(WIDE,3);
+            wide.ready.put(WIDE,PredictionParentLodTest.tile(WIDE,10,PREDICTED_Y));
+            if(proof) {
+                wide.capture(WIDE);
+                wide.build();
+                assertEquals(REAL_Y,wide.top());
+            }
+            wide.capture(changed);
+            wide.settle(changed,20,REAL_Y+5);
+            assertTrue(wide.dirty.contains(WIDE));
+            wide.capture(unsettled);
+            var before=wide.ready.get(WIDE);
+            wide.build();
+            assertEquals(0,wide.columns.get(),"its own samples cannot bring what the children have");
+            assertSame(before,wide.ready.get(WIDE));
+            assertFalse(wide.dirty.contains(WIDE));
+
+            wide.settle(unsettled,21,REAL_Y);
+            assertTrue(wide.dirty.contains(WIDE),"the last child to settle reports again, also without a change");
+            wide.build();
+            assertEquals(REAL_Y+5,wide.top());
+            assertEquals(0,wide.columns.get());
+            assertTrue(wide.dirty.isEmpty());
+        }
+    }
+
+    @Test void newPlantsBelowRebuildTheParentAlthoughAChildIsUnsettled() throws Exception {
+        try(var wide=new Wide(sampler->null)) {
+            wide.ready.put(WIDE,PredictionParentLodTest.tile(WIDE,10,PREDICTED_Y));
+            wide.capture(WIDE);
+            wide.build();
+            var derived=wide.ready.get(WIDE);
+            assertNotNull(derived.data().parentLod);
+            wide.capture(child(WIDE,3));
+            var mark=PredictionTileManager.class.getDeclaredMethod("markDerivedDirty",PredictionTileKey.class);
+            mark.setAccessible(true);
+            mark.invoke(wide.manager,WIDE);
+            wide.build();
+            assertNotSame(derived,wide.ready.get(WIDE),"no child will ask for these plants again");
+            assertTrue(wide.columns.get()>0);
+        }
+    }
+
+    @Test void aTileLeftToItsChildrenLetsItsOwnParentFollowTheOthers() throws Exception {
+        try(var wide=new Wide(sampler->null)) {
+            var changed=child(WIDE,0);
+            var left=child(WIDE,3);
+            for(int i=0;i<4;i++) {
+                var child=child(left,i);
+                wide.ready.put(child,PredictionParentLodTest.tile(child,30+i,REAL_Y));
+                wide.desire(child);
+            }
+            wide.ready.put(WIDE,PredictionParentLodTest.tile(WIDE,10,PREDICTED_Y));
+            for(var key:List.of(left,WIDE)) { wide.capture(key);build(wide.manager,key); }
+            assertTrue(wide.dirty.isEmpty());
+
+            wide.settle(child(left,0),40,REAL_Y+3);
+            assertTrue(wide.dirty.contains(left));
+            wide.capture(changed);
+            wide.settle(changed,41,REAL_Y+5);
+            assertFalse(wide.dirty.contains(WIDE),"one of its children is still dirty");
+            wide.capture(child(left,1));
+            build(wide.manager,left);
+            assertFalse(wide.dirty.contains(left));
+            assertTrue(wide.dirty.contains(WIDE));
+            wide.build();
+            assertEquals(REAL_Y+5,wide.top());
+        }
+    }
+
+    /** Nobody sees a parent under four finished children, but it stays when they go. */
+    @SuppressWarnings("unchecked")
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void aParentUnderFinishedChildrenFollowsOnlyTheirRealGround(boolean captured) throws Exception {
+        try(var wide=new Wide(sampler->null)) {
+            field("unifiedVoxy").set(wide.manager,true);
+            ((Set<PredictionTileKey>)field("voxyDetailTargets").get(wide.manager)).add(WIDE);
+            wide.ready.put(WIDE,PredictionParentLodTest.tile(WIDE,10,PREDICTED_Y));
+            for(int i=0;i<4;i++) wide.ready.put(child(WIDE,i),finished(child(WIDE,i),i+1,REAL_Y));
+            var changed=child(WIDE,0);
+            if(captured) wide.capture(changed);
+            else wide.dirty.add(changed);
+            wide.settle(finished(changed,20,REAL_Y+5));
+            assertEquals(captured,wide.dirty.contains(WIDE));
+            if(!captured) return;
+            wide.build();
+            assertEquals(REAL_Y+5,wide.top());
+            assertEquals(0,wide.columns.get());
+            assertTrue(wide.dirty.isEmpty());
+        }
+    }
+
+    /** A tile on its final grid. */
+    private static PredictionTile finished(PredictionTileKey key,long revision,int height) {
+        int axis=VssLodLayout.TILE_QUADS,step=VssLodLayout.BASE_TILE_BLOCKS*(1<<key.lod())/axis;
+        var samples=new ClientColumnSample[(axis+1)*(axis+1)];Arrays.fill(samples,PredictionParentLodTest.sample(height));
+        var heights=new int[samples.length];Arrays.fill(heights,height);
+        return new PredictionTile(key,heights,heights,samples,PredictionVoxelFixtures.flat(key,axis,step,height),
+                new PredictionDepthBound(height,height),1,revision,axis,step);
+    }
+
+    private static PredictionTileKey child(PredictionTileKey parent,int i) {
+        return new PredictionTileKey(parent.dimension(),parent.tileX()*2+(i&1),parent.tileZ()*2+(i>>1),parent.lod()-1);
+    }
     private static java.lang.reflect.Method coverage(String name,Class<?>... types) throws Exception {
         var m=PredictionFirstCoverageTest.class.getDeclaredMethod(name,types);m.setAccessible(true);return m;
     }

@@ -117,7 +117,7 @@ final class PredictionSnowCover {
         }
     }
 
-    private static void check() {
+    static void check() {
         var current = CURRENT.get();
         if (Thread.currentThread().isInterrupted() || current != null && !current.getAsBoolean())
             throw new CancellationException("snow preview expired");
@@ -216,6 +216,13 @@ final class PredictionSnowCover {
     // composed. Emulate its snow pass on the display copy, never on cached
     // placement or on the verified ground-weather bits.
     static Tile crownSnow(Tile tile, ClientTerrainSampler sampler, ClientColumnSample[] samples) {
+        try (var biomes = PredictionCrownBiomes.open(sampler)) {
+            return crownSnow(tile, sampler, samples, biomes);
+        }
+    }
+
+    private static Tile crownSnow(Tile tile, ClientTerrainSampler sampler, ClientColumnSample[] samples,
+                                  PredictionCrownBiomes.Pass biomes) {
         check();
         if (!tile.hasVegetation()) return tile;
         int span = tile.span(), axis = tile.axis(), step = tile.step();
@@ -271,12 +278,6 @@ final class PredictionSnowCover {
         check();
         var indices = sampler.cacheBiomeIndices();
         check();
-        var context = sampler.decorationContext();
-        // Match PredictionDecorationLevel.getBiome at the snow position. The
-        // seeded block lookup may choose another quart on a 3D biome boundary.
-        var biomes = context == null || context.biomeSourceContext() == null ? null
-                : new net.minecraft.world.level.biome.BiomeManager(context::noiseBiome,
-                        net.minecraft.world.level.biome.BiomeManager.obfuscateSeed(context.profile().seed()));
         var pos = new BlockPos.MutableBlockPos();
         var valid = new IdentityHashMap<net.minecraft.world.level.block.state.BlockState, Boolean>();
         var covered = new java.util.BitSet();
@@ -313,15 +314,7 @@ final class PredictionSnowCover {
                                 if (raised && !sample.captured()) displaced.set(at);
                                 continue;
                             }
-                            int biome = indices.getOrDefault(column.biome(), -1);
-                            pos.set(wx, h, wz);
-                            if (biomes != null) {
-                                check();
-                                var holder = biomes.getBiome(pos);
-                                var key = holder == null ? null : holder.unwrapKey().orElse(null);
-                                if (key != null) biome = indices.getOrDefault(key.location().toString(), -1);
-                            }
-                            check();
+                            int biome = biomes.index(pos.set(wx, h, wz), indices, column.biome());
                             if (biome >= 0 && sampler.snowAt(biome, pos)) {
                                 covered.set(at);
                                 if (raised && !sample.captured()) displaced.set(at);

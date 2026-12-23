@@ -153,7 +153,7 @@ class LegacyRtfRuntimeTest {
     private static final String HOLDER = "raccoonman.reterraforged.mixin.VssTestRandomState";
 
     /** RTF's classes plus one generated state class in RTF's mixin package, so it may extend the package-private mixin. */
-    private static final class RtfLoader extends URLClassLoader {
+    static final class RtfLoader extends URLClassLoader {
         RtfLoader(Path jar) throws Exception { super(new URL[]{jar.toUri().toURL()}, LegacyRtfRuntimeTest.class.getClassLoader()); }
         Class<?> define(String name, byte[] bytes) { return defineClass(name, bytes, 0, bytes.length); }
     }
@@ -162,7 +162,7 @@ class LegacyRtfRuntimeTest {
      * The RandomState RTF's mixin produces, outside a Mixin environment: the mixin class with its own fields, the
      * RTFRandomState methods bridged to its prefixed implementations, and sampler() answering null (no TerraBlender).
      */
-    private static Class<?> stateClass(RtfLoader loader) throws Exception {
+    static Class<?> stateClass(RtfLoader loader) throws Exception {
         Class<?> api = loader.loadClass(STATE);
         String self = HOLDER.replace('.', '/'), parent = MIXIN.replace('.', '/');
         var writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
@@ -202,7 +202,7 @@ class LegacyRtfRuntimeTest {
     }
 
     /** A new RTF state whose router went through RTF's constructor redirect: seed, wrapper and CellSampler markers. */
-    private static Object newState(Class<?> type, ClassLoader loader, long seed, NoiseRouter router, List<NoiseRouter> mapped) throws Exception {
+    static Object newState(Class<?> type, ClassLoader loader, long seed, NoiseRouter router, List<NoiseRouter> mapped) throws Exception {
         Object state = type.getConstructor().newInstance();
         Method redirect = null;
         for (Method method : type.getSuperclass().getDeclaredMethods()) if (method.getName().equals("RandomState")) redirect = method;
@@ -212,7 +212,7 @@ class LegacyRtfRuntimeTest {
         return state;
     }
 
-    private static NoiseRouter markedRouter(ClassLoader loader) throws Exception {
+    static NoiseRouter markedRouter(ClassLoader loader) throws Exception {
         String prefix = "raccoonman.reterraforged.world.worldgen.densityfunction.";
         Class<?> field = loader.loadClass(prefix + "CellSampler$Field");
         Object marker = loader.loadClass(prefix + "CellSampler$Marker").getConstructor(field).newInstance(field.getField("HEIGHT").get(null));
@@ -224,7 +224,7 @@ class LegacyRtfRuntimeTest {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static RegistryAccess snapshot(ClassLoader loader, Object preset) throws Exception {
+    static RegistryAccess snapshot(ClassLoader loader, Object preset) throws Exception {
         String prefix = "raccoonman.reterraforged.";
         for (String type : List.of("module.Noises", "domain.Domains", "function.CurveFunctions"))
             loader.loadClass(prefix + "world.worldgen.noise." + type).getMethod("bootstrap").invoke(null);
@@ -264,6 +264,24 @@ class LegacyRtfRuntimeTest {
         return new RegistryAccess.ImmutableRegistryAccess(List.of(presets, noises, density));
     }
 
+    private static void assertTheLogNamesTheHydrology(Object context, Object preset) throws Exception {
+        if (java.util.Arrays.stream(context.getClass().getMethods()).noneMatch(method -> method.getName().equals("fluvialOverlay"))) {
+            assertEquals("none", LegacyRtfRuntime.hydrology(context, preset), "a release before 0.0.9");
+            return;
+        }
+        assertEquals("FLAT", LegacyRtfRuntime.hydrology(context, preset));
+        Object rivers = preset.getClass().getMethod("rivers").invoke(preset);
+        var mode = rivers.getClass().getField("hydrologyMode");
+        Object flat = mode.get(rivers);
+        try {
+            mode.set(rivers, mode.getType().getField("REALISTIC").get(null));
+            assertEquals(LegacyRtfRuntime.HYDROLOGY_WITHOUT_OVERLAY, LegacyRtfRuntime.hydrology(context, preset),
+                    "no server level of this process registered an overlay");
+        } finally {
+            mode.set(rivers, flat);
+        }
+    }
+
     @Test
     @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
     void reTerraForgedStateInitializesFromSnapshotRegistriesAsItsOwnInitializerWould() throws Exception {
@@ -289,6 +307,7 @@ class LegacyRtfRuntimeTest {
             assertNotNull(context, "CellSampler markers: a generator context is built");
             contexts.add(context);
             LegacyRtfRuntime.validateRouter(api.stateType, state);
+            assertNull(LegacyRtfDecidedCells.of(context), "previews read no hydrology of a world without a REALISTIC landscape");
 
             Class<?> config = loader.loadClass("raccoonman.reterraforged.config.PerformanceConfig");
             Object defaults = config.getMethod("makeDefault").invoke(null);
@@ -311,6 +330,7 @@ class LegacyRtfRuntimeTest {
             }
             assertTrue(generatorContext.isInstance(fallback));
             contexts.add(fallback);
+            assertTheLogNamesTheHydrology(context, preset);
             var predicted = FreeTerraForgedDensity.map(context, mapped.getFirst()).finalDensity();
             var reference = FreeTerraForgedDensity.map(own, mapped.getFirst()).finalDensity();
             var fromFallback = FreeTerraForgedDensity.map(fallback, mapped.getFirst()).finalDensity();

@@ -267,6 +267,43 @@ class PredictionOuterHoldTest {
         drop(head);
     }
 
+    /** The tiles of one landmass that the generator has not decided can be more than a turn looks at. */
+    @SuppressWarnings("unchecked")
+    @Test void tilesThatMayNotTryAgainYetLeaveTheTurnToTheOthers() throws Exception {
+        open();
+        var holes=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-2;x<2;x++) holes.add(new PredictionTileKey(Level.OVERWORLD,x,z,4));
+        keys(manager,"desiredKeys").addAll(holes);
+        keys(manager,"voxyDetailTargets").addAll(holes);
+        var other=holes.removeLast();
+        var retries=(Map<PredictionTileKey,Long>)get(manager,"deferredUntil");
+        long later=System.nanoTime()+TimeUnit.MINUTES.toNanos(1);
+        for (var key:holes) retries.put(key,later);
+        var work=(Deque<PredictionTileKey>)get(manager,"voxyDetailWork");
+        for (boolean fair:new boolean[]{false,true}) { // A fair turn reads the lane from its end.
+            work.clear();
+            if (fair) work.add(other);
+            work.addAll(holes);
+            if (!fair) work.add(other);
+            set(manager,"fairGenerationAdmission",fair);
+            assertEquals("QUEUED",turn());
+            drop(other);
+            assertEquals(holes,List.copyOf(work),"behind the others, in their order");
+        }
+        set(manager,"fairGenerationAdmission",false);
+        assertEquals("DEFERRED",turn());
+
+        var grid=want(new PredictionTileKey(Level.OVERWORLD,2,5,4));
+        retries.put(grid,later);
+        work.addFirst(grid);
+        assertEquals("DEFERRED",turn());
+        assertEquals(Set.of(grid),held(),"its hold is timed from now on");
+
+        retries.clear();
+        assertEquals("QUEUED",turn());
+        drop(holes.getFirst());
+    }
+
     @Test void upgradePassesAHeadWaitingForTheCacheLane(@TempDir Path directory) throws Exception {
         var disk=new PredictionDiskCache(directory,1);
         open(Level.OVERWORLD,disk,PredictionCpuBudget.fixed(4));

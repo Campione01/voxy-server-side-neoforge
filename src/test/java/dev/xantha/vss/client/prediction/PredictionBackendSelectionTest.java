@@ -66,6 +66,19 @@ class PredictionBackendSelectionTest {
         runtime.getAsJsonObject("biome_replacement").addProperty("content","{}");runtime.addProperty("resource_fingerprint","changed-pack");
         assertNotEquals(dev.xantha.vss.common.worldgen.WorldgenJson.cacheSha256(generator),dev.xantha.vss.common.worldgen.WorldgenJson.cacheSha256(moved));
     }
+    @Test void reTerraForgedWorldsRejectRecordsFromBeforeTheirErosionAndForests() {
+        for (var variant : dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.values()) {
+            var generator = JsonParser.parseString("{\"settings\":{},\"biome_source\":{\"type\":\"minecraft:fixed\"},\"vss_freeterraforged\":true,\"vss_original_stages\":{}}").getAsJsonObject();
+            generator.addProperty("vss_freeterraforged_variant", variant.namespace);
+            var current = sampler();
+            var early = new PredictionCacheSampler(current.profile(), dev.xantha.vss.testutil.TerrainPredictionFixtures.noise().getBiomeSource(), null);
+            PredictionBackendSelection.bind(current, generator, new JsonObject());
+            PredictionBackendSelection.bind(early, generator.deepCopy(), new JsonObject());
+            assertEquals(variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.LEGACY,
+                    current.predictionCacheNamespace().contains(":rtf-features-r2:staged-worldgen-r4:"), current.predictionCacheNamespace());
+            assertEquals(current.predictionCacheNamespace(), early.predictionCacheNamespace());
+        }
+    }
     private static byte[] voxelIdentity(JsonObject generator) {
         byte[] data=generator.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
         var profile=new DimensionProfile(ResourceLocation.withDefaultNamespace("overworld"),42,-64,384,"noise","minecraft:overworld",0,0,data.length,data);
@@ -81,5 +94,36 @@ class PredictionBackendSelectionTest {
         PredictionBackendSelection.bind(second, generator, new JsonObject());
         assertNotNull(first.predictionCacheNamespace());
         assertNotEquals(first.predictionCacheNamespace(), second.predictionCacheNamespace());
+    }
+
+    /** A JSON number that counts how often a digest writes it. */
+    private static final class CountedNumber extends Number {
+        int written;
+        @Override public String toString() { written++; return "7"; }
+        @Override public int intValue() { return 7; }
+        @Override public long longValue() { return 7; }
+        @Override public float floatValue() { return 7; }
+        @Override public double doubleValue() { return 7; }
+    }
+    @Test void oneBindingHashesTheGeneratorAndTheRegistriesOnce() {
+        var generator = JsonParser.parseString("{\"settings\":{},\"vss_original_stages\":{},\"vss_feature_steps\":[],"
+                + "\"biome_source\":{\"type\":\"minecraft:fixed\"}}").getAsJsonObject();
+        var registries = JsonParser.parseString("{\"registry_tags\":{\"example:climate\":{\"example:hot\":[\"example:desert\"]}}}").getAsJsonObject();
+        var expected = sampler();
+        generator.addProperty("counted", 7); registries.addProperty("counted", 7);
+        PredictionBackendSelection.bind(expected, generator, registries);
+        var inGenerator = new CountedNumber(); var inRegistries = new CountedNumber();
+        generator.addProperty("counted", inGenerator); registries.addProperty("counted", inRegistries);
+        var bound = sampler();
+        PredictionBackendSelection.bind(bound, generator, registries);
+        assertEquals(expected.predictionCacheNamespace(), bound.predictionCacheNamespace());
+        assertEquals(1, inGenerator.written, "generator digests in one binding");
+        assertEquals(1, inRegistries.written, "registry digests in one binding");
+        // The next binding must see a change made in between.
+        generator.addProperty("counted", 8);
+        var changed = sampler();
+        PredictionBackendSelection.bind(changed, generator, registries);
+        assertNotEquals(bound.predictionCacheNamespace(), changed.predictionCacheNamespace());
+        assertEquals(2, inRegistries.written);
     }
 }

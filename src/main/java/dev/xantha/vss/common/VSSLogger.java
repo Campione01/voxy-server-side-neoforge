@@ -7,6 +7,7 @@ public final class VSSLogger {
     private static final Logger LOG = LoggerFactory.getLogger("VSS");
 
     private static volatile java.util.function.BooleanSupplier debugEnabled = () -> false;
+    private static final java.util.Set<String> WARNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** 启动入口提供动态配置查询，日志底层不反向加载配置或持有配置快照。 */
     public static void configureDebug(java.util.function.BooleanSupplier source) {
@@ -41,6 +42,13 @@ public final class VSSLogger {
 
     public static void warn(String msg) {
         LOG.warn(msg);
+    }
+
+    /** The same text once per run of the game, for a loss that stays until something is updated. Any thread. */
+    public static void warnOnce(String msg) {
+        if (WARNED.add(msg)) {
+            warn(msg);
+        }
     }
 
     public static void warn(String msg, Throwable t) {

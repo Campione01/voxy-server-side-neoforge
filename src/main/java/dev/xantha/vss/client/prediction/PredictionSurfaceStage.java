@@ -420,6 +420,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
                 new WorldGenerationContext(generator, heights), chunk, noise,
                 surfaceProgram.prepare(freeTerraForged == null ? settings.surfaceRule() : freeTerraForged.rules()));
         if (freeTerraForged != null) freeTerraForged.applyColumns(context, chunk, biomeManager);
+        context.finishGround(chunk, biomeManager);
     }
     private static NoiseChunk noiseChunk(ProtoChunk chunk, RandomState random, NoiseGeneratorSettings settings) {
         var fluid = new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid());

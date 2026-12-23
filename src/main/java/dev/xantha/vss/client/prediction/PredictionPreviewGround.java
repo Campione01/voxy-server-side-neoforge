@@ -90,6 +90,15 @@ final class PredictionPreviewGround {
             return Math.floorDiv(north * (step - v) + south * v, step * step) - a;
         }
 
+        /** The slope at a block of this tile, not rounded; NaN where a corner of its cell has no dry ground. */
+        double height(int dx, int dz) {
+            int i = dz / step * stride + dx / step;
+            int a = heights[i], b = heights[i+1], c = heights[i+stride], d = heights[i+stride+1];
+            if (a == Integer.MIN_VALUE || b == Integer.MIN_VALUE || c == Integer.MIN_VALUE || d == Integer.MIN_VALUE) return Double.NaN;
+            double u = (double) (dx % step) / step, v = (double) (dz % step) / step;
+            return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+        }
+
         int displayOffset(PredictionVoxySource.Tile tile, PredictionVoxySource.Column column, int x, int z) {
             if (tile.step() != step || column.runs().isEmpty()) return 0;
             var cap = column.runs().getLast();
@@ -123,6 +132,11 @@ final class PredictionPreviewGround {
         int dx = Math.clamp(x - tile.baseX(), 0, tile.span() - 1);
         int dz = Math.clamp(z - tile.baseZ(), 0, tile.span() - 1);
         return fallback + surface.offset(dx, dz, fallback);
+    }
+
+    double height(int x, int z) {
+        return surface == null ? Double.NaN : surface.height(Math.clamp(x - tile.baseX(), 0, tile.span() - 1),
+                Math.clamp(z - tile.baseZ(), 0, tile.span() - 1));
     }
 
     // Biome IDs are categorical. Pick the nearest known grid point,

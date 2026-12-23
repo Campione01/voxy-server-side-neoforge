@@ -12,6 +12,8 @@ import dev.xantha.vss.common.worldgen.DensityFunctionSnapshot;
 import dev.xantha.vss.common.worldgen.DensityFunctionReferences;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
+import dev.xantha.vss.common.worldgen.LegacyRtfHydrology;
+import dev.xantha.vss.common.worldgen.ModFileDigest;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import dev.xantha.vss.common.worldgen.WorldgenRegistryDependencies;
 import dev.xantha.vss.common.worldgen.WorldgenSectionCache;
@@ -221,6 +223,9 @@ final class WorldgenCodecSnapshot {
                 root.addProperty("vss_rtf_overworld_settings", access.registryOrThrow(Registries.NOISE_SETTINGS)
                         .getHolder(NoiseGeneratorSettings.OVERWORLD).map(Holder::value).orElse(null)
                         == noise.generatorSettings().value());
+                // Builds of ReTerraForged with different terrain can share one version number.
+                mods.getModContainerById(FreeTerraForgedVariant.LEGACY.namespace).map(mod -> ModFileDigest.sha256(mod.getModInfo()))
+                        .ifPresent(build -> root.addProperty("vss_rtf_build_sha256", build));
             }
             mods.getModContainerById(root.get("vss_freeterraforged_variant").getAsString())
                     .ifPresent(mod -> root.addProperty("vss_freeterraforged_release", mod.getModInfo().getVersion().toString()));
@@ -688,6 +693,22 @@ final class WorldgenCodecSnapshot {
             return exceedsHeadroom(encoded) ? unavailableSnapshot("TerraBlender End routing exceeds snapshot budget") : encoded;
         } catch (java.io.IOException failure) {
             throw new IllegalStateException("Cannot append server biome routing", failure);
+        }
+    }
+
+    /** keptOut: ReTerraForged generates this level without the Overworld's REALISTIC rivers, which only the server can tell. */
+    static Encoded withLegacyRtfHydrology(Encoded generator, boolean keptOut) {
+        if (!keptOut || generator.bytes().length == 0) return generator;
+        try {
+            byte[] raw = LodByteCompression.decompress(generator.bytes(), generator.compression(), generator.rawSize(),
+                    dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
+            JsonObject root = com.google.gson.JsonParser.parseString(new String(raw,
+                    java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+            root.addProperty(LegacyRtfHydrology.FIELD, true);
+            Encoded encoded = withinBudget(root, compress(root));
+            return exceedsHeadroom(encoded) ? unavailableSnapshot("ReTerraForged hydrology metadata exceeds snapshot budget") : encoded;
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Cannot append ReTerraForged's hydrology", failure);
         }
     }
 

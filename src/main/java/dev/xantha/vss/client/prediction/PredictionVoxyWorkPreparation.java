@@ -436,7 +436,7 @@ final class PredictionVoxyWorkPreparation {
             if (tile==null && in.dirty().contains(k)) continue;
             // A near parent edge or an already refined grid can rule out a
             // parent template, but its far-side child may still lack terrain.
-            boolean parentPreview=(tile==null || !raw.approximateDecorations())
+            boolean parentPreview=(tile==null || tile.data().provisional==null && !raw.approximateDecorations())
                     && (!in.dirty().contains(k) || tile.spacingBlocks()>16)
                     && distance>PredictionFarPolicy.DIRECT_BLOCKS*PredictionFarPolicy.DIRECT_BLOCKS
                     && (tile==null || PredictionFarPolicy.preview(raw,in.x(),in.z(),in.farRadius(),false));
@@ -489,6 +489,7 @@ final class PredictionVoxyWorkPreparation {
         var previews = new Previews(null);
         previews.parents=visibleParents(input,previews);
         var promotions = new ArrayList<PredictionTileKey>();
+        long now=System.nanoTime();
         // Walk the shared snapshots directly. Older resident previews can enter the exact band
         // even after the native renderer stopped requesting their LOD.
         var groups = List.of(input.targets(), input.surfaces(), input.refinable(), input.ordinary());
@@ -506,7 +507,8 @@ final class PredictionVoxyWorkPreparation {
                 previews.uncovered.add(key);
             boolean previewOnly = input.preload().covers(key, input.layout());
             boolean pending = input.pending().contains(key);
-            boolean allowed=!previewOnly && raw!=null && (input.range()==null || input.range().allows(raw.baseX(),raw.baseZ(),raw.span()));
+            boolean allowed=!previewOnly && raw!=null && tile.data().provisional==null
+                    && (input.range()==null || input.range().allows(raw.baseX(),raw.baseZ(),raw.span()));
             boolean small = key.lod() <= 2 && allowed && !dirty && !tile.scopeOnly()
                     && input.coverageEstablished() && input.view() != null
                     && !raw.surfaceComplete() && !raw.approximateDecorations();
@@ -540,7 +542,7 @@ final class PredictionVoxyWorkPreparation {
             boolean needsFinerGrid = tile == null || tile.cellAxis() < (previewOnly
                     ? PredictionNearPreload.AXIS : input.layout().cellAxis(key.lod()));
             boolean checkTerrain = detail && !needsFinerGrid && !dirty && !previewOnly;
-            boolean refining = (checkTerrain || checkSurface) && PredictionSurfaceRefinement.pending(tile);
+            boolean refining = (checkTerrain || checkSurface) && PredictionProvisionalTerrain.unfinished(tile, now);
             boolean needsTerrain = detail && (needsFinerGrid || dirty || !previewOnly && refining);
             if (!needsTerrain && !checkSurface) continue;
             boolean scoped=input.focus()!=null && PredictionWorkOrder.scoped(key,input.layout(),input.focus());

@@ -9,6 +9,27 @@ import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 final class PredictionParentLod {
     private PredictionParentLod() { }
 
+    static PredictionTileKey child(PredictionTileKey parent, int i) {
+        return new PredictionTileKey(parent.dimension(), parent.tileX() * 2 + (i & 1),
+                parent.tileZ() * 2 + (i >> 1), parent.lod() - 1);
+    }
+
+    /** Whether a child is missing or dirty. When that ends, it reports to this parent. */
+    static boolean unsettled(PredictionTileKey parent, Map<PredictionTileKey, PredictionTile> tiles,
+                             Set<PredictionTileKey> dirty) {
+        for (int i = 0; i < 4; i++) {
+            var key = child(parent, i);
+            if (!tiles.containsKey(key) || dirty.contains(key)) return true;
+        }
+        return false;
+    }
+
+    /** Whether what a child is built from has changed in this session, by a capture, an edit or its own children. */
+    static boolean revised(PredictionTileKey parent, Map<PredictionTileKey, Long> captures) {
+        for (int i = 0; i < 4; i++) if (captures.getOrDefault(child(parent, i), 0L) != 0) return true;
+        return false;
+    }
+
     record Source(PredictionTileKey key, long revision, long captureEpoch) { }
     record Proof(Source a, Source b, Source c, Source d, double error, boolean sealedEdges) {
         Source child(int i) { return switch (i) { case 0 -> a; case 1 -> b; case 2 -> c; case 3 -> d;
@@ -28,15 +49,18 @@ final class PredictionParentLod {
                     || !child(i).key().equals(children[i].key()) || child(i).revision() != children[i].terrainRevision()) return false;
             return true;
         }
+        /** Whether a child has other ground by now, or is gone. Its dirty flag and epoch do not count. */
+        boolean outdated(Map<PredictionTileKey, PredictionTile> tiles) {
+            for (int i = 0; i < 4; i++) {
+                PredictionTile tile = tiles.get(child(i).key());
+                if (tile == null || tile.terrainRevision() != child(i).revision()) return true;
+            }
+            return false;
+        }
     }
     record Input(PredictionTileKey parent, int axis, PredictionTile[] children, Source[] sources) {
         boolean uses(PredictionTileKey key) {
             for (var source : sources) if (source.key().equals(key)) return true;
-            return false;
-        }
-        /** Whether what a child is built from has changed in this session, by a capture, an edit or its own children. */
-        boolean revised() {
-            for (var source : sources) if (source.captureEpoch() != 0) return true;
             return false;
         }
     }
@@ -62,8 +86,7 @@ final class PredictionParentLod {
         Source[] sources = new Source[4];
         int span = layout.tileBlocks(parent.lod()), step = span / axis;
         for (int i = 0; i < 4; i++) {
-            var key = new PredictionTileKey(parent.dimension(), parent.tileX() * 2 + (i & 1),
-                    parent.tileZ() * 2 + (i >> 1), parent.lod() - 1);
+            var key = child(parent, i);
             var child = tiles.get(key);
             if (!usableChild(child, key, span / 2, step) || dirty.contains(key)
                     || child.samples().length != (child.cellAxis() + 1) * (child.cellAxis() + 1)) return null;

@@ -1,6 +1,8 @@
 package dev.xantha.vss.mixin.voxy;
 
+import dev.xantha.vss.compat.thebeyond.BeyondHandlerPatch;
 import dev.xantha.vss.compat.transform.C2meSplineTransformer;
+import dev.xantha.vss.compat.transform.ReTerraForgedFeatureHooks;
 import java.util.List;
 import java.util.Set;
 import org.objectweb.asm.tree.*;
@@ -65,6 +67,7 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
     @Override public boolean shouldApplyMixin(String target, String mixin) {
         if (mixin.endsWith(".ConfluencePinePredictionMixin"))
             return dev.xantha.vss.compat.confluence.PinePatch.available(target);
+        if (mixin.endsWith(".ReTerraForgedPredictionFeatureMixin")) return ReTerraForgedFeatureHooks.released(target);
         if (mixin.endsWith(".C2meSplineSupportMixin")) {
             try {
                 return C2meSplineTransformer.supports(MixinService.getService().getBytecodeProvider().getClassNode(target));
@@ -83,6 +86,10 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
                 catch (Exception missing) { capacity = false; }
             }
             return capacity;
+        }
+        if (mixin.endsWith(".VoxyRootOrderMixin")) {
+            try { return supportsRootOrder(MixinService.getService().getBytecodeProvider().getClassNode(target)); }
+            catch (Exception missing) { return false; }
         }
         if (mixin.endsWith(".VoxyRenderDistanceMixin")) {
             try {
@@ -125,6 +132,15 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
                 && method(classes.get(hierarchy + "NodeStore"), "getNodeChildExistence", "(I)B")
                 && classes.get(section).fields.stream()
                         .anyMatch(field -> field.name.equals("childExistence") && field.desc.equals("B"));
+    }
+    public static boolean supportsRootOrder(ClassNode ring) {
+        return java.util.stream.Stream.of("centerX", "centerZ").allMatch(
+                        name -> ring.fields.stream().anyMatch(f -> f.name.equals(name) && f.desc.equals("I")))
+                && ring.fields.stream().anyMatch(f -> f.name.equals("operations")
+                        && f.desc.equals("Lit/unimi/dsi/fastutil/longs/Long2ByteOpenHashMap;"))
+                && method(ring, "fillRing", "(Z)V") && method(ring, "moveX", "(I)V") && method(ring, "moveZ", "(I)V")
+                && calls(ring, "process", "it/unimi/dsi/fastutil/longs/Long2ByteMap$FastEntrySet",
+                        "fastIterator", "()Lit/unimi/dsi/fastutil/objects/ObjectIterator;");
     }
     public static boolean supportsCapacity(Classes classes) throws Exception {
         ClassNode node = classes.get(ROOT + "client/core/rendering/hierachical/HierarchicalOcclusionTraverser");
@@ -196,11 +212,14 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
             dev.xantha.vss.compat.confluence.PinePatch.apply(node);
         if (mixin.endsWith(".C2meSplineSupportMixin")) C2meSplineTransformer.instrument(node);
         if(mixin.endsWith(".FreeTerraForgedPredictionDecorationMixin"))
-            dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.instrument(node);
+            dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.adapt(node);
         if(mixin.endsWith(".PredictionVoxyNeighborSourceMixin"))
             dev.xantha.vss.compat.VoxyFaceData.nativeLayoutVerified=supportsFaceLayout(node);
     }
     @Override public void postApply(String target, ClassNode node, String mixin, IMixinInfo info) {
+        // The other mods' mixins of this class are merged by now.
+        if (mixin.endsWith(".ReTerraForgedPredictionFeatureMixin"))
+            ReTerraForgedFeatureHooks.adapt(target, BeyondHandlerPatch.mergedFrom(node, ReTerraForgedFeatureHooks.mixin(target)));
         if (mixin.endsWith(".VoxyTraversalCapacityMixin")) {
             // Mutable resource handles are updated together on the render thread during growth.
             var handles = Set.of("idx2topNodeMapping", "topNodeIds", "scratchQueueA", "scratchQueueB");

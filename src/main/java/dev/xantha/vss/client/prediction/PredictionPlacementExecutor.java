@@ -27,6 +27,13 @@ final class PredictionPlacementExecutor {
         @Override protected Boolean computeValue(Class<?> type) { return unmodified(type); }
     };
     private static final Operation OPAQUE = (modifier, run, next, position) -> {
+        if (run.context.getLevel() instanceof PredictionFarPlanting planting) {
+            var places = planting.ownPlaces(modifier, position);
+            if (places != null) {
+                for (var place : places) run.apply(next, place);
+                return;
+            }
+        }
         // flatMap closes each child stream after fully consuming it, even on failure.
         try (var positions = modifier.getPositions(run.context, run.random, position)) {
             if (positions != null) positions.sequential().forEach(pos -> run.apply(next, pos));

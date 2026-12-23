@@ -1,18 +1,24 @@
 package dev.xantha.vss.client.prediction;
 
+import com.google.gson.JsonObject;
 import com.mojang.serialization.DataResult;
+import com.mojang.serialization.Lifecycle;
 import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.common.worldgen.LegacyRtfHydrology;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.levelgen.DensityFunction;
 
 /**
@@ -27,7 +33,7 @@ import net.minecraft.world.level.levelgen.DensityFunction;
  * generation threads, and makeCached in RTF builds without it.
  */
 final class LegacyRtfRuntime {
-    static final String STATE = "raccoonman.reterraforged.world.worldgen.RTFRandomState";
+    static final String STATE = LegacyRtfHydrology.STATE;
     private static final String PREFIX = "raccoonman.reterraforged.";
     static final ResourceKey<Registry<Object>> PRESETS = ResourceKey.createRegistryKey(ResourceLocation.parse("reterraforged:worldgen/preset"));
     static final ResourceKey<Registry<Object>> NOISES = ResourceKey.createRegistryKey(ResourceLocation.parse("reterraforged:worldgen/noise"));
@@ -36,6 +42,8 @@ final class LegacyRtfRuntime {
             ResourceLocation.parse("reterraforged:additional_noise_router_functions"));
     static final ResourceKey<DensityFunction> UNIQUENESS = ResourceKey.create(Registries.DENSITY_FUNCTION,
             ResourceLocation.parse("terrablender:uniqueness"));
+    /** Set while a state is initialized whose context leaves out the rivers and lakes RTF decides as time goes on. */
+    static final ThreadLocal<Boolean> WITHOUT_HYDROLOGY = new ThreadLocal<>();
 
     private LegacyRtfRuntime() { }
 
@@ -48,6 +56,33 @@ final class LegacyRtfRuntime {
         } catch (NoSuchMethodException other) {
             return false;
         }
+    }
+
+    /**
+     * The registries a level's RTF state is initialized from: the snapshot's, or, for a level the server recorded as kept out of
+     * the Overworld's REALISTIC rivers, the same with the preset RTF gives such a level: a copy of the world's that is FLAT. RTF
+     * looks up the Overworld's rivers by preset and seed, so the world's own preset would find them here too.
+     */
+    static RegistryAccess registries(JsonObject generatorRoot, RegistryAccess registries, ResourceLocation dimension) {
+        if (!LegacyRtfHydrology.keptOut(generatorRoot)) return registries;
+        Object world = registries.registry(PRESETS).map(presets -> presets.get(PRESET)).orElse(null);
+        if (world == null) return registries; // The initializer refuses a snapshot without a preset.
+        Object own;
+        try {
+            own = world.getClass().getMethod("copy").invoke(world);
+            Object rivers = own.getClass().getMethod("rivers").invoke(own);
+            Field mode = rivers.getClass().getField("hydrologyMode");
+            mode.set(rivers, mode.getType().getField("FLAT").get(null));
+        } catch (ReflectiveOperationException failure) {
+            throw LegacyRtfInitialization.failure("RTF's preset cannot be read without REALISTIC hydrology for " + dimension + ": " + cause(failure));
+        }
+        VSSLogger.info("ReTerraForged generates " + dimension + " without the Overworld's REALISTIC rivers and lakes, and so does its prediction");
+        var presets = new MappedRegistry<Object>(PRESETS, Lifecycle.stable());
+        presets.register(PRESET, own, RegistrationInfo.BUILT_IN);
+        var entries = new java.util.ArrayList<Registry<?>>();
+        registries.registries().filter(entry -> !entry.key().equals(PRESETS)).forEach(entry -> entries.add(entry.value()));
+        entries.add(presets.freeze());
+        return new RegistryAccess.ImmutableRegistryAccess(entries);
     }
 
     /** bound follows RTF's own initializer: the Overworld, and since RTF 0.0.7 the levels sharing its noise settings. */
@@ -92,9 +127,15 @@ final class LegacyRtfRuntime {
                 int tileSize = (int) invoke(config, read, "tileSize");
                 int batchCount = (int) invoke(config, read, "batchCount");
                 boolean queue = (int) invoke(load(loader, "concurrent.ThreadPools"), null, "availableProcessors") > 4;
-                Object context = generatorContext(load(loader, "world.worldgen.GeneratorContext"), preset, noises, (int) seed, tileSize, batchCount, queue);
+                Class<?> type = load(loader, "world.worldgen.GeneratorContext");
+                boolean dry = Boolean.TRUE.equals(WITHOUT_HYDROLOGY.get());
+                Object context = dry ? dryContext(type, preset, noises, (int) seed, tileSize, batchCount, queue)
+                        : generatorContext(type, preset, noises, (int) seed, tileSize, batchCount, queue);
+                String hydrology = dry ? "left out" : hydrology(context, preset);
                 VSSLogger.info("Legacy RTF prediction context: seedInt=" + (int) seed + ", tileSize=" + tileSize
-                        + ", batchCount=" + batchCount + ", queue=" + queue);
+                        + ", batchCount=" + batchCount + ", queue=" + queue + ", hydrology=" + hydrology);
+                if (hydrology.equals(HYDROLOGY_WITHOUT_OVERLAY)) VSSLogger.warn("This world has RTF's REALISTIC hydrology, but no level of this game "
+                        + "process holds it (a remote server keeps it to itself): predicted terrain shows none of its rivers and lakes");
                 return context;
             }
         });
@@ -105,6 +146,20 @@ final class LegacyRtfRuntime {
     /** VSS's prediction router reads the context; a marked router without a complete context is refused. */
     static void validateRouter(Class<?> stateType, Object state) {
         if (stateType.isInstance(state)) LegacyRtfInitialization.validate(new StateView(stateType, state));
+    }
+
+    /**
+     * Hands a state with a generator context the biomes RTF 0.0.9 reads around a chunk to decide its ice, as RTF's own
+     * initializer does. Without them RTF asks the biome manager of the surface stage, which may know that chunk alone.
+     * Does nothing for the releases that keep no biome source.
+     */
+    static void biomeSource(Class<?> stateType, Object state, BiomeSource biomes) {
+        var view = new StateView(stateType, state);
+        Field kept = view.findField("biomeSource", BiomeSource.class);
+        if (kept != null) view.set(kept, biomes);
+        else if (LegacyRtfHydrology.released(stateType.getClassLoader())
+                || java.util.Arrays.stream(stateType.getMethods()).anyMatch(method -> method.getName().equals("biomeSource")))
+            VSSLogger.warnOnce("RTF's RandomState has no biomeSource field any more: the edge of ice on predicted rivers and lakes may differ");
     }
 
     /**
@@ -137,6 +192,68 @@ final class LegacyRtfRuntime {
             return factory.invoke(null, preset, noises, seed, tileSize, batchCount, queue);
         } catch (ReflectiveOperationException failure) {
             throw LegacyRtfInitialization.failure("RTF generator context could not be built: " + cause(failure));
+        }
+    }
+
+    /**
+     * A context of its own for the same world without its rivers and lakes. RTF shares the samples of a context between all threads.
+     * Its previews read single columns and no tile, so RTF's store for 256 tiles is closed at once. It still answers then, holds on
+     * to one tile at most, and may be closed again with the context.
+     */
+    private static Object dryContext(Class<?> context, Object preset, Object noises, int seed, int tileSize, int batchCount, boolean queue) {
+        Object overlay = LegacyRtfDryOverlay.create(load(context.getClassLoader(), "world.worldgen.cell.fluvial.FluvialOverlay"));
+        Object dry = invoke(context, null, "makeBackground", preset, noises, seed, tileSize, batchCount, queue, overlay);
+        try {
+            Object tiles = context.getField("cache").get(dry);
+            tiles.getClass().getMethod("close").invoke(tiles);
+        } catch (ReflectiveOperationException failure) {
+            VSSLogger.warnOnce("RTF's tile cache for terrain without rivers stays open as long as its world: " + cause(failure));
+        }
+        return dry;
+    }
+
+    /** Whether the context was built {@link #WITHOUT_HYDROLOGY}. */
+    static boolean leavesOutHydrology(Object context) { return LegacyRtfDryOverlay.isDry(overlay(context)); }
+
+    /** Whether rivers and lakes of the context can still be undecided when they are read. */
+    static boolean decidesLater(Object context) {
+        Object overlay = overlay(context);
+        if (overlay == null) return false;
+        try {
+            return Class.forName(PREFIX + "world.worldgen.cell.fluvial.FluvialOverlay$Lazy", false, context.getClass().getClassLoader()).isInstance(overlay);
+        } catch (ClassNotFoundException renamed) {
+            VSSLogger.warnOnce("ReTerraForged has no FluvialOverlay.Lazy any more: land whose rivers are undecided stays empty instead of being shown without them");
+            return false;
+        }
+    }
+
+    /** Null before RTF 0.0.9, with REALISTIC off, and where no level of this process holds the world's hydrology. */
+    private static Object overlay(Object context) {
+        try {
+            return context.getClass().getMethod("fluvialOverlay").invoke(context);
+        } catch (NoSuchMethodException earlierRelease) {
+            return null;
+        } catch (ReflectiveOperationException failure) {
+            throw LegacyRtfInitialization.failure("RTF's hydrology cannot be read: " + cause(failure));
+        }
+    }
+
+    static final String HYDROLOGY_WITHOUT_OVERLAY = "REALISTIC without overlay";
+
+    /** For the log: "none" before RTF 0.0.9, the preset's mode, or that RTF found no overlay for a REALISTIC preset. */
+    static String hydrology(Object context, Object preset) {
+        Method overlay;
+        try {
+            overlay = context.getClass().getMethod("fluvialOverlay");
+        } catch (NoSuchMethodException earlierRelease) {
+            return "none";
+        }
+        try {
+            Object rivers = preset.getClass().getMethod("rivers").invoke(preset);
+            String mode = String.valueOf(rivers.getClass().getField("hydrologyMode").get(rivers));
+            return mode.equals("REALISTIC") && overlay.invoke(context) == null ? HYDROLOGY_WITHOUT_OVERLAY : mode;
+        } catch (ReflectiveOperationException unreadable) {
+            return "unknown, " + cause(unreadable);
         }
     }
 
