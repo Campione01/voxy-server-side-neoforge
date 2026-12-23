@@ -14,6 +14,7 @@ import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionPro
 import java.util.*;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import net.minecraft.core.BlockPos;
@@ -31,7 +32,9 @@ class PredictionInputDeferralTest {
         final List<Long> gridReads = Collections.synchronizedList(new ArrayList<>());
         /** Null where the input of a column is decided, else how long it has been outstanding. */
         volatile Waits waits = (x, z) -> null;
-        volatile boolean snowWaits;
+        /** Null where the climate over the snow is decided, else how long it has been outstanding. */
+        volatile Long snowWaits;
+        final AtomicInteger snowReads = new AtomicInteger();
         /** Another worker is making the terrain that every column needs. */
         volatile boolean busy;
 
@@ -56,7 +59,9 @@ class PredictionInputDeferralTest {
         }
         @Override List<String> cacheBiomes() { return List.of("minecraft:snowy_plains"); }
         @Override boolean snowAt(int index, BlockPos pos) {
-            if (snowWaits) throw PredictionWorkDeferred.awaiting(0);
+            snowReads.incrementAndGet();
+            Long waited = snowWaits;
+            if (waited != null) throw PredictionWorkDeferred.awaiting(waited);
             return true;
         }
     }
@@ -242,18 +247,40 @@ class PredictionInputDeferralTest {
         assertEquals(56, ((PredictionCapturedTerrain) get(manager, "capturedTerrain")).exact(8, 8).surfaceY());
     }
 
+    /** Neither the planner nor the snow worker may ask for the climate again before the wait it was told has passed. */
+    private void assertSnowWaits(PredictionTileKey key, Map<PredictionTileKey, Long> retries) throws Exception {
+        assertEquals(Set.of(key), get(manager, "restoredSnow"));
+        long left = retries.get(key) - System.nanoTime();
+        assertTrue(left > SECOND && left <= 3 * SECOND, "retry in " + left);
+        int reads = rivers.snowReads.get();
+        call("offerRestoredSnow");
+        awaitWorker();
+        call("runRestoredSnow");
+        assertEquals(reads, rivers.snowReads.get(), "the retry was not due");
+    }
+
     @Test void terrainIsPublishedWhileItsSnowWaits() throws Exception {
-        rivers.snowWaits = true;
+        rivers.snowWaits = 3 * SECOND;
         var key = demand();
         call("enqueue", key, 0, 0);
         awaitWorker();
         var tile = manager.readyTiles().iterator().next();
         assertEquals(key, tile.key());
         assertSame(tile.data().voxyTile, tile.data().displayTerrain());
-        assertEquals(Set.of(key), get(manager, "restoredSnow"));
-        rivers.snowWaits = false;
+        var retries = (Map<PredictionTileKey, Long>) get(manager, "snowRetryAfter");
+        assertSnowWaits(key, retries);
+        int reads = rivers.snowReads.get();
+        retries.put(key, System.nanoTime());
         call("runRestoredSnow");
+        assertEquals(reads + 1, rivers.snowReads.get());
+        assertSnowWaits(key, retries);
+
+        rivers.snowWaits = null;
+        retries.put(key, System.nanoTime());
+        call("offerRestoredSnow");
+        awaitWorker();
         assertEquals(Set.of(), get(manager, "restoredSnow"));
+        assertEquals(Map.of(), retries);
         assertNotSame(tile.data().voxyTile, tile.data().displayTerrain());
     }
 }

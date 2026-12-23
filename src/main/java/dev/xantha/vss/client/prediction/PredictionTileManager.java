@@ -4641,14 +4641,39 @@ public final class PredictionTileManager implements AutoCloseable {
     // This queue owns keys only. A provisional terrain publication and the
     // following V13 geometry coalesce until the cache worker releases pending.
     private final java.util.LinkedHashSet<PredictionTileKey> restoredSnow = new java.util.LinkedHashSet<>();
+    /** The System.nanoTime() from which the climate over a tile of restoredSnow may be asked for again. A tile without one is due. */
+    private final Map<PredictionTileKey, Long> snowRetryAfter = new java.util.HashMap<>();
     private boolean snowScheduled;
     private long nextSnowOffer;
+
+    /** @param deferred what the climate over the tile waits for, null if it can be asked for at once */
+    private void queueSnow(PredictionTileKey key, PredictionWorkDeferred deferred) {
+        restoredSnow.add(key);
+        if (deferred == null) snowRetryAfter.remove(key);
+        else snowRetryAfter.put(key, System.nanoTime() + deferred.retryNanos);
+    }
+
+    private void forgetSnow(PredictionTileKey key) {
+        restoredSnow.remove(key);
+        snowRetryAfter.remove(key);
+    }
+
+    private boolean snowDue(PredictionTileKey key, long now) {
+        Long retryAt = snowRetryAfter.get(key);
+        return retryAt == null || now - retryAt >= 0;
+    }
+
+    private boolean anySnowDue(long now) {
+        if (snowRetryAfter.size() < restoredSnow.size()) return true;
+        for (long retryAt : snowRetryAfter.values()) if (now - retryAt >= 0) return true;
+        return false;
+    }
 
     private synchronized void offerRestoredSnow() {
         if (!generationReady || paused || closed || restoredSnow.isEmpty() || snowScheduled
                 || startupCacheActive() || preferFirstSeamPreview() || memoryBudget.exhausted()) return;
         long now = System.nanoTime();
-        if (nextSnowOffer != 0 && now - nextSnowOffer < 0) return;
+        if (nextSnowOffer != 0 && now - nextSnowOffer < 0 || !anySnowDue(now)) return;
         // A single low-priority worker shares normal CPU and memory admission.
         // Never enqueue work on the cache executor or retain a tile in a task.
         var ticket = cpuBudget.tryReserve(false);
@@ -4712,14 +4737,18 @@ public final class PredictionTileManager implements AutoCloseable {
         synchronized (this) {
             if (closed || paused || !generationReady || Thread.currentThread().isInterrupted()) return;
             int left = Math.min(32,restoredSnow.size());
+            long now = System.nanoTime();
             while (left-- > 0) {
                 var candidate = restoredSnow.removeFirst();
                 var current = ready.get(candidate);
-                if (current == null) continue;
+                if (current == null) {
+                    snowRetryAfter.remove(candidate);
+                    continue;
+                }
                 // One snow worker owns the computation, not the request. Keep the
                 // key across invalidation and equivalent resident replacements.
                 restoredSnow.add(candidate);
-                if (dirtyTiles.contains(candidate) || pending.contains(candidate)
+                if (!snowDue(candidate,now) || dirtyTiles.contains(candidate) || pending.contains(candidate)
                         || !effectivelyDesired(candidate)) continue;
                 tile = current;
                 break;
@@ -4738,19 +4767,24 @@ public final class PredictionTileManager implements AutoCloseable {
             synchronized (this) {
                 if (ready.get(key)!=tile || !captureCurrent(key,epoch,revision)
                         || dirtyTiles.contains(key) || tile.data().voxyTile!=raw) return;
-                restoredSnow.remove(key);
+                forgetSnow(key);
                 tile.data().snowPreview = display==raw ? null : display;
                 var resident = residentMemory.get(key);
                 if (resident!=null) resident.accountResident(tile.retainedHeapBytes());
                 if (display!=raw) queueDecorationUpdate(tile);
                 lifecycle("display","deferred-weather",key,raw,display);
             }
-        } catch (PredictionWorkDeferred | java.util.concurrent.CancellationException later) {
+        } catch (PredictionWorkDeferred deferred) {
+            synchronized (this) {
+                // A tile published in the meantime has its own turn.
+                if (ready.get(key)==tile && restoredSnow.contains(key)) queueSnow(key,deferred);
+            }
+        } catch (java.util.concurrent.CancellationException later) {
             // No retry on the worker itself. The next normal turn revalidates the key.
         } catch (RuntimeException failure) {
             synchronized (this) {
                 if (ready.get(key)==tile && !dirtyTiles.contains(key) && captureCurrent(key,epoch,revision))
-                    restoredSnow.remove(key);
+                    forgetSnow(key);
             }
             dev.xantha.vss.common.VSSLogger.error("VSS restored weather failed: "+key,failure);
         }
@@ -4794,12 +4828,14 @@ public final class PredictionTileManager implements AutoCloseable {
             if (timing!=null) timing.startPhase();
             var prepared = canonical;
             boolean snowLater = restoring;
+            PredictionWorkDeferred snowWaits = null;
             if (!sameDisplay && !restoring) {
                 try (var scope = new PredictionSnowCover.Scope(current)) {
                     prepared = PredictionSnowCover.preview(canonical, tile.samples(), sampler);
                 } catch (PredictionWorkDeferred deferred) {
                     // The terrain itself is complete. Publish it, and let the snow worker add its cover.
                     snowLater = true;
+                    snowWaits = deferred;
                 }
             }
             if (timing!=null) timing.endSnow();
@@ -4824,8 +4860,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (watch!=null && !surface) watch.published(watch.terrainPublished);
                 if (turn!=null) canopyWork.published(turn.ring);
                 if (!sameDisplay) {
-                    if (snowLater) restoredSnow.add(tile.key());
-                    else restoredSnow.remove(tile.key());
+                    if (snowLater) queueSnow(tile.key(),snowWaits);
+                    else forgetSnow(tile.key());
                 }
                 lifecycle(observed==null?"publish":"replace", restoring ? stored || surface ? "restore" : "restore-terrain"
                         : surface ? "placement" : invalidated ? "invalidated-terrain" : "refinement",
@@ -5195,7 +5231,7 @@ public final class PredictionTileManager implements AutoCloseable {
         horizonRepairs.remove(key);
         coarseRepairs.remove(key);
         discardPreview(key, "retired");
-        restoredSnow.remove(key);
+        forgetSnow(key);
         refinableSurfaces.remove(key);
         surfaceHandoffs.remove(key);
         partialSurfaceRanges.remove(key);
@@ -8924,7 +8960,7 @@ public final class PredictionTileManager implements AutoCloseable {
         horizonRepairs.clear(); coarseRepairs.clear(); repairing = null;
         finishLastView("close");
         resetPreviews();
-        restoredSnow.clear();
+        restoredSnow.clear(); snowRetryAfter.clear();
         if (gridWait != null) gridWait.clear();
         previewDemand.clear(); previewLeases.clear();
         dispatch.close();
