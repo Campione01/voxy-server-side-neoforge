@@ -345,6 +345,48 @@ class PredictionCaptureHandoffTest {
         };
     }
 
+    @Test void firstArrivalLeavesTheLevelsThatReadNoCapturesAlone() throws Exception {
+        VSSClientConfig.CONFIG.predictionDistanceBlocks=8192;
+        // Like the staged surface sampler: complete columns, so its grids never read area mips of captures.
+        var terrain = new ClientTerrainSampler(42,PredictionDecorationQueryTest.PROFILE) {
+            @Override boolean stagedSurface() { return true; }
+            @Override boolean interiorTerrain() { return true; }
+            @Override boolean basicInteriorTerrain() { return false; }
+        };
+        var identity = PredictionVoxelCache.identity(terrain);
+        try (var disk = new PredictionDiskCache(directory,77); var manager = manager(terrain,disk)) {
+            int settings = field(manager,"surfaceSettings"), levels = manager.layout().levelCount();
+            assertEquals(8,levels);
+            Set<PredictionTileManager.PredictionTileKey> dirty = field(manager,"dirtyTiles");
+            Map<PredictionTileManager.PredictionTileKey,Long> epochs = field(manager,"captureEpochs");
+            for (int lod=0; lod<levels; lod++) {
+                var tile = PredictionVoxelCache.persistable(PredictionVoxelCacheTest.tile(key(0,0,lod),64,false),
+                        new PredictionDecorationRange(false,0,0,0));
+                installPreview(manager,tile);
+                try (var lease = disk.lease(PredictionDiskCache.Key.voxels(0,0,lod))) {
+                    assertTrue(disk.writeVoxelsLater(lease,tile,settings,identity).get(10,TimeUnit.SECONDS));
+                }
+            }
+            assertTrue(manager.captureExactColumn(1,1,data(1))); awaitIdle(manager); disk.flush();
+            for (int lod=0; lod<levels; lod++) {
+                boolean reads = lod<4; // Cells of up to 8 blocks read exact columns.
+                assertEquals(reads,dirty.contains(key(0,0,lod)),"level "+lod);
+                assertEquals(reads ? 1L : 0L,epochs.getOrDefault(key(0,0,lod),0L),"level "+lod);
+                try (var lease = disk.lease(PredictionDiskCache.Key.voxels(0,0,lod))) {
+                    assertEquals(reads,disk.readVoxels(lease,key(0,0,lod),settings,identity)==null,"record of level "+lod);
+                }
+            }
+            manager.invalidate(1,1);
+            disk.flush();
+            for (int lod=0; lod<levels; lod++) {
+                assertTrue(dirty.contains(key(0,0,lod)),"an edit also masks predicted plants on level "+lod);
+                try (var lease = disk.lease(PredictionDiskCache.Key.voxels(0,0,lod))) {
+                    assertNull(disk.readVoxels(lease,key(0,0,lod),settings,identity),"record of level "+lod);
+                }
+            }
+        }
+    }
+
     private static void installPreview(PredictionTileManager manager, PredictionTileManager.PredictionTile tile)
             throws Exception {
         var range = PredictionTileManager.class.getDeclaredField("decorationRange");

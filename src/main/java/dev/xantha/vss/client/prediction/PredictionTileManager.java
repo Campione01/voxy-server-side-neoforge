@@ -5003,14 +5003,16 @@ public final class PredictionTileManager implements AutoCloseable {
         if (coarseHorizon(tile) && residentSurface.approximateDecorations()) horizonRepairs.add(tile.key());
         else if (!coarseHorizon(tile)) horizonRepairs.remove(tile.key());
         coarseRepairs.remove(tile.key());
-        if (dirtyTiles.remove(tile.key()) && schedulingCounts != null) schedulingCounts.finishDirty(tile.key(), "published");
+        boolean wasDirty = dirtyTiles.remove(tile.key());
+        if (wasDirty && schedulingCounts != null) schedulingCounts.finishDirty(tile.key(), "published");
         derivedRefresh.remove(tile.key());
         localSurfaceEdits.remove(tile.key());
         invalidatedSurfaces.remove(tile.key());
         var trace=detailTraces.get(tile.key());
         if(trace!=null)trace.published(System.nanoTime(),captureEpoch);
         markCoverageDirty(tile.key(), !preservesOrdinaryReadiness);
-        if (terrainChanged) refreshDerivedParent(tile.key());
+        // While this tile was dirty its parent could not follow the other children either.
+        if (terrainChanged || wasDirty) refreshDerivedParent(tile.key());
         publishedTileCount.increment();
         return true;
     }
@@ -5022,8 +5024,9 @@ public final class PredictionTileManager implements AutoCloseable {
         var parent = ready.get(key);
         if (parent == null || !desiredKeys.contains(key) || surfaceDesired.contains(key) || dirtyTiles.contains(key)) return;
         var input = PredictionParentLod.capture(key, parent.cellAxis(), layout, ready, dirtyTiles, captureEpochs);
+        // A child that was built again without a change keeps its terrain revision, whatever its capture epoch.
         if (input == null || parent.data().parentLod != null
-                && parent.data().parentLod.current(ready, dirtyTiles, captureEpochs)) return;
+                && parent.data().parentLod.describes(input.children())) return;
         captureEpochs.merge(key, 1L, Long::sum);
         markDerivedDirty(key);
         failedAt.remove(key);
@@ -6005,7 +6008,7 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean arrival = columns instanceof FirstTerrainArrival;
         Set<PredictionDiskCache.Key> revoked = Set.of();
         if (diskCache != null) {
-            if (arrival) revoked = diskCache.invalidateArrival(columns.iterator().nextLong());
+            if (arrival) revoked = diskCache.invalidateArrival(columns.iterator().nextLong(), captureLevels());
             else if (worldEdit) revoked = diskCache.invalidateChunks(columns);
             else revoked = diskCache.invalidateCaptures(columns);
         }
@@ -6070,12 +6073,22 @@ public final class PredictionTileManager implements AutoCloseable {
         return captureDependencies(columns, true);
     }
 
+    // Grids whose cells are whole chunks read area mips of the captures. A sampler with interior columns has
+    // no such mips, so from that level on only the children bring captured ground.
+    private int captureLevels() {
+        return sampler.interiorTerrain() ? Integer.numberOfTrailingZeros(PredictionCapturedTerrain.MIP_STEP_BLOCKS)
+                : MAX_LOD_LEVEL + 1;
+    }
+
     private Set<PredictionTileKey> captureDependencies(it.unimi.dsi.fastutil.longs.LongSet columns, boolean worldEdit) {
         // Nether prediction uses generated volumes. Surface-only captures cannot change its input;
         // precise Voxy columns still replace the prediction through the normal ownership handoff.
         if (sampler.basicInteriorTerrain()) return new HashSet<>();
         Set<PredictionTileKey> affected = new HashSet<>();
-        for (int lod = 0; lod < layout.levelCount(); lod++) {
+        // An edit also masks predicted plants, which every level does for itself. A first capture does not.
+        int levels = columns instanceof FirstTerrainArrival
+                ? Math.min(layout.levelCount(), captureLevels()) : layout.levelCount();
+        for (int lod = 0; lod < levels; lod++) {
             int margin = Math.max(worldEdit ? 64 : 0, layout.tileBlocks(lod) / sampler.initialTerrainCellAxis(lod) * VssLodLayout.SAMPLE_MARGIN);
             int span = layout.tileBlocks(lod);
             for (long column : columns) {
@@ -8579,7 +8592,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private ClientColumnSample cachedGridSample(int blockX, int blockZ, int step, PredictionCapturedTerrain.GridReader reader) {
-        if (step < 16) {
+        if (step < PredictionCapturedTerrain.MIP_STEP_BLOCKS) {
             ClientColumnSample real = reader.exact(blockX, blockZ);
             return real != null ? real : cachedPrediction(blockX, blockZ);
         }
