@@ -1050,11 +1050,13 @@ public final class PredictionTileManager implements AutoCloseable {
     // lack terrain, or they lack first plants and are at least 512 blocks away (384 for a parent borrowed for its plants).
     // Nearer ones get their plants from finer levels.
     private List<PredictionTileKey> firstRingGaps = List.of();
-    // The visible level 3 tiles nearer than that which still lack their final grid, nearest first. There are none while
-    // the ring has a gap. The player looks at them until finer levels come. The scans offer those levels first, and ask
-    // these tiles for plants while the ring waits, so no refusal lists them for repayment.
-    private List<PredictionTileKey> standIns = List.of();
     private long firstRingPass = -1;
+    // The visible level 3 tiles within STAND_IN_BLOCKS that still lack their final grid, nearest first, in the current
+    // pass. There are none while full grids wait for the ring. The player looks at them until finer levels come. The
+    // scans offer those levels first, and ask these tiles for plants while the ring waits, so no refusal lists them
+    // for repayment.
+    private List<PredictionTileKey> standIns = List.of();
+    private long standInPass = -1;
     // Fewest gaps since full grids began to wait for the ring, 0 while none do.
     private int ringBest;
     private boolean ringCovered;
@@ -1066,6 +1068,7 @@ public final class PredictionTileManager implements AutoCloseable {
         heldCoverage=null;
         ringBest=0;
         firstRingPass=-1;
+        standInPass=-1;
     }
 
     /** Whether the next terrain job of this resident samples its final grid. From level 3 up that can take minutes. */
@@ -1128,11 +1131,17 @@ public final class PredictionTileManager implements AutoCloseable {
         return firstPreviewRing(key)==1 && awaitsPlants(key);
     }
 
+    // The repairs of a dirty tile that never had its final grid lead to it one step at a time, and count like that grid.
+    private boolean gridToCome(PredictionTileKey key) {
+        if (!dirtyTiles.contains(key)) return outerFull(key);
+        var tile=ready.get(key);
+        return tile!=null && !tile.scopeOnly() && tile.cellAxis()<layout.cellAxis(key.lod());
+    }
+
     private boolean standIn(PredictionTileKey key) {
-        return PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)
-                    <(double)PredictionFarPolicy.FIRST_RING_INNER_BLOCKS*PredictionFarPolicy.FIRST_RING_INNER_BLOCKS
-                && voxyDetail(key) && outerFull(key) && !dirtyTiles.contains(key) && !coveredByChildren(key)
-                && !parkedPreviews.containsKey(key); // A new grid would discard its paid regions.
+        return voxyDetail(key) && gridToCome(key) && !coveredByChildren(key)
+                && !parkedPreviews.containsKey(key) // A new grid would discard its paid regions.
+                && inFirstView(key);
     }
 
     private List<PredictionTileKey> firstRingGaps() {
@@ -1140,20 +1149,31 @@ public final class PredictionTileManager implements AutoCloseable {
         return firstRingGaps;
     }
 
+    private List<PredictionTileKey> standIns() {
+        if (standInPass!=waits.turn()) {
+            standInPass=waits.turn();
+            var found=new ArrayList<PredictionTileKey>();
+            if (!ringWaits())
+                for (var key:nearestParents(PredictionFarPolicy.STAND_IN_BLOCKS)) if (standIn(key)) found.add(key);
+            standIns=found;
+        }
+        return standIns;
+    }
+
+    /** The level 3 tiles nearer than this, nearest first. None in the End, where full grids never wait for a ring. */
+    private List<PredictionTileKey> nearestParents(int radiusBlocks) {
+        return unifiedVoxy && workView!=null && layout.levelCount()>3 && !dimension.equals(Level.END)
+                ? PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,radiusBlocks) : List.of();
+    }
+
     // Do not take the planner's list. It has no gaps before coverage is established,
     // and an empty list would look like a finished ring.
     private void refreshFirstRing() {
         firstRingPass=waits.turn();
         var gaps=new ArrayList<PredictionTileKey>();
-        var inside=new ArrayList<PredictionTileKey>();
-        if (unifiedVoxy && workView!=null && layout.levelCount()>3 && !dimension.equals(Level.END))
-            for (var key:PredictionWorkOrder.closeTiles(dimension,layout,3,cameraBlockX,cameraBlockZ,
-                    PredictionFarPolicy.FIRST_RING_BLOCKS)) if (inFirstView(key)) {
-                if (firstRingGap(key)) gaps.add(key);
-                else if (gaps.isEmpty() && standIn(key)) inside.add(key);
-            }
+        for (var key:nearestParents(PredictionFarPolicy.FIRST_RING_BLOCKS))
+            if (inFirstView(key) && firstRingGap(key)) gaps.add(key);
         firstRingGaps=gaps;
-        standIns=gaps.isEmpty() ? inside : List.of();
         trackRing();
     }
 
@@ -1240,9 +1260,9 @@ public final class PredictionTileManager implements AutoCloseable {
     // The nearest stand-in that can start, then the nearest near grid, then the distant ones in the order of their
     // first refusal.
     private PredictionTileKey firstOuter() {
-        if (firstRingGaps().isEmpty()) for (var key:standIns)
+        for (var key:standIns())
             if (!pending.contains(key) && (gridWait==null || !gridWait.parked.containsKey(key))
-                    && outerFull(key) && outerOpen(key) && canStart(key)) return key;
+                    && gridToCome(key) && outerOpen(key) && canStart(key)) return key;
         PredictionTileKey near=null;
         double closest=Double.MAX_VALUE;
         for (var it=nearUpgrades.iterator(); it.hasNext(); ) {
