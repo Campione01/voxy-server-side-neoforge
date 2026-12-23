@@ -81,7 +81,7 @@ def verify_high_world_columns(archive):
         raise ValueError("Incorrect packaged persistent-column size limit")
     # Forge's existing index stores no section manifest; only the other ports
     # require the short-count index revision. Column bodies retain their schema.
-    if store.get("FILE_VERSION_CURRENT") == 9 and store.get("INDEX_VERSION_CURRENT") != 5:
+    if store.get("FILE_VERSION_CURRENT") == 10 and store.get("INDEX_VERSION_CURRENT") != 6:
         raise ValueError("Incorrect packaged high-world region index format")
     return {"sections": 256, "columnBytes": 8 * 1024 * 1024,
             "fragmentBytes": 2 * 1024 * 1024, "presenceVersion": 8,
