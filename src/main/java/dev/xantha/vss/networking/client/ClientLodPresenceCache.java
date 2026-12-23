@@ -37,8 +37,9 @@ final class ClientLodPresenceCache {
     private static final int FILE_MAGIC = 0x56535043;
     // Versions before 3 did not store the section manifest needed to detect partial columns. Columns recorded before 6
     // may have lost cubes in Voxy's storage (see VoxyRealCoveragePersistence.DIRECTORY), and before 7 a column was trusted
-    // although Voxy never stored it, so both are requested again.
-    private static final int FILE_VERSION = 7;
+    // although Voxy never stored it. Before 8 the server could send columns saved with other mods' numeric ids, which show
+    // the wrong blocks. All of these are requested again.
+    private static final int FILE_VERSION = 8;
     private static final int MAX_SCOPES = 64;
     private static final int MAX_DIMENSIONS_PER_SCOPE = 16;
     private static final int MAX_REGIONS_PER_DIMENSION = 262_144;
