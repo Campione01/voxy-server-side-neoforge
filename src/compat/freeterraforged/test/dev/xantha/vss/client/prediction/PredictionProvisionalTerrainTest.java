@@ -301,4 +301,69 @@ class PredictionProvisionalTerrainTest {
         assertTrue(look(first).due(System.nanoTime()), "one landmass is decided as a whole");
         assertColumns(build(first.key()), x -> true);
     }
+
+    /** The player looks along +z at covered terrain. Level 3 tiles are 512 blocks wide, level 4 tiles 1,024. */
+    private void watchFirstRing() throws Exception {
+        set(manager, "layout", VssLodLayout.of(8192, 6, true, false));
+        set(manager, "workView", PredictionWorkView.of(8, 80, 8, 0, 0, 1, 70, 1.6));
+        set(manager, "cameraBlockX", 8D);
+        set(manager, "cameraBlockZ", 8D);
+        set(manager, "decorationRange", new PredictionDecorationRange(true, 8192, 8, 8));
+        set(manager, "loadingDisplayProgress", new PredictionLoadingProgress(10, 9, 0, 0));
+        // A finished build would admit more work on its own.
+        ((PredictionDispatch<?>) get(manager, "dispatch")).close();
+    }
+
+    /** A level 4 tile on its first grid, for which the renderer wants the full one. */
+    private PredictionTileKey parent(int x) throws Exception {
+        var key = want(x, 1, 4, 8);
+        ((Set<PredictionTileKey>) get(manager, "voxyDetailTargets")).add(key);
+        assertEquals(8, build(key).cellAxis());
+        return key;
+    }
+
+    private void nextPass() throws Exception { ((PredictionDispatch.Waits<?>) get(manager, "waits")).nextTurn(); }
+
+    private void assertHeld(PredictionTileKey parent) throws Exception {
+        nextPass();
+        assertEquals("DEFERRED", call("enqueue", parent, 0, 0).toString());
+        assertTrue(((Set<PredictionTileKey>) get(manager, "nearUpgrades")).contains(parent), "it has to wait for the first ring");
+    }
+
+    private void assertFullGrid(PredictionTileKey parent) throws Exception {
+        nextPass();
+        assertEquals(manager.layout().cellAxis(4), build(parent).cellAxis());
+    }
+
+    // Full grids wait up to 150 seconds for the terrain and first plants of the visible first ring. A landmass can take longer.
+    @Test void undecidedGroundOfTheFirstRingHoldsNoFullGrid() throws Exception {
+        watchFirstRing();
+        world.waits = (x, z) -> 0L;
+        var shown = parent(0);
+        var ring = want(0, 2, 3, 8);
+        assertHeld(shown);
+        assertNotNull(look(build(ring)));
+        world.waits = (x, z) -> PredictionWorkDeferred.PATIENCE_NANOS; // The full grid is fine enough to wait for its own ground.
+        assertFullGrid(shown);
+
+        world.waits = (x, z) -> null;
+        var next = parent(-1);
+        set(get(manager, "provisionalTerrain"), "waitingNanos", System.nanoTime() - 15 * SECOND);
+        age(ready.get(ring));
+        assertNull(look(build(ring)));
+        assertHeld(next); // Now the ring tile owes the view its plants like any other.
+    }
+
+    @Test void aRingTileUnderRightTerrainHoldsFullGridsOnlyForItsOwnPatience() throws Exception {
+        watchFirstRing();
+        var shown = parent(0);
+        var ring = want(0, 2, 3, 8);
+        // The input of the right parent has left the generator's memory since.
+        world.waits = (x, z) -> PredictionWorkDeferred.PATIENCE_NANOS - 1;
+        assertNull(build(ring));
+        assertHeld(shown);
+        world.waits = (x, z) -> PredictionWorkDeferred.PATIENCE_NANOS;
+        assertNotNull(look(build(ring)));
+        assertFullGrid(shown);
+    }
 }
