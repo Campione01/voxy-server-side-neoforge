@@ -4046,6 +4046,9 @@ public final class PredictionTileManager implements AutoCloseable {
                 refillGeneration = false;
                 refillScope(cx, cz);
                 if (unifiedVoxy) serviceGenerationWork(cx, cz, until);
+                // In the game the next tick continues a pass that ran out of time. Without a client
+                // there is no tick, and with no job running nothing else would wake the scheduler.
+                if (standalone && pending.isEmpty() && System.nanoTime() >= until) refillGeneration = true;
             }
         } finally {
             admissionBatch = false;
