@@ -7,29 +7,39 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
+import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import dev.xantha.vss.networking.server.session.WorldgenRegistrySnapshotTestBridge;
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
+import dev.xantha.vss.testutil.VssLogLines;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.worldgen.features.TreeFeatures;
 import net.minecraft.data.worldgen.placement.VegetationPlacements;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.biome.CheckerboardColumnBiomeSource;
 import net.minecraft.world.level.biome.FeatureSorter;
+import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
@@ -68,6 +78,43 @@ class WorldgenFeatureStepsTest {
         }
 
         JsonObject snapshot() throws Exception { return WorldgenRegistrySnapshotTestBridge.encodeGenerator(generator, access); }
+
+        JsonObject registries() throws Exception { return WorldgenRegistrySnapshotTestBridge.encode(access); }
+
+        /** As a mod's sorter would, which can number more than the biomes list. */
+        void number(List<FeatureSorter.StepFeatureData> steps) throws Exception {
+            var field = ChunkGenerator.class.getDeclaredField("featuresPerStep");
+            field.setAccessible(true);
+            field.set(generator, net.neoforged.neoforge.common.util.Lazy.of(() -> steps));
+        }
+
+        /** What the game itself syncs: the biomes without their features, and no feature registry. */
+        RegistryAccess connection() {
+            var biomes = new MappedRegistry<>(Registries.BIOME, com.mojang.serialization.Lifecycle.stable());
+            var ops = access.createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE);
+            access.registryOrThrow(Registries.BIOME).holders().forEach(biome -> biomes.register(biome.key(), Biome.NETWORK_CODEC.parse(ops,
+                    Biome.NETWORK_CODEC.encodeStart(ops, biome.value()).getOrThrow()).getOrThrow(), RegistrationInfo.BUILT_IN));
+            return new RegistryAccess.ImmutableRegistryAccess(List.of(biomes.freeze()));
+        }
+
+        WorldgenProfileS2CPayload payload(JsonObject registries, Map<String, JsonObject> generators) {
+            byte[] sent = registries.toString().getBytes(StandardCharsets.UTF_8);
+            var dimensions = new ArrayList<DimensionProfile>();
+            generators.forEach((dimension, generator) -> {
+                byte[] data = generator.toString().getBytes(StandardCharsets.UTF_8);
+                dimensions.add(new DimensionProfile(ResourceLocation.parse(dimension), SEED, -64, 384, "noise", "minecraft:overworld", 0L,
+                        0, data.length, data));
+            });
+            return new WorldgenProfileS2CPayload(WorldgenProfileS2CPayload.FORMAT_VERSION, SEED, 1, 0, sent.length, sent, dimensions);
+        }
+
+        /** The dimensions a client can predict after this login. */
+        Map<String, ClientTerrainSampler> join(JsonObject registries, Map<String, JsonObject> generators) throws Exception {
+            var result = new LinkedHashMap<String, ClientTerrainSampler>();
+            ClientWorldgenProfileDecoder.decode(payload(registries, generators), connection())
+                    .forEach((dimension, sampler) -> result.put(dimension.location().toString(), sampler));
+            return result;
+        }
     }
 
     /** The same dimension as its client rebuilds it from those bytes. */
@@ -140,15 +187,15 @@ class WorldgenFeatureStepsTest {
         var steps = WorldgenFeatureSteps.of(server.generator);
         var numbers = names(server.access, features(steps));
         var snapshot = server.snapshot();
-        var plants = snapshot.getAsJsonArray(WorldgenFeatureSteps.FIELD).get(PLANTS).getAsJsonArray();
-        plants.set(0, new JsonPrimitive("missing_mod:tree"));
+        // A feature of a mod this client does not have. None of the biomes the client knows can list it.
+        order(snapshot).get(PLANTS).getAsJsonArray().asList().add(0, new JsonPrimitive("missing_mod:tree"));
 
         try (var client = new Client(server, snapshot)) {
             var restored = WorldgenFeatureSteps.of(client.generator());
             var expected = new ArrayList<>(numbers.get(PLANTS));
-            expected.set(0, "null");
+            expected.add(0, "null");
             assertEquals(expected, names(client.access, features(restored)).get(PLANTS));
-            for (int unsent : new int[] {0, steps.get(PLANTS).features().indexOf(amongOthers)})
+            for (int unsent : new int[] {0, 1 + steps.get(PLANTS).features().indexOf(amongOthers)})
                 assertEquals(Feature.NO_OP, restored.get(PLANTS).features().get(unsent).feature().value().feature());
 
             int raw = GenerationStep.Decoration.RAW_GENERATION.ordinal();
@@ -158,6 +205,84 @@ class WorldgenFeatureStepsTest {
             assertEquals(Feature.TREE, planted.feature().value().feature());
         }
     }
+
+    @Test void aNumberedFeatureThatNoBiomeListsKeepsItsNumber() throws Exception {
+        var server = new Server();
+        var steps = new ArrayList<>(WorldgenFeatureSteps.of(server.generator));
+        var plants = new ArrayList<>(steps.get(PLANTS).features());
+        plants.add(1, new PlacedFeature(server.feature(VegetationPlacements.BAMBOO).value().feature(), List.of()));
+        steps.set(PLANTS, new FeatureSorter.StepFeatureData(plants, net.minecraft.Util.createIndexIdentityLookup(plants)));
+        server.number(steps);
+        var snapshot = server.snapshot();
+        assertEquals("unnamed#1", snapshot.getAsJsonArray(WorldgenFeatureSteps.FIELD).get(PLANTS).getAsJsonArray().get(1).getAsString());
+        try (var client = new Client(server, snapshot)) {
+            var restored = WorldgenFeatureSteps.of(client.generator());
+            assertEquals(names(server.access, features(steps)), names(client.access, features(restored)));
+            assertEquals(Feature.NO_OP, restored.get(PLANTS).features().get(1).feature().value().feature());
+        }
+    }
+
+    /** The order is only a help. Whatever is wrong with it, the client sorts the features itself and says so once. */
+    @Test void anUnusableOrderCostsNeitherTheDimensionNorTheClientsOwnNumbers() throws Exception {
+        var server = new Server();
+        var snapshot = server.snapshot();
+        Collections.reverse(snapshot.getAsJsonObject("biome_source").getAsJsonArray("biomes").asList());
+        var broken = new LinkedHashMap<String, JsonObject>();
+        broken.put("test:text", withOrder(snapshot, new JsonPrimitive("corrupt")));
+        broken.put("test:empty", withOrder(snapshot, new JsonArray()));
+        broken.put("test:flat", withOrder(snapshot, new JsonArray()));
+        broken.get("test:flat").getAsJsonArray(WorldgenFeatureSteps.FIELD).add("minecraft:trees_taiga");
+        broken.put("test:last_step_lost", snapshot.deepCopy());
+        order(broken.get("test:last_step_lost")).remove(order(snapshot).size() - 1);
+        broken.put("test:feature_lost", snapshot.deepCopy());
+        var plants = order(broken.get("test:feature_lost")).get(PLANTS).getAsJsonArray();
+        plants.remove(new JsonPrimitive("minecraft:trees_taiga"));
+        broken.put("test:slot_lost", snapshot.deepCopy());
+        order(broken.get("test:slot_lost")).get(PLANTS).getAsJsonArray().set(0, new JsonPrimitive("minecraft:taiga#x"));
+
+        try (var log = new VssLogLines()) {
+            var dimensions = server.join(server.registries(), broken);
+            try {
+                assertEquals(broken.keySet(), dimensions.keySet());
+                dimensions.forEach((dimension, sampler) -> {
+                    var generator = sampler.decorationContext().generatorContext();
+                    assertEquals(ownSort(generator), features(WorldgenFeatureSteps.of(generator)), dimension);
+                });
+                assertEquals(broken.size(), log.containing("feature order").size(), () -> log.containing("feature order").toString());
+            } finally { dimensions.values().forEach(PredictionResources::releaseSampler); }
+        }
+    }
+
+    /** One feature this client cannot read takes the whole feature registry with it, but never the terrain. */
+    @Test void aFeatureTheClientCannotReadLeavesTheTerrain() throws Exception {
+        var server = new Server();
+        var older = server.snapshot();
+        older.remove(WorldgenFeatureSteps.FIELD);
+        var generators = Map.of("minecraft:overworld", server.snapshot(), "test:older_server", older);
+        var unknownType = server.registries();
+        unknownType.getAsJsonObject("configured_features").getAsJsonObject("minecraft:oak").addProperty("type", "missing_mod:tree");
+        var notSent = server.registries();
+        assertNotNull(notSent.getAsJsonObject("placed_features").remove("minecraft:trees_taiga"));
+        for (var registries : List.of(unknownType, notSent)) {
+            var dimensions = server.join(registries, generators);
+            try {
+                var sampler = dimensions.get("minecraft:overworld");
+                assertNotNull(sampler);
+                var expected = dimensions.get("test:older_server");
+                assertEquals(expected.cacheBiomes(), sampler.cacheBiomes());
+                for (int x = 0; x < 512; x += 64) assertEquals(expected.surfaceY(x, -x), sampler.surfaceY(x, -x));
+                assertDoesNotThrow(() -> new PredictionFarDecoration(sampler, true, 8).initialize(() -> true));
+            } finally { dimensions.values().forEach(PredictionResources::releaseSampler); }
+        }
+    }
+
+    private static JsonObject withOrder(JsonObject snapshot, com.google.gson.JsonElement order) {
+        var result = snapshot.deepCopy();
+        result.add(WorldgenFeatureSteps.FIELD, order);
+        return result;
+    }
+
+    private static JsonArray order(JsonObject snapshot) { return snapshot.getAsJsonArray(WorldgenFeatureSteps.FIELD); }
 
     @Test void clientsOfAnOlderServerSortForThemselves() throws Exception {
         var server = new Server();
@@ -177,7 +302,12 @@ class WorldgenFeatureStepsTest {
         server.add(Biomes.PLAINS, List.of(birch, savanna));
         server.add(Biomes.SWAMP, List.of(savanna, birch));
         assertThrows(IllegalStateException.class, () -> WorldgenFeatureSteps.of(server.generator));
-        var snapshot = server.snapshot();
+        JsonObject snapshot;
+        try (var log = new VssLogLines()) {
+            server.snapshot();
+            snapshot = server.snapshot();
+            assertEquals(1, log.containing("feature order").size(), "one server says it once, not for every player");
+        }
         assertFalse(snapshot.has(WorldgenFeatureSteps.FIELD), "a server that cannot number its features says so by sending none");
 
         var order = new ArrayList<LinkedHashSet<String>>();

@@ -1,11 +1,15 @@
 package dev.xantha.vss.common.worldgen;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import dev.xantha.vss.common.VSSLogger;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.function.Supplier;
 import net.minecraft.Util;
 import net.minecraft.core.Holder;
@@ -14,6 +18,7 @@ import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.FeatureSorter;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
@@ -30,7 +35,10 @@ import net.neoforged.neoforge.common.util.Lazy;
 public final class WorldgenFeatureSteps {
     /** Generator snapshot: per generation step, the server's features by number. */
     public static final String FIELD = "vss_feature_steps";
+    private static final int NAMES_IN_LOG = 20;
     private static final Field STEPS;
+    /** Generators whose order could not be sent. Their snapshot is built again for later players. */
+    private static final Set<ChunkGenerator> REPORTED = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
     static {
         try {
@@ -52,15 +60,18 @@ public final class WorldgenFeatureSteps {
         } catch (IllegalAccessException impossible) { throw new AssertionError(impossible); }
     }
 
-    /** Server: records the numbering. Without the field a client numbers the features on its own. */
+    /** Server: records the numbering, or leaves root as it is when there is none. Then a client numbers the features on its own. */
     public static void write(JsonObject root, ChunkGenerator generator, RegistryAccess access) {
-        List<FeatureSorter.StepFeatureData> steps;
         try {
-            steps = of(generator);
-        } catch (IllegalStateException unordered) {
-            VSSLogger.warn("VSS cannot send this server's feature order; clients sort the features themselves", unordered);
-            return;
+            root.add(FIELD, names(generator, access));
+        } catch (RuntimeException unordered) {
+            if (REPORTED.add(generator))
+                VSSLogger.warn("VSS cannot send this server's feature order; clients sort the features themselves", unordered);
         }
+    }
+
+    private static JsonArray names(ChunkGenerator generator, RegistryAccess access) {
+        var steps = of(generator);
         var placed = access.registryOrThrow(Registries.PLACED_FEATURE);
         var result = new JsonArray();
         for (int step = 0; step < steps.size(); step++) {
@@ -71,35 +82,78 @@ public final class WorldgenFeatureSteps {
             }
             result.add(names);
         }
-        root.add(FIELD, result);
+        return result;
     }
 
-    /** Client: gives a rebuilt generator the server's numbering. The biomes in access must be the snapshot's. */
-    public static void restore(JsonObject root, ChunkGenerator generator, RegistryAccess access) {
-        if (!root.has(FIELD)) return;
+    /**
+     * Client: gives a rebuilt generator the server's numbering. The biomes in access must be the snapshot's.
+     * A numbering that does not fit them leaves the generator to sort for itself, as without the field.
+     * @return the identity of the numbering now in use, for records that contain plants; null when the generator sorts for itself
+     */
+    public static String restore(JsonObject root, ChunkGenerator generator, RegistryAccess access) {
+        if (!root.has(FIELD)) return null;
+        var unknown = new ArrayList<String>();
+        List<FeatureSorter.StepFeatureData> numbering;
+        try {
+            numbering = read(root.get(FIELD), generator.getBiomeSource(), access, unknown);
+        } catch (RuntimeException unusable) {
+            VSSLogger.warn("VSS cannot use the server's feature order; this client sorts the features itself,"
+                    + " so distant plants can differ from the server's: " + unusable);
+            return null;
+        }
+        if (!unknown.isEmpty()) {
+            int more = unknown.size() - NAMES_IN_LOG;
+            VSSLogger.info("VSS has no entry for " + unknown.size() + " features this server numbers; distant terrain shows none of them: "
+                    + String.join(", ", unknown.subList(0, Math.min(unknown.size(), NAMES_IN_LOG))) + (more > 0 ? " and " + more + " more" : ""));
+        }
+        try {
+            // ChunkGenerator.refreshFeaturesPerStep expects a Lazy.
+            STEPS.set(generator, Lazy.of(() -> numbering));
+        } catch (IllegalAccessException impossible) { throw new AssertionError(impossible); }
+        return WorldgenJson.sha256(root.get(FIELD));
+    }
+
+    /** Client: what restore will return for a generator with these biomes, before that generator exists. */
+    public static String identity(JsonObject root, BiomeSource source, RegistryAccess access) {
+        if (!root.has(FIELD)) return null;
+        try {
+            read(root.get(FIELD), source, access, new ArrayList<>());
+            return WorldgenJson.sha256(root.get(FIELD));
+        } catch (RuntimeException reportedByRestore) { return null; }
+    }
+
+    /**
+     * @param unknown receives the names that have no feature here
+     * @throws RuntimeException when the text is damaged or a feature of these biomes would be left without a number
+     */
+    private static List<FeatureSorter.StepFeatureData> read(JsonElement sent, BiomeSource source, RegistryAccess access, List<String> unknown) {
         var placed = access.registryOrThrow(Registries.PLACED_FEATURE);
         var biomes = access.registryOrThrow(Registries.BIOME);
         var steps = new ArrayList<FeatureSorter.StepFeatureData>();
-        int unknown = 0;
-        for (var names : root.getAsJsonArray(FIELD)) {
+        for (var names : sent.getAsJsonArray()) {
             var features = new ArrayList<PlacedFeature>();
             for (var name : names.getAsJsonArray()) {
                 var feature = resolve(name.getAsString(), steps.size(), placed, biomes);
                 if (feature == null) {
                     // Keeps the number taken. No biome holds this feature, so nothing is planted for it.
                     feature = new PlacedFeature(Holder.direct(new ConfiguredFeature<>(Feature.NO_OP, FeatureConfiguration.NONE)), List.of());
-                    unknown++;
+                    unknown.add(name.getAsString());
                 }
                 features.add(feature);
             }
             steps.add(new FeatureSorter.StepFeatureData(List.copyOf(features), Util.createIndexIdentityLookup(features)));
         }
-        if (unknown > 0) VSSLogger.debug("VSS server feature order has " + unknown + " features without a registry entry");
-        var numbering = List.copyOf(steps);
-        try {
-            // ChunkGenerator.refreshFeaturesPerStep expects a Lazy.
-            STEPS.set(generator, Lazy.of(() -> numbering));
-        } catch (IllegalAccessException impossible) { throw new AssertionError(impossible); }
+        for (var biome : source.possibleBiomes()) {
+            var lists = biome.value().getGenerationSettings().features();
+            for (int step = 0; step < lists.size(); step++) for (var feature : lists.get(step)) {
+                // One feature written into several biomes is a separate copy in each here; only the first has the number.
+                if (feature.unwrapKey().isEmpty()) continue;
+                if (step >= steps.size() || steps.get(step).indexMapping().applyAsInt(feature.value()) < 0)
+                    throw new IllegalArgumentException("no number for " + feature.getRegisteredName() + " of "
+                            + biome.getRegisteredName() + " in generation step " + step);
+            }
+        }
+        return List.copyOf(steps);
     }
 
     /** A feature written directly into a biome has no id: name it by its first place, or by its number when no biome lists it. */
