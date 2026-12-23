@@ -44,7 +44,7 @@ final class ClientSurfaceResolver {
             ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
     private final ThreadLocal<java.util.LinkedHashMap<Long, Worker>> previewWorkers =
             ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
-    private final ThreadLocal<PreviewNoise> previewNoise = new ThreadLocal<>();
+    private final ThreadLocal<Worker.PreviewNoise> previewNoise = new ThreadLocal<>();
     private final PredictionSurfaceProgram rules = PredictionSurfaceProgram.whole();
     /** Empty sections every worker chunk starts with. Read by all workers, written by none. */
     private volatile LevelChunkSection[] emptySections;
@@ -180,7 +180,7 @@ final class ClientSurfaceResolver {
 
     private ClientColumnSample resolve(ClientColumnSample sample, int x, int z,
                                 ClientTerrainSampler.TerrainFunction terrain, boolean preview) {
-        PreviewNoise noise = preview ? previewNoise.get() : null;
+        Worker.PreviewNoise noise = preview ? previewNoise.get() : null;
         Worker previous = noise == null ? null : noise.active;
         try {
             Worker worker = worker(x, z, terrain, preview);
@@ -222,28 +222,6 @@ final class ClientSurfaceResolver {
         var sections = new LevelChunkSection[heights.getSectionsCount()];
         java.util.Arrays.setAll(sections, i -> new LevelChunkSection(biomes));
         return sections;
-    }
-
-    // A preview context asks its NoiseChunk only for preliminary heights. Their answer is the active column's
-    // 16-block anchor, whatever the noise router and the four corners are, so one serves every worker of a request.
-    private final class PreviewNoise extends NoiseChunk {
-        private Worker active;
-
-        PreviewNoise(ChunkPos position, NoiseGeneratorSettings settings, Aquifer.FluidStatus fluid) {
-            super(1, previewState, position.getMinBlockX(), position.getMinBlockZ(), settings.noiseSettings(),
-                    NO_STRUCTURES, settings, (bx, by, bz) -> fluid, Blender.empty());
-        }
-
-        @Override public int preliminarySurfaceLevel(int bx, int bz) {
-            return active.terrain.surfaceY(active.x & ~15, active.z & ~15);
-        }
-
-        // A modded rule may wrap a density function while it is bound. The wrappers cache around the chunk they were
-        // made for, so such a rule gets a NoiseChunk at its own worker's position.
-        @Override protected DensityFunction wrap(DensityFunction function) {
-            if (previewState != randomState && LegacyRtfPreviewState.keepsItself(function)) return function;
-            return active == null || active.ownNoise == this ? super.wrap(function) : active.ownNoise().wrap(function);
-        }
     }
 
     private final class Worker {
@@ -312,10 +290,33 @@ final class ClientSurfaceResolver {
             rule = ((Function<Object, Object>) (Object) rules.prepare(settings.surfaceRule())).apply(context);
         }
 
+        // A preview context asks its NoiseChunk only for preliminary heights. Their answer is the active column's
+        // 16-block anchor, whatever the noise router and the four corners are, so one serves every worker of a request.
+        private final class PreviewNoise extends NoiseChunk {
+            /** Null while the constructor runs; a mod that asks for heights that early gets those of the maker. */
+            private Worker active;
+
+            PreviewNoise(NoiseGeneratorSettings settings, Aquifer.FluidStatus fluid) {
+                super(1, previewState, position.getMinBlockX(), position.getMinBlockZ(), settings.noiseSettings(),
+                        NO_STRUCTURES, settings, (bx, by, bz) -> fluid, Blender.empty());
+            }
+
+            @Override public int preliminarySurfaceLevel(int bx, int bz) {
+                Worker column = active == null ? Worker.this : active;
+                return column.terrain.surfaceY(column.x & ~15, column.z & ~15);
+            }
+
+            // A modded rule may wrap a density function while it is bound. The wrappers cache around the chunk they were
+            // made for, so such a rule gets a NoiseChunk at its own worker's position.
+            @Override protected DensityFunction wrap(DensityFunction function) {
+                if (previewState != randomState && LegacyRtfPreviewState.keepsItself(function)) return function;
+                return active == null || active.ownNoise == this ? super.wrap(function) : active.ownNoise().wrap(function);
+            }
+        }
+
         private PreviewNoise newPreviewNoise() {
             NoiseGeneratorSettings settings = generator.generatorSettings().value();
-            return new PreviewNoise(position, settings,
-                    new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid()));
+            return new PreviewNoise(settings, new Aquifer.FluidStatus(settings.seaLevel(), settings.defaultFluid()));
         }
 
         private PreviewNoise ownNoise() {

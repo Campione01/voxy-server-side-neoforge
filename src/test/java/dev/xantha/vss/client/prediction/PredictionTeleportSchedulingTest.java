@@ -5,6 +5,7 @@ import dev.xantha.vss.client.prediction.PredictionTileManager.*;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
@@ -43,6 +44,27 @@ class PredictionTeleportSchedulingTest {
             assertEquals(Set.of(key(1, 0), key(2, 0), key(4, 0)), keys(manager, "desiredKeys"));
             assertSame(steadyTrace, traces.get(key(2, 0)));
             assertFalse(traces.containsKey(key(0, 0)));
+        }
+    }
+
+    /** Without a client no tick continues the work, so a pass has to ask for the next one itself. */
+    @Test void aPassThatRunsOutOfTimeIsContinuedWithoutATick() throws Exception {
+        var late = new AtomicBoolean(true);
+        Runnable stall = () -> {
+            if (!Thread.currentThread().getName().equals("vss-client-planning") || !late.getAndSet(false)) return;
+            long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5);
+            while (System.nanoTime() < end) Thread.onSpinWait();
+        };
+        try (var manager = manager(null, new AtomicInteger(), stall)) {
+            set(manager, "unifiedVoxy", true);
+            var first = key(0, 0);
+            var next = key(2, 0);
+            for (var name : List.of("desiredKeys", "voxyDetailTargets")) keys(manager, name).addAll(List.of(first, next));
+            @SuppressWarnings("unchecked") var work = (Deque<PredictionTileKey>) get(manager, "voxyDetailWork");
+            work.add(next);
+            assertEquals("QUEUED", invoke(manager, "enqueue", first, 0, 0, false, false).toString());
+            awaitTile(manager, next);
+            assertFalse(late.get(), "the pass after the first build ran out of time");
         }
     }
 
@@ -376,11 +398,14 @@ class PredictionTeleportSchedulingTest {
         public void close() throws Exception {release.countDown();task.get(5,TimeUnit.SECONDS);}
     }
     static Gate gate() throws Exception {return new Gate();}
-    static PredictionTileManager manager(PredictionDiskCache cache,AtomicInteger calls) {
+    static PredictionTileManager manager(PredictionDiskCache cache,AtomicInteger calls) {return manager(cache,calls,()->{});}
+    /** Every generation turn runs the callback before it serves its lanes. */
+    private static PredictionTileManager manager(PredictionDiskCache cache,AtomicInteger calls,Runnable turn) {
         var sampler=new ClientTerrainSampler(PredictionTeleportLoadingTest.PROFILE.seed(),PredictionTeleportLoadingTest.PROFILE) {
             @Override public ClientColumnSample sampleForLod(int x,int z,int step){calls.incrementAndGet();return PredictionVoxelFixtures.sample(64);}
             @Override public ClientColumnSample sampleSurface(int x,int z){return sampleForLod(x,z,1);}
             @Override public ClientColumnSample samplePreview(int x,int z,int step){return sampleForLod(x,z,step);}
+            @Override boolean stagedSurface(){turn.run();return false;}
         };
         return new PredictionTileManager(Level.OVERWORLD,sampler,new PredictionMemoryBudget(1024L*PredictionMemoryBudget.MIB,
                 0,()->Long.MAX_VALUE,System::nanoTime,1),cache,PredictionCpuBudget.fixed(1));

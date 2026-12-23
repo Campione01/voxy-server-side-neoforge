@@ -594,8 +594,9 @@ class PredictionFirstCoverageTest {
     }
 
     private static void advanceAt(PredictionTileManager manager, VssLodFocus focus, int x, int z) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        while (System.nanoTime() < deadline) {
+        // 30 seconds at one tick every 10 ms. A tick here admits only one or two builds, so on a
+        // busy machine a wall-clock limit would cut off the work instead of finding a stall.
+        for (int tick = 0; tick < 3_000; tick++) {
             manager.tick(282, 151, -85, 700, focus, 128);
             if (manager.readyTiles().stream().anyMatch(t -> t.key().lod() == 0 && t.cellAxis() == 64
                     && x >= t.baseBlockX() && x < t.baseBlockX() + t.spanBlocks()

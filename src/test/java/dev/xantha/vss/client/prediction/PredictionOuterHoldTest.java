@@ -110,6 +110,48 @@ class PredictionOuterHoldTest {
         build(key);
     }
 
+    // Shows part of the grid (0,5) of level 4 and of the tile (1,21) of level 2 below it.
+    private void lookThroughATelescope() throws Exception {
+        set(manager,"buildFocus",new VssLodFocus(384,5504,64,1000));
+    }
+
+    @Test void aTelescopeTargetDoesNotWaitForCoverage() throws Exception {
+        open();
+        var other=want(outer(3));
+        var seen=want(outer(5));
+        for (var key:List.of(other,seen)) assertEquals("DEFERRED",offer(key));
+        lookThroughATelescope();
+        assertEquals("QUEUED",offer(seen));
+        build(seen); // The worker checks the hold again.
+        assertEquals("DEFERRED",offer(other));
+        assertEquals(Set.of(other),held());
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void aTelescopeGoesAheadOfHolesAndHeldGrids() throws Exception {
+        open();
+        var grid=want(outer(3));
+        want(outer(5));
+        var target=new PredictionTileKey(Level.OVERWORLD,1,21,2);
+        var hole=outer(6);
+        for (var key:List.of(target,hole)) {
+            keys(manager,"desiredKeys").add(key);
+            keys(manager,"voxyDetailTargets").add(key);
+        }
+        assertEquals("DEFERRED",offer(grid));
+        lookThroughATelescope();
+        var work=(Deque<PredictionTileKey>)get(manager,"voxyDetailWork");
+        for (int covered:new int[]{172,211}) { // Below and above the coverage gate.
+            set(manager,"loadingDisplayProgress",new PredictionLoadingProgress(234,covered,0,0));
+            work.clear();
+            work.addAll(List.of(target,hole,grid)); // The planner puts telescope demand first.
+            invoke(get(manager,"waits"),"nextTurn");
+            assertEquals(true,invoke(manager,"serviceGenerationTurn",0,0,Long.MAX_VALUE));
+            queued(target).run();
+        }
+        assertEquals(Set.of(grid),held());
+    }
+
     @Test void coverageThatStandsStillReleasesUpgradesInRefusalOrder() throws Exception {
         open();
         var first=want(outer(3));
