@@ -2,7 +2,6 @@ package dev.xantha.vss.compat;
 
 import java.util.IdentityHashMap;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,7 +21,7 @@ public final class VoxyIngestTracker {
     private static final ThreadLocal<RawScope> RAW = new ThreadLocal<>();
     private static final ThreadLocal<WorkerScope> WORKER = new ThreadLocal<>();
     /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
-    private static final Set<Long> UNSETTLED = new HashSet<>();
+    private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
     private static long authorityGeneration;
@@ -178,6 +177,9 @@ public final class VoxyIngestTracker {
      */
     public static void onUnsettledColumns(Consumer<long[]> listener) { unsettledListener = listener; }
 
+    /** Takes no lock. COLUMNS first: a reset copies it into UNSETTLED before clearing it. */
+    static boolean hasUnsettledColumns() { return !COLUMNS.isEmpty() || !UNSETTLED.isEmpty(); }
+
     /** Native local and VSS submissions share the same world-session lifetime. */
     public static void published(Object task) {
         if (task != null) synchronized (LOCK) { PUBLICATIONS.put(task, authorityGeneration); }
@@ -309,6 +311,7 @@ public final class VoxyIngestTracker {
         }
         Consumer<long[]> listener = unsettledListener;
         if (listener != null && columns.length != 0) listener.accept(columns);
+        VoxyStorageRun.endIfSettled();
     }
 
     private static long column(int x, int z) {

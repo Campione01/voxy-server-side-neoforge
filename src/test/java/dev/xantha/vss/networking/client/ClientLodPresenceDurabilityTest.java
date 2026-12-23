@@ -12,6 +12,7 @@ import java.lang.reflect.Field;
 import java.nio.file.*;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.level.Level;
@@ -39,7 +40,6 @@ class ClientLodPresenceDurabilityTest {
         Object minecraft = unsafe.allocateInstance(Minecraft.class);
         unsafe.putObject(minecraft, unsafe.objectFieldOffset(Minecraft.class.getDeclaredField("gameDirectory")), game.toFile());
         previousMinecraft = minecraft(minecraft);
-        VoxyIngestTracker.reset();
         nextGameStart();
     }
     @AfterEach void restore() throws Exception { nextGameStart(); minecraft(previousMinecraft); }
@@ -51,6 +51,7 @@ class ClientLodPresenceDurabilityTest {
         nextGameStart(); // The process was killed: Voxy never flushed what it held.
         assertFalse(known(FIRST));
 
+        storage = openStorage();
         receive(FIRST);
         ClientLodPresenceCache.flush();
         VoxyStorageRun.flushed(storage);
@@ -113,6 +114,54 @@ class ClientLodPresenceDurabilityTest {
         assertTrue(known(SECOND));
     }
 
+    @Test void restartingVoxyWithUnfinishedColumnsDoesNotConfirmTheSessionBeforeLeaving() throws Exception {
+        Object storage = openStorage();
+        VoxyIngestTracker.begin(new Object(), PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
+        receive(FIRST);
+        receive(SECOND);
+        ClientLodPresenceCache.flush();
+        VoxyStorageRun.flushed(storage); // Voxy dropped its queue, but VSS stays in the world.
+        Object restarted = openStorage();
+        receive(SECOND);
+        ClientLodPresenceCache.flush();
+        nextGameStart(); // killed
+        assertFalse(known(FIRST));
+
+        storage = openStorage();
+        VoxyIngestTracker.begin(new Object(), PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
+        receive(FIRST);
+        receive(SECOND);
+        VoxyStorageRun.flushed(storage);
+        restarted = openStorage();
+        leave();
+        VoxyStorageRun.flushed(restarted);
+        nextGameStart();
+        assertFalse(known(FIRST));
+        assertTrue(known(SECOND));
+    }
+
+    @Test void leavingEndsASessionWhoseVoxyWasAlreadyClosed() throws Exception {
+        Object storage = openStorage();
+        VoxyIngestTracker.begin(new Object(), PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
+        receive(FIRST);
+        receive(SECOND);
+        VoxyStorageRun.flushed(storage);
+        leave();
+        nextGameStart();
+        assertFalse(known(FIRST));
+        assertTrue(known(SECOND));
+    }
+
+    @Test void aFailedSectionSaveKeepsTheSessionUnconfirmed() throws Exception {
+        Object storage = openStorage();
+        receive(FIRST);
+        VoxyRealCoveragePersistence.completeBatch(new Object(), false);
+        ClientLodPresenceCache.flush();
+        VoxyStorageRun.flushed(storage);
+        nextGameStart();
+        assertFalse(known(FIRST));
+    }
+
     @Test void closingStorageNeverWaitsForThePresenceCache() throws Exception {
         Object storage = openStorage();
         receive(FIRST);
@@ -137,7 +186,12 @@ class ClientLodPresenceDurabilityTest {
     private static boolean known(long packed) {
         return ClientLodPresenceCache.sectionManifest(SCOPE, Level.OVERWORLD, packed) != null;
     }
+    /** Drops what a process holds in memory, whether it was killed or ended. */
     private static void nextGameStart() throws Exception {
+        VoxyIngestTracker.reset();
+        ((Set<?>) field(VoxyIngestTracker.class, "UNSETTLED").get(null)).clear();
+        ((Set<?>) field(VoxyStorageRun.class, "OPEN").get(null)).clear();
+        field(VoxyStorageRun.class, "current").set(null, field(VoxyStorageRun.class, "NONE").get(null));
         ((Map<?, ?>) field(ClientLodPresenceCache.class, "scopes").get(null)).clear();
         field(ClientLodPresenceCache.class, "loaded").setBoolean(null, false);
         field(ClientLodPresenceCache.class, "dirty").setBoolean(null, false);

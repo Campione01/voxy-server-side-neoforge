@@ -263,6 +263,7 @@ public final class VoxyRealCoveragePersistence {
     }
 
     public static void completeBatch(Object batch, boolean success) {
+        if (!success) VoxyStorageRun.saveFailed();
         Batch tracked;
         synchronized (STORAGES) { tracked = BATCHES.get(batch); }
         if (tracked == null) return;

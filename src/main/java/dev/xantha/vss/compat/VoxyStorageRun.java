@@ -10,7 +10,8 @@ import java.util.function.LongConsumer;
 /**
  * The time during which Voxy has any world storage open. Voxy writes sections without RocksDB's log and flushes them only
  * while it closes a storage, so a killed game loses even sections whose write batch was committed. Nothing received during
- * a run may be trusted by a later game start before the run is closed.
+ * a run may be trusted by a later game start before the run is closed. A run whose storages were all closed while columns
+ * were unfinished goes on, with the next storage if there is one, until a world reset has reported those columns.
  */
 public final class VoxyStorageRun {
     private static final Set<Object> OPEN = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -18,8 +19,10 @@ public final class VoxyStorageRun {
     private static final VoxyStorageRun NONE = new VoxyStorageRun(0L);
     private static volatile VoxyStorageRun current = NONE;
     private static volatile LongConsumer closeListener;
+    private static boolean unobservedCloseReported;
     private final long id;
     private volatile boolean closed;
+    private boolean lostSave;
 
     private VoxyStorageRun(long id) {
         this.id = id;
@@ -42,8 +45,14 @@ public final class VoxyStorageRun {
     public static void onClose(LongConsumer listener) { closeListener = listener; }
 
     static void opened(Object storage) {
-        if (!closeObserved(storage)) return;
+        boolean observed = closeObserved(storage);
         synchronized (OPEN) {
+            if (!observed) {
+                if (!unobservedCloseReported) VSSLogger.warn("This Voxy version does not show when its storage is closed;"
+                        + " LOD columns lost in a crash will not be requested again");
+                unobservedCloseReported = true;
+                return;
+            }
             OPEN.add(storage);
             // The version bits of a random UUID keep the id from being zero.
             if (current == NONE) current = new VoxyStorageRun(UUID.randomUUID().getMostSignificantBits());
@@ -52,9 +61,21 @@ public final class VoxyStorageRun {
 
     /** Injected into WorldEngine.free, which refuses to run with loaded sections, after its storage flush succeeded. */
     public static void flushed(Object storage) {
+        synchronized (OPEN) {
+            if (!OPEN.remove(storage)) return;
+        }
+        endIfSettled();
+    }
+
+    /** Voxy may give up a batch it could not save, and its later flush succeeds without it: never confirm this run. */
+    static void saveFailed() {
+        synchronized (OPEN) { if (current != NONE) current.lostSave = true; }
+    }
+
+    static void endIfSettled() {
         VoxyStorageRun finished;
         synchronized (OPEN) {
-            if (!OPEN.remove(storage) || !OPEN.isEmpty()) return;
+            if (current == NONE || !OPEN.isEmpty() || current.lostSave || VoxyIngestTracker.hasUnsettledColumns()) return;
             finished = current;
             finished.closed = true;
             current = NONE;
