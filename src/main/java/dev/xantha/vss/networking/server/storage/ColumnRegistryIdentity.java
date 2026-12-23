@@ -1,5 +1,7 @@
 package dev.xantha.vss.networking.server.storage;
 
+import io.netty.buffer.Unpooled;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -11,21 +13,32 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.function.IntFunction;
 import net.minecraft.core.IdMap;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.util.Mth;
+import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 
 /**
  * Identifies the numeric ids inside encoded column bodies: block states and biomes. Both depend on the installed mods and
- * datapacks, so a stored body can only be decoded while this value is unchanged.
+ * datapacks. With an unchanged {@link #of(RegistryAccess)} every stored body can be decoded. Some mods register their blocks
+ * in another order at every launch, so with a changed value {@link #ofBody} tells whether one body still means the same.
  */
 final class ColumnRegistryIdentity {
+    /** Longest palette of a section's block states and biomes, in bits per entry; beyond it the entries are ids. */
+    private static final int STATE_PALETTE_BITS = 8, BIOME_PALETTE_BITS = 3;
+    private static final int BIOMES_PER_SECTION = LevelChunkSection.SECTION_SIZE / 64;
+
     private ColumnRegistryIdentity() {
     }
 
@@ -65,6 +78,68 @@ final class ColumnRegistryIdentity {
         } catch (NoSuchAlgorithmException | IOException impossible) {
             throw new IllegalStateException("Cannot identify the block state and biome ids", impossible);
         }
+    }
+
+    static long ofBody(byte[] body, RegistryAccess registries) {
+        return ofBody(body, Block.BLOCK_STATE_REGISTRY, registries.registryOrThrow(Registries.BIOME));
+    }
+
+    /**
+     * Identifies the names behind the ids of one uncompressed column body, in the body's order. The same bytes with the same
+     * value decode to the same blocks and biomes.
+     *
+     * @throws RuntimeException when an id has no name here or the body does not fit these registries
+     */
+    static long ofBody(byte[] body, IdMap<BlockState> stateIds, Registry<Biome> biomes) {
+        var in = new FriendlyByteBuf(Unpooled.wrappedBuffer(body));
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (var out = new DataOutputStream(new BufferedOutputStream(
+                    new DigestOutputStream(OutputStream.nullOutputStream(), digest), 8192))) {
+                for (int left = in.readVarInt(); left > 0; left--) {
+                    in.skipBytes(Byte.BYTES + Short.BYTES);
+                    writeNames(in, out, STATE_PALETTE_BITS, LevelChunkSection.SECTION_SIZE, stateIds.size(),
+                            id -> name(stateIds.byId(id)));
+                    writeNames(in, out, BIOME_PALETTE_BITS, BIOMES_PER_SECTION, biomes.size(),
+                            id -> biomes.getKey(biomes.byId(id)).toString());
+                    if (in.readBoolean()) in.skipBytes(DataLayer.SIZE);
+                    if (in.readBoolean()) in.skipBytes(DataLayer.SIZE);
+                }
+            }
+            if (in.isReadable()) throw new IllegalArgumentException("Trailing bytes in a column body");
+            return ByteBuffer.wrap(digest.digest()).getLong();
+        } catch (NoSuchAlgorithmException | IOException impossible) {
+            throw new IllegalStateException("Cannot identify the ids of a column body", impossible);
+        } finally {
+            in.release();
+        }
+    }
+
+    private static void writeNames(FriendlyByteBuf in, DataOutputStream out, int paletteBits, int values, int ids,
+            IntFunction<String> name) throws IOException {
+        int bits = in.readUnsignedByte();
+        if (bits <= paletteBits) {
+            for (int left = bits == 0 ? 1 : in.readVarInt(); left > 0; left--) out.writeUTF(name.apply(in.readVarInt()));
+            in.skipBytes(Math.multiplyExact(in.readVarInt(), Long.BYTES));
+            return;
+        }
+        // The reader takes the width from the number of ids, not from the body.
+        if (bits != Mth.ceillog2(ids)) throw new IllegalArgumentException("Ids of " + bits + " bits, " + ids + " ids");
+        var seen = new IntOpenHashSet();
+        new SimpleBitStorage(bits, values, in.readLongArray()).getAll(seen::add);
+        int[] used = seen.toIntArray();
+        java.util.Arrays.sort(used);
+        for (int id : used) out.writeUTF(name.apply(id));
+    }
+
+    private static String name(BlockState state) {
+        StringBuilder text = new StringBuilder(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
+        for (Property<?> property : state.getProperties()) text.append(',').append(property.getName()).append('=').append(value(state, property));
+        return text.toString();
+    }
+
+    private static <T extends Comparable<T>> String value(BlockState state, Property<T> property) {
+        return property.getName(state.getValue(property));
     }
 
     private static <T extends Comparable<T>> byte[] describe(Property<T> property) {

@@ -11,14 +11,17 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.storage.LevelResource;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -41,8 +44,29 @@ class PersistentColumnRegistryTest {
         assertArrayEquals(column.encodedBytes(), read(store(), same, column).columnData().encodedBytes());
 
         var after = server(reordered());
+        var reopened = store();
+        assertNull(read(reopened, after, column));
+        assertEquals(0, listed(reopened, after));
+        reopened.flushDirtyIndexesBlocking(after);
         assertEquals(0, listed(store(), after));
-        assertNull(read(store(), after, column));
+    }
+
+    @Test void aColumnWhoseOwnIdsDidNotMoveIsStillReadWhenOthersDid() throws Exception {
+        var column = HighWorldColumnFixtures.column(24);
+        var before = server(ColumnFilterFixtures.biomes());
+        var store = store();
+        assertTrue(store.writeConfirmed(before, Level.OVERWORLD, column));
+        store.flushDirtyIndexesBlocking(before);
+
+        var entries = new ArrayList<>(ColumnFilterFixtures.biomes().entrySet());
+        entries.removeIf(entry -> entry.getKey().equals(Biomes.PLAINS));
+        Collections.reverse(entries);
+        int plains = ColumnFilterFixtures.biomes().getId(Biomes.PLAINS);
+        entries.add(plains, Map.entry(Biomes.PLAINS, ColumnFilterFixtures.biomes().getOrThrow(Biomes.PLAINS)));
+        var after = server(registry(entries));
+        assertNotEquals(ColumnRegistryIdentity.of(before.registryAccess()), ColumnRegistryIdentity.of(after.registryAccess()));
+        assertEquals(1, listed(store(), after));
+        assertArrayEquals(column.encodedBytes(), read(store(), after, column).columnData().encodedBytes());
     }
 
     @Test void aColumnReadAgainReplacesOneWithOtherIdsEvenIfThatOneIsNewer() throws Exception {
@@ -83,6 +107,10 @@ class PersistentColumnRegistryTest {
     private static Registry<Biome> reordered() {
         var entries = new ArrayList<>(ColumnFilterFixtures.biomes().entrySet());
         Collections.reverse(entries);
+        return registry(entries);
+    }
+
+    private static Registry<Biome> registry(List<Map.Entry<ResourceKey<Biome>, Biome>> entries) {
         var registry = new MappedRegistry<Biome>(Registries.BIOME, Lifecycle.stable());
         for (var entry : entries) registry.register(entry.getKey(), entry.getValue(), RegistrationInfo.BUILT_IN);
         return registry.freeze();
