@@ -1128,7 +1128,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 || PredictionWorkOrder.scoped(key,layout,buildFocus) || occludedWork(key)
                 || classifyView(key)!=PredictionWorkView.VISIBLE) return false;
         // A parent that is only borrowed for its plants shows no terrain of its own.
-        if (!ready.containsKey(key)) return voxyDetail(key) || desiredKeys.contains(key);
+        // One that its children cover gets no base grid, so waiting for it would never end.
+        if (!ready.containsKey(key)) return (voxyDetail(key) || desiredKeys.contains(key)) && terrainBuildNeeded(key);
         return firstPreviewRing(key)==1 && awaitsPlants(key);
     }
 
@@ -1230,6 +1231,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     // The nearest near grid that can start, then the distant ones in the order of their first refusal.
+    // Children can finish while their parent waits. Admission refuses it from then on, so it must not stay at the head.
     private PredictionTileKey firstOuter() {
         PredictionTileKey near=null;
         double closest=Double.MAX_VALUE;
@@ -1241,6 +1243,10 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             double distance=PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ);
             if (distance<closest && outerOpen(key) && canStart(key)) {
+                if (!terrainBuildNeeded(key)) {
+                    it.remove();
+                    continue;
+                }
                 near=key;
                 closest=distance;
             }
@@ -1248,7 +1254,8 @@ public final class PredictionTileManager implements AutoCloseable {
         if (near!=null) return near;
         while (!outerUpgrades.isEmpty()) {
             var head=outerUpgrades.getFirst();
-            if (!pending.contains(head) && effectivelyDesired(head) && outerFull(head)) return head;
+            if (!pending.contains(head) && effectivelyDesired(head) && outerFull(head)
+                    && terrainBuildNeeded(head)) return head;
             outerUpgrades.removeFirst();
         }
         return null;

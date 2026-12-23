@@ -216,6 +216,43 @@ class PredictionFirstRingHoldTest {
         assertEquals("DEFERRED",rendererLane());
     }
 
+    // The children are complete. The last plan of the view does not list the parent yet, so it is not asked for itself.
+    private void finishChildren(PredictionTileKey parent) throws Exception {
+        for (int i=0;i<4;i++) {
+            var child=at(parent.tileX()*2+(i&1),parent.tileZ()*2+(i>>1),parent.lod()-1);
+            residents(manager).put(child,tile(manager.layout(),child,64));
+        }
+    }
+
+    @Test void aGridThatItsChildrenCoverMeanwhileLosesItsPlace() throws Exception {
+        open();
+        var ring=bare(at(0,2,3));
+        var close=bare(at(0,2,4));
+        var first=bare(at(0,4,4));
+        var second=bare(at(0,3,4));
+        var third=bare(at(0,5,4));
+        for (var key:List.of(first,second,third,close)) assertEquals("DEFERRED",offer(key));
+        planted(ring);
+        for (var key:List.of(close,first)) {
+            finishChildren(key);
+            assertEquals("DEFERRED",offer(key),"nothing is left to build for it");
+        }
+        assertEquals("QUEUED",offer(second),"it is the first that still has work");
+        drop(second);
+        assertEquals("QUEUED",rendererLane());
+        take(third);
+    }
+
+    @Test void aMissingParentThatItsChildrenCoverIsNoGapOfTheRing() throws Exception {
+        open();
+        var ring=want(at(0,2,3));
+        var grid=bare(at(0,3,4));
+        assertEquals("DEFERRED",offer(grid));
+        finishChildren(ring);
+        assertEquals("DEFERRED",offer(ring),"no base grid will come");
+        assertEquals("QUEUED",offer(grid));
+    }
+
     @Test void anL3TakesItsOwnPlantsBeforeItsFullGrid() throws Exception {
         open();
         // At 1134 blocks a full grid ends the wide preview. Beyond the exact distance it does not.
