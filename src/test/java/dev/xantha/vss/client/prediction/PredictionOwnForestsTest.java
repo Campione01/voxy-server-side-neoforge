@@ -7,8 +7,11 @@ import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionPro
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.OptionalDouble;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
@@ -66,6 +69,11 @@ class PredictionOwnForestsTest {
         }, NoneFeatureConfiguration.INSTANCE);
     }
 
+    /** A square of 1,024 blocks, the unit in which the generator brings its rivers into memory. */
+    private record Page(int x, int z) {
+        static Page at(int x, int z) { return new Page(x >> 10, z >> 10); }
+    }
+
     /** Every eighth column of a chunk; a birch in one row and, in the next, a model that has no blocks. */
     private static final class Forests implements PredictionOwnForests {
         final ConfiguredFeature<?, ?> selector = own(), birch = own(), missing = own();
@@ -76,6 +84,10 @@ class PredictionOwnForestsTest {
         }, NoneFeatureConfiguration.INSTANCE);
         /** The generator does not know its rivers at the moment. */
         boolean riversUnknown;
+        /** Pages whose rivers are not in memory. A dropped one is back after a wait if it was asked for, an undecided one is not. */
+        final Set<Page> dropped = new HashSet<>(), asked = new HashSet<>(), undecided = new HashSet<>();
+        /** The only page with trees, null for trees everywhere. */
+        Page only;
         /** Whether the generator changes the ground after its surface rules, how often it was asked for that, and biomes looked up. */
         boolean finishesSoil = true;
         int soils, biomes;
@@ -86,6 +98,7 @@ class PredictionOwnForestsTest {
         @Override public OptionalDouble mean(PlacementModifier modifier) { return modifier instanceof Spread ? OptionalDouble.of(4) : OptionalDouble.empty(); }
         @Override public List<BlockPos> places(PlacementModifier modifier, BlockPos origin) {
             if (!(modifier instanceof Spread)) return null;
+            if (only != null && !only.equals(Page.at(origin.getX(), origin.getZ()))) return List.of();
             var result = new ArrayList<BlockPos>();
             for (int dx = 0; dx < 16; dx += EVERY) for (int dz = 0; dz < 16; dz += EVERY) result.add(new BlockPos(origin.getX() + dx, 0, origin.getZ() + dz));
             return result;
@@ -102,6 +115,12 @@ class PredictionOwnForestsTest {
         }
         @Override public int grow(ConfiguredFeature<?, ?> tree, WorldGenLevel level, RandomSource random, BlockPos pos) {
             return level.getBlockState(pos.below()).is(BlockTags.DIRT) ? 0 : -1;
+        }
+        void readRivers(int x, int z) {
+            var page = Page.at(x, z);
+            if (dropped.contains(page)) asked.add(page);
+            else if (!undecided.contains(page)) return;
+            throw PredictionWorkDeferred.awaiting(0);
         }
     }
 
@@ -130,12 +149,15 @@ class PredictionOwnForestsTest {
             @Override Holder<Biome> noiseBiome(int x, int y, int z) {
                 forests.biomes++;
                 if (forests.grassAsks && forests.biomeFails) throw new PredictionBiomeCache.LookupFailure(x, y, z, new IllegalStateException("not now"));
+                forests.readRivers(x << 2, z << 2);
                 return forest;
             }
+            @Override boolean supportsLodGrid() { return true; }
             @Override ClientColumnSample sampleDisplay(int x, int z) { throw new AssertionError("terrain read for a tree"); }
             @Override PredictionOwnForests ownForests() { return forests; }
             @Override WaterColumn previewWater(int x, int z, int groundY, int fluidY) {
                 if (forests.riversUnknown) throw PredictionWorkDeferred.awaiting(0);
+                forests.readRivers(x, z);
                 return x == riverX ? new WaterColumn(GROUND - 3, GROUND) : null;
             }
             @Override boolean finishesSoil() { return forests.finishesSoil; }
@@ -245,6 +267,81 @@ class PredictionOwnForestsTest {
             }
         }
         return roots;
+    }
+
+    private static final int WOODS_X = -45 * 512, WOODS_Z = 13 * 512, REGION = 256 * 256;
+    /** The woods fill the south-eastern quarter of their page, and trees of the pages around reach in. */
+    private static final Page WOODS = Page.at(WOODS_X, WOODS_Z);
+    private static final List<Page> AROUND = List.of(new Page(WOODS.x + 1, WOODS.z), new Page(WOODS.x, WOODS.z + 1), new Page(WOODS.x + 1, WOODS.z + 1));
+
+    /** The finished woods, and how many regions were planted and waits taken until then. */
+    private record Planted(int regions, int waits, List<PredictionVoxySource.Box> plants) { }
+
+    /** Region by region as the tile manager does it, which starts again after every wait. */
+    private static Planted plant(Forests forests, int step) {
+        int axis = 512 / step;
+        var columns = new PredictionVoxySource.Column[axis * axis];
+        Arrays.fill(columns, new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64, GROUND, Blocks.GRASS_BLOCK.defaultBlockState())), "test:forest"));
+        var tile = new PredictionVoxySource.Tile(new PredictionTileManager.PredictionTileKey(Level.OVERWORLD, WOODS_X / 512, WOODS_Z / 512, 3),
+                WOODS_X, WOODS_Z, 512, axis, step, columns, List.of(), 1024);
+        var ground = new ClientColumnSample[(axis + 1) * (axis + 1)];
+        Arrays.fill(ground, PredictionVoxelFixtures.sample(GROUND));
+        var service = new PredictionFarDecorations(catalog(forests, spread(forests), Integer.MIN_VALUE, Integer.MIN_VALUE).sampler);
+        var version = new PredictionFarDecorations.PreviewVersion(1, 2, 3, 4);
+        PredictionFarDecorations.PreviewState parked = null;
+        int regions = 0, waits = 0;
+        while (true) {
+            try {
+                var part = service.previewRegion(tile, ground, null, true, chunk -> false, () -> true, version, parked, REGION, Long.MAX_VALUE);
+                assertEquals(REGION, part.area());
+                regions++;
+                if (part.tile() != null) return new Planted(regions, waits, part.tile().features());
+                parked = part.next();
+            } catch (PredictionWorkDeferred waiting) {
+                if (!forests.dropped.removeAll(forests.asked)) throw waiting;
+                waits++;
+                parked = null;
+            }
+        }
+    }
+
+    /** A wait costs a tile everything it has planted. So it asks for the rivers of all pages in reach before the first region. */
+    @Test void aTileWaitsOnceForTheRiversOfEveryPageItReaches() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        var cost = new TreeMap<Integer, String>();
+        for (int step : new int[]{16, 64}) {
+            var forests = new Forests();
+            var expected = plant(forests, step);
+            assertFalse(expected.plants.isEmpty());
+            forests.dropped.add(WOODS);
+            forests.dropped.addAll(AROUND);
+            var planted = plant(forests, step);
+            assertEquals(expected.plants, planted.plants);
+            cost.put(step, planted.regions + " regions planted, waits " + planted.waits);
+        }
+        assertEquals("{16=4 regions planted, waits 1, 64=4 regions planted, waits 1}", cost.toString());
+    }
+
+    /** The rivers of a large landmass take minutes. What the trees of a tile do not need, the tile must not wait for. */
+    @Test void aTileDoesNotWaitForRiversThatItsTreesDoNotNeed() {
+        TerrainPredictionFixtures.bootstrap();
+        FarVanillaTags.bootstrap();
+        // The biomes of a near tile are in its samples. Only trees between the samples ask for rivers, and around it there are none.
+        var near = new Forests();
+        near.only = WOODS;
+        var expected = plant(near, 16);
+        assertFalse(expected.plants.isEmpty());
+        near.undecided.addAll(AROUND);
+        assertEquals(expected, plant(near, 16));
+        // A coarse tile needs the generator's biome of every chunk it plants. The next pages are out of the plants' range.
+        try (var range = new PredictionDecorationRange(true, 256, WOODS_X, WOODS_Z).enter()) {
+            var coarse = new Forests();
+            expected = plant(coarse, 64);
+            assertFalse(expected.plants.isEmpty());
+            coarse.undecided.addAll(AROUND);
+            assertEquals(expected, plant(coarse, 64));
+        }
     }
 
     @Test void aForestThatCannotBeReplayedStaysOut() {

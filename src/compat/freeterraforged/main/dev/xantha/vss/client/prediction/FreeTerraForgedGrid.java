@@ -7,7 +7,7 @@ import java.util.function.BooleanSupplier;
 /** Visit complete 64-block filtered regions without allocating a map or boxed point lists. */
 final class FreeTerraForgedGrid {
     /** RTF is asked for its hydrology, and keeps it, in squares of this size. */
-    private static final int INPUT_SQUARE_BLOCKS = 1024;
+    static final int INPUT_SQUARE_BLOCKS = 1024;
     /** A coarser grid has so few points in a region that finding out about each region would read most of the grid. */
     private static final int REGION_STEP_BLOCKS = 16;
 

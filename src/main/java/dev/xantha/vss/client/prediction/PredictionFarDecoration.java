@@ -877,6 +877,8 @@ final class PredictionFarDecoration {
 
     PredictionFarProjection.Levels levels;
     private PredictionFarProjection.Regions regions;
+    /** A tree this far outside a tile can still reach into it: 24 blocks of template, and 2 from its grid cell to where it stands. */
+    private static final int TREE_BORDER_BLOCKS = 26;
 
     Result generateRegion(PredictionFarProjection.Regions work) {
         regions = work;
@@ -902,6 +904,7 @@ final class PredictionFarDecoration {
                             boolean auditSites, boolean meshLevels) {
         reset();
         levels = null;
+        if (previewGround != null && forests != null && (regions == null || regions.cursor == 0)) askForRivers(bx, bz, span);
         var previewSites=previewGround!=null && !previewGround.residentOnly() && !auditSites ? new SelectionBuffer() : null;
         var projection = coarse && reuseProjection && PredictionFarProjection.aligned(bx, bz, span, step)
                 ? projections.new Build(bx, bz, span, step, displayGround, captured, this::checkCurrent) : null;
@@ -909,8 +912,8 @@ final class PredictionFarDecoration {
         var coarseVoxels=coarse && projection == null?new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Votes>():null;
         var sites=new ArrayList<Anchor>();
         // Fixed 5-block world grid, including template radius on all sides. Coordinates never depend on target LOD.
-        int minX=Math.floorDiv(bx-26,5),maxX=Math.floorDiv(bx+span+25,5);
-        int minZ=Math.floorDiv(bz-26,5),maxZ=Math.floorDiv(bz+span+25,5);
+        int minX=Math.floorDiv(bx-TREE_BORDER_BLOCKS,5),maxX=Math.floorDiv(bx+span+TREE_BORDER_BLOCKS-1,5);
+        int minZ=Math.floorDiv(bz-TREE_BORDER_BLOCKS,5),maxZ=Math.floorDiv(bz+span+TREE_BORDER_BLOCKS-1,5);
         int firstPageX = Math.floorDiv(minX,8);
         var strip = new SelectionPage[Math.floorDiv(maxX,8)-firstPageX+1];
         int stripZ = Integer.MIN_VALUE;
@@ -1026,6 +1029,28 @@ final class PredictionFarDecoration {
                 : coarse ? packVotes(coarseVoxels, span, step, bx, bz) : boxes.build();
         if (projection != null) emitted = projection.emitted;
         return new Result(projected,List.copyOf(sites));
+    }
+
+    /**
+     * Rivers that the generator has dropped from memory put the tile off, which undoes every region planted before. So the
+     * generator is asked for all squares where trees of this tile can stand before the first region, and brings them back together.
+     */
+    private void askForRivers(int bx, int bz, int span) {
+        int side = FreeTerraForgedGrid.INPUT_SQUARE_BLOCKS;
+        PredictionWorkDeferred deferred = null;
+        for (int pz = Math.floorDiv(bz - TREE_BORDER_BLOCKS, side) * side; pz < bz + span + TREE_BORDER_BLOCKS; pz += side)
+            for (int px = Math.floorDiv(bx - TREE_BORDER_BLOCKS, side) * side; px < bx + span + TREE_BORDER_BLOCKS; px += side) {
+                int x = Math.clamp(bx, px, px + side - 1), z = Math.clamp(bz, pz, pz + side - 1);
+                try {
+                    context.previewWater(x, z, Integer.MIN_VALUE, Integer.MIN_VALUE);
+                } catch (PredictionWorkDeferred waiting) {
+                    // Planting that asks the generator for its biomes reads this chunk too, and would stop there. A tile that has its
+                    // biomes in its samples starts at once: only a tree can still need the answer, and then puts the tile off itself.
+                    boolean needed = !previewGround.residentOnly() && PredictionDecorationRange.placementPoint(x, z) && !isCaptured(x, z);
+                    if (needed && (deferred == null || waiting.waitedNanos < deferred.waitedNanos)) deferred = waiting;
+                }
+            }
+        if (deferred != null) throw deferred;
     }
 
     static int solidTop(PredictionVoxySource.Column column) {
