@@ -101,7 +101,13 @@ class PredictionParentLodIntegrationTest {
             var ready=(Map<PredictionTileKey,PredictionTile>)field("ready").get(manager);
             var dirty=(Set<PredictionTileKey>)field("dirtyTiles").get(manager);
             var epochs=(Map<PredictionTileKey,Long>)field("captureEpochs").get(manager);
-            for(var child:PredictionParentLodTest.children(parent).keySet())build(manager,child);
+            // A missing tile waits for its parent, so an older parent is resident before the children.
+            ready.put(parent,PredictionParentLodTest.tile(parent,10,64));
+            coverage("desire",PredictionTileManager.class,PredictionTileKey.class,boolean.class).invoke(null,manager,parent,false);
+            for(var child:PredictionParentLodTest.children(parent).keySet()) {
+                build(manager,child);
+                assertNotNull(ready.get(child));
+            }
             build(manager,parent);
             assertNotNull(ready.get(parent).data().parentLod);
             assertEquals(64,ready.get(parent).depthBound().maxY());
