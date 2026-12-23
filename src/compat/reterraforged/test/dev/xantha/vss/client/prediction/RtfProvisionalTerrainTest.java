@@ -153,35 +153,41 @@ class RtfProvisionalTerrainTest {
             assertEquals(provisionalFirst, afterNormal, "the provisional terrain after the world's sampler read the same columns");
 
             int different = 0;
-            Object tiles = part(dryContext, "cache");
-            var tile = tiles.getClass().getMethod("provideAtChunkIfPresent", int.class, int.class);
             for (int i = 0; i < normalFirst.size(); i++) {
                 if (!normalFirst.get(i).equals(provisionalFirst.get(i))) different++;
                 if (provisionalFirst.get(i) instanceof ClientColumnSample sample && sample.hasFluid()) assertEquals(SEA, sample.fluidY(), "water above the sea");
             }
             assertTrue(different > normalFirst.size() / 4, "the landscape changes the terrain: " + different + " of " + normalFirst.size());
-            for (int dx = -128; dx <= 128; dx += 16) for (int dz = -128; dz <= 128; dz += 16)
-                assertNull(tile.invoke(tiles, X0 + dx >> 4, Z0 + dz >> 4), "provisional terrain made a tile");
-            Object used = part(context, "cache");
-            assertNotNull(tile.invoke(used, X0 >> 4, Z0 >> 4), "the world's sampler reads tiles");
+            assertNull(hidden(part(dryContext, "cache"), "late"), "provisional terrain asked for a tile");
+            assertNotNull(tile(context, "provideAtChunkIfPresent"), "the world's sampler reads tiles");
+        }
+
+        /** RTF's tile at the origin of the scene, by one of the methods of its cache. */
+        private static Object tile(Object context, String method) throws Exception {
+            Object tiles = part(context, "cache");
+            return tiles.getClass().getMethod(method, int.class, int.class).invoke(tiles, X0 >> 4, Z0 >> 4);
+        }
+
+        private static Object hidden(Object owner, String field) throws Exception {
+            var hidden = owner.getClass().getDeclaredField(field);
+            hidden.setAccessible(true);
+            return hidden.get(owner);
         }
 
         private static boolean polling(ClientTerrainSampler sampler) throws Exception {
-            Object tiles = part(context(sampler), "cache");
-            var cache = tiles.getClass().getDeclaredField("cache");
-            cache.setAccessible(true);
-            var poll = cache.getType().getDeclaredField("poll");
-            poll.setAccessible(true);
-            return !((Future<?>) poll.get(cache.get(tiles))).isCancelled();
+            return !((Future<?>) hidden(hidden(part(context(sampler), "cache"), "cache"), "poll")).isCancelled();
         }
 
         static void release() throws Exception {
             var world = world(true);
             var sampler = world.open();
             var dry = provisional(sampler);
-            assertTrue(polling(sampler) && polling(dry));
+            assertTrue(polling(sampler));
+            assertFalse(polling(dry), "RTF looks after a cache of tiles that nobody reads");
+            assertNotNull(tile(context(dry), "provideAtChunk"), "a tile that is asked for all the same");
+            assertNull(tile(context(dry), "provideAtChunkIfPresent"), "that tile is not kept with others");
             PredictionResources.releaseSampler(new PredictionSurfaceTerrainSampler(sampler));
-            assertFalse(polling(sampler) || polling(dry), "RTF still polls a cache of a world that is gone");
+            assertFalse(polling(sampler), "RTF still polls a cache of a world that is gone");
             assertThrows(CancellationException.class, () -> dry.samplePreview(X0, Z0));
             assertThrows(CancellationException.class, sampler::provisional);
 

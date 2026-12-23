@@ -194,10 +194,21 @@ final class LegacyRtfRuntime {
         }
     }
 
-    /** A context of its own for the same world without its rivers and lakes. RTF shares the samples of a context between all threads. */
+    /**
+     * A context of its own for the same world without its rivers and lakes. RTF shares the samples of a context between all threads.
+     * Its previews read single columns and no tile, so RTF's store for 256 tiles is closed at once. It still answers then, holds on
+     * to one tile at most, and may be closed again with the context.
+     */
     private static Object dryContext(Class<?> context, Object preset, Object noises, int seed, int tileSize, int batchCount, boolean queue) {
         Object overlay = LegacyRtfDryOverlay.create(load(context.getClassLoader(), "world.worldgen.cell.fluvial.FluvialOverlay"));
-        return invoke(context, null, "makeBackground", preset, noises, seed, tileSize, batchCount, queue, overlay);
+        Object dry = invoke(context, null, "makeBackground", preset, noises, seed, tileSize, batchCount, queue, overlay);
+        try {
+            Object tiles = context.getField("cache").get(dry);
+            tiles.getClass().getMethod("close").invoke(tiles);
+        } catch (ReflectiveOperationException failure) {
+            VSSLogger.warn("RTF's tile cache for terrain without rivers stays open as long as its world: " + cause(failure));
+        }
+        return dry;
     }
 
     /** Whether the context was built {@link #WITHOUT_HYDROLOGY}. */
