@@ -151,20 +151,61 @@ class VoxyRealCoveragePersistenceTest {
         for (int x : sections) assertTrue(restores(repaired, x, image(x)));
     }
 
-    @Test void aProofThatCouldNotBeWrittenIsWrittenByTheNextSaveOfItsSection() throws Exception {
+    /** Regions are written in the order in which they were last used. */
+    void awaitWriting(Path file) throws Exception {
+        for (long end = System.nanoTime() + 10_000_000_000L; !Files.exists(file) && System.nanoTime() < end;) Thread.sleep(5);
+        assertTrue(Files.exists(file));
+    }
+
+    @Test void aProofThatCouldNotBeWrittenIsWrittenAlongWithTheNextOnes() throws Exception {
         Session source = observedSession("blocked");
         save(source, 8, image(1));
-        VoxyStorageRun.flushed(source.storage);
-        Path blocked = Files.createDirectory(journal().resolveSibling("0_0_0_0.bin"));
+        for (long end = System.nanoTime() + 10_000_000_000L; directory.toFile().list().length == 0 && System.nanoTime() < end;) Thread.sleep(5);
+        Path folder; try (var folders = Files.list(directory)) { folder = folders.findFirst().orElseThrow(); }
+        Path blocked = Files.createDirectory(folder.resolve("0_0_0_0.bin"));
         save(source, 0, image(1));
         save(source, 16, image(1));
-        VoxyStorageRun.flushed(source.storage);
+        awaitWriting(folder.resolve("0_2_0_0.bin"));
         Files.delete(blocked);
-        assertTrue(restores(session("blocked"), 16, image(1)));
-        assertFalse(restores(session("blocked"), 0, image(1)));
+        save(source, 24, image(1));
+        awaitWriting(folder.resolve("0_3_0_0.bin"));
+        assertTrue(restores(session("blocked"), 0, image(1)));
+        VoxyStorageRun.flushed(source.storage);
+        Session reopened = session("blocked");
+        for (int x : List.of(0, 8, 16, 24)) assertTrue(restores(reopened, x, image(1)));
+    }
+
+    @Test void aRunIsNotRecordedAsClosedWhileProofsCannotBeWritten() throws Exception {
+        Session source = observedSession("unwritten");
+        VoxyStorageRun.opened(source.storage);
+        VoxyStorageRun run = VoxyStorageRun.current();
+        assertNotEquals(0L, run.id());
+        save(source, 8, image(1));
+        VoxyRealCoveragePersistence.finishWriting(source.storage);
+        Path blocked = Files.createDirectory(journal().resolveSibling("0_0_0_0.bin"));
         save(source, 0, image(1));
         VoxyStorageRun.flushed(source.storage);
-        assertTrue(restores(session("blocked"), 0, image(1)));
+        assertFalse(run.closed(), "the next game start has to ask for these columns again");
+        Files.delete(blocked);
+        Session reopened = session("unwritten");
+        assertTrue(restores(reopened, 8, image(1)));
+        assertFalse(restores(reopened, 0, image(1)));
+    }
+
+    @Test void aFileWithADamagedHeaderStartsOver() throws Exception {
+        Session source = session("power-cut");
+        save(source, 0, image(1));
+        save(source, 2, image(2)); // in the same file
+        Path file = journal();
+        byte[] damaged = Files.readAllBytes(file);
+        Arrays.fill(damaged, 0, 40, (byte) 0);
+        Files.write(file, damaged);
+        Session reopened = session("power-cut");
+        assertFalse(restores(reopened, 0, image(1)));
+        save(reopened, 0, image(1));
+        Session repaired = session("power-cut");
+        assertTrue(restores(repaired, 0, image(1)));
+        assertFalse(restores(repaired, 2, image(2)));
     }
 
     @Test void firstSavedProofRemovesOnlyThisWorldsLossyFolder() throws Exception {

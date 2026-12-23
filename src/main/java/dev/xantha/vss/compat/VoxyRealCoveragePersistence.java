@@ -21,6 +21,7 @@ public final class VoxyRealCoveragePersistence {
     private static final Map<Object, Binding> ENGINES = new WeakHashMap<>();
     private static final Map<Object, Batch> BATCHES = new WeakHashMap<>();
     private static volatile long generation;
+    private static volatile boolean damageReported;
     private static final ClassValue<Map<String, Field>> FIELDS = new ClassValue<>() {
         @Override protected Map<String, Field> computeValue(Class<?> type) {
             Map<String, Field> fields = new HashMap<>();
@@ -36,6 +37,8 @@ public final class VoxyRealCoveragePersistence {
     private static final ThreadLocal<Token> ACTIVE = new ThreadLocal<>();
     private static final long MAGIC = 0x5653535243500001L;
     private static final int MAX_RECORD = 8192, MAX_REGIONS = 16;
+    /** More regions than this are not kept in memory for another attempt after their write failed. */
+    private static final int MAX_FAILED_REGIONS = 256;
     /** Lets one write collect the records of many saves. A crash loses the proofs of at most this time and one write. */
     private static final long GATHER_MILLIS = 100;
     /** The only thread that changes journal files, so no lock is held during file access. */
@@ -78,11 +81,13 @@ public final class VoxyRealCoveragePersistence {
         }
     }
 
-    /** Called while Voxy closes this storage. Afterwards its journals hold every proof and none of their files is open. */
-    static void finishWriting(Object storage) {
+    /** Called while Voxy closes this storage. Nothing uses its journals afterwards; false if they lack any proof. */
+    static boolean finishWriting(Object storage) {
         State state;
         synchronized (STORAGES) { state = STORAGES.get(storage); }
-        if (state != null) state.finishWriting();
+        if (state == null || state.finishWriting()) return true;
+        state.giveUpUnwritten();
+        return false;
     }
 
     /** Identity keys are weak; state never retains its engine or storage. No disk access. */
@@ -384,6 +389,12 @@ public final class VoxyRealCoveragePersistence {
         }
     }
 
+    private static void reportDamage(Path file) {
+        if (damageReported) return;
+        damageReported = true;
+        VSSLogger.warn("VSS real coverage file " + file.getFileName() + " has a damaged header and starts over; others are not reported");
+    }
+
     private static String regionName(long key) {
         int lod = VoxySectionPosition.level(key), x = VoxySectionPosition.x(key);
         int y = VoxySectionPosition.y(key), z = VoxySectionPosition.z(key);
@@ -398,6 +409,7 @@ public final class VoxyRealCoveragePersistence {
         final boolean closeObserved;
         volatile boolean warned, lossyProofsHandled;
         private boolean writeScheduled;
+        private boolean proofsLost; // only the writer uses it
         State(Path directory, byte[] identity, boolean closeObserved) {
             this.directory = directory; this.identity = identity; this.closeObserved = closeObserved;
             Arrays.setAll(locks, ignored -> new ReentrantLock());
@@ -425,20 +437,25 @@ public final class VoxyRealCoveragePersistence {
             }
             WRITER.schedule(this::writeJournals, GATHER_MILLIS, TimeUnit.MILLISECONDS);
         }
-        /** Returns once every proof published before is written and its file closed. */
-        void finishWriting() {
-            try { CompletableFuture.runAsync(this::writeJournals, WRITER).join(); }
-            catch (RuntimeException failure) { warn(failure); }
+        /** Returns once the files are closed; false if any proof published before is not in them. */
+        boolean finishWriting() {
+            try { return CompletableFuture.supplyAsync(this::writeJournals, WRITER).join(); }
+            catch (RuntimeException failure) { warn(failure); return false; }
         }
-        private void writeJournals() {
+        synchronized void giveUpUnwritten() { regions.values().forEach(Region::giveUpUnwritten); }
+        /** What could not be written is tried again by the next call. */
+        private boolean writeJournals() {
             List<Region> changed;
             synchronized (this) {
                 writeScheduled = false;
                 changed = regions.values().stream().filter(Region::hasUnwritten).toList();
             }
-            changed.forEach(this::write);
+            List<Region> failed = changed.stream().filter(region -> !write(region)).toList();
+            if (failed.size() > MAX_FAILED_REGIONS) proofsLost = true;
+            if (proofsLost) failed.forEach(Region::giveUpUnwritten);
+            return !proofsLost && failed.isEmpty();
         }
-        private void write(Region region) {
+        private boolean write(Region region) {
             List<Proof> added = List.of();
             boolean written = false;
             try {
@@ -452,8 +469,9 @@ public final class VoxyRealCoveragePersistence {
             } catch (Throwable failure) { // the executor would hide it
                 warn(failure);
             } finally {
-                region.settle(written ? added : region.unwritten(), written);
+                if (written) region.settle(added);
             }
+            return written;
         }
         private void removeLossyProofs() {
             if (lossyProofsHandled) return;
@@ -491,10 +509,9 @@ public final class VoxyRealCoveragePersistence {
             Map<Long, Proof> stored = new HashMap<>();
             long length = 0; int count = 0;
             try (DataInputStream input = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
-                if (input.readLong() != MAGIC || !Arrays.equals(input.readNBytes(32), identity))
-                    throw new IOException("Coverage identity/header mismatch");
-                length = 40;
-                while (true) {
+                boolean usable = input.readLong() == MAGIC && Arrays.equals(input.readNBytes(32), identity);
+                if (usable) length = 40; else reportDamage(path);
+                while (usable) {
                     int size;
                     try { size = input.readInt(); } catch (EOFException end) { break; }
                     if (size <= 0 || size > MAX_RECORD) break;
@@ -507,7 +524,8 @@ public final class VoxyRealCoveragePersistence {
                     try { proof = decode(payload); } catch (IOException invalid) { break; }
                     stored.put(proof.key, proof); count++; length += size + 8L;
                 }
-            } catch (NoSuchFileException | EOFException unusable) { } // nothing saved yet, or an incomplete header to replace
+            } catch (NoSuchFileException | EOFException unusable) { } // nothing saved yet, or an incomplete header
+            // Without a usable header the next write starts the file again.
             synchronized (this) {
                 if (loaded) return;
                 for (Proof proof : stored.values()) {
@@ -524,13 +542,11 @@ public final class VoxyRealCoveragePersistence {
             if (proof.same(proofs.get(proof.key))) return;
             proofs.put(proof.key, proof); unwritten.put(proof.key, proof);
         }
-        /** A proof that could not be written is given up, as if its image had none. */
-        synchronized void settle(List<Proof> handled, boolean written) {
-            for (Proof proof : handled) {
-                if (unwritten.get(proof.key) == proof) unwritten.remove(proof.key);
-                if (!written && proofs.get(proof.key) == proof) proofs.remove(proof.key);
-            }
+        synchronized void settle(List<Proof> written) {
+            for (Proof proof : written) if (unwritten.get(proof.key) == proof) unwritten.remove(proof.key);
         }
+        /** As if the images of these proofs had none. */
+        synchronized void giveUpUnwritten() { proofs.keySet().removeAll(unwritten.keySet()); unwritten.clear(); }
         /** One write for all records. The next one starts at validLength again if this one fails halfway. */
         void append(List<Proof> added) throws IOException {
             if (added.isEmpty()) return;
