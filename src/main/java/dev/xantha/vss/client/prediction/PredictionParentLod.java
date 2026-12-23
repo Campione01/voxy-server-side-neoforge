@@ -34,6 +34,11 @@ final class PredictionParentLod {
             for (var source : sources) if (source.key().equals(key)) return true;
             return false;
         }
+        /** Whether what a child is built from has changed in this session, by a capture, an edit or its own children. */
+        boolean revised() {
+            for (var source : sources) if (source.captureEpoch() != 0) return true;
+            return false;
+        }
     }
     record Result(ClientColumnSample[] samples, Proof proof) { }
 

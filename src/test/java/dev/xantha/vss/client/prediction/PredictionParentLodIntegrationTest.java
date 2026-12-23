@@ -129,6 +129,12 @@ class PredictionParentLodIntegrationTest {
             build(manager,unchanged);
             assertTrue(dirty.isEmpty(),"nothing changed below, so the parent has nothing to do");
             assertEquals(epoch,epochs.get(parent));
+
+            // A parent from disk brings no proof. The captured child may have changed after it was saved.
+            ready.put(parent,PredictionParentLodTest.tile(parent,777,64));
+            dirty.add(unchanged);
+            build(manager,unchanged);
+            assertTrue(dirty.contains(parent));
         }
     }
 
