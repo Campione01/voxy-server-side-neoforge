@@ -22,7 +22,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
@@ -44,7 +43,6 @@ public final class LithostitchedBiomeSnapshot {
     private static final String PARAMETERS = ROOT + "impl.worldgen.biomeinjector.internal.ParameterMap";
     private static final int MAX_ROUTING_BYTES = 32 * 1024 * 1024;
     private static final Map<BiomeSource, JsonObject> CAPTURED = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final AtomicBoolean UNPREPARED = new AtomicBoolean();
 
     private LithostitchedBiomeSnapshot() { }
 
@@ -143,7 +141,8 @@ public final class LithostitchedBiomeSnapshot {
      * Lithostitched checks an injector's ranges one by one for every biome lookup until one fails, and keeps each density
      * function's value for the lookup under the function itself, which hashes its whole tree. Here the climate ranges move
      * to the front and equal functions become one object with its own identity; what the injectors answer stays the same.
-     * Only for injectors decoded above, before anything else can see them. Without the expected shape they stay as they are.
+     * Only for injectors decoded above, before anything else can see them. Without the expected shape they stay as they are,
+     * and each restored biome source logs it.
      */
     static void prepareParameters(Collection<?> injectors) {
         record Prepared(Field field, Object owner, Map<Either<?, DensityFunction>, Object> ranges) { }
@@ -170,8 +169,7 @@ public final class LithostitchedBiomeSnapshot {
             }
             for (var change : prepared) change.field().set(change.owner(), change.ranges());
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unknown) {
-            if (UNPREPARED.compareAndSet(false, true))
-                VSSLogger.warn("Prediction does not know the shape of Lithostitched's biome parameters; its biome lookups cost more", unknown);
+            VSSLogger.warn("Prediction does not know the shape of Lithostitched's biome parameters; its biome lookups cost more", unknown);
         }
     }
 

@@ -1,11 +1,15 @@
 package dev.xantha.vss.client.prediction;
 
+import com.mojang.serialization.MapCodec;
+import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -25,6 +29,9 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     private final LegacyRtfFeatureGuard featureGuard;
     /** Null where the generator has no forests of its own for distant planting. */
     private final LegacyRtfForests forests;
+    /** Null where the temperature alone decides the ice on the generator's own water. */
+    private final LegacyRtfIce ownIce;
+    private final BiomeManager blockBiomes = new BiomeManager(this::noiseBiome, BiomeManager.obfuscateSeed(profile().seed()));
     private final FreeTerraForgedSurfaceRules previewRules;
     private final FreeTerraForgedSamples exactSamples = new FreeTerraForgedSamples(32768);
     // Neighbouring tiles and their refinement grids revisit these small, surface-only samples.
@@ -57,6 +64,8 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             forests = context == null ? null : LegacyRtfForests.of(this, context);
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
+            ownIce = context == null ? null : LegacyRtfIce.of(context, water);
+            if (context != null) api.biomeSource(randomState, new StoredBiomes());
             dev.xantha.vss.common.VSSLogger.info("VSS FreeTerraForged adapter ready: dimension="
                     + profile.dimension() + ", filteredTerrain=" + (cells != null)
                     + ", storage=" + (cells == null ? "inactive" : cells.tiled() ? "tile" : "chunk"));
@@ -67,6 +76,14 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
 
     private Object prepare(int blockX, int blockZ) {
         return cells == null || FreeTerraForgedDensity.coarse() ? null : cells.cellAt(blockX, blockZ);
+    }
+
+    /** The biomes the biome stage stores. RTF reads them around the chunk whose water it places, to decide its ice. */
+    private final class StoredBiomes extends BiomeSource {
+        @Override protected MapCodec<? extends BiomeSource> codec() { return MapCodec.unit(this); }
+        @Override protected Stream<Holder<Biome>> collectPossibleBiomes() { return biomeSourceContext().possibleBiomes().stream(); }
+        /** RTF's climate reads every cell from its terrain tile. So does this sampler, which also remembers its answers. */
+        @Override public Holder<Biome> getNoiseBiome(int x, int y, int z, Climate.Sampler climate) { return noiseBiome(x, y, z); }
     }
 
     private synchronized FreeTerraForgedExterior exterior() {
@@ -148,7 +165,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
 
     @Override public ClientColumnSample samplePreview(int x, int z) {
         return previewSamples.get(x, z, () -> FreeTerraForgedDensity.coarse(true, () -> previewRules == null
-                ? super.samplePreview(x,z) : previewRules.preview(() -> super.samplePreview(x,z))));
+                ? withOwnIce(super.samplePreview(x,z), x, z) : previewRules.preview(() -> super.samplePreview(x,z))));
     }
 
     @Override boolean supportsLodGrid() { return true; }
@@ -210,6 +227,24 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
 
     @Override PredictionOwnForests ownForests() { return forests; }
 
+    @Override boolean decidesIce(int blockX, int blockZ) {
+        Object cell = ownIce == null ? null : prepare(blockX, blockZ);
+        return cell != null && ownIce.decides(cell);
+    }
+
+    /** A resolved sample has ice wherever the temperature allows it. On RTF's own water RTF's rule has the last word. */
+    private ClientColumnSample withOwnIce(ClientColumnSample sample, int x, int z) {
+        if (ownIce == null || !sample.ice()) return sample;
+        boolean coarse = FreeTerraForgedDensity.coarse();
+        if (coarse && previewCells == null) return sample;
+        var top = new BlockPos(x, sample.fluidY() - 1, z);
+        var exposed = coarse ? previewBiome(x, sample.fluidY(), z) : blockBiomes.getBiome(top.above());
+        // The cell last: RTF clears it once its tile leaves the cache, and the biome's own cells can push it out.
+        Object cell = coarse ? previewCells.cellAt(x, z) : prepare(x, z);
+        return cell != null && ownIce.keepsLiquid(cell, exposed.value(), top)
+                ? sample.withFlags(sample.flags() & ~(ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE)) : sample;
+    }
+
     private synchronized LegacyRtfErosion erosion() {
         if (!erosionBound) {
             // Without cells the generator is not RTF's: the feature is in the biome lists of every dimension.
@@ -248,7 +283,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             catch (Throwable failure) { throw new IllegalStateException("FreeTerraForged surface water sampling failed", failure); }
         }
         long started = System.nanoTime();
-        try { return super.resolveSurface(sample, x, z, terrain); }
+        try { return withOwnIce(super.resolveSurface(sample, x, z, terrain), x, z); }
         finally { surfaceRuleNanos.add(System.nanoTime() - started); }
     }
 

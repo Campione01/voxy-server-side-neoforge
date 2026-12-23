@@ -11,6 +11,7 @@ import dev.xantha.vss.common.worldgen.DensityFunctionSnapshot;
 import dev.xantha.vss.common.worldgen.DensityFunctionReferences;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
+import dev.xantha.vss.common.worldgen.LegacyRtfHydrology;
 import dev.xantha.vss.common.worldgen.WorldgenRegistryDependencies;
 import dev.xantha.vss.common.worldgen.WorldgenSectionCache;
 import dev.xantha.vss.common.worldgen.GeneratorTerrainCapabilities;
@@ -669,6 +670,22 @@ final class WorldgenCodecSnapshot {
             return exceedsHeadroom(encoded) ? unavailableSnapshot("TerraBlender End routing exceeds snapshot budget") : encoded;
         } catch (java.io.IOException failure) {
             throw new IllegalStateException("Cannot append server biome routing", failure);
+        }
+    }
+
+    /** keptOut: ReTerraForged generates this level without the Overworld's REALISTIC rivers, which only the server can tell. */
+    static Encoded withLegacyRtfHydrology(Encoded generator, boolean keptOut) {
+        if (!keptOut || generator.bytes().length == 0) return generator;
+        try {
+            byte[] raw = LodByteCompression.decompress(generator.bytes(), generator.compression(), generator.rawSize(),
+                    dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
+            JsonObject root = com.google.gson.JsonParser.parseString(new String(raw,
+                    java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+            root.addProperty(LegacyRtfHydrology.FIELD, true);
+            Encoded encoded = compress(root);
+            return exceedsHeadroom(encoded) ? unavailableSnapshot("ReTerraForged hydrology metadata exceeds snapshot budget") : encoded;
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Cannot append ReTerraForged's hydrology", failure);
         }
     }
 

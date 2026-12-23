@@ -1040,8 +1040,10 @@ public final class PredictionTileManager implements AutoCloseable {
     private long heldSinceNanos;
 
     private boolean outerFull(PredictionTileKey key) {
+        // The player is looking straight at a telescope target, so it never waits for coverage.
         if (!unifiedVoxy || key.lod()!=4 || layout.levelCount()<=4
-                || PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)<2048D*2048)
+                || PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ)<2048D*2048
+                || PredictionWorkOrder.scoped(key,layout,buildFocus))
             return false;
         var tile=ready.get(key);
         return tile!=null && !tile.scopeOnly() && tile.cellAxis()<layout.cellAxis(4)
@@ -1087,14 +1089,15 @@ public final class PredictionTileManager implements AutoCloseable {
         return null;
     }
 
+    // Like the other reserved turns, holes and held grids do not go ahead of a telescope view.
     private Admission outerCoverageHole(int cx, int cz, long until) {
-        return outerUpgrades.isEmpty() || outerOpen(outerUpgrades.getFirst()) ? Admission.DEFERRED
-                : uncoveredBeforeWide(cx,cz,until);
+        return buildFocus!=null || outerUpgrades.isEmpty() || outerOpen(outerUpgrades.getFirst())
+                ? Admission.DEFERRED : uncoveredBeforeWide(cx,cz,until);
     }
 
     private Admission repayOuter(int cx, int cz, long until) {
-        if (outerUpgrades.isEmpty() || !outerOpen(outerUpgrades.getFirst()) || System.nanoTime()>=until
-                || startupCacheActive()) return Admission.DEFERRED;
+        if (buildFocus!=null || outerUpgrades.isEmpty() || !outerOpen(outerUpgrades.getFirst())
+                || System.nanoTime()>=until || startupCacheActive()) return Admission.DEFERRED;
         var head=firstOuter();
         if (head==null || !retryReady(head) || captureHandoff.blocked(head)
                 || deferBackground(head,false) || waits.blocked(head,Stage.TERRAIN)) return Admission.DEFERRED;
@@ -3007,7 +3010,6 @@ public final class PredictionTileManager implements AutoCloseable {
      */
     private final Map<PredictionTileKey, Long> failedAt = tileStates.values(1);
     private final Map<PredictionTileKey, Long> deferredUntil = tileStates.values(2);
-    private static final long CONTENTION_RETRY_NANOS = 100_000_000L;
     /** Avoid repeatedly starting workers that cannot acquire the shared CPU budget. */
     // The bounded admission queue already limits repeated worker starts. Keep
     // the retry delay to one planner tick so initial coverage does not lose
@@ -3098,6 +3100,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final java.util.concurrent.atomic.LongAdder publishedTileCount = new java.util.concurrent.atomic.LongAdder();
     private final AtomicLong failedTiles = new AtomicLong();
     private final AtomicLong contentionDeferrals = new AtomicLong();
+    private final AtomicLong inputDeferrals = new AtomicLong();
     private final AtomicLong captureCancelledBuilds = new AtomicLong();
     private final AtomicLong ignoredCaptureInvalidations = new AtomicLong();
     private final PredictionCaptureRefresh captureRefresh = new PredictionCaptureRefresh();
@@ -4043,6 +4046,9 @@ public final class PredictionTileManager implements AutoCloseable {
                 refillGeneration = false;
                 refillScope(cx, cz);
                 if (unifiedVoxy) serviceGenerationWork(cx, cz, until);
+                // In the game the next tick continues a pass that ran out of time. Without a client
+                // there is no tick, and with no job running nothing else would wake the scheduler.
+                if (standalone && pending.isEmpty() && System.nanoTime() >= until) refillGeneration = true;
             }
         } finally {
             admissionBatch = false;
@@ -4547,9 +4553,13 @@ public final class PredictionTileManager implements AutoCloseable {
             sameDisplay = sameTerrain && canonical == observed.data().voxyTile;
             if (timing!=null) timing.startPhase();
             var prepared = canonical;
+            boolean snowLater = restoring;
             if (!sameDisplay && !restoring) {
                 try (var scope = new PredictionSnowCover.Scope(current)) {
                     prepared = PredictionSnowCover.preview(canonical, tile.samples(), sampler);
+                } catch (PredictionWorkDeferred deferred) {
+                    // The terrain itself is complete. Publish it, and let the snow worker add its cover.
+                    snowLater = true;
                 }
             }
             if (timing!=null) timing.endSnow();
@@ -4574,7 +4584,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (watch!=null && !surface) watch.published(watch.terrainPublished);
                 if (turn!=null) canopyWork.published(turn.ring);
                 if (!sameDisplay) {
-                    if (restoring) restoredSnow.add(tile.key());
+                    if (snowLater) restoredSnow.add(tile.key());
                     else restoredSnow.remove(tile.key());
                 }
                 lifecycle(observed==null?"publish":"replace", restoring ? stored || surface ? "restore" : "restore-terrain"
@@ -5450,6 +5460,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ",captureRefreshDeferrals=" + captureRefreshDeferrals.sum()
                 + ",ignoredCaptureInvalidations=" + ignoredCaptureInvalidations.get()
                 + ",contentionDeferrals=" + contentionDeferrals.get()
+                + ",inputDeferrals=" + inputDeferrals.get()
                 + ",deferred=" + deferredUntil.size()
                 + ",active=" + activeSurfaceBuilds.get() + "," + (vegetation == null ? "vegetation=uninitialized" : vegetation.diagnostics())
                 + "," + (farDecorations==null ? "farDecoration=uninitialized" : farDecorations.diagnostics())
@@ -5695,11 +5706,13 @@ public final class PredictionTileManager implements AutoCloseable {
                         pendingCaptureBytes -= captureBytes(current);
                         captureRetryAfter.remove(captureKey);
                     }
+                } catch (PredictionWorkDeferred deferred) {
+                    retryCapture(captureKey, version, deferred.retryNanos);
                 } catch (java.util.concurrent.CancellationException failure) {
-                    retryCapture(captureKey, version);
+                    retryCapture(captureKey, version, CAPTURE_RETRY_NANOS);
                     if (Thread.currentThread().isInterrupted()) return;
                 } catch (RuntimeException failure) {
-                    retryCapture(captureKey, version);
+                    retryCapture(captureKey, version, CAPTURE_RETRY_NANOS);
                     dev.xantha.vss.common.VSSLogger.warn("VSS real-terrain capture failed; retrying retained snapshot", failure);
                 } finally {
                     synchronized (this) {
@@ -5717,9 +5730,11 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
-    private synchronized void retryCapture(long key, long version) {
+    private static final long CAPTURE_RETRY_NANOS = 1_000_000_000L;
+
+    private synchronized void retryCapture(long key, long version, long delayNanos) {
         if (closed || version != captureVersions.getOrDefault(key, -1L)) return;
-        captureRetryAfter.put(key, System.nanoTime() + 1_000_000_000L);
+        captureRetryAfter.put(key, System.nanoTime() + delayNanos);
     }
 
     boolean acceptsLocalCapture() {
@@ -6997,8 +7012,10 @@ public final class PredictionTileManager implements AutoCloseable {
         if (surface && !decorationAllowed(key)) return Admission.DEFERRED;
         if (surface && !cacheOnly && key.equals(secondOwner) && !key.equals(secondRequest) && !pending.contains(key)) {
             // Other lanes must not install a refusal that hides the reserved continuation.
-            // Below the coverage gate admitSecond never resumes it, so ordinary rotation gets it back.
-            if (key.equals(reclaimAdmissionTarget) || !firstMedium(key) || !coverageEstablished()) secondOwner=null;
+            // Below the coverage gate or during a telescope view admitSecond never resumes it,
+            // so ordinary rotation gets it back.
+            if (key.equals(reclaimAdmissionTarget) || !firstMedium(key) || !coverageEstablished()
+                    || buildFocus!=null) secondOwner=null;
             else return Admission.DEFERRED;
         }
         Stage stage = cacheOnly ? (surface ? Stage.SURFACE_CACHE : Stage.CACHE)
@@ -7864,19 +7881,18 @@ public final class PredictionTileManager implements AutoCloseable {
             } catch (PredictionGridWait wait) {
                 // Save progress only for the original demand. The usual finally releases CPU,
                 // build memory and pending flags; the producer is never cancelled by a follower.
-                if (resumableGrid != null && navigation == navigationGeneration && !dirtyTiles.contains(key)
-                        && captureCurrent(key, captureEpoch, revision)) {
-                    suspendedSamples.keep(key, resumeIdentity, resumableGrid, seedSamples, pendingSeeds, false);
+                if (keepWaitingGrid(key, resumeIdentity, resumableGrid, seedSamples, pendingSeeds,
+                        captureEpoch, revision, navigation))
                     gridWaits.defer(key, wait.ready, System.nanoTime(), captureEpoch, revision, navigation);
-                    if (navigation != navigationGeneration || !captureContentCurrent(key, captureEpoch, revision)
-                            || dirtyTiles.contains(key) || voxyOwnedTiles.contains(key)) suspendedSamples.discard(key);
-                }
             } catch (PredictionWorkDeferred deferred) {
-                detailEvent(key,"contention");contentionDeferrals.incrementAndGet();
+                detailEvent(key,deferred.input ? "input" : "contention");
+                (deferred.input ? inputDeferrals : contentionDeferrals).incrementAndGet();
+                keepWaitingGrid(key, resumeIdentity, resumableGrid, seedSamples, pendingSeeds,
+                        captureEpoch, revision, navigation);
                 // The owning chunk build will populate the shared cache. Give
                 // this worker back to other terrain instead of parking it.
                 if (!closed && !paused && revision == meshRevision.get() && effectivelyDesired(key))
-                    deferredUntil.put(key, System.nanoTime() + CONTENTION_RETRY_NANOS);
+                    deferredUntil.put(key, System.nanoTime() + deferred.retryNanos);
             } catch (java.util.concurrent.CancellationException cancelled) {
                 // Lifecycle cancellation is immediately retryable after resume.
                 // A backend declining a still-current tile needs backoff so it
@@ -8223,6 +8239,18 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         return samples;
+    }
+
+    /** Keeps the finished points of a grid that waits for another producer. False when the demand they were made for is gone. */
+    private boolean keepWaitingGrid(PredictionTileKey key, PredictionSuspendedSamples.Identity identity,
+                                    ClientColumnSample[] grid, int seeds, int pendingSeeds,
+                                    long captureEpoch, long revision, long navigation) {
+        if (grid == null || navigation != navigationGeneration || dirtyTiles.contains(key)
+                || !captureCurrent(key, captureEpoch, revision)) return false;
+        suspendedSamples.keep(key, identity, grid, seeds, pendingSeeds, false);
+        if (navigation != navigationGeneration || !captureContentCurrent(key, captureEpoch, revision)
+                || dirtyTiles.contains(key) || voxyOwnedTiles.contains(key)) suspendedSamples.discard(key);
+        return true;
     }
 
     private static boolean strictDisplaySampling() {

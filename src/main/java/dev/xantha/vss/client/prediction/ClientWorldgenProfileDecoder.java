@@ -374,7 +374,8 @@ final class ClientWorldgenProfileDecoder {
         AutoCloseable owner = (Object) generator instanceof AutoCloseable closeable ? closeable : null;
         try {
             RandomState randomState = FreeTerraForgedCompat.create(freeTerraForged && !epochBased,
-                    profile.levelKey().equals(Level.OVERWORLD), registries.access(),
+                    profile.levelKey().equals(Level.OVERWORLD),
+                    LegacyRtfRuntime.registries(generatorRoot, registries.access(), profile.dimension()),
                     generatorRoot.has("vss_freeterraforged_variant")
                             ? generatorRoot.get("vss_freeterraforged_variant").getAsString() : null,
                     settings, generatorRoot.has("vss_rtf_overworld_settings")

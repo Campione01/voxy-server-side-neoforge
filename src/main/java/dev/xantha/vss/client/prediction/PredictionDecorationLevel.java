@@ -476,6 +476,9 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         if (!ensureCanWrite(pos)) {
             throw new LocalPlacementFailure("decoration write outside its bounded region");
         }
+        // The generator froze what it wants frozen of its own water. This level's blocks have no state, so water
+        // it keeps liquid, or that flows, looks like a source the game would freeze.
+        if (freezing && state.is(Blocks.ICE) && context.decidesIce(pos.getX(), pos.getZ())) return false;
         // A sampled snowy cap already owns the terrain side texture. A second
         // solid box would claim its entire coarse voxel. Keep newly frozen soil,
         // previously placed supports and all actual material changes.

@@ -82,6 +82,8 @@ class PredictionRendererFairnessTest {
             ((ArrayDeque<PredictionTileKey>)get(manager, "voxyDetailWork")).addAll(work.terrain());
             set(manager, "nearGenerationAdmissions", 3);
             set(manager, "admissionBatch", true);
+            // With less coverage a distant full grid waits on purpose. PredictionOuterHoldTest covers that.
+            set(manager, "loadingDisplayProgress", new PredictionLoadingProgress(10, 9, 0, 0));
             var waits = (PredictionDispatch.Waits<PredictionTileKey>) get(manager, "waits");
             waits.defer(parent, PredictionDispatch.Stage.TERRAIN, PredictionDispatch.Wait.DETAIL);
             assertEquals(true, invoke(manager, "serviceGenerationTurn", 0, 0, Long.MAX_VALUE));

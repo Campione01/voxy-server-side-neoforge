@@ -11,27 +11,31 @@ final class FreeTerraForgedGrid {
                           BooleanSupplier valid, Query query) {
         if (step <= 0) throw new IllegalArgumentException("FTF grid step must be positive");
         boolean transferable = LegacyGridWait.active();
+        PredictionWorkDeferred deferred = null;
         for (int rz = 0; rz < height;) {
             int endZ = end(z, rz, step, height);
             for (int rx = 0; rx < width;) {
                 int endX = end(x, rx, step, width);
+                region:
                 for (int dz = rz; dz < endZ; dz++) for (int dx = rx; dx < endX; dx++) {
                     if (!valid.getAsBoolean()) return false;
                     int i = offset + dz * stride + dx;
                     if (target[i] != null) continue;
                     int bx = x + dx * step, bz = z + dz * step;
-                    if (!transferable) {
-                        target[i] = query.sample(bx, bz);
-                        continue;
-                    }
-                    LegacyGridWait.beginColumn(i, bx, bz);
+                    if (transferable) LegacyGridWait.beginColumn(i, bx, bz);
                     try { target[i] = query.sample(bx, bz); }
-                    finally { LegacyGridWait.endColumn(); }
+                    catch (PredictionWorkDeferred waiting) {
+                        // The rest of this region would wait for the same input, so finish the other regions instead.
+                        // A tile needs all of them: its longest wait decides when it is worth asking again.
+                        if (deferred == null || waiting.retryNanos > deferred.retryNanos) deferred = waiting;
+                        break region;
+                    } finally { if (transferable) LegacyGridWait.endColumn(); }
                 }
                 rx = endX;
             }
             rz = endZ;
         }
+        if (deferred != null) throw deferred;
         return true;
     }
 

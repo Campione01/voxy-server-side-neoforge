@@ -572,6 +572,12 @@ public class ClientTerrainSampler implements AutoCloseable {
         return biomeSource;
     }
 
+    /**
+     * Whether the generator itself decides the ice on the water of a block column when it places that water, so that the
+     * freeze step adds none. May wait for the terrain of that place, like exact placement.
+     */
+    boolean decidesIce(int blockX, int blockZ) { return false; }
+
     /** Null only for height-only sources without a biome context. Subclasses may supply their own source. */
     Holder<Biome> noiseBiome(int quartX, int quartY, int quartZ) {
         if (biomeCache != null) return biomeCache.get(quartX, quartY, quartZ);
@@ -770,7 +776,8 @@ public class ClientTerrainSampler implements AutoCloseable {
         return floor;
     }
 
-    private Holder<Biome> previewBiome(int x,int y,int z) {
+    /** The biome a preview column reads at a block, from cells that need not belong to a filtered tile. */
+    Holder<Biome> previewBiome(int x,int y,int z) {
         var cache = previewBiomes;
         if (cache == null) synchronized (this) {
             if (previewBiomes == null) previewBiomes = new PredictionBiomeCache(biomeSource,climate);
