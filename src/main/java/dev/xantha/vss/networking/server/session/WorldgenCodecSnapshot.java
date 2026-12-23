@@ -7,6 +7,7 @@ import com.mojang.serialization.Codec;
 import com.mojang.serialization.JsonOps;
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.processing.LodByteCompression;
+import dev.xantha.vss.common.worldgen.AppliedBiomeCodec;
 import dev.xantha.vss.common.worldgen.DensityFunctionSnapshot;
 import dev.xantha.vss.common.worldgen.DensityFunctionReferences;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
@@ -78,7 +79,7 @@ final class WorldgenCodecSnapshot {
         // Keep the same worldgen inputs as the WorldgenDump.  The
         // client can then run feature/structure probes without asking the
         // server for another metadata round trip.
-        root.add("biomes", optional(access, dependencies, Registries.BIOME, Biome.DIRECT_CODEC));
+        root.add("biomes", optional(access, dependencies, Registries.BIOME, AppliedBiomeCodec.CODEC));
         root.add("configured_carvers", optional(
                 access, dependencies, Registries.CONFIGURED_CARVER, ConfiguredWorldCarver.DIRECT_CODEC));
         root.add("placed_features", optional(
