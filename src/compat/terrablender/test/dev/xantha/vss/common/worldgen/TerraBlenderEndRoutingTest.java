@@ -33,7 +33,7 @@ class TerraBlenderEndRoutingTest {
         assertTrue(TerraBlenderEndRouting.central(Integer.MAX_VALUE, Integer.MAX_VALUE));
     }
     @Test void possibleBiomesKeepTheOrderOfTheSnapshot() {
-        assertEquals(java.util.List.of("minecraft:the_end", "test:highlands", "minecraft:ocean", "test:midlands", "test:edge", "test:islands"),
+        assertEquals(java.util.List.of("minecraft:the_end", "test:highlands", "test:midlands", "test:edge", "test:islands"),
                 java.util.List.copyOf(new TerraBlenderEndRouting(snapshot(42), 42).possibleBiomes()));
     }
     @Test void emptyAndZeroWeightedAreasUseOcean() {
@@ -43,6 +43,8 @@ class TerraBlenderEndRoutingTest {
         var routing = new TerraBlenderEndRouting(root, 7);
         assertEquals("minecraft:ocean", routing.sample(4096, -1024, 1));
         assertEquals("minecraft:ocean", routing.sample(4096, -1024, -1));
+        assertEquals(java.util.List.of("minecraft:the_end", "minecraft:ocean", "test:midlands", "test:edge", "test:islands"),
+                java.util.List.copyOf(routing.possibleBiomes()));
     }
     @Test void duplicateBiomeIdentitiesShareTheSameZoomModeIndex() {
         var root = snapshot(42); var area = root.getAsJsonObject("highlands");

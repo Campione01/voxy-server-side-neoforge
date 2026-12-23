@@ -37,10 +37,14 @@ public final class TerraBlenderEndRouting {
                 weights.add(new TerraBlenderGrid.Region(index, integer(entry, "weight")));
             }
             String fallback = area.get("default_biome").getAsString();
+            union.addAll(names);
             // Index past the table denotes the BiomeInitialLayer default when total weight is zero.
-            if (weights.stream().allMatch(w -> w.weight() == 0)) weights = List.of(new TerraBlenderGrid.Region(names.size(), 1));
+            if (weights.stream().allMatch(w -> w.weight() == 0)) {
+                weights = List.of(new TerraBlenderGrid.Region(names.size(), 1));
+                // Elsewhere the default never appears. The server does not list it, so its features have no number.
+                union.add(fallback);
+            }
             areas[i] = new Area(TerraBlenderGrid.build(seed, integer(area, "size"), weights), List.copyOf(names), fallback);
-            union.addAll(names); union.add(fallback);
         }
         // The order decides how features are numbered for a server that does not send its own numbers.
         possible = Collections.unmodifiableSet(union);
