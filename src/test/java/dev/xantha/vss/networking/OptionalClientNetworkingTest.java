@@ -35,10 +35,10 @@ class OptionalClientNetworkingTest {
     void everyPayloadIsOptionalWhileItsProtocolVersionStaysExact() {
         try (var registry = mockStatic(net.neoforged.neoforge.network.registration.NetworkRegistry.class)) {
             VSSNetworking.register(new net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent());
-            // The optional terrain demand, batch and hint packets share the same protocol.
+            // The optional terrain demand, batch, region and hint packets share the same protocol.
             registry.verify(() -> net.neoforged.neoforge.network.registration.NetworkRegistry.register(
                     any(), any(), any(), anyList(), any(),
-                    eq(Integer.toString(VSSConstants.PROTOCOL_VERSION)), eq(true)), times(22));
+                    eq(Integer.toString(VSSConstants.PROTOCOL_VERSION)), eq(true)), times(24));
             registry.verifyNoMoreInteractions();
         }
     }

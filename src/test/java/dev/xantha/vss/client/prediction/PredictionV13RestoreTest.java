@@ -9,6 +9,8 @@ import dev.xantha.vss.client.prediction.PredictionTileManager.*;
 import dev.xantha.vss.client.prediction.PredictionVoxySource.*;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -101,6 +103,62 @@ class PredictionV13RestoreTest {
         for (int z = 0; z < axis; z++) for (int x = 0; x < axis; x++) {
             var s = tile.samples()[z * (axis + 1) + x];
             if (displayed(s)) assertTrue(verified(s), "complete exact plants without a weather result at " + x + "," + z);
+        }
+    }
+
+    private static byte[] inflate(byte[] record) throws IOException {
+        try (var input = new java.util.zip.InflaterInputStream(new ByteArrayInputStream(record))) {
+            return input.readAllBytes();
+        }
+    }
+
+    private static byte[] deflate(byte[] raw) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var output = new java.util.zip.DeflaterOutputStream(bytes)) { output.write(raw); }
+        return bytes.toByteArray();
+    }
+
+    @Test void finishedTemplatesWrittenByTheOtherLayoutOfThirteenAreAColdRead() throws Exception {
+        final int version = 4, settings = 36, bounds = 82;
+        var dir = directory.resolve("other");
+        var exact = PredictionVoxelCacheTest.tile(KEY, 8, true);
+        write(dir, exact);
+        try (var disk = new PredictionDiskCache(dir, 77); var lease = disk.lease(record())) {
+            var ours = inflate(PredictionCacheTestFiles.read(disk, record()));
+            var old = ByteBuffer.wrap(ours).putInt(version, 13);
+            old.putInt(settings, old.getInt(settings) & ~PredictionVoxelCache.SPLIT_SAMPLE_FLAGS);
+            // Version 12 plus the template step and count, both ahead of the bounds.
+            var other = ByteBuffer.allocate(ours.length + 8).put(ours, 0, bounds).putInt(8).putInt(1)
+                    .put(ours, bounds, ours.length - bounds).array();
+            PredictionCacheTestFiles.write(disk, record(), deflate(other));
+            for (boolean templates : new boolean[]{true, false}) assertNull(disk.readVoxels(lease, KEY, 3, ID, templates));
+            assertTrue(disk.startupSummary().contains("layout=2}, errors=0"), disk.startupSummary());
+            // Without them it is our own record from before the marker, and still readable.
+            PredictionCacheTestFiles.write(disk, record(), deflate(ours));
+            var saved = disk.readVoxels(lease, KEY, 3, ID);
+            assertEquals(exact.data().voxyTile.features(), saved.voxels().features());
+            assertTrue(saved.voxels().surfaceComplete());
+        }
+    }
+
+    @Test void finishedTemplatesKeepTheirLayersAndBecomeAPreviewForMixedPlacement() throws Exception {
+        var live = preview(8, true);
+        live.data().templatesOnly = live.data().completedTemplates = true;
+        assertSame(live, PredictionVoxelCache.persistable(live, full));
+        var dir = directory.resolve("finished");
+        write(dir, live);
+        try (var disk = new PredictionDiskCache(dir, 77); var lease = disk.lease(record())) {
+            var finished = disk.readVoxels(lease, KEY, 3, ID, true).restore(2, false);
+            assertTrue(finished.data().completedTemplates && finished.data().templatesOnly);
+            assertTrue(finished.data().voxyTile.surfaceComplete());
+            assertArrayEquals(live.data().cacheContentIdentity, finished.data().cacheContentIdentity);
+            var mixed = disk.readVoxels(lease, KEY, 3, ID, false).restore(3, false);
+            assertFalse(mixed.data().completedTemplates || mixed.data().templatesOnly);
+            assertFalse(mixed.data().voxyTile.surfaceComplete(), "mixed placement still has to run");
+            for (var restored : List.of(finished, mixed)) {
+                assertEquals(live.data().voxyTile.features(), restored.data().voxyTile.features());
+                assertEquals(live.data().voxyTile.levels(), restored.data().voxyTile.levels());
+            }
         }
     }
 

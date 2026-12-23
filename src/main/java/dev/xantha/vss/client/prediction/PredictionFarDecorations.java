@@ -93,10 +93,11 @@ final class PredictionFarDecorations {
         long start=System.nanoTime();
         var session=models(current).session();
         try(var scope=session.enter(current,captured,base)) {
-            boolean regenerate=!base.approximateDecorations() || base.needsDecorationRefinement()
+            // A template-only pass has no placement graph to check its geometry later, so it always plants again.
+            boolean regenerate=templatesOnly || !base.approximateDecorations() || base.needsDecorationRefinement()
                     // Recheck the live capture mask at completion. Shared world-space
                     // selection pages keep anchors stable across the two projections.
-                    || complete && !base.surfaceComplete() && (templatesOnly || base.decorationStep() >= 4)
+                    || complete && !base.surfaceComplete() && base.decorationStep() >= 4
                     || PredictionDecorationRange.partial(base);
             // A busy neighbouring chunk can defer the entire build. Resolve it before projecting crowns.
             var fallback=complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
@@ -289,8 +290,7 @@ final class PredictionFarDecorations {
         checkPreview(current);
         int area = 0, side = PredictionFarProjection.Regions.SIDE;
         boolean templatesOnly = version.templatesOnly();
-        boolean regenerate = !base.approximateDecorations() || base.needsDecorationRefinement()
-                || templatesOnly && !base.surfaceComplete()
+        boolean regenerate = templatesOnly || !base.approximateDecorations() || base.needsDecorationRefinement()
                 || PredictionDecorationRange.partial(base);
         PredictionFarDecoration session = null;
         PredictionFarDecoration.Result scattered = null;

@@ -119,8 +119,14 @@ final class PredictionSnowCover {
 
     private static void check() {
         var current = CURRENT.get();
-        if (current == null ? Thread.currentThread().isInterrupted() : !current.getAsBoolean())
+        if (Thread.currentThread().isInterrupted() || current != null && !current.getAsBoolean())
             throw new CancellationException("snow preview expired");
+    }
+
+    static Tile preview(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler, BooleanSupplier current) {
+        try (var scope = new Scope(current)) {
+            return preview(raw, samples, sampler);
+        }
     }
 
     static Tile preview(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler) {
