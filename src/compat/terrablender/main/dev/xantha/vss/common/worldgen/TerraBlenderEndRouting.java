@@ -2,6 +2,7 @@ package dev.xantha.vss.common.worldgen;
 
 import com.google.gson.JsonObject;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -41,7 +42,8 @@ public final class TerraBlenderEndRouting {
             areas[i] = new Area(TerraBlenderGrid.build(seed, integer(area, "size"), weights), List.copyOf(names), fallback);
             union.addAll(names); union.add(fallback);
         }
-        possible = Set.copyOf(union);
+        // The order decides how features are numbered for a server that does not send its own numbers.
+        possible = Collections.unmodifiableSet(union);
     }
     private static int integer(JsonObject value, String name) {
         return value.get(name).getAsBigDecimal().intValueExact();

@@ -32,6 +32,10 @@ class TerraBlenderEndRoutingTest {
         assertTrue(TerraBlenderEndRouting.central(Integer.MIN_VALUE, Integer.MIN_VALUE));
         assertTrue(TerraBlenderEndRouting.central(Integer.MAX_VALUE, Integer.MAX_VALUE));
     }
+    @Test void possibleBiomesKeepTheOrderOfTheSnapshot() {
+        assertEquals(java.util.List.of("minecraft:the_end", "test:highlands", "minecraft:ocean", "test:midlands", "test:edge", "test:islands"),
+                java.util.List.copyOf(new TerraBlenderEndRouting(snapshot(42), 42).possibleBiomes()));
+    }
     @Test void emptyAndZeroWeightedAreasUseOcean() {
         var root = snapshot(7);
         root.getAsJsonObject("highlands").add("biomes", new JsonArray());
