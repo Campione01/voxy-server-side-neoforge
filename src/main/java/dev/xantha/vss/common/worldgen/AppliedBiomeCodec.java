@@ -19,6 +19,27 @@ public final class AppliedBiomeCodec {
 
     private AppliedBiomeCodec() { }
 
+    /** Server: one line for all the entries the codec leaves out of these biomes. Nothing when it leaves out none. */
+    public static void reportOmitted(Iterable<Biome> biomes) {
+        int entries = 0, affected = 0;
+        for (var biome : biomes) {
+            var modified = biome.modifiableBiomeInfo().getModifiedBiomeInfo();
+            if (modified == null) continue;
+            int before = entries;
+            for (var features : modified.generationSettings().features()) entries += omitted(features);
+            for (var step : GenerationStep.Carving.values()) entries += omitted(modified.generationSettings().getCarvers(step));
+            if (entries > before) affected++;
+        }
+        if (entries > 0) VSSLogger.warn("VSS cannot send " + entries + " worldgen entries that biome modifiers added without an id to "
+                + affected + " biomes");
+    }
+
+    private static <T> int omitted(Iterable<Holder<T>> entries) {
+        int size = 0;
+        for (var ignored : entries) size++;
+        return size - encodable(entries).size();
+    }
+
     /** The biome itself while no modifier has run; otherwise a detached biome in the modified state. Never changes its argument. */
     static Biome applied(Biome biome) {
         var info = biome.modifiableBiomeInfo();
@@ -54,8 +75,6 @@ public final class AppliedBiomeCodec {
         var all = new ArrayList<Holder<T>>();
         entries.forEach(all::add);
         var named = all.stream().filter(entry -> entry.kind() == Holder.Kind.REFERENCE).toList();
-        if (named.isEmpty() || named.size() == all.size()) return all;
-        VSSLogger.warn("VSS cannot send " + (all.size() - named.size()) + " worldgen entries that a biome modifier added without an id");
-        return named;
+        return named.isEmpty() ? all : named;
     }
 }

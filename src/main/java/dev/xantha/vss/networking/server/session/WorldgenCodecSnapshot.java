@@ -80,7 +80,8 @@ final class WorldgenCodecSnapshot {
         // Keep the same worldgen inputs as the WorldgenDump.  The
         // client can then run feature/structure probes without asking the
         // server for another metadata round trip.
-        root.add("biomes", optional(access, dependencies, Registries.BIOME, AppliedBiomeCodec.CODEC));
+        root.add("biomes", WorldgenSectionCache.section(
+                access, dependencies, Registries.BIOME, AppliedBiomeCodec.CODEC, WorldgenCodecSnapshot::encodeBiomes));
         root.add("configured_carvers", optional(
                 access, dependencies, Registries.CONFIGURED_CARVER, ConfiguredWorldCarver.DIRECT_CODEC));
         root.add("placed_features", optional(
@@ -570,6 +571,12 @@ final class WorldgenCodecSnapshot {
         JsonArray biomes = new JsonArray();
         ids.filter(value -> !value.isEmpty()).sorted().forEach(biomes::add);
         return biomes;
+    }
+
+    private static <T> JsonObject encodeBiomes(RegistryAccess access, RegistryOps<JsonElement> ops,
+                                               ResourceKey<? extends Registry<T>> key, Codec<T> codec) {
+        access.registry(Registries.BIOME).ifPresent(AppliedBiomeCodec::reportOmitted);
+        return encodeOptional(access, ops, key, codec);
     }
 
     static <T> JsonObject encodeOptional(RegistryAccess access, RegistryOps<JsonElement> ops,

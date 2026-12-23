@@ -7,6 +7,7 @@ import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.MapCodec;
 import dev.xantha.vss.networking.server.session.WorldgenRegistrySnapshotTestBridge;
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
+import dev.xantha.vss.testutil.VssLogLines;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -70,6 +71,24 @@ class ModifiedBiomeSnapshotTest {
         assertEquals("minecraft:trees_birch", taigaPlants.getLast(), "an added feature comes last, as on the server");
         assertFalse(taigaPlants.contains("minecraft:trees_taiga"));
         assertTrue(client.getOrThrow(Biomes.PLAINS).coldEnoughToSnow(net.minecraft.core.BlockPos.ZERO));
+    }
+
+    @Test void entriesWithoutAnIdAreReportedOnceForAllBiomes() throws Exception {
+        var server = TerrainPredictionFixtures.loadServerAccess();
+        var biomes = server.registryOrThrow(Registries.BIOME);
+        var birch = server.registryOrThrow(Registries.PLACED_FEATURE).getHolderOrThrow(VegetationPlacements.TREES_BIRCH);
+        var unnamed = Holder.direct(new net.minecraft.world.level.levelgen.placement.PlacedFeature(birch.value().feature(), List.of()));
+        for (var key : List.of(Biomes.TAIGA, Biomes.PLAINS, Biomes.SWAMP)) {
+            var biome = biomes.getHolderOrThrow(key);
+            biome.value().modifiableBiomeInfo().applyBiomeModifiers(biome, List.<BiomeModifier>of(new BiomeModifiers.AddFeaturesBiomeModifier(
+                    HolderSet.direct(biome), HolderSet.direct(unnamed), PLANTS)), server);
+        }
+        try (var log = new VssLogLines()) {
+            WorldgenRegistrySnapshotTestBridge.encode(server);
+            var lines = log.containing("without an id");
+            assertEquals(1, lines.size(), lines.toString());
+            assertTrue(lines.getFirst().contains("3 worldgen entries"), lines.getFirst());
+        }
     }
 
     private record Frost(Holder<Biome> biome) implements BiomeModifier {
