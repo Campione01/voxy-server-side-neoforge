@@ -6,13 +6,20 @@ import static org.junit.jupiter.api.Assertions.*;
 import dev.xantha.vss.client.prediction.PredictionTileManager.*;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.lang.reflect.Proxy;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
 
-/** Full grids wait for the base grids and first plants of the visible first ring, and always leave two seats for short work. */
+/**
+ * Full grids wait for the base grids within 1,024 blocks in view and for the first plants from 512 blocks out,
+ * and always leave two seats for short work.
+ */
 class PredictionFirstRingHoldTest {
     private static final long MARGIN_NANOS = TimeUnit.SECONDS.toNanos(20);
     private final CountDownLatch release = new CountDownLatch(1);
@@ -31,6 +38,9 @@ class PredictionFirstRingHoldTest {
 
     // Blocked workers keep every admitted task in the queue, for the test to run or drop.
     private void open(ResourceKey<Level> dimension,PredictionCpuBudget cpu,int workers) throws Exception {
+        open(dimension,null,cpu,workers);
+    }
+    private void open(ResourceKey<Level> dimension,PredictionDiskCache disk,PredictionCpuBudget cpu,int workers) throws Exception {
         var config = new VSSClientConfig();
         VSSClientConfig.CONFIG = config;
         config.predictionDecorations = true;
@@ -43,7 +53,7 @@ class PredictionFirstRingHoldTest {
             @Override boolean stagedSurface() { return true; }
         };
         manager = new PredictionTileManager(dimension,sampler,new PredictionMemoryBudget(
-                512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1),null,cpu);
+                512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1),disk,cpu);
         set(manager,"layout",VssLodLayout.of(8192,6,true,false));
         set(manager,"workView",PredictionWorkView.of(8,80,8,0,0,1,70,1.6));
         set(manager,"cameraBlockX",8D);
@@ -54,6 +64,10 @@ class PredictionFirstRingHoldTest {
         covered(9);
         ((PredictionDispatch<?>)get(manager,"dispatch")).close();
         pool = (ThreadPoolExecutor)get(manager,"executor");
+        block(pool,workers);
+    }
+
+    private void block(ThreadPoolExecutor pool,int workers) throws Exception {
         pool.setCorePoolSize(1);
         pool.setMaximumPoolSize(workers);
         pool.setCorePoolSize(workers);
@@ -118,7 +132,35 @@ class PredictionFirstRingHoldTest {
         lane.clear();
         lane.addAll(List.of(work));
     }
+    @SuppressWarnings("unchecked")
+    private void prepare(PredictionTileKey... work) throws Exception {
+        var lane=(Collection<PredictionSchedulePreparation.Request>)get(manager,"preparedWork");
+        for (var key:work) lane.add(new PredictionSchedulePreparation.Request(key,false,0,0));
+    }
     private void hint(PredictionTileKey key) throws Exception { invoke(manager,"queueSurfaceCompletion",key); }
+
+    /** This full grid gave its seat back to wait for a tile of the terrain mod, and the tile has come. */
+    private LegacyGridWait.Ticket pause(PredictionTileKey key) throws Exception {
+        // Here the producer is only told to forget a ticket.
+        var waits=new LegacyGridWait((LegacyGridWait.Producer)Proxy.newProxyInstance(LegacyGridWait.class.getClassLoader(),
+                new Class<?>[]{LegacyGridWait.Producer.class},(proxy,method,args)->null));
+        set(manager,"gridWait",waits);
+        var stamp=new LegacyGridWait.Stamp(key,(ClientTerrainSampler)get(manager,"sampler"),manager.layout(),
+                (long)get(manager,"navigationGeneration"),((AtomicLong)get(manager,"meshRevision")).get(),0,
+                (int)get(manager,"surfaceSettings"),residents(manager).get(key).revision(),
+                64,manager.layout().tileBlocks(key.lod())/64,false,false);
+        var samples=new ClientColumnSample[1];
+        var hold=((PredictionSuspendedSamples)get(manager,"suspendedSamples")).reserveGrid(
+                (PredictionCpuBudget)get(manager,"cpuBudget"),(PredictionMemoryBudget)get(manager,"memoryBudget"),samples,false);
+        var mailbox=new LegacyGridWait.Mailbox(waits.notified);
+        var ticket=new LegacyGridWait.Ticket(stamp,0,0,true,0,null,samples,hold,mailbox);
+        ticket.subscription=new LegacyGridWait.Notice(null,"PENDING",mailbox.id,1,1,1);
+        invoke(manager,"releaseGrid",ticket);
+        mailbox.accept(new LegacyGridWait.Notice(null,"READY",mailbox.id,1,1,1));
+        invoke(manager,"drainGrids",Long.MAX_VALUE);
+        assertTrue(ticket.ready);
+        return ticket;
+    }
 
     private PredictionTask take(PredictionTileKey expected) throws Exception {
         assertEquals(1,pool.getQueue().size());
@@ -318,6 +360,40 @@ class PredictionFirstRingHoldTest {
         take(base);
     }
 
+    @Test void theFirstRefusalOfAGridUsesNoPartOfTheScanWindow() throws Exception {
+        open();
+        covered(8);
+        var work=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(planted(at(x,z,4)));
+        var base=want(at(0,5,2));
+        work.add(base);
+        queue(work.toArray(PredictionTileKey[]::new));
+        assertEquals("QUEUED",rendererLane());
+        take(base);
+        assertEquals(Set.copyOf(work.subList(0,10)),keys(manager,"outerUpgrades"),"they still get their full grids back");
+    }
+
+    @Test void gridsWithoutPlantsHideNoShortWorkWhileAPreviewRuns() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
+        covered(8);
+        var preview=bare(at(0,2,3));
+        hint(preview);
+        assertEquals(true,generationTurn());
+        var work=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(bare(at(x,z,4)));
+        var base=want(at(0,5,2));
+        work.add(base);
+        queue(work.toArray(PredictionTileKey[]::new));
+        assertEquals("QUEUED",rendererLane());
+        assertEquals(Set.of(preview,base),keys(manager,"pending"));
+
+        drop(base);
+        drop(preview);
+        set(manager,"nextCanopyTurn",0L);
+        assertEquals("QUEUED",rendererLane());
+        assertTrue((boolean)get(take(work.getFirst()),"surface"),"the nearest one is still the first to get its plants");
+    }
+
     @Test void gridsWithoutASeatKeepTheirOrderAndHideNoShortWork() throws Exception {
         open(Level.OVERWORLD,PredictionCpuBudget.fixed(3)); // one full grid at a time
         var work=new ArrayList<PredictionTileKey>();
@@ -332,6 +408,139 @@ class PredictionFirstRingHoldTest {
         drop(running);
         assertEquals("QUEUED",rendererLane());
         take(work.get(1));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void aPausedGridWhoseTileCameTakesTheNextPlace() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(3)); // one full grid at a time
+        var running=planted(at(-1,5,4));
+        assertEquals("QUEUED",offer(running));
+        var paused=planted(at(-1,4,4));
+        var ticket=pause(paused);
+        // These have not started. There is one in each place where a turn looks for work. The paused grid is in none
+        // of them: a plan that was made while it ran leaves it out.
+        var ring=want(at(0,2,3));
+        assertEquals("DEFERRED",offer(planted(at(0,4,4))));
+        planted(ring);
+        var near=planted(at(0,4,3));
+        ((Collection<PredictionTileKey>)get(manager,"nearbyRendererGridWork")).add(near);
+        queue(planted(at(0,5,4)));
+        prepare(planted(at(-1,3,4)));
+
+        assertEquals(false,generationTurn(),"it takes no seat of the short work");
+        drop(running);
+        assertEquals(true,generationTurn());
+        var resumed=take(paused);
+        assertEquals(false,generationTurn());
+        assertSame(ticket,((LegacyGridWait)get(manager,"gridWait")).take(ticket.stamp));
+        resumed.releaseAdmission();
+        assertEquals(true,generationTurn());
+        take(near);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void aPausedGridInItsBackoffLendsItsPlace() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(3));
+        var paused=bare(at(0,3,4));
+        var other=bare(at(0,4,4));
+        pause(paused);
+        assertEquals("DEFERRED",offer(other));
+        ((Map<PredictionTileKey,Long>)get(manager,"deferredUntil")).put(paused,System.nanoTime()+TimeUnit.MINUTES.toNanos(1));
+        assertEquals("QUEUED",offer(other));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void aWaitingGridUnderThePlayerDoesNotPutHiddenWorkBeforeVisiblePlants() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
+        var ring=want(at(0,2,3));
+        assertEquals("QUEUED",offer(ring),"full grids wait until it has terrain and plants");
+        var waiting=bare(at(0,0,4));
+        var plants=Set.of(at(-1,2,2),at(0,2,2),at(1,2,2));
+        for (var key:plants) hint(bare(key));
+        var behind=Set.of(want(at(0,-2,2)),want(at(1,-2,2)));
+        queue(waiting,at(0,-2,2));
+        prepare(waiting,at(1,-2,2));
+
+        var admitted=new LinkedHashSet<PredictionTileKey>();
+        for (int n=0;n<5;n++) {
+            assertEquals(true,generationTurn());
+            for (var task:pool.getQueue()) admitted.add((PredictionTileKey)get(task,"key"));
+        }
+        admitted.remove(ring);
+        var order=List.copyOf(admitted);
+        assertEquals(plants,Set.copyOf(order.subList(0,3)));
+        assertEquals(behind,Set.copyOf(order.subList(3,5)));
+        assertEquals(waiting,((Deque<PredictionTileKey>)get(manager,"voxyDetailWork")).peekFirst());
+        assertEquals(waiting,((Deque<PredictionSchedulePreparation.Request>)get(manager,"preparedWork")).peekFirst().key());
+    }
+
+    private List<PredictionTileKey> nearest(int count,int lod,int band,int fromBlocks) throws Exception {
+        var tiles=new ArrayList<PredictionTileKey>();
+        for (var key:PredictionWorkOrder.closeTiles(Level.OVERWORLD,manager.layout(),lod,8,8,8192))
+            if (band==(int)invoke(manager,"classifyView",key)
+                    && PredictionWorkOrder.distanceSquared(key,manager.layout(),8,8)>=(double)fromBlocks*fromBlocks) tiles.add(key);
+        return tiles.subList(0,count);
+    }
+
+    private void gapsBehindAHundredWaitingGridsComeFirst(boolean renderer) throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
+        var ring=want(at(0,2,3));
+        assertEquals("QUEUED",offer(ring),"full grids wait until it has terrain and plants");
+        var work=new ArrayList<PredictionTileKey>();
+        for (var key:nearest(100,3,PredictionWorkView.VISIBLE,1024)) {
+            assertEquals("DEFERRED",offer(planted(key)));
+            work.add(key);
+        }
+        var gaps=nearest(8,4,PredictionWorkView.VISIBLE,6144);
+        for (var key:gaps) work.add(want(key));
+        if (renderer) queue(work.toArray(PredictionTileKey[]::new));
+        else prepare(work.toArray(PredictionTileKey[]::new));
+        for (var key:nearest(40,2,PredictionWorkView.BUFFER,1024)) hint(bare(key)); // just outside the view
+
+        var admitted=new ArrayList<PredictionTileKey>();
+        for (int n=0;n<14;n++) {
+            assertEquals(true,generationTurn());
+            for (var key:List.copyOf(keys(manager,"pending"))) {
+                if (key.equals(ring)) continue;
+                drop(key);
+                planted(key); // done before the next turn
+                admitted.add(key);
+            }
+        }
+        assertEquals(14,admitted.size());
+        assertTrue(admitted.containsAll(gaps),()->"admitted "+admitted);
+    }
+
+    @Test void gapsBehindWaitingGridsOfTheRendererComeFirst() throws Exception {
+        gapsBehindAHundredWaitingGridsComeFirst(true);
+    }
+
+    @Test void gapsBehindWaitingGridsOfThePlanComeFirst() throws Exception {
+        gapsBehindAHundredWaitingGridsComeFirst(false);
+    }
+
+    @Test void aWaitingGridWithAFinishedCopyOnDiskGoesBeforeHiddenPlants(@TempDir Path directory) throws Exception {
+        var disk=new PredictionDiskCache(directory,1);
+        open(Level.OVERWORLD,disk,PredictionCpuBudget.fixed(8),8);
+        var restores=(ThreadPoolExecutor)get(manager,"cacheExecutor");
+        block(restores,1);
+        assertEquals("QUEUED",offer(want(at(0,2,3))),"full grids wait until it has terrain and plants");
+        var rendered=planted(at(-1,3,4));
+        var planned=planted(at(0,3,4));
+        for (var key:List.of(rendered,planned)) {
+            assertEquals("DEFERRED",offer(key));
+            invoke(disk,"rememberTerrain",PredictionDiskCache.Key.terrain(key.tileX(),key.tileZ(),key.lod()),
+                    new PredictionDiskCache.TerrainHint(64,0));
+        }
+        queue(rendered);
+        prepare(planned);
+        for (var key:nearest(2,2,PredictionWorkView.BUFFER,1024)) hint(bare(key));
+        set(manager,"nextCanopyTurn",(long)get(manager,"generationEnqueues")+3); // only lane 0 offers the plants
+
+        for (int n=0;n<2;n++) assertEquals(true,generationTurn());
+        var restored=new HashSet<PredictionTileKey>();
+        for (var task:restores.getQueue()) restored.add((PredictionTileKey)get(task,"key"));
+        assertEquals(Set.of(rendered,planned),restored);
     }
 
     @Test void aHeldNearGridReservesNoDetailSlot() throws Exception {

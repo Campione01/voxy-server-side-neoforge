@@ -1043,7 +1043,9 @@ public final class PredictionTileManager implements AutoCloseable {
     private PredictionLoadingProgress heldCoverage;
     private long heldSinceNanos;
 
-    // Visible level 3 tiles of the first ring without terrain or first plants, nearest first, in the current pass.
+    // The visible level 3 tiles that full grids wait for, nearest first, in the current pass. Within 1,024 blocks they
+    // lack terrain, or they lack first plants and are at least 512 blocks away (384 for a parent borrowed for its plants).
+    // Nearer ones get their plants from finer levels.
     private List<PredictionTileKey> firstRingGaps = List.of();
     private long firstRingPass = -1;
     // Fewest gaps since full grids began to wait for the ring, 0 while none do.
@@ -1068,13 +1070,20 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private final AtomicInteger activeFullGrids = new AtomicInteger();
 
-    private boolean roomForFullGrid() {
-        return activeFullGrids.get()<PredictionWorkOrder.fullGridLimit(cpuBudget.predictionSeats());
+    private int freeFullGridSeats() {
+        return PredictionWorkOrder.fullGridLimit(cpuBudget.predictionSeats())-activeFullGrids.get();
     }
 
+    private boolean roomForFullGrid() { return freeFullGridSeats()>0; }
+
     // A telescope target takes one of these seats, but is never refused one.
+    // Paused grids that can go on have the first claim on a free one: some lanes ask before repayOuter offers it to them.
     private boolean fullGridCapped(PredictionTileKey key) {
-        return fullGrid(key) && !roomForFullGrid() && !PredictionWorkOrder.scoped(key,layout,buildFocus);
+        if (!fullGrid(key) || PredictionWorkOrder.scoped(key,layout,buildFocus)) return false;
+        int free=freeFullGridSeats();
+        if (gridWait!=null && !gridWait.parked.containsKey(key))
+            for (var ticket:gridWait.parked.values()) if (free>0 && canResume(ticket)) free--;
+        return free<=0;
     }
 
     /** Whether this key's next terrain job is a full grid that cannot start now, however many seats are free. */
@@ -1168,8 +1177,11 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Scans pass over a full grid that cannot start now, instead of taking it through every admission gate.
     // A finished copy on disk needs no seat, so it does not wait here.
-    private boolean passOver(PredictionTileKey key) {
-        boolean held=(distantGrid(key) ? outerUpgrades : nearUpgrades).contains(key) && holdOuter(key);
+    private boolean passOver(PredictionTileKey key) { return passOver(key,false); }
+
+    // Admission must refuse the terrain of a held grid once, which lists it for repayment. Refused plants list nothing.
+    private boolean passOver(PredictionTileKey key,boolean plants) {
+        boolean held=(plants || (distantGrid(key) ? outerUpgrades : nearUpgrades).contains(key)) && holdOuter(key);
         if (!held && !fullGridCapped(key) || cachedUpgrade(key)) return false;
         seatRefusal(key,held ? PredictionSeatTrace.COVERAGE : PredictionSeatTrace.SLOT);
         return true;
@@ -1228,6 +1240,17 @@ public final class PredictionTileManager implements AutoCloseable {
         return null;
     }
 
+    /** The first paused full grid that can go on now, because its tile has come. */
+    private PredictionTileKey firstPaused() {
+        if (gridWait!=null) for (var ticket:gridWait.parked.values()) if (canResume(ticket)) return ticket.stamp.key();
+        return null;
+    }
+
+    private boolean canResume(LegacyGridWait.Ticket ticket) {
+        var key=ticket.stamp.key();
+        return ticket.ready && !pending.contains(key) && fullGrid(key) && canStart(key);
+    }
+
     // Like the other reserved turns, holes and held grids do not go ahead of a telescope view.
     private Admission outerCoverageHole(int cx, int cz, long until) {
         return buildFocus!=null || outerUpgrades.isEmpty() || coverageOpen(outerUpgrades.getFirst())
@@ -1249,11 +1272,14 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private Admission repayOuter(int cx, int cz, long until) {
-        if (buildFocus!=null || outerUpgrades.isEmpty() && nearUpgrades.isEmpty() || ringWaits() || !roomForFullGrid()
+        if (buildFocus!=null || ringWaits() || !roomForFullGrid()
                 || System.nanoTime()>=until || startupCacheActive()) return Admission.DEFERRED;
-        var head=firstOuter();
-        if (head==null || !outerOpen(head) || !retryReady(head) || captureHandoff.blocked(head)
-                || deferBackground(head,false) || waits.blocked(head,Stage.TERRAIN)) return Admission.DEFERRED;
+        var head=firstPaused();
+        if (head==null) {
+            head=firstOuter();
+            if (head==null || !outerOpen(head) || !retryReady(head) || captureHandoff.blocked(head)
+                    || deferBackground(head,false) || waits.blocked(head,Stage.TERRAIN)) return Admission.DEFERRED;
+        }
         var gap=uncoveredBeforeWide(cx,cz,until);
         if (gap!=Admission.DEFERRED || System.nanoTime()>=until) return gap;
         return enqueue(head,cx,cz,false,false);
@@ -1275,7 +1301,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (pending.contains(key)) { deferred.add(key); continue; }
                 boolean surface=surfaceBuildReady(key) && (!terrainBuildNeeded(key) || farTemplatePreview(key));
                 if (!surface && !terrainBuildNeeded(key)) continue;
-                if ((!surface || horizonKey(key) && activeFarPreviews.get()!=0) && passOver(key)) {
+                if ((!surface || horizonKey(key) && activeFarPreviews.get()!=0) && passOver(key,surface)) {
                     waiting.add(key);
                     checked--;
                     continue;
@@ -1287,7 +1313,10 @@ public final class PredictionTileManager implements AutoCloseable {
                     else voxyDetailWork.addFirst(key);
                     return admission;
                 }
-                deferred.add(key);
+                if (!surface && passOver(key)) { // This refusal has just listed it.
+                    waiting.add(key);
+                    checked--;
+                } else deferred.add(key);
             }
             return Admission.DEFERRED;
         } finally {
@@ -2796,37 +2825,51 @@ public final class PredictionTileManager implements AutoCloseable {
         return Admission.DEFERRED;
     }
 
+    // The lanes pass over a full grid that cannot start now, so its priority must not choose the lane.
+    // Less urgent work behind it would go ahead of the other lanes.
     private BuildRequest generationHead(int lane) {
+        // The first view can hold more than a hundred waiting full grids; stopping among them hides the gaps behind.
+        int scan = 256;
         if (lane == 2) {
-            int count = Math.min(64, preparedWork.size());
-            for (int checked=0; checked<count && !preparedWork.isEmpty(); checked++) {
-                var request=preparedWork.peekFirst(); var key=request.key();
-                boolean needed = desiredKeys.contains(key)
-                        && (request.surface() ? surfaceBuildReady(key) : terrainBuildNeeded(key));
-                if (needed && !pending.contains(key))
-                    return new BuildRequest(key,request.surface(),workPriority(key,request.surface()),
-                            PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus));
-                preparedWork.removeFirst();
-                if (needed) preparedWork.addLast(request);
-            }
-        } else {
-            int count = Math.min(64, lane == 0 ? visibleSurfaceWork.size() : voxyDetailWork.size());
-            for (int checked=0; checked<count; checked++) {
-                var key=lane == 0 ? visibleSurfaceWork.peekFirst() : voxyDetailWork.peekFirst();
-                if (key == null) break;
-                boolean surface=lane == 0 || !terrainBuildNeeded(key) && surfaceBuildReady(key);
-                if (!pending.contains(key) && (lane == 0 ? visibleSurface(key) && surfaceBuildReady(key)
-                        : voxyDetail(key) && (terrainBuildNeeded(key) || surfaceBuildReady(key))))
-                    return new BuildRequest(key,surface,workPriority(key,surface),
-                            PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus));
-                if (lane == 0) visibleSurfaceWork.removeFirst();
-                else {
-                    voxyDetailWork.removeFirst();
-                    // A cache/surface job may temporarily own this key. Its
-                    // completion must not erase unfinished native terrain demand.
-                    if (voxyDetail(key) && pending.contains(key)) voxyDetailWork.addLast(key);
+            int count = Math.min(scan, preparedWork.size());
+            var waiting=new ArrayList<PredictionSchedulePreparation.Request>();
+            try {
+                for (int checked=0; checked<count && !preparedWork.isEmpty(); checked++) {
+                    var request=preparedWork.peekFirst(); var key=request.key();
+                    boolean needed = desiredKeys.contains(key)
+                            && (request.surface() ? surfaceBuildReady(key) : terrainBuildNeeded(key));
+                    boolean running = pending.contains(key);
+                    if (needed && !running && (request.surface() || !fullGridWaits(key) || cachedUpgrade(key)))
+                        return new BuildRequest(key,request.surface(),workPriority(key,request.surface()),
+                                PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus));
+                    preparedWork.removeFirst();
+                    if (needed && running) preparedWork.addLast(request);
+                    else if (needed) waiting.add(request);
                 }
-            }
+            } finally { restoreDeferred(preparedWork,waiting,false); }
+        } else {
+            int count = Math.min(scan, lane == 0 ? visibleSurfaceWork.size() : voxyDetailWork.size());
+            var waiting=new ArrayList<PredictionTileKey>();
+            try {
+                for (int checked=0; checked<count; checked++) {
+                    var key=lane == 0 ? visibleSurfaceWork.peekFirst() : voxyDetailWork.peekFirst();
+                    if (key == null) break;
+                    boolean surface=lane == 0 || !terrainBuildNeeded(key) && surfaceBuildReady(key);
+                    boolean needed=!pending.contains(key) && (lane == 0 ? visibleSurface(key) && surfaceBuildReady(key)
+                            : voxyDetail(key) && (terrainBuildNeeded(key) || surfaceBuildReady(key)));
+                    if (needed && (surface || !fullGridWaits(key) || cachedUpgrade(key)))
+                        return new BuildRequest(key,surface,workPriority(key,surface),
+                                PredictionWorkOrder.orderingDistance(key,layout,cameraBlockX,cameraBlockZ,buildFocus));
+                    if (lane == 0) visibleSurfaceWork.removeFirst();
+                    else {
+                        voxyDetailWork.removeFirst();
+                        if (needed) waiting.add(key); // Lane 0 ranks its first plants.
+                        // A cache/surface job may temporarily own this key. Its
+                        // completion must not erase unfinished native terrain demand.
+                        else if (voxyDetail(key) && pending.contains(key)) voxyDetailWork.addLast(key);
+                    }
+                }
+            } finally { restoreDeferred(voxyDetailWork,waiting,false); }
         }
         return null;
     }
