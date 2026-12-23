@@ -144,6 +144,12 @@ final class PredictionWorkOrder {
         return scoping ? Math.min(limit, Math.max(1, Math.min(3, workers / 2))) : limit;
     }
 
+    // Base grids and first plants are done within seconds. A full grid from level 3 up can take minutes.
+    static final int SHORT_WORK_SEATS = 2;
+
+    /** Full grids from level 3 up that may run at once when prediction can hold this many seats, at least one. */
+    static int fullGridLimit(int seats) { return Math.max(1, seats - SHORT_WORK_SEATS); }
+
     static int surfaceBuildLimit(int workers, int refinementWorkers) {
         return Math.max(1, Math.min(workers, refinementWorkers));
     }
