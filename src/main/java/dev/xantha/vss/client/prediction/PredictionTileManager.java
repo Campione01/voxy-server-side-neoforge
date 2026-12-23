@@ -1174,8 +1174,11 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Scans pass over a full grid that cannot start now, instead of taking it through every admission gate.
     // A finished copy on disk needs no seat, so it does not wait here.
-    private boolean passOver(PredictionTileKey key) {
-        boolean held=(distantGrid(key) ? outerUpgrades : nearUpgrades).contains(key) && holdOuter(key);
+    private boolean passOver(PredictionTileKey key) { return passOver(key,false); }
+
+    // Admission must refuse the terrain of a held grid once, which lists it for repayment. Refused plants list nothing.
+    private boolean passOver(PredictionTileKey key,boolean plants) {
+        boolean held=(plants || (distantGrid(key) ? outerUpgrades : nearUpgrades).contains(key)) && holdOuter(key);
         if (!held && !fullGridCapped(key) || cachedUpgrade(key)) return false;
         seatRefusal(key,held ? PredictionSeatTrace.COVERAGE : PredictionSeatTrace.SLOT);
         return true;
@@ -1295,7 +1298,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (pending.contains(key)) { deferred.add(key); continue; }
                 boolean surface=surfaceBuildReady(key) && (!terrainBuildNeeded(key) || farTemplatePreview(key));
                 if (!surface && !terrainBuildNeeded(key)) continue;
-                if ((!surface || horizonKey(key) && activeFarPreviews.get()!=0) && passOver(key)) {
+                if ((!surface || horizonKey(key) && activeFarPreviews.get()!=0) && passOver(key,surface)) {
                     waiting.add(key);
                     checked--;
                     continue;
@@ -1307,7 +1310,10 @@ public final class PredictionTileManager implements AutoCloseable {
                     else voxyDetailWork.addFirst(key);
                     return admission;
                 }
-                deferred.add(key);
+                if (!surface && passOver(key)) { // This refusal has just listed it.
+                    waiting.add(key);
+                    checked--;
+                } else deferred.add(key);
             }
             return Admission.DEFERRED;
         } finally {

@@ -360,6 +360,40 @@ class PredictionFirstRingHoldTest {
         take(base);
     }
 
+    @Test void theFirstRefusalOfAGridUsesNoPartOfTheScanWindow() throws Exception {
+        open();
+        covered(8);
+        var work=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(planted(at(x,z,4)));
+        var base=want(at(0,5,2));
+        work.add(base);
+        queue(work.toArray(PredictionTileKey[]::new));
+        assertEquals("QUEUED",rendererLane());
+        take(base);
+        assertEquals(Set.copyOf(work.subList(0,10)),keys(manager,"outerUpgrades"),"they still get their full grids back");
+    }
+
+    @Test void gridsWithoutPlantsHideNoShortWorkWhileAPreviewRuns() throws Exception {
+        open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
+        covered(8);
+        var preview=bare(at(0,2,3));
+        hint(preview);
+        assertEquals(true,generationTurn());
+        var work=new ArrayList<PredictionTileKey>();
+        for (int z=3;z<8;z++) for (int x=-1;x<1;x++) work.add(bare(at(x,z,4)));
+        var base=want(at(0,5,2));
+        work.add(base);
+        queue(work.toArray(PredictionTileKey[]::new));
+        assertEquals("QUEUED",rendererLane());
+        assertEquals(Set.of(preview,base),keys(manager,"pending"));
+
+        drop(base);
+        drop(preview);
+        set(manager,"nextCanopyTurn",0L);
+        assertEquals("QUEUED",rendererLane());
+        assertTrue((boolean)get(take(work.getFirst()),"surface"),"the nearest one is still the first to get its plants");
+    }
+
     @Test void gridsWithoutASeatKeepTheirOrderAndHideNoShortWork() throws Exception {
         open(Level.OVERWORLD,PredictionCpuBudget.fixed(3)); // one full grid at a time
         var work=new ArrayList<PredictionTileKey>();
