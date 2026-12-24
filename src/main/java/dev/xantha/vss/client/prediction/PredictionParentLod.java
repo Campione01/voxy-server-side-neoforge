@@ -178,11 +178,11 @@ final class PredictionParentLod {
                 if (candidate.hasSurface() && (!selected.hasSurface() || candidate.surfaceY() > selected.surfaceY()))
                     selected = candidate;
             }
-        // Its snow stays off a slope on every grid, but only the finest one shows how deep it lies elsewhere.
-        var s = selected.withSnowSlides(selected.snowSlides());
+        var s = selected;
         return new ClientColumnSample(s.surfaceY(), s.fluidY(), s.biomeIndex(), s.topBlockIndex(), s.structureIndex(),
                 s.treeKind(), s.treeDensity(), s.treeHeight(), s.fluid(),
-                (s.flags() & ~ClientColumnSample.FLAG_CAPTURED) | ClientColumnSample.FLAG_PARENT_LOD,
+                // Snow stays off a slope on every grid, but only the finest one shows how deep it lies elsewhere.
+                (s.withSnowSlides(s.snowSlides()).flags() & ~ClientColumnSample.FLAG_CAPTURED) | ClientColumnSample.FLAG_PARENT_LOD,
                 s.groundFeatureKind(), s.underBlockIndex(), s.deepBlockIndex(), s.surfaceBottom(),
                 s.lowerTop(), s.lowerBottom(), s.spanFloor(), s.volume());
     }
