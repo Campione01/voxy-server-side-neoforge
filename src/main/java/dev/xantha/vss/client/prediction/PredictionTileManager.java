@@ -1284,8 +1284,9 @@ public final class PredictionTileManager implements AutoCloseable {
         if (awaitsPlants(key)) {
             // The preview starts after the repair, so the ring would wait for itself.
             if (dirtyTiles.contains(key)) return true;
-            // Within the exact distance a full grid ends the wide preview and discards its paid regions.
-            if (!farRegion(key) && (parkedPreviews.containsKey(key)
+            // Within the exact distance a full grid ends the wide preview and discards its paid regions. Up to 2,048
+            // blocks away its plants would then wait behind those of the finer levels, for up to minutes.
+            if ((!farRegion(key) || firstPreviewRing(key)<3) && (parkedPreviews.containsKey(key)
                     || System.nanoTime()-ready.get(key).generatedAtNanos()<COVERAGE_STALL_NANOS)) return false;
         }
         return !ringWaits() && (!distantGrid(key) || coverageOpen(key));

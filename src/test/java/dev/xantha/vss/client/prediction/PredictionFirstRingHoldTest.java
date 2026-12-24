@@ -272,9 +272,9 @@ class PredictionFirstRingHoldTest {
         var closest=bare(at(-1,0,3));
         var close=planted(at(0,1,3));
         var outer=planted(at(1,2,3));
-        var far=bare(at(0,3,3)); // Beyond the exact distance it need not have plants.
+        var far=planted(at(0,3,3));
         var last=planted(at(0,4,3));
-        // 1141 blocks away. Within the exact distance its own plants come before its full grid.
+        // 1141 blocks away. Its own plants come before its full grid.
         var unplanted=bare(at(-2,2,3));
         assertEquals("DEFERRED",rendererLane());
         planted(ring);
@@ -361,17 +361,23 @@ class PredictionFirstRingHoldTest {
     @Test void anL3TakesItsOwnPlantsBeforeItsFullGrid() throws Exception {
         open();
         // At 1134 blocks a full grid ends the wide preview. Beyond the exact distance it does not.
-        var inside=at(1,2,3);
-        var outside=bare(at(0,4,3));
-        assertEquals("DEFERRED",offer(bare(inside)));
-        assertEquals("QUEUED",offer(outside));
-        drop(outside);
-        bare(inside,PredictionTileManager.COVERAGE_STALL_NANOS);
-        assertEquals("QUEUED",offer(inside),"plants that do not come cannot hold it forever");
-        drop(inside);
-        assertEquals("DEFERRED",offer(bare(inside)));
-        assertEquals("QUEUED",offer(planted(inside)));
-        drop(inside);
+        plantsComeFirst(at(1,2,3));
+        assertEquals("QUEUED",offer(bare(at(0,5,3))),"beyond the wide tiles that stand in for finer ones");
+    }
+
+    @Test void aWideTileBeyondTheExactDistanceTakesItsPlantsFirstToo() throws Exception {
+        open();
+        plantsComeFirst(at(0,4,3)); // 2040 blocks away
+    }
+
+    private void plantsComeFirst(PredictionTileKey key) throws Exception {
+        assertEquals("DEFERRED",offer(bare(key)));
+        bare(key,PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals("QUEUED",offer(key),"plants that do not come cannot hold it forever");
+        drop(key);
+        assertEquals("DEFERRED",offer(bare(key)));
+        assertEquals("QUEUED",offer(planted(key)));
+        drop(key);
     }
 
     @Test void aTelescopeTargetDoesNotWait() throws Exception {
