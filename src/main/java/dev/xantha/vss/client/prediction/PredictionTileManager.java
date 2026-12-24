@@ -165,6 +165,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Map<PredictionTileKey,SurfaceCacheAttempt> surfaceCacheAttempts=new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.LongAdder cacheFastMisses = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder voxelRestores = new java.util.concurrent.atomic.LongAdder();
+    /** Tiles of those restores that got a planting pass on the ground they came with, each counted once. */
+    private final java.util.concurrent.atomic.LongAdder restoresReplanted = new java.util.concurrent.atomic.LongAdder();
     // V13 write requests between far-ring reports, by stage of the saved record, per tile, and those stored.
     private final java.util.concurrent.atomic.LongAdder[] voxelWriteStages = {new java.util.concurrent.atomic.LongAdder(),
             new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder()};
@@ -6170,7 +6172,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ",noDetailSlot=" + admissionReasons[ADMIT_NO_DETAIL_SLOT].sum()
                 + ",noSurfaceSlot=" + admissionReasons[ADMIT_NO_SURFACE_SLOT].sum()
                 + ",cpuBudget=" + admissionReasons[ADMIT_CPU_BUDGET].sum() + "}"
-                + ",voxelRestores=" + voxelRestores.sum()
+                + ",voxelRestores=" + voxelRestores.sum() + ",restoresReplanted=" + restoresReplanted.sum()
                 + "," + (diskCache == null ? "disk=disabled" : diskCache.diagnostics())
                 + (sampler instanceof RustTerrainSampler rust ? ","+rust.diagnostics() : "");
     }
@@ -8192,6 +8194,7 @@ public final class PredictionTileManager implements AutoCloseable {
                             buildAdmitted = true;
                             var completed = saved.restore(meshIds.incrementAndGet(),
                                     scopePromoted && (voxelResident == null || voxelResident.scopeOnly()),voxelResident);
+                            completed.data().restored = true;
                             if (publishTile(completed,reservation,revision,captureEpoch,false,false,true,PredictionRelief.of(completed))) {
                                 reservation.completeBuild(completed.retainedHeapBytes(),0,false); reservation = null;
                                 followSettledChildren(key, false);
@@ -8274,10 +8277,13 @@ public final class PredictionTileManager implements AutoCloseable {
                         if (!complete && !approximateSurface && retainSurface)
                             completed.data().weatherPending = PredictionVoxelCache.weatherStillPending(surfaceVoxels, previousTerrain);
                         decorationNanos.add(System.nanoTime() - surfaceStarted);
+                        // Plants read from the vegetation cache are no planting.
+                        completed.data().restored = cacheOnly && previousTerrain.data().restored;
                         if (publishTile(completed, reservation, revision, captureEpoch, true, complete && !approximateSurface,
                                 storedTiles.contains(key), PredictionRelief.of(completed))) {
                             reservation.completeBuild(completed.retainedHeapBytes(), 0, false);
                             reservation = null;
+                            if (!cacheOnly && previousTerrain.data().restored) restoresReplanted.increment();
                             if(promote)flightExactPromotions.increment();
                             // A partial cache hit can be the only visible stand of trees.
                             // Retain its boxes at stage zero without certifying weather.

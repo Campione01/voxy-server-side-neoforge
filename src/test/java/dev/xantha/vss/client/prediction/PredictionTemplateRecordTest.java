@@ -151,6 +151,7 @@ class PredictionTemplateRecordTest {
         assertTrue(restored.data().voxyTile.surfaceComplete() && restored.data().templatesOnly);
         assertTrue(keys(manager, "surfaceReady").contains(key));
         assertFalse(plantsWait());
+        assertTrue(manager.surfaceDiagnostics().contains(",voxelRestores=1,restoresReplanted=0,"));
     }
 
     /** The plants of an edited chunk are left out for its real blocks. Voxy may turn out to have none, now or next time. */
@@ -178,6 +179,7 @@ class PredictionTemplateRecordTest {
         assertTrue(plantsWait());
         set(manager, "admissionBatch", false);
         assertEquals(whole.features(), build(true, false).data().voxyTile.features());
+        assertTrue(manager.surfaceDiagnostics().contains(",voxelRestores=1,restoresReplanted=1,"));
         assertTrue(rejoin(16).data().voxyTile.surfaceComplete());
         assertFalse(plantsWait());
     }

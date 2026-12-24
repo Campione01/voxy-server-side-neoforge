@@ -18,6 +18,8 @@ public final class PredictionVoxelData {
     boolean templatesOnly;
     // Finished templates from an earlier ground. Their record stays a preview, so that the next session plants them again.
     boolean plantAgain;
+    // Read from its record in this session, and neither planted nor built since. Only counted, never saved.
+    boolean restored;
     // Task-owned grid becomes immutable on publication; retains progress including the halo.
     ClientColumnSample[] surfaceRefinement;
     // Only frozen at publication. Work grids may still change before that point.
