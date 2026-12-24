@@ -455,7 +455,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         final IdentityHashMap<Tile,Integer> featureContributors=new IdentityHashMap<>();
         final HashMap<ColumnKey,PredictionVoxyColumnRuns.Page> columnPages=new HashMap<>();
         final it.unimi.dsi.fastutil.ints.IntArrayList hits=new it.unimi.dsi.fastutil.ints.IntArrayList();
+        private PredictionFarProjection.NativeMip mip; // links Voxy, so only once a crown needs it
         VolumeScratch() {mappedColumns.defaultReturnValue(-1);}
+        PredictionFarProjection.NativeMip openMip(Object nativeMapper,long air) {
+            if(mip==null)mip=new PredictionFarProjection.NativeMip(materials);
+            return mip.open(nativeMapper,air);
+        }
         int mapColumn(Column column) {
             int offset=mappedColumns.getInt(column);
             if(offset>=0)return offset;
@@ -472,7 +477,9 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             materials.clear();mappedRunCount=0;
             if(mappedRuns.length>65536)mappedRuns=new long[4096];
             if(columns>4096)mappedColumns.trim(4096);
-            hits.clear();if(hits.elements().length>65536)hits.trim(65536);busy=false;
+            hits.clear();if(hits.elements().length>65536)hits.trim(65536);
+            if(mip!=null)mip.close();
+            busy=false;
         }
     }
     private static final ThreadLocal<VolumeScratch> VOLUME_SCRATCH=ThreadLocal.withInitial(VolumeScratch::new);
@@ -1959,7 +1966,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 for (int py=(by+y0*step)&-side;py<by+y1*step;py+=side) {
                     var key=new MipKey(tile.key(),px,py,pz);
                     var page=lookupMip(mapper,tile,key);
-                    if(mip==null)mip=new PredictionFarProjection.NativeMip(nativeMapper,scratch.materials,air);
+                    if(mip==null)mip=scratch.openMip(nativeMapper,air);
                     if(page==null) {
                         // On a face or a lighting halo only visit complete 16-cubes
                         // intersecting this read. A partial page is never published.

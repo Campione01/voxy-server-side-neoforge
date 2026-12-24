@@ -186,4 +186,43 @@ class PredictionNativeCanopyTest {
             }
         }
     }
+
+    @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")
+    void aSectionThatFailedPartwayLeavesNothingForTheNext() throws Exception {
+        var fixture=fixture();
+        // A new mapper drops every cached section and page.
+        class Limited implements VoxyPredictionBridge.Mapper {
+            int left;
+            Limited(int left) { this.left=left; }
+            public Object nativeMapper() { return fixture.engine(); }
+            public long map(BlockState state,String biome) {
+                if(left--==0)throw new IllegalStateException("no more materials");
+                return fixture.mapper().map(state,biome);
+            }
+        }
+        var key=new PredictionTileKey(Level.OVERWORLD,-1,0,3);
+        var columns=new Column[64*64];
+        Arrays.fill(columns,new Column(List.of(new Run(0,16,Blocks.GRASS_BLOCK.defaultBlockState())),"minecraft:forest"));
+        var empty=PredictionVoxyBoxes.of(List.of());
+        var levels=new PredictionFarProjection.Levels(empty,empty,32,96,null);
+        var tall=List.of(new Box(0,32,0,16,64,16,Blocks.OAK_LEAVES.defaultBlockState()),
+                new Box(32,32,0,48,64,16,Blocks.SPRUCE_LEAVES.defaultBlockState()),
+                new Box(32,32,0,40,96,8,Blocks.OAK_LOG.defaultBlockState()));
+        var low=List.of(new Box(64,32,0,80,48,16,Blocks.BIRCH_LEAVES.defaultBlockState()));
+        var pos=VoxyPredictionBridge.position(3,-2,0,0);
+        try(var source=new PredictionVoxySource();var other=new PredictionVoxySource()) {
+            source.put(new Tile(key,-512,0,512,64,8,columns,tall,1024,false,0,null,true,64,tall.size(),levels));
+            other.put(new Tile(key,-512,0,512,64,8,columns,low,1024,false,0,null,true,64,low.size(),levels));
+            var expected=other.section(pos,fixture.mapper());
+            int inside=0;
+            for(int left=0;left<8;left++) {
+                try { source.section(pos,new Limited(left)); }
+                catch(IllegalStateException cut) {
+                    if(Arrays.stream(cut.getStackTrace()).anyMatch(f -> f.getClassName().endsWith("NativeMip")))inside++;
+                }
+                assertArrayEquals(expected,other.section(pos,new Limited(Integer.MAX_VALUE)),"after "+left+" materials");
+            }
+            assertTrue(inside>0,"no failure reached the native reduction");
+        }
+    }
 }
