@@ -23,6 +23,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
@@ -71,8 +72,10 @@ class RtfFarForestsTest {
         private static final Change FIR = new Change(Biomes.WINDSWEPT_FOREST, List.of("shrubs/taiga_scrub_bush"), "trees_windswept_forest", "fir_trees");
         private static final Change REDWOOD = new Change(Biomes.OLD_GROWTH_PINE_TAIGA, List.of(), "trees_old_growth_pine_taiga", "redwood_trees");
 
-        /** One tree: where it stands, what it is made of and how high it is. */
-        record Tree(BlockPos root, String kind, int height) { }
+        /** One tree: where it stands, what it is made of and how high it is. Only RTF's bushes are as low as two blocks. */
+        record Tree(BlockPos root, String kind, int height) {
+            boolean bush() { return height <= 2; }
+        }
 
         private static String kind(Stream<BlockState> blocks) {
             var names = new TreeSet<String>();
@@ -107,17 +110,35 @@ class RtfFarForestsTest {
                 }
             }
 
-            /** Whether the finished ground at a column is anything a tree roots in. */
-            boolean soil(BlockPos at) {
+            /** Whether the finished ground at a tree's column is anything it roots in. */
+            boolean carries(Tree tree) {
+                var ground = ground(tree.root);
+                return TreeFeature.isDirt(ground) || tree.bush() && ground.is(BlockTags.BASE_STONE_OVERWORLD);
+            }
+
+            private BlockState ground(BlockPos at) {
                 var pos = new BlockPos(at.getX(), tops.get(BlockPos.asLong(at.getX(), 0, at.getZ())), at.getZ());
-                return TreeFeature.isDirt(chunks.get(ChunkPos.asLong(pos)).getBlockState(pos));
+                return chunks.get(ChunkPos.asLong(pos)).getBlockState(pos);
+            }
+
+            /** RTF 0.0.8 answers that it placed no bush where one stands now. Distant templates leave out what a feature denies. */
+            boolean admits(World world, PlacedFeature bush) {
+                for (var top : tops.entrySet()) {
+                    var pos = new BlockPos(BlockPos.getX(top.getKey()), top.getValue() + 1, BlockPos.getZ(top.getKey()));
+                    var region = new Region(server, chunks, new ChunkPos(pos));
+                    if (!TreeFeature.isDirt(ground(pos)) || !region.getBlockState(pos).isAir()) continue;
+                    boolean admitted = bush.feature().value().place(region, world.generator(), RandomSource.create(0), pos);
+                    assertFalse(region.written.isEmpty(), "no bush at " + pos);
+                    return admitted;
+                }
+                return fail("no ground for a bush");
             }
 
             private static int outside(ChunkPos pos, ChunkPos corner, int size) {
                 return Math.max(Math.max(corner.x - pos.x, pos.x - corner.x - size + 1), Math.max(corner.z - pos.z, pos.z - corner.z - size + 1));
             }
 
-            /** RTF's template trees ask for the server's templates, then for the ground below their root, and then write. */
+            /** RTF's template trees ask for the server's templates, then for the ground below their root, and then write. Its bushes start with the trunk. */
             private final class Plot extends Region {
                 private final MinecraftServer templates;
                 private final List<Tree> grown = new ArrayList<>();
@@ -140,6 +161,7 @@ class RtfFarForestsTest {
                     return super.getBlockState(pos);
                 }
                 @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int depth) {
+                    if (root == null && state.is(BlockTags.LOGS)) root = pos.immutable();
                     if (root != null) tree.put(pos.immutable(), state);
                     return super.setBlock(pos, state, flags, depth);
                 }
@@ -221,16 +243,19 @@ class RtfFarForestsTest {
                 var world = RtfDecoratorsTest.Scene.open(change.biome, change::of);
                 var corners = new ArrayList<>(lands(world, false, DRY_LANDS));
                 corners.addAll(lands(world, true, SHORES));
+                var bush = world.generator().getBiomeSource().possibleBiomes().iterator().next().value().getGenerationSettings().features().get(VEGETATION)
+                        .stream().filter(plant -> Change.name(plant).startsWith("shrubs/")).findFirst();
                 var forest = new Forest(new ArrayList<>(), new HashMap<>(), new HashMap<>());
                 for (var corner : corners) {
                     // Unfinished ground first, before anything finishes the chunks below it.
                     var views = new HashMap<View, List<Tree>>();
                     for (var view : List.of(FIRST, FAR, NEAR)) views.put(view, far(world, corner, view));
                     var land = new Land(world, corner, SIZE);
-                    forest.grown.addAll(land.trees);
+                    boolean bushes = bush.isPresent() && land.admits(world, bush.get().value());
+                    land.trees.stream().filter(tree -> bushes || !tree.bush()).forEach(forest.grown::add);
                     views.forEach((view, trees) -> {
                         forest.planted.computeIfAbsent(view, key -> new ArrayList<>()).addAll(trees);
-                        forest.onBareGround.merge(view, (int) trees.stream().filter(tree -> !land.soil(tree.root)).count(), Integer::sum);
+                        forest.onBareGround.merge(view, (int) trees.stream().filter(tree -> !land.carries(tree)).count(), Integer::sum);
                     });
                 }
                 return forest;
