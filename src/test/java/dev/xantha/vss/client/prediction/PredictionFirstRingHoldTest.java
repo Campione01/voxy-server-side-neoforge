@@ -814,6 +814,26 @@ class PredictionFirstRingHoldTest {
         assertNull(agedTurn(),"one gap less");
     }
 
+    @Test void coverageRenewsTheWaitForPlantsOnce() throws Exception {
+        open();
+        covered(8);
+        var small=bare(at(0,6,2));
+        var wide=unplanted(at(-1,3,3));
+        assertNull(agedTurn());
+        unplanted(at(1,3,3)); // Asked for later, so the first count was too low.
+        set(manager,"plantsSinceNanos",System.nanoTime()-PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals(small,agedTurn());
+        covered(9);
+        assertNull(agedTurn(),"all of them are asked for");
+        set(manager,"plantsSinceNanos",System.nanoTime()-PredictionTileManager.COVERAGE_STALL_NANOS);
+        for (int tenths:new int[]{8,9}) {
+            covered(tenths);
+            assertEquals(small,agedTurn(),"only once");
+        }
+        planted(wide,64);
+        assertNull(agedTurn(),"one gap less than at that time");
+    }
+
     @Test void aTeleportStartsTheWaitForPlantsAgain() throws Exception {
         open();
         var small=bare(at(0,6,2));

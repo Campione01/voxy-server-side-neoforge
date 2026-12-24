@@ -1104,7 +1104,7 @@ public final class PredictionTileManager implements AutoCloseable {
     // The same for the level 3 tiles within STAND_IN_BLOCKS that lack terrain or first plants.
     private int plantsBest;
     private long plantsSinceNanos, plantsPass = -1;
-    private boolean plantsWait;
+    private boolean plantsCovered, plantsWait;
 
     private void forgetHeldGrids() {
         outerUpgrades.clear();
@@ -1127,8 +1127,11 @@ public final class PredictionTileManager implements AutoCloseable {
             int gaps=0;
             for (var key:nearestParents(PredictionFarPolicy.STAND_IN_BLOCKS))
                 if (inFirstView(key) && (firstRingGap(key) || awaitsPlants(key))) gaps++;
+            // Before coverage is established only some of the wide tiles are asked for, too few to count progress from.
+            boolean covered=coverageEstablished();
             if (gaps==0) plantsBest=0;
-            else if (plantsBest==0 || gaps<plantsBest) {
+            else if (plantsBest==0 || gaps<plantsBest || covered && !plantsCovered) {
+                plantsCovered=covered || plantsBest!=0 && plantsCovered;
                 plantsBest=gaps;
                 plantsSinceNanos=System.nanoTime();
             }
