@@ -53,7 +53,7 @@ final class PredictionSnowLayers {
             int x = baseX + (i % grid - 1) * step, y = sample.surfaceY(), z = baseZ + (i / grid - 1) * step;
             if (x < baseX || z < baseZ || !cold(sampler, sample, pos.set(x, y, z))) samples[i] = sample.withoutSnowDepth();
             else if (finished && step == 1) samples[i] = sample.withSnowDepth(source.openLayers(x, y, z));
-            else samples[i] = sample.withSnowSlides(source.slidesOff(x, y, z, finished));
+            else samples[i] = sample.withSnowSlides((finished || !PredictionGentleGround.at(samples, grid, step, i)) && source.slidesOff(x, y, z, finished));
         }
     }
 

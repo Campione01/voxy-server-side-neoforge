@@ -37,7 +37,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /** Snow of several layers from the samples to the voxels, with a generator that answers what each test says. */
 class PredictionSnowLayersTest {
-    private static final int AXIS = 64, GRID = AXIS + 2, GROUND = 64;
+    private static final int AXIS = 64, GRID = AXIS + 2, GROUND = 64, LOW_GROUND = 56;
     private static final PredictionTileKey KEY = new PredictionTileKey(Level.OVERWORLD, 0, 0, 0);
     private static final VoxyPredictionBridge.Mapper MAPPER = (state, biome) -> (long) Block.getId(state) << 27;
     /** Never the same on two neighbours, and every depth. */
@@ -135,10 +135,13 @@ class PredictionSnowLayersTest {
         var leaves = new Box(9, GROUND + 5, 9, 14, GROUND + 7, 14, Blocks.SPRUCE_LEAVES.defaultBlockState());
         var crownSnow = new Box(9, GROUND + 7, 9, 14, GROUND + 8, 14, SNOW);
         for (int step : new int[]{1, 2, 4}) for (boolean preview : new boolean[]{false, true}) for (boolean placed : new boolean[]{false, true}) {
+            // Decoration only stands on finished ground here. A preview has to look steep to be asked about at all.
+            if (preview && placed) continue;
             int span = AXIS * step;
             var slid = land();
             var never = land();
             for (int i = 0; i < never.length; i++) {
+                if (!placed && (i / GRID * step / 4 & 1) == 0) slid[i] = never[i] = PredictionVoxelFixtures.sample(LOW_GROUND).withFlags(slid[i].flags());
                 if (steep.test((i % GRID - 1) * step)) never[i] = never[i].withFlags(never[i].flags() & ~ClientColumnSample.FLAG_SNOW);
                 if (!preview) continue;
                 slid[i] = PredictionSurfaceRefinement.basic(slid[i]);
@@ -200,14 +203,16 @@ class PredictionSnowLayersTest {
         samples[at(4, 3)] = water();
         samples[at(5, 3)] = captured(1);
         samples[at(6, 3)] = null;
+        samples[at(3, 7)] = PredictionVoxelFixtures.sample(LOW_GROUND).withFlags(samples[at(3, 7)].flags());
+        samples[at(40, 40)] = samples[at(3, 3)];
         sampler.finishSnow(samples, GRID, 0, 0, 1);
-        int shown = (AXIS + 1) * (AXIS + 1);
-        assertEquals(shown - 4, sampler.asked);
-        assertEquals(1, sampler.previews, "a preview is judged by its heights");
+        int asked = (AXIS + 1) * (AXIS + 1) - 5;
+        assertEquals(asked, sampler.asked);
+        assertEquals(1, sampler.previews, "of the two previews only the one beside a step can lose its snow");
         assertFalse(samples[at(3, 3)].snowDepthKnown());
         assertTrue(samples[at(7, 3)].snowDepthKnown());
         sampler.finishSnow(samples, GRID, 0, 0, 1);
-        assertEquals(shown - 4, sampler.asked, "kept samples have their answer");
+        assertEquals(asked, sampler.asked, "kept samples have their answer");
     }
 
     @Test void onlyTheSlideOfASampleReachesACoarserGrid() {
@@ -317,12 +322,12 @@ class PredictionSnowLayersTest {
             super(42, PredictionDecorationQueryTest.PROFILE);
             depth = open == null ? null : new PredictionSnowDepth() {
                 @Override public int openLayers(int x, int surfaceY, int z) {
-                    assertEquals(GROUND, surfaceY);
+                    assertTrue(surfaceY == GROUND || surfaceY == LOW_GROUND);
                     asked++;
                     return open.applyAsInt(x, z);
                 }
                 @Override public boolean slidesOff(int x, int surfaceY, int z, boolean finished) {
-                    assertEquals(GROUND, surfaceY);
+                    assertTrue(surfaceY == GROUND || surfaceY == LOW_GROUND);
                     if (!finished) previews++;
                     return open.applyAsInt(x, z) == SLIDES_OFF;
                 }
