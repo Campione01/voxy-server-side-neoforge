@@ -148,8 +148,10 @@ class PredictionHorizonRestoreTest {
                 assertEquals(tile.samples()[0].flags(),restored.samples()[0].flags());
                 assertEquals(2,PredictionVoxelCache.stage(restored.voxels()));
                 assertEquals(tile.data().voxyTile.features(),restored.voxels().features());
-                assertArrayEquals(PredictionVoxelCache.contentIdentity(restored,0,new byte[32],null,disk),
-                        restored.cacheIdentity());
+                // Read as finished templates, but identified by the bytes of the record, which has no mark for them.
+                assertTrue(restored.completedTemplates());
+                assertArrayEquals(PredictionVoxelCache.contentIdentity(PredictionVoxelCache.Data.snapshot(tile),
+                        0,new byte[32],null,disk), restored.cacheIdentity());
             }
         }
     }

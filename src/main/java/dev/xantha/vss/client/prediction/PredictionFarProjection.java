@@ -902,6 +902,7 @@ final class PredictionFarProjection {
     /**
      * The mapper belongs to the render engine, not to the prediction worker or the disk cache.
      * Link only public Voxy methods. The source scopes paired results to one mapper.
+     * A worker keeps the buffers and opens them for one section or face at a time.
      */
     static final class NativeMip {
         private static final java.lang.invoke.MethodHandle CREATE, DATA, POSITION, COUNT, REDUCE, GET, ID, STATE;
@@ -929,20 +930,39 @@ final class PredictionFarProjection {
             }
         }
 
-        private final Object mapper, section;
-        private final long air;
+        // List capacity a worker keeps between sections, in elements.
+        private static final int RETAINED = 65536;
+        private Object mapper;
+        private long air;
+        // Every cube rewrites all of it: its blocks here, the coarser levels in Voxy's own reduction.
+        private final Object section;
         private final long[] words;
         private final IntArrayList hits = new IntArrayList();
         private final PredictionVoxyMaterials palette;
 
-        NativeMip(Object mapper, PredictionVoxyMaterials palette, long air) {
-            this.air = air;
-            this.mapper = mapper;
+        NativeMip(PredictionVoxyMaterials palette) {
             this.palette = palette;
+            Arrays.fill(first, -1);
             try {
                 section = CREATE.invokeExact();
                 words = (long[]) DATA.invokeExact(section);
             } catch (Throwable t) { throw failure(t); }
+        }
+
+        NativeMip open(Object mapper, long air) {
+            this.mapper = mapper;
+            this.air = air;
+            return this;
+        }
+
+        /** Also after a failure in the middle of a page. */
+        void close() {
+            clearEntries();
+            mapper = null;
+            hits.clear();
+            hits.trim(RETAINED);
+            entries.trim(RETAINED);
+            next.trim(RETAINED);
         }
 
         private static RuntimeException failure(Throwable t) {
@@ -953,10 +973,20 @@ final class PredictionFarProjection {
 
         static final int PAGE = 128;
         private static final int CUBES = PAGE / CHUNK;
-        private final LongArrayList[] bins =
-                new LongArrayList[CUBES*CUBES*CUBES];
-        private final java.util.BitSet active = new java.util.BitSet(bins.length);
+        // The boxes of every cube of a page share these two lists: next is the following entry of the same cube, or -1.
+        private final LongArrayList entries = new LongArrayList();
+        private final IntArrayList next = new IntArrayList();
+        private final int[] first = new int[CUBES*CUBES*CUBES], last = new int[first.length];
+        private final java.util.BitSet active = new java.util.BitSet(first.length);
         private final IntArrayList touched = new IntArrayList();
+
+        private void clearEntries() {
+            for(int i=0;i<touched.size();i++)first[touched.getInt(i)]=-1;
+            touched.clear();
+            active.clear();
+            entries.clear();
+            next.clear();
+        }
 
         // A short packs three local 8-cell indices and one level bit. Keep
         // the native long intact, including light, fill, species and biome.
@@ -969,7 +999,7 @@ final class PredictionFarProjection {
                 new LongArrayList();
 
         // Query the page tree once for up to 512 native cubes. Preserve the
-        // publication order inside each bin, including crossing boxes.
+        // publication order inside each cube, including crossing boxes.
         Page page(PredictionVoxySource.Tile tile, int x, int y, int z,
                   int xMin,int yMin,int zMin,int xMax,int yMax,int zMax) {
             tile.featureIndex().intersect(x+xMin,y+yMin,z+zMin,x+xMax,y+yMax,z+zMax,hits);
@@ -985,10 +1015,10 @@ final class PredictionFarProjection {
                 int z1=Math.min(zMax,boxes.coordinate(id,5)-z)-1;
                 for (int dy=y0&-16;dy<=y1;dy+=16) for (int dz=z0&-16;dz<=z1;dz+=16)
                     for (int dx=x0&-16;dx<=x1;dx+=16) {
-                        int slot=(dy<<2)|(dz>>1)|(dx>>4);
-                        var bin=bins[slot];
-                        if(bin==null) bins[slot]=bin=new LongArrayList();
-                        if(bin.isEmpty())touched.add(slot);
+                        int slot=(dy<<2)|(dz>>1)|(dx>>4), entry=entries.size();
+                        if(first[slot]<0) {touched.add(slot);first[slot]=entry;}
+                        else next.set(last[slot],entry);
+                        last[slot]=entry;
                         if(!active.get(slot)) {
                             var state=boxes.state(id);
                             if(state.is(BlockTags.LEAVES)||state.is(BlockTags.LOGS)
@@ -996,15 +1026,15 @@ final class PredictionFarProjection {
                         }
                         int bounds=Math.max(0,x0-dx) | Math.max(0,y0-dy)<<4 | Math.max(0,z0-dz)<<8
                                 | Math.min(15,x1-dx)<<12 | Math.min(15,y1-dy)<<16 | Math.min(15,z1-dz)<<20;
-                        bin.add((long)id<<32 | bounds);
+                        entries.add((long)id<<32 | bounds);
+                        next.add(-1);
                     }
             }
             for(int i=0;i<touched.size();i++) {
                 int slot=touched.getInt(i);
-                var bin=bins[slot];
                 if (active.get(slot)) {
                     int dx=(slot&7)<<4, dz=((slot>>3)&7)<<4, dy=(slot>>6)<<4;
-                    reduce(tile,x+dx,y+dy,z+dz,bin);
+                    reduce(tile,x+dx,y+dy,z+dz,first[slot]);
                     for (int level=3;level<=4;level++) {
                         int edge=16>>level;
                         for (int j=0;j<edge;j++) for (int k=0;k<edge;k++) for (int u=0;u<edge;u++) {
@@ -1020,33 +1050,20 @@ final class PredictionFarProjection {
                         }
                     }
                 }
-                bin.clear();
             }
-            active.clear();
-            touched.clear();
+            clearEntries();
             return new Page(positions.toShortArray(),values.toLongArray());
         }
 
-        private void reduce(PredictionVoxySource.Tile tile, int x, int y, int z,
-                            LongArrayList indices) {
+        private void reduce(PredictionVoxySource.Tile tile, int x, int y, int z, int firstEntry) {
             Arrays.fill(words,0,4096,air);
-            int stride=tile.step(), axis=tile.axis();
             // Include the supporting terrain in the native decision, even
             // though the caller owns the final terrain and liquid encoding.
-            int side = tile.slope()==null ? Math.min(16,stride) : 1;
-            for (int dz=0;dz<16;dz+=side) for (int dx=0;dx<16;dx+=side) {
-                var column=tile.columns()[((z+dz)/stride)*axis+(x+dx)/stride];
-                int offset=tile.previewOffset(column,tile.baseX()+x+dx,tile.baseZ()+z+dz,1);
-                int shift=0;
-                for (var run:column.runs()) {
-                    int low=Math.max(0,run.bottom()+shift-y), high=Math.min(16,run.top()+offset-y);
-                    shift=offset;
-                    if (low<high) fill(dx,low,dz,dx+side,high,dz+side,palette.map(run.state(),column.biome()));
-                }
-            }
+            ground(tile,x,y,z);
+            int stride=tile.step(), axis=tile.axis();
             var boxes=tile.boxes();
-            for (int i=0;i<indices.size();i++) {
-                long entry=indices.getLong(i);
+            for (int i=firstEntry;i>=0;i=next.getInt(i)) {
+                long entry=entries.getLong(i);
                 int id=(int)(entry>>>32), bounds=(int)entry;
                 int x0=bounds&15, low=bounds>>4&15, z0=bounds>>8&15;
                 int x1=1+(bounds>>12&15), high=1+(bounds>>16&15), z1=1+(bounds>>20&15);
@@ -1074,6 +1091,66 @@ final class PredictionFarProjection {
                 COUNT.invokeExact(section,count);
                 REDUCE.invokeExact(section,mapper);
             } catch(Throwable t) { throw failure(t); }
+        }
+
+        // By a column's first x in the cube: the base of its slope, and the runs [from, end) that its blocks can show here.
+        private final int[] bases=new int[16], froms=new int[16], ends=new int[16];
+
+        /**
+         * A column is read once where all its blocks move alike, and on a slope each block reads only what can show.
+         * Rows stay in order: Voxy numbers a new material when it first meets it.
+         */
+        private void ground(PredictionVoxySource.Tile tile, int x, int y, int z) {
+            final int unmoved=PredictionPreviewGround.Surface.UNMOVED;
+            int stride=tile.step(), axis=tile.axis();
+            var slope=stride==1 ? null : tile.slope();
+            for (int dz=0;dz<16;dz++) {
+                int cz=(z+dz)/stride, back=Math.min(16,(cz+1)*stride-z);
+                boolean first=dz==0 || (z+dz)%stride==0;
+                for (int dx=0,right;dx<16;dx=right) {
+                    int cx=(x+dx)/stride;
+                    right=Math.min(16,(cx+1)*stride-x);
+                    var column=tile.columns()[cz*axis+cx];
+                    if (first) {
+                        int base=slope==null ? unmoved : slope.anchor(tile,column), low=0, high=0;
+                        if (base!=unmoved) {
+                            // Linear in x and in z, so the corners of this part of the cell hold the extremes.
+                            int a=slope.offset(x+dx,z+dz,base), b=slope.offset(x+right-1,z+dz,base);
+                            int c=slope.offset(x+dx,z+back-1,base), d=slope.offset(x+right-1,z+back-1,base);
+                            low=Math.min(Math.min(a,b),Math.min(c,d));
+                            high=Math.max(Math.max(a,b),Math.max(c,d));
+                        }
+                        bases[dx]=low==high ? unmoved : base;
+                        if (low==high) fillRuns(column,0,column.runs().size(),low,y,dx,dz,right,back);
+                        else limitRuns(column,low,high,y,dx);
+                    }
+                    if (bases[dx]!=unmoved) for (int u=dx;u<right;u++)
+                        fillRuns(column,froms[dx],ends[dx],slope.offset(x+u,z+dz,bases[dx]),y,u,dz,u+1,dz+1);
+                }
+            }
+        }
+
+        private void limitRuns(PredictionVoxySource.Column column, int low, int high, int y, int dx) {
+            var runs=column.runs();
+            int from=runs.size(), end=0;
+            for (int r=runs.size()-1;r>=0;r--) {
+                var run=runs.get(r);
+                if (run.bottom()+(r==0 ? 0 : low)-y>=16 || run.top()+high<=y) continue;
+                if (end==0) end=r+1;
+                from=r;
+            }
+            froms[dx]=from;
+            ends[dx]=end;
+        }
+
+        private void fillRuns(PredictionVoxySource.Column column, int from, int end, int offset, int y,
+                              int left, int front, int right, int back) {
+            var runs=column.runs();
+            for (int r=from;r<end;r++) {
+                var run=runs.get(r);
+                int low=Math.max(0,run.bottom()+(r==0 ? 0 : offset)-y), high=Math.min(16,run.top()+offset-y);
+                if (low<high) fill(left,low,front,right,high,back,palette.map(run.state(),column.biome()));
+            }
         }
 
         private void fill(int x,int y,int z,int right,int top,int back,long value) {

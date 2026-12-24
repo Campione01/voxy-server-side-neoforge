@@ -19,14 +19,21 @@ public final class PredictionVoxelData {
     // Ephemeral per-publication state, deliberately absent from voxel serialization.
     PredictionRelief visualEvidence;
     volatile boolean visualHeld, visualControl;
-    // Only the final templates-only pass can certify a full placement window.
+    // Only the final templates-only pass can certify a full placement window, and only for the ground it stood on.
     boolean completedTemplates;
+    // Only on the copy that is saved for finished templates without that certificate. Its record is a preview, so that
+    // the next session plants them again.
+    boolean plantAgain;
+    // Read from its record in this session, and neither planted nor built since. Only counted, never saved.
+    boolean restored;
     // Task-owned grid becomes immutable on publication; retains progress including the halo.
     ClientColumnSample[] surfaceRefinement;
     // Only frozen at publication. Work grids may still change before that point.
     Boolean surfacePending;
     // Restored exact plants on grid points without a weather result. Placement runs again; never saved.
     boolean weatherPending;
+    // The plants were complete until real terrain dated them. The next ones only follow it and are no first ones.
+    boolean plantsFollow;
     private PredictionVoxelData(PredictionVoxySource.Tile tile) { voxyTile = java.util.Objects.requireNonNull(tile); }
     static PredictionVoxelData forVoxy(PredictionVoxySource.Tile tile) { return new PredictionVoxelData(tile); }
     public int cellAxis() { return voxyTile.axis(); }

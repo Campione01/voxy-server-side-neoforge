@@ -164,6 +164,15 @@ public final class VSSServerNetworking {
         return stored == null ? null : stored.columnData();
     }
 
+    /**
+     * The worldgen profile a handshake in this dimension would deliver at once, for the integrated server's own client.
+     * Null when it is not built yet or prediction sync is off. Any thread; never builds and never waits.
+     */
+    public static dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload finishedWorldgenProfile(MinecraftServer server,
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension) {
+        return SESSION_MANAGER.finishedWorldgenProfile(server, dimension);
+    }
+
     public static boolean isLifecycleStale(long lifecycleEpoch) {
         return SERVER_LIFECYCLE.isStale(lifecycleEpoch);
     }

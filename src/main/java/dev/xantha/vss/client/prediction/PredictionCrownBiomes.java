@@ -125,7 +125,10 @@ final class PredictionCrownBiomes {
         private Holder<Biome> ask(int x, int y, int z) {
             PredictionSnowCover.check();
             loads++;
-            return context.noiseBiome(x, y, z);
+            var biome = context.noiseBiome(x, y, z);
+            // The tile may have expired while its source was working. Its weather is not read any more then.
+            PredictionSnowCover.check();
+            return biome;
         }
 
         @Override public void close() {

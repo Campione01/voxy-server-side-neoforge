@@ -178,7 +178,7 @@ class PredictionV13RestoreTest {
         }
     }
 
-    @Test void finishedTemplatesKeepTheirLayersAndBecomeAPreviewForMixedPlacement() throws Exception {
+    @Test void finishedTemplatesKeepTheirLayersAndTheirMarkForMixedPlacement() throws Exception {
         var live = preview(8, true);
         live.data().templatesOnly = live.data().completedTemplates = true;
         assertSame(live, PredictionVoxelCache.persistable(live, full));
@@ -190,8 +190,8 @@ class PredictionV13RestoreTest {
             assertTrue(finished.data().voxyTile.surfaceComplete());
             assertArrayEquals(live.data().cacheContentIdentity, finished.data().cacheContentIdentity);
             var mixed = disk.readVoxels(lease, KEY, 3, ID, false).restore(3, false);
-            assertFalse(mixed.data().completedTemplates || mixed.data().templatesOnly);
-            assertFalse(mixed.data().voxyTile.surfaceComplete(), "mixed placement still has to run");
+            // The mark tells the manager that mixed placement still has to run: see PredictionTemplateRecordTest.
+            assertTrue(mixed.data().completedTemplates && mixed.data().templatesOnly);
             for (var restored : List.of(finished, mixed)) {
                 assertEquals(live.data().voxyTile.features(), restored.data().voxyTile.features());
                 assertEquals(live.data().voxyTile.levels(), restored.data().voxyTile.levels());

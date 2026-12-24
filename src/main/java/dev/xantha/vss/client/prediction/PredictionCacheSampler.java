@@ -34,14 +34,32 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
         private static final ThreadLocal<Warmup> CURRENT = new ThreadLocal<>();
         private final PredictionCacheStorage storage;
         private final int x, z;
+        private final boolean located;
+        private final java.util.concurrent.CompletionStage<net.minecraft.core.BlockPos> joined;
         private final Warmup previous;
         private java.util.concurrent.CompletableFuture<PredictionCacheSampler> task;
         private boolean terraBlender;
 
-        Warmup(PredictionCacheStorage storage, int x, int z) {
+        /**
+         * At login, before the client is told where the player stands.
+         *
+         * @param saved where the world was left, null if unknown: the cache is then opened without reading ahead
+         * @param joined the server's answer, which starts or corrects the read-ahead whenever it comes
+         */
+        Warmup(PredictionCacheStorage storage, net.minecraft.core.BlockPos saved,
+               java.util.concurrent.CompletionStage<net.minecraft.core.BlockPos> joined) {
+            this(storage, saved == null ? 0 : saved.getX(), saved == null ? 0 : saved.getZ(), saved != null, joined);
+        }
+
+        Warmup(PredictionCacheStorage storage, int x, int z) { this(storage, x, z, true, null); }
+
+        private Warmup(PredictionCacheStorage storage, int x, int z, boolean located,
+                       java.util.concurrent.CompletionStage<net.minecraft.core.BlockPos> joined) {
             this.storage = storage;
             this.x = x;
             this.z = z;
+            this.located = located;
+            this.joined = joined;
             previous = CURRENT.get();
             CURRENT.set(this);
         }
@@ -67,7 +85,8 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
                     draft.bindDimensionType(generator);
                     PredictionBackendSelection.bind(draft, generator, registries);
                     draft.prepared = current.storage.openExisting(draft);
-                    if (draft.prepared != null) draft.prepared.prime(current.x, current.z);
+                    if (draft.prepared != null && current.located) draft.prepared.prime(current.x, current.z);
+                    if (draft.prepared != null && current.joined != null) draft.prepared.primeAt(current.joined);
                     return draft;
                 } catch (Throwable failure) {
                     // Any failure, including an Error, releases the opened cache; a failing cleanup never hides it.
