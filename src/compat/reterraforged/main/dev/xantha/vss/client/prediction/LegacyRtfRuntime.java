@@ -94,7 +94,7 @@ final class LegacyRtfRuntime {
             return;
         }
         // Newer RTF records ownership during the initial router walk, before optional functions.
-        if (view.contextOwnsPreset() && !view.hasMarkers()) return;
+        if (view.ownsRouter() && !view.hasMarkers()) return;
         if (registries == null) throw LegacyRtfInitialization.failure("required Overworld snapshot contains no registry access");
         HolderLookup.RegistryLookup<Object> presets = registries.lookupOrThrow(PRESETS);
         HolderLookup.RegistryLookup<Object> noises = registries.lookupOrThrow(NOISES);
@@ -284,19 +284,27 @@ final class LegacyRtfRuntime {
         return String.valueOf(cause);
     }
 
-    /** The fields RTF's MixinRandomState merges into RandomState, read and written as RTF's own initializer does. */
+    /**
+     * The fields RTF's MixinRandomState merges into RandomState, read and written as RTF's own initializer does. Each is
+     * looked up by itself: 0.0.9 renamed hasContext to ownsRouter and moved the preset into the context, and a release may
+     * carry any of them.
+     */
     private static final class StateView implements LegacyRtfInitialization.State<Object, Object> {
         private final Class<?> api;
         private final Object state;
-        private final Field markers, seed, preset, context;
+        private final boolean ownsRouter;
+        private final Field markers, seed, context;
+        private final Field preset; // Null where only the context holds it.
 
         StateView(Class<?> api, Object state) {
             this.api = api;
             this.state = state;
-            Field owner = findField("ownsRouter", boolean.class);
-            markers = owner != null ? owner : field("hasContext", boolean.class);
+            Field owner = findField("ownsRouter", boolean.class), marked = findField("hasContext", boolean.class);
+            ownsRouter = owner != null;
+            markers = marked != null ? marked : owner;
+            if (markers == null) throw LegacyRtfInitialization.failure("RTF RandomState has neither hasContext nor ownsRouter");
             seed = field("seed", long.class);
-            preset = owner != null ? null : field("preset", null);
+            preset = findField("preset", null);
             context = field("generatorContext", null);
         }
 
@@ -345,15 +353,15 @@ final class LegacyRtfRuntime {
 
         @Override public boolean hasMarkers() { return (boolean) get(markers); }
         @Override public long seed() { return (long) get(seed); }
-        @Override public boolean contextOwnsPreset() { return preset == null; }
-        @Override public Object preset() { return contextOwnsPreset() ? call("preset") : get(preset); }
+        @Override public boolean ownsRouter() { return ownsRouter; }
+        @Override public Object preset() { return preset == null ? call("preset") : get(preset); }
         @Override public Object context() { return get(context); }
-        @Override public void preset(Object value) { set(preset, value); }
+        @Override public void preset(Object value) { if (preset != null) set(preset, value); }
         @Override public void context(Object value) { set(context, value); }
         @Override public void clear() {
             set(markers, false);
             set(context, null);
-            if (!contextOwnsPreset()) set(preset, null);
+            preset(null);
         }
     }
 }

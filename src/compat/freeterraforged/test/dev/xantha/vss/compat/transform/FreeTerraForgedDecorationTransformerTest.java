@@ -97,4 +97,73 @@ class FreeTerraForgedDecorationTransformerTest {
         node.methods.add(method);
         assertEquals(0, FreeTerraForgedDecorationTransformer.instrument(node));
     }
+
+    @Test void onlyAHookThatAsksForTheServerWorldIsReportedWhenItsLookupIsUnknown() {
+        var asks = new MethodNode(1, "hook", "(Lnet/minecraft/world/level/WorldGenLevel;)V", null, null);
+        asks.instructions.add(new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "net/minecraft/world/level/WorldGenLevel",
+                "getLevel", "()Lnet/minecraft/server/level/ServerLevel;", true));
+        var other = new MethodNode(1, "hook", "(Lnet/minecraft/world/level/WorldGenLevel;)V", null, null);
+        other.instructions.add(new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "net/minecraft/world/level/WorldGenLevel",
+                "getSeed", "()J", true));
+        assertEquals(0, FreeTerraForgedDecorationTransformer.instrumentHooks(java.util.List.of(asks, other)));
+        assertTrue(FreeTerraForgedDecorationTransformer.askServerWorld(java.util.List.of(other, asks)));
+        assertFalse(FreeTerraForgedDecorationTransformer.askServerWorld(java.util.List.of(other)));
+    }
+
+    private static final String REGION = "net/minecraft/server/level/WorldGenRegion", SERVER = "net/minecraft/server/level/ServerLevel";
+
+    /** A hook that looks up the state of a level, but only where the level is one of the tested classes, if there are any. */
+    private static MethodNode hook(String... tested) {
+        String level = "net/minecraft/world/level/WorldGenLevel", chunks = "net/minecraft/server/level/ServerChunkCache";
+        var hook = new MethodNode(org.objectweb.asm.Opcodes.ACC_STATIC, "hook", "(L" + level + ";)Ljava/lang/Object;", null, null);
+        var ask = new LabelNode();
+        for (String type : tested) {
+            hook.instructions.add(new VarInsnNode(org.objectweb.asm.Opcodes.ALOAD, 0));
+            hook.instructions.add(new TypeInsnNode(org.objectweb.asm.Opcodes.INSTANCEOF, type));
+            hook.instructions.add(new JumpInsnNode(org.objectweb.asm.Opcodes.IFNE, ask));
+        }
+        if (tested.length > 0) {
+            hook.instructions.add(new InsnNode(org.objectweb.asm.Opcodes.ACONST_NULL));
+            hook.instructions.add(new InsnNode(org.objectweb.asm.Opcodes.ARETURN));
+        }
+        for (var instruction : List.of(ask, new VarInsnNode(org.objectweb.asm.Opcodes.ALOAD, 0),
+                new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEINTERFACE, level, "getLevel", "()L" + SERVER + ";", true),
+                new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL, SERVER, "getChunkSource", "()L" + chunks + ";", false),
+                new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL, chunks, "randomState", "()Lnet/minecraft/world/level/levelgen/RandomState;", false),
+                new InsnNode(org.objectweb.asm.Opcodes.ARETURN))) hook.instructions.add(instruction);
+        hook.maxLocals = hook.maxStack = 1;
+        return hook;
+    }
+
+    @Test void theLogSaysWhetherPredictionLevelsReachTheRiverTest() {
+        String target = "net.minecraft.world.level.levelgen.feature.ConfiguredFeature";
+        var log = mock(ILogger.class);
+        var service = mock(IMixinService.class);
+        when(service.getLogger("VSS")).thenReturn(log);
+        try (var mixin = mockStatic(MixinService.class)) {
+            mixin.when(MixinService::getService).thenReturn(service);
+            ReTerraForgedFeatureHooks.adapt(target, List.of(hook()));
+            ReTerraForgedFeatureHooks.adapt(target, List.of(hook(REGION, SERVER)));
+            verify(log, times(2)).info("[vss] ReTerraForged's river test in " + target + " now answers prediction levels too");
+            verifyNoMoreInteractions(log);
+            ReTerraForgedFeatureHooks.adapt(target, List.of(hook(REGION, SERVER), hook(SERVER)));
+        }
+        verify(log).warn(startsWith("[vss] hook unavailable: reterraforged-features -> " + target + ".place (it passes over prediction levels"));
+        verifyNoMoreInteractions(log);
+    }
+
+    // The shape of ReTerraForged 0.0.11's hooks.
+    @Test void aHookThatPassesOverUnknownLevelsStillAnswersPredictionLevels() throws Exception {
+        var hook = hook(REGION, SERVER);
+        assertEquals(1, FreeTerraForgedDecorationTransformer.instrumentHooks(List.of(hook)));
+        var calls = new java.util.ArrayList<String>();
+        var tests = new java.util.ArrayList<String>();
+        for (var instruction : hook.instructions) {
+            if (instruction instanceof MethodInsnNode call) calls.add(call.name);
+            if (instruction instanceof TypeInsnNode test && test.getOpcode() == org.objectweb.asm.Opcodes.INSTANCEOF) tests.add(test.desc);
+        }
+        assertEquals(List.of("generates", "positionState"), calls);
+        assertEquals(List.of(SERVER), tests);
+        new Analyzer<>(new BasicVerifier()).analyze("example/Hook", hook);
+    }
 }

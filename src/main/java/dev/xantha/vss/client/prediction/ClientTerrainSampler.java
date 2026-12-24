@@ -635,16 +635,26 @@ public class ClientTerrainSampler implements AutoCloseable {
      */
     void finishGround(net.minecraft.world.level.chunk.ProtoChunk chunk, net.minecraft.world.level.biome.BiomeManager biomes) { }
     /** The ground at a block column in blocks, not rounded: the height of the first free block. NaN where it is unknown. */
-    interface GroundHeights { double at(int x, int z); }
+    public interface GroundHeights { double at(int x, int z); }
 
     /**
-     * What {@link #finishGround} would leave of the top block of a column that was only sampled, from the ground around it. For
-     * trees planted between samples, on the client's planting threads. Never starts terrain.
+     * Where the generator of this world bares steep ground as a part of its surface step, so that only columns without a chunk have to
+     * be told. Null, the answer here, where it does not. Compatibility mods answer for their generators. Cheap, always the same for
+     * one sampler, and any thread may ask.
+     */
+    PredictionBareGround bareGround() { return null; }
+
+    /**
+     * What {@link #finishGround} or the generator's surface step would leave of the top block of a column that was only sampled, from
+     * the ground around it. For trees planted between samples, on the client's planting threads. Never starts terrain.
      */
     net.minecraft.world.level.block.state.BlockState finishedSoil(net.minecraft.core.BlockPos top,
-            net.minecraft.world.level.block.state.BlockState soil, Holder<Biome> biome, GroundHeights heights) { return soil; }
+            net.minecraft.world.level.block.state.BlockState soil, Holder<Biome> biome, GroundHeights heights) {
+        var bare = bareGround();
+        return bare == null ? soil : bare.between(top, soil, biome, heights);
+    }
     /** Whether {@link #finishedSoil} can answer with another block anywhere in this world. Cheap; any thread. */
-    boolean finishesSoil() { return false; }
+    boolean finishesSoil() { return bareGround() != null; }
     /** Whether {@link #finishGround} stands for this feature. Decoration must then leave it out. */
     boolean finishesGround(net.minecraft.world.level.levelgen.placement.PlacedFeature feature) { return false; }
 
@@ -795,7 +805,7 @@ public class ClientTerrainSampler implements AutoCloseable {
                 fluidY, fluid, PredictionMaterialPalette.representativeBlock(path, snow, lavaOcean, false), flags);
         // Bypass overrides that request exact columns/erosion/river correction.
         return empty || surfaceMaterials == null ? sample
-                : surfaceMaterials.resolvePreview(sample, x, z, this::previewSurfaceY);
+                : surfaceMaterials.resolvePreview(sample, x, z, this::previewSurfaceY, bareGround());
     }
 
     /**

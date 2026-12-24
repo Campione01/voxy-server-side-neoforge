@@ -40,8 +40,9 @@ class LegacyRtfRuntimeTest {
 
     /** Plain state for the ordered semantics. */
     private static final class Plain implements LegacyRtfInitialization.State<String, String> {
-        boolean markers; long seed = 7; String preset, context;
+        boolean markers, ownsRouter; long seed = 7; String preset, context;
         @Override public boolean hasMarkers() { return markers; }
+        @Override public boolean ownsRouter() { return ownsRouter; }
         @Override public long seed() { return seed; }
         @Override public String preset() { return preset; }
         @Override public String context() { return context; }
@@ -115,6 +116,60 @@ class LegacyRtfRuntimeTest {
         LegacyRtfInitialization.initialize(true, marked, inputs(calls, "P", "C"));
         assertEquals(List.of("additional", "terrablender", "preset", "build P 7"), calls);
         assertEquals("C", marked.context);
+    }
+
+    @Test
+    void aStateThatOwnsItsRouterVisitsOptionalFunctionsAfterItsContextIsBuilt() {
+        var calls = new ArrayList<String>();
+        var state = new Plain();
+        state.markers = state.ownsRouter = true;
+        LegacyRtfInitialization.initialize(true, state, inputs(calls, "P", "C"));
+        assertEquals(List.of("preset", "build P 7", "additional", "terrablender"), calls);
+        assertEquals("P", state.preset);
+        assertEquals("C", state.context);
+    }
+
+    // The fields of RandomState in ReTerraForged's releases, and the mixtures a release that restores the old names may have.
+    public static final class OldNames { boolean hasContext; long seed; Object preset, generatorContext; }
+    public static final class NewNames {
+        boolean ownsRouter; long seed; Object generatorContext;
+        public Object preset() { return generatorContext == null ? null : "P"; }
+    }
+    public static final class NewNamesWithPreset { boolean ownsRouter; long seed; Object preset, generatorContext; }
+    public static final class BothNames { boolean hasContext, ownsRouter; long seed; Object preset, generatorContext; }
+    public static final class OldNameWithoutPreset {
+        boolean hasContext; long seed; Object generatorContext;
+        public Object preset() { return generatorContext == null ? null : "P"; }
+    }
+    public static final class NoMarkerName { long seed; Object preset, generatorContext; }
+
+    private static java.lang.reflect.Field stateField(Object state, String name) {
+        try { return state.getClass().getDeclaredField(name); }
+        catch (NoSuchFieldException absent) { return null; }
+    }
+
+    @Test
+    void eachFieldOfTheStateIsFoundUnderItsOldOrItsNewName() throws Exception {
+        for (Class<?> type : List.of(OldNames.class, NewNames.class, NewNamesWithPreset.class, BothNames.class, OldNameWithoutPreset.class)) {
+            String name = type.getSimpleName();
+            Object state = type.getConstructor().newInstance();
+            LegacyRtfRuntime.initialize(type, state, null, false, "minecraft:the_nether");
+            LegacyRtfRuntime.validateRouter(type, state);
+            for (String marker : List.of("hasContext", "ownsRouter"))
+                if (stateField(state, marker) != null) stateField(state, marker).setBoolean(state, true);
+            assertThrows(IllegalStateException.class, () -> LegacyRtfRuntime.validateRouter(type, state), name + ": marked without a context");
+            assertThrows(IllegalStateException.class,
+                    () -> LegacyRtfRuntime.initialize(type, state, null, false, "minecraft:the_nether"), name + ": marked outside the bound levels");
+            stateField(state, "generatorContext").set(state, "C");
+            var preset = stateField(state, "preset");
+            if (preset != null) {
+                assertThrows(IllegalStateException.class, () -> LegacyRtfRuntime.validateRouter(type, state), name + ": the preset field is read");
+                preset.set(state, "P");
+            }
+            LegacyRtfRuntime.validateRouter(type, state);
+        }
+        var refused = assertThrows(IllegalStateException.class, () -> LegacyRtfRuntime.validateRouter(NoMarkerName.class, new NoMarkerName()));
+        assertTrue(refused.getMessage().contains("neither hasContext nor ownsRouter"), refused.getMessage());
     }
 
     @Test

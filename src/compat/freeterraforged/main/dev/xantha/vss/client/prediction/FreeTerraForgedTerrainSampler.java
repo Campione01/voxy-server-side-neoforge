@@ -332,12 +332,12 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
 
     @Override boolean finishesSoil() {
         var decorator = erosion();
-        return decorator != null && decorator.changesSoil();
+        return decorator == null ? super.finishesSoil() : decorator.changesSoil();
     }
 
     @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
         var decorator = erosion();
-        return decorator == null ? soil : decorator.soil(top, soil, biome, heights);
+        return decorator == null ? super.finishedSoil(top, soil, biome, heights) : decorator.soil(top, soil, biome, heights);
     }
 
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {

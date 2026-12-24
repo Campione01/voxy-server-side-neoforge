@@ -14,6 +14,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -45,6 +46,8 @@ final class ClientSurfaceResolver {
     private final ThreadLocal<java.util.LinkedHashMap<Long, Worker>> previewWorkers =
             ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
     private final ThreadLocal<Worker.PreviewNoise> previewNoise = new ThreadLocal<>();
+    /** What resolvePreview was given, for the column it is on. No parameter of resolve, whose descriptor compatibility mods hook. */
+    private final ThreadLocal<PredictionBareGround> bareGround = new ThreadLocal<>();
     private final PredictionSurfaceProgram rules = PredictionSurfaceProgram.whole();
     /** Empty sections every worker chunk starts with. Read by all workers, written by none. */
     private volatile LevelChunkSection[] emptySections;
@@ -128,7 +131,21 @@ final class ClientSurfaceResolver {
 
     ClientColumnSample resolvePreview(ClientColumnSample sample, int x, int z,
                                       ClientTerrainSampler.TerrainFunction terrain) {
-        return resolve(sample, x, z, terrain, true);
+        return resolvePreview(sample, x, z, terrain, null);
+    }
+
+    /** bare: the generator's steep ground, which its surface step makes after the rules; null where the rules say all. */
+    ClientColumnSample resolvePreview(ClientColumnSample sample, int x, int z,
+                                      ClientTerrainSampler.TerrainFunction terrain, PredictionBareGround bare) {
+        var outer = bareGround.get();
+        if (outer == bare) return resolve(sample, x, z, terrain, true);
+        bareGround.set(bare);
+        try {
+            return resolve(sample, x, z, terrain, true);
+        } finally {
+            if (outer == null) bareGround.remove();
+            else bareGround.set(outer);
+        }
     }
 
     /** Evaluate every solid run, including cave floors and ceilings, against the synced rules. */
@@ -189,6 +206,17 @@ final class ClientSurfaceResolver {
             int top = worker.material(sample, 0);
             int under = worker.material(sample, 1);
             int deep = worker.material(sample, 6);
+            var bare = preview ? bareGround.get() : null;
+            if (bare != null && sample.hasSurface() && !sample.hasFluid()) {
+                var ground = new BlockPos(x, sample.surfaceY() - 1, z);
+                var rules = BuiltInRegistries.BLOCK.byId(top).defaultBlockState();
+                var finished = bare.sampled(ground, rules, worker.biomeAt(ground), depth -> worker.below(sample, depth));
+                if (finished != rules) {
+                    top = BuiltInRegistries.BLOCK.getId(finished.getBlock());
+                    // Gravel lies too thin to show at the side of a step.
+                    if (!finished.is(Blocks.GRAVEL)) under = top;
+                }
+            }
             Biome biome = worker.biomeAt(new BlockPos(x, sample.hasFluid() ? sample.fluidY() : sample.surfaceY(), z)).value();
             int flags = sample.flags() & ~(ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE);
             int weatherY = sample.hasFluid() ? sample.fluidY() - 1 : sample.surfaceY();
@@ -331,6 +359,13 @@ final class ClientSurfaceResolver {
         private Holder<Biome> biomeAt(BlockPos pos) {
             if (zoom != null) return zoom.getBiome(pos);
             return (preview ? previewBiomeCache : biomeCache).get(pos.getX() >> 2, pos.getY() >> 2, pos.getZ() >> 2);
+        }
+
+        private BlockState below(ClientColumnSample sample, int depth) {
+            try {
+                return BuiltInRegistries.BLOCK.byId(material(sample, depth)).defaultBlockState();
+            } catch (RuntimeException | Error failure) { throw failure; }
+            catch (Throwable failure) { throw new IllegalStateException("Minecraft surface rule evaluation failed", failure); }
         }
 
         private int material(ClientColumnSample sample, int depth) throws Throwable {
