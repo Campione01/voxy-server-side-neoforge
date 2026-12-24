@@ -8843,7 +8843,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 PredictionParentLod.Input parentSource = !surface && !cacheOnly && !diskHit
                         ? reductionInput(key, resident, cellAxis, tileLayout) : null;
                 if (parentSource != null) requireBuildCurrent(key, captureEpoch, revision, cellAxis, surface, cacheOnly, buildView);
-                PredictionParentLod.Result derivedParent = parentSource == null ? null : PredictionParentLod.reduce(parentSource);
+                PredictionParentLod.Result derivedParent = parentSource == null ? null : PredictionParentLod.reduce(parentSource, sampler);
                 if (derivedParent != null) batch = derivedParent.samples();
                 final int activeAxis = cellAxis;
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
