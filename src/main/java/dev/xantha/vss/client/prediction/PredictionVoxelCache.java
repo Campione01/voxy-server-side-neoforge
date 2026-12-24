@@ -58,7 +58,7 @@ final class PredictionVoxelCache {
     private static final Pattern CONTENT_ROUTE = Pattern.compile(
             "session-block-mappings-r1:(?:aquifer-material-r1:density-preview-height-r1:)?"
             + "(?:ftf-runtime-surface-r1:)?(?:" + PredictionBackendSelection.RTF_FEATURES + ")?(?:terrain-surface-context-r2:)?"
-            + "(?:worldgen-compat-r2|staged-worldgen-r4):(" + DIGEST + "):(" + DIGEST + ")"
+            + "(?:" + PredictionBackendSelection.COMPAT_WORLDGEN + "|" + PredictionBackendSelection.STAGED_WORLDGEN + ")(" + DIGEST + "):(" + DIGEST + ")"
             // Active biome chains repeat the effective generator and registry digests from the host route.
             + "(?:[|]vss-biome-chain-cache-128-r2:\\1:\\2"
             + "[|]vss-rtf-biome-chain-140-r1:java-point-fallback-r1:active:(" + DIGEST + "))?"

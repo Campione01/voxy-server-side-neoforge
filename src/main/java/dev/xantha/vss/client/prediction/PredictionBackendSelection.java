@@ -9,6 +9,8 @@ import dev.xantha.vss.common.worldgen.WorldgenRegistryTags;
 final class PredictionBackendSelection {
     /** Marks records of ReTerraForged worlds whose ground includes the erosion and whose chance forests grow. */
     static final String RTF_FEATURES = "rtf-features-r2:";
+    /** Before the digests of the generator and the registries. Older records of both kinds have no ice on cold seas. */
+    static final String COMPAT_WORLDGEN = "worldgen-compat-r3:", STAGED_WORLDGEN = "staged-worldgen-r5:";
     private PredictionBackendSelection() { }
     static void bind(ClientTerrainSampler sampler, JsonObject generator, JsonObject registries) {
         if (sampler instanceof PredictionLodSampler) {
@@ -40,7 +42,7 @@ final class PredictionBackendSelection {
             // Previously completed samples lack server tags/End routing semantics.
             if ((registries != null && registries.has("registry_tags"))
                     || (generator != null && generator.has("vss_terrablender_end")))
-                identity = "worldgen-compat-r2:" + WorldgenJson.cacheSha256(generator == null ? new JsonObject() : generator)
+                identity = COMPAT_WORLDGEN +WorldgenJson.cacheSha256(generator == null ? new JsonObject() : generator)
                         + ':' + WorldgenJson.sha256(registries == null ? new JsonObject() : registries);
             // Surface contexts previously bound terrain rules to the origin chunk.
             // Early cache display and the final sampler must reject the same old records.
@@ -50,7 +52,7 @@ final class PredictionBackendSelection {
             var execution = generator == null ? null : PredictionExecutionPlan.resolve(generator, registries);
             // Older Java/TerraBlender paths could skip their declared surface stage.
             if (execution != null && (execution.javaSurface() || generator.has("vss_original_stages")))
-                identity = "staged-worldgen-r4:" + WorldgenJson.cacheSha256(generator) + ':' + WorldgenJson.sha256(registries);
+                identity = STAGED_WORLDGEN +WorldgenJson.cacheSha256(generator) + ':' + WorldgenJson.sha256(registries);
             if (generator != null && generator.has("vss_freeterraforged_variant")
                     && generator.get("vss_freeterraforged_variant").getAsString()
                             .equals(dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.LEGACY.namespace))
