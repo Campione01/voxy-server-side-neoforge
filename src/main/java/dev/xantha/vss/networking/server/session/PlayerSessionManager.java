@@ -203,6 +203,11 @@ public final class PlayerSessionManager {
         }
     }
 
+    /** What a handshake in this dimension would deliver at once; null when it is not built yet or prediction is off. Any thread. */
+    public WorldgenProfileS2CPayload finishedWorldgenProfile(MinecraftServer server, ResourceKey<Level> dimension) {
+        return predictionEnabled() ? WorldgenProfileHolder.finishedFor(server, dimension) : null;
+    }
+
     private void sendWorldgenProfile(MinecraftServer server, ServerPlayer player) {
         UUID id = player.getUUID();
         var dimension = player.level().dimension();

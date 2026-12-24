@@ -77,11 +77,19 @@ public final class PredictionTileManager implements AutoCloseable {
             if (previousMode) {
                 for (var tile : ready.values())
                     if (tile.data().templatesOnly) surfaceReady.remove(tile.key());
-            }
+            } else acceptFinishedTemplates();
         }
         invalidateLoadingWork(false);
         voxyDemandRefill = true;
         refillGeneration = true;
+    }
+
+    /** Templates restored before this mode began are finished in it. Another pass would only copy them. */
+    private void acceptFinishedTemplates() {
+        if (!templatesOnly()) return;
+        for (var tile : ready.values())
+            if (tile.data().templatesOnly && !dirtyTiles.contains(tile.key())
+                    && !partialSurfaceRanges.containsKey(tile.key()) && plantsComplete(tile)) surfaceReady.add(tile.key());
     }
 
     private boolean previewOnly(PredictionTileKey key) {
@@ -157,6 +165,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Map<PredictionTileKey,SurfaceCacheAttempt> surfaceCacheAttempts=new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.LongAdder cacheFastMisses = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder voxelRestores = new java.util.concurrent.atomic.LongAdder();
+    /** Tiles of those restores that got a planting pass on the ground they came with, each counted once. */
+    private final java.util.concurrent.atomic.LongAdder restoresReplanted = new java.util.concurrent.atomic.LongAdder();
     // V13 write requests between far-ring reports, by stage of the saved record, per tile, and those stored.
     private final java.util.concurrent.atomic.LongAdder[] voxelWriteStages = {new java.util.concurrent.atomic.LongAdder(),
             new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder()};
@@ -1605,7 +1615,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     && !farTemplatePreview(key) && !useFarSurface(key);
             boolean preview = !plants && bareSeam(key, tile) && seamPreviewPermit()
                     && generationEnqueues >= nextCanopyTurn && !startupCacheActive()
-                    && (covered || diskCache != null && restoreQueueEmpty() && cachePending.isEmpty()
+                    && (covered || diskCache != null && restoresSettled() && cachePending.isEmpty()
                     && !new SurfaceCacheAttempt(captureEpochs.getOrDefault(key, 0L), meshRevision.get(), surfaceSettings)
                     .equals(surfaceCacheAttempts.get(key)));
             if (previewOnly && !preview && !base && !(retry && tile==null)) {
@@ -2212,7 +2222,7 @@ public final class PredictionTileManager implements AutoCloseable {
         component(line,"store",stored,184L*stored);
         int tasks=executor.getQueue().size()+cacheExecutor.getQueue().size()+decorationUpdates.size();
         long hints=(long)preparedWork.size()+preparedReclaim.size()+scopeCandidates.size()+cacheCandidates.size()
-                +horizonCandidates.size()+voxyDetailWork.size()+visibleSurfaceWork.size()+canopyWork.size()
+                +horizonCandidates.size()+farCovers.size()+voxyDetailWork.size()+visibleSurfaceWork.size()+canopyWork.size()
                 +nearbyRendererWork.size()+nearbyRendererGridWork.size()+flightWork.size();
         component(line,"queued",tasks+hints,256L*tasks+64L*hints);
         component(line,"snowQueue",restoredSnow.size(),64L*restoredSnow.size());
@@ -3328,10 +3338,13 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Set<PredictionTileKey> cachePending = tileStates.flag(5);
     private final java.util.ArrayDeque<PredictionTileKey> cacheCandidates = new java.util.ArrayDeque<>();
     private final ArrayDeque<PredictionTileKey> horizonCandidates = new ArrayDeque<>();
+    private final ArrayDeque<PredictionTileKey> farCovers = new ArrayDeque<>();
     private PredictionTileKey coverAdmission;
     private final ArrayDeque<PredictionTileKey> rejoinCandidates = new ArrayDeque<>();
     private PredictionRejoinOrder rejoin;
     private int rejoinBurst;
+    // The last pass over the saved view ended before it had looked at every key, or met one whose header is not read yet.
+    private boolean lastViewWaiting;
     private long rejoinUntil;
     private int nearCacheAdmissions;
     private static final long STARTUP_CACHE_NANOS = 5_000_000_000L;
@@ -3410,7 +3423,12 @@ public final class PredictionTileManager implements AutoCloseable {
         return last != null && now - last <= graceNanos;
     }
     private final Set<Long> authoritativeCells = ConcurrentHashMap.newKeySet();
+    /** Chunks whose real blocks replace the prediction. Tiles are planted without them. */
     private final Set<Long> editedCells = PredictionInputSnapshots.concurrentSet();
+    /** Chunks Voxy turned out to have no data for. Tiles planted before that still lack their plants. */
+    private final Set<Long> formerlyEditedCells = ConcurrentHashMap.newKeySet();
+    /** Plants of a chunk reach this far into its neighbours. */
+    private static final int PLACEMENT_HALO_BLOCKS = 64;
     private final VssLodSampleCache sampleCache = new VssLodSampleCache();
     private final PredictionSampleStore sampleStore;
     private final PredictionDiskCache diskCache;
@@ -3936,7 +3954,7 @@ public final class PredictionTileManager implements AutoCloseable {
         displayGoals = Map.of();
         drawableCovers = Set.of(); arrivingCovers.clear(); drawableCursor = 0;
         loadingDisplayProgress = PredictionLoadingProgress.INITIALIZING; loadingDisplayAt = 0; loadingDisplayCurrent = false;
-        preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear(); preparedReclaim.clear();
+        preparedWork.clear(); scopeCandidates.clear(); clearRestoreQueue(); preparedReclaim.clear();
         finishLastView("navigation");
         nearGenerationAdmissions=nearCacheAdmissions=fairGenerationLane=0;
         nextSmallTurn=generationEnqueues;
@@ -4450,7 +4468,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 PredictionPlanningValidity.schedule(candidate.input(), planningState(), scheduledPlan));
         if (result != null) {
             synchronized (this) {
-                preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear();
+                preparedWork.clear(); scopeCandidates.clear(); clearRestoreQueue();
                 preparedReclaim.clear(); preparedReclaim.addAll(result.reclaim());
                 clearValidatedReclaim(); reclaimTarget = null;
                 scheduledHints = result.hints(); queuedRefresh = executor.getQueue().toArray(Runnable[]::new); queuedRefreshIndex = 0;
@@ -4998,6 +5016,9 @@ public final class PredictionTileManager implements AutoCloseable {
         mesh.hintedTerrain = data.hintedTerrain;
         mesh.provisional = data.provisional;
         mesh.templatesOnly = templatesOnly;
+        // A pass over finished templates of the same grid keeps them.
+        mesh.plantAgain = templatesOnly && data.plantAgain && data.voxyTile.surfaceComplete()
+                && !data.voxyTile.needsDecorationRefinement();
         mesh.plantsFollow = data.plantsFollow;
         mesh.terrainRevision = ground.terrainRevision();
         mesh.parentLod = data.parentLod;
@@ -5132,6 +5153,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 tile.data().snowPreview = display == canonical ? null : display;
                 tile.data().voxyTile = canonical;
                 if (sameTerrain) tile.data().terrainRevision = observed.terrainRevision();
+                // Built again without a change: the plants belong to this ground if either tile has them from it.
+                if (sameDisplay) tile.data().plantAgain &= observed.data().plantAgain;
                 if (sameTerrain && canonical == observed.data().voxyTile
                         && java.util.Arrays.equals(tile.data().surfaceRefinement,observed.data().surfaceRefinement)
                         && tile.depthBound().equals(observed.depthBound()))
@@ -5516,6 +5539,17 @@ public final class PredictionTileManager implements AutoCloseable {
                 && tile != null && tile.revision() == tileRevision && !dirtyTiles.contains(key)) storedTiles.add(key);
     }
 
+    /** Whether the plants of some chunk may be missing from this tile, because its real blocks were expected to show. */
+    private boolean plantedAroundEdits(PredictionTile tile) {
+        return touchesTile(editedCells, tile) || touchesTile(formerlyEditedCells, tile);
+    }
+
+    private static boolean touchesTile(Set<Long> chunks, PredictionTile tile) {
+        for (long chunk : chunks)
+            if (arrivalTouches(tile.key().tileX(), tile.key().tileZ(), tile.spanBlocks(), PLACEMENT_HALO_BLOCKS, chunk)) return true;
+        return false;
+    }
+
     private void persistVoxels(PredictionTile tile, long revision, long captureEpoch,
                                             int settings, byte[] identity) {
         if (diskCache == null || tile.data().hintedTerrain) return;
@@ -5535,7 +5569,7 @@ public final class PredictionTileManager implements AutoCloseable {
             lease=diskCache.lease(PredictionDiskCache.Key.voxels(tile.key().tileX(),tile.key().tileZ(),tile.key().lod()));
         }
         try (lease) {
-            var saved = PredictionVoxelCache.persistable(tile, window);
+            var saved = PredictionVoxelCache.persistable(tile, window, () -> plantedAroundEdits(tile));
             if (VSSClientConfig.CONFIG.farDiagnostics) {
                 voxelWriteStages[PredictionVoxelCache.stage(saved.data().voxyTile)].increment();
                 voxelWriteTiles.merge(tile.key(), 1, Integer::sum);
@@ -5646,6 +5680,7 @@ public final class PredictionTileManager implements AutoCloseable {
         planning.invalidate();
         cacheMissUntil.clear();
         surfaceCacheAttempts.clear();
+        acceptFinishedTemplates();
         selectionTicks = 0;
         scheduleAgain = true;
         queueCaptureDrain();
@@ -5894,7 +5929,11 @@ public final class PredictionTileManager implements AutoCloseable {
         // can linearize its no-op removal without allocating a boxed key.
         if (!editedCells.isEmpty()) {
             key = packed;
-            if (editedCells.remove(key)) invalidatePreviewMask(key);
+            if (editedCells.contains(key)) {
+                // Recorded first: a tile being saved meanwhile has to find the chunk in one of the two sets.
+                formerlyEditedCells.add(key);
+                if (editedCells.remove(key)) invalidatePreviewMask(key);
+            }
         }
         if (authoritativeCells.isEmpty()) return false;
         return authoritativeCells.remove(key == null ? Long.valueOf(packed) : key);
@@ -6133,7 +6172,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 + ",noDetailSlot=" + admissionReasons[ADMIT_NO_DETAIL_SLOT].sum()
                 + ",noSurfaceSlot=" + admissionReasons[ADMIT_NO_SURFACE_SLOT].sum()
                 + ",cpuBudget=" + admissionReasons[ADMIT_CPU_BUDGET].sum() + "}"
-                + ",voxelRestores=" + voxelRestores.sum()
+                + ",voxelRestores=" + voxelRestores.sum() + ",restoresReplanted=" + restoresReplanted.sum()
                 + "," + (diskCache == null ? "disk=disabled" : diskCache.diagnostics())
                 + (sampler instanceof RustTerrainSampler rust ? ","+rust.diagnostics() : "");
     }
@@ -6479,7 +6518,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (pending.contains(key) || captureHandoff.blocked(key) || resident.data().voxyTile == null) continue;
             // A covered resident can skip dirtying even when its inputs changed.
             // Restore only records outside every changed column's sampling and placement halo.
-            int margin = Math.max(worldEdit && !arrival ? 64 : 0, arrivalMargin(resident));
+            int margin = Math.max(worldEdit && !arrival ? PLACEMENT_HALO_BLOCKS : 0, arrivalMargin(resident));
             boolean independent = true;
             for (long column : columns) {
                 if (arrivalTouches(key.tileX(), key.tileZ(), resident.spanBlocks(), margin, column)) {
@@ -6517,7 +6556,7 @@ public final class PredictionTileManager implements AutoCloseable {
         int levels = columns instanceof FirstTerrainArrival
                 ? Math.min(layout.levelCount(), captureLevels()) : layout.levelCount();
         for (int lod = 0; lod < levels; lod++) {
-            int margin = Math.max(worldEdit ? 64 : 0, layout.tileBlocks(lod) / sampler.initialTerrainCellAxis(lod) * VssLodLayout.SAMPLE_MARGIN);
+            int margin = Math.max(worldEdit ? PLACEMENT_HALO_BLOCKS : 0, layout.tileBlocks(lod) / sampler.initialTerrainCellAxis(lod) * VssLodLayout.SAMPLE_MARGIN);
             int span = layout.tileBlocks(lod);
             for (long column : columns) {
                 int chunkX = (int) (column >> 32), chunkZ = (int) column;
@@ -7338,7 +7377,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private void updateStartupCache(long now) {
         if (!startupCacheState.equals("restoring")) return;
         boolean expired = now - startupCacheStarted >= STARTUP_CACHE_NANOS;
-        if (!expired && (!cachePending.isEmpty() || !restoreQueueEmpty() || diskCache.terrainProbesPending()
+        if (!expired && (!cachePending.isEmpty() || !restoresSettled() || diskCache.terrainProbesPending()
                 || diskCache.readyProbeRevision() != scheduledProbeRevision || planning.schedule.pending())) return;
         startupCacheElapsed = now - startupCacheStarted;
         startupCacheState = expired ? "timeout" : "ready";
@@ -7353,7 +7392,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean canGenerateDuringStartup(PredictionTileKey key, boolean surface) {
         // A confirmed hole can make progress while metadata is being checked.
         // Once a restore can run, its read and Voxy handoff get the workers first.
-        return !surface && cachePending.isEmpty() && restoreQueueEmpty()
+        return !surface && cachePending.isEmpty() && restoresSettled()
                 && (startupGenerationPending == null || !pending.contains(startupGenerationPending))
                 && mediumCoverage.paths().contains(key) && !ready.containsKey(key)
                 && diskCache.terrainKnownMissing(diskKey(key));
@@ -7366,7 +7405,17 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean restoreQueueEmpty() {
-        return cacheCandidates.isEmpty() && horizonCandidates.isEmpty();
+        return cacheCandidates.isEmpty() && horizonCandidates.isEmpty() && farCovers.isEmpty();
+    }
+
+    // The keys of the saved view are not in the ordinary queues. Generation has to wait for them as well.
+    private boolean restoresSettled() { return restoreQueueEmpty() && !lastViewWaiting; }
+
+    // In flight the view of the last session is already behind the camera, so the ordinary order stays.
+    private boolean lastViewLeads() { return rejoin != null && !flight.flying(); }
+
+    private void clearRestoreQueue() {
+        cacheCandidates.clear(); horizonCandidates.clear(); farCovers.clear();
     }
 
     private record HorizonRead(PredictionTileKey key,int band,long cost) implements Comparable<HorizonRead> {
@@ -7380,7 +7429,15 @@ public final class PredictionTileManager implements AutoCloseable {
         // Rank visible holes by stage, distance band and compressed cost per
         // footprint. Keep the three near turns and stable order on ties.
         var covers = new ArrayList<HorizonRead>();
+        var wide = new ArrayList<PredictionTileKey>();
+        boolean lastViewLeads = lastViewLeads();
         for (var key:sorted) {
+            if (lastViewLeads) {
+                if (rejoin.farCover(key) && !ready.containsKey(key)) { wide.add(key); continue; }
+                // The last view reads its own keys. A parent that has to wait would only take turns
+                // from the keys behind it. The next schedule lists it again.
+                if (rejoin.contains(key) || waitsForFiner(key)) continue;
+            }
             if (!horizonKey(key) || !visibleCacheHole(key)) {
                 cacheCandidates.addLast(key);
                 continue;
@@ -7394,6 +7451,20 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         java.util.Collections.sort(covers);
         for (var candidate:covers) horizonCandidates.addLast(candidate.key());
+        // The smallest of them replace each other least when they arrive first.
+        wide.sort(Comparator.comparingInt(PredictionTileKey::lod));
+        farCovers.addAll(wide);
+    }
+
+    // Finer saved coverage goes first. Every lane refuses the key until then.
+    private boolean waitsForFiner(PredictionTileKey key) {
+        return rejoin != null && rejoin.waitingForChildren(key) && rejoin.prefersFine(System.nanoTime());
+    }
+
+    // Visible holes that may share turns with the last view: those beside it, and the horizon once
+    // its finest tiles are back. Anything else gets the slots that the last view cannot fill.
+    private boolean sharesTurns() {
+        return nearHoleWaiting() || !horizonCandidates.isEmpty() && (rejoin == null || !rejoin.fineOpen());
     }
 
     private boolean nearHoleWaiting() {
@@ -7453,6 +7524,7 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         var keys = rejoin.plan(hints,layout,x,z,radius);
         rejoinCandidates.addAll(keys);
+        lastViewWaiting = true;
         var probes = new ArrayList<PredictionDiskCache.Key>(keys.size());
         for (var key : keys) probes.add(diskKey(key));
         var covers = new ArrayList<PredictionDiskCache.Key>();
@@ -7466,6 +7538,7 @@ public final class PredictionTileManager implements AutoCloseable {
             dev.xantha.vss.common.VSSLogger.warn("VSS last-view: dimension="+dimension.location()+", "
                     +rejoin.summary(System.nanoTime(),reason));
         rejoinCandidates.clear();
+        lastViewWaiting = false;
         rejoin = null;
     }
 
@@ -7519,33 +7592,58 @@ public final class PredictionTileManager implements AutoCloseable {
         return false;
     }
 
-    private boolean restoreLastView(int cx, int cz) {
+    // Most keys of the list are siblings without a record, or parents of tiles still on their way.
+    // Passing one over is not a turn. Only the time of the pass limits how many are looked at.
+    // UNKNOWN: the headers are read in the order of the list, so nothing behind this key can be judged yet either.
+    private enum LastViewTurn { PASSED, UNKNOWN, REFUSED, ADMITTED }
+
+    private LastViewTurn restoreLastView(int cx, int cz) {
         var key = rejoinCandidates.removeFirst();
-        if (!lastViewKey(key)) return false;
+        if (!lastViewKey(key)) return LastViewTurn.PASSED;
         if (dirtyTiles.contains(key) || voxyOwnedTiles.contains(key) || !decorationAllowed(key)) {
             rejoin.skip(key);
-            return false;
+            return LastViewTurn.PASSED;
         }
         var record = diskKey(key);
-        if (pending.contains(key) || diskCache.terrainProbePending(record)) {
+        if (pending.contains(key)) {
             rejoinCandidates.addLast(key);
-            return false;
+            return LastViewTurn.PASSED;
+        }
+        if (diskCache.terrainProbePending(record)) {
+            if (lastViewLeads()) rejoinCandidates.addFirst(key);
+            else rejoinCandidates.addLast(key);
+            return LastViewTurn.UNKNOWN;
         }
         if (diskCache.cachedTerrainHint(record).voxelQuality() == 0) {
             rejoin.absent(key);
-            return false;
+            return LastViewTurn.PASSED;
         }
         if (ready.containsKey(key) && !cachedUpgrade(key)) {
             rejoin.skip(key);
-            return false;
+            return LastViewTurn.PASSED;
         }
         // Keep the claim until publication, not merely executor admission.
         // This also retries transient workspace or capture handoff refusals.
         rejoinCandidates.addLast(key);
+        if (waitsForFiner(key)) return LastViewTurn.PASSED;
         if (enqueue(key, cx, cz, false, true) == Admission.QUEUED) {
             desiredGrace.put(key, System.nanoTime());
             rejoin.admitted(key,0);
             rejoinBurst++;
+            return LastViewTurn.ADMITTED;
+        }
+        return LastViewTurn.REFUSED;
+    }
+
+    /** Offers the next wide cover that can be read now; the others take no turn. False when none is left in this schedule. */
+    private boolean restoreFarCover(int cx, int cz) {
+        while (!farCovers.isEmpty()) {
+            var key = farCovers.removeFirst();
+            // After a failed read cachedUpgrade refuses the key until its retry time.
+            if (pending.contains(key) || ready.containsKey(key) || !effectivelyDesired(key) || !cachedUpgrade(key)) continue;
+            coverAdmission = key;
+            try { enqueue(key,cx,cz,false,true); }
+            finally { coverAdmission = null; }
             return true;
         }
         return false;
@@ -7561,14 +7659,33 @@ public final class PredictionTileManager implements AutoCloseable {
             else if (System.nanoTime() - rejoinUntil >= 0) finishLastView("deadline");
         }
         int prior = rejoinCandidates.size();
+        boolean leads = lastViewLeads(), unknown = false;
+        if (!leads && !farCovers.isEmpty()) {
+            cacheCandidates.addAll(farCovers);
+            farCovers.clear();
+        }
         while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT
                 && inspected++ < maxInspected && System.nanoTime() < until) {
+            if (restoreFarCover(centerChunkX, centerChunkZ)) continue;
             // Independent of planner refreshes and the five-second generation
             // head start. Give ordinary holes at least one in three turns.
-            if (prior > 0 && (rejoinBurst < 2 || restoreQueueEmpty())) {
+            if (prior > 0 && (rejoinBurst < 2 || (leads ? !sharesTurns() : restoreQueueEmpty()))) {
                 if (restoreFirstCover(centerChunkX, centerChunkZ)) continue;
-                prior--;
-                if (restoreLastView(centerChunkX, centerChunkZ) || restoreQueueEmpty()) continue;
+                LastViewTurn turn;
+                do {
+                    prior--;
+                    turn = restoreLastView(centerChunkX, centerChunkZ);
+                } while (leads && turn == LastViewTurn.PASSED && prior > 0 && System.nanoTime() < until);
+                if (leads && turn == LastViewTurn.UNKNOWN) {
+                    prior = 0;
+                    unknown = true;
+                }
+                if (leads && turn == LastViewTurn.PASSED && prior > 0) {
+                    // Out of time. Only now does passing over count, so that ordinary holes keep their share.
+                    rejoinBurst++;
+                    break;
+                }
+                if (turn == LastViewTurn.ADMITTED || (leads ? prior > 0 && !sharesTurns() : restoreQueueEmpty())) continue;
             }
             if (restoreQueueEmpty()) break;
             // Preserve the three nearby admissions across schedule refreshes.
@@ -7592,6 +7709,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 }
             }
         }
+        lastViewWaiting = leads && (prior > 0 || unknown);
         if (rejoin != null && rejoin.empty()) finishLastView("drained");
     }
 
@@ -7713,8 +7831,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (voxyOwnedTiles.contains(key)) return Admission.DEFERRED;
         // Apply the same ordering to ordinary plan, fallback and generation
         // admissions. A coarse task must not bypass a queued fine disk read.
-        if (!surface && rejoin != null && !(cacheOnly && key.equals(coverAdmission)) && rejoin.waitingForChildren(key)
-                && rejoin.prefersFine(System.nanoTime()) && reclaimAdmissionTarget == null)
+        if (!surface && !(cacheOnly && key.equals(coverAdmission)) && reclaimAdmissionTarget == null && waitsForFiner(key))
             return deferAdmission(key,stage,Wait.CACHE);
         if (captureHandoff.blocked(key)) { detailEvent(key, "capture-wait"); return deferAdmission(key, stage, Wait.CAPTURE); }
         // Queued refinements can enter the preview window before admission. Do not
@@ -7732,6 +7849,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!cacheOnly && deferBackground(key, surface)) { detailEvent(key,"view-deferred");viewDeferredAdmissions.increment(); return deferAdmission(key, stage, Wait.VIEW); }
         if (cacheOnly && (cachePending.size() >= CACHE_RESTORE_IN_FLIGHT
                 || (nearHoleWaiting() || !horizonCandidates.isEmpty()) && !visibleCacheHole(key) && !lastViewKey(key)
+                    && !key.equals(coverAdmission)
                 || (surface ? !surfaceBuildReady(key) : !cachedUpgrade(key)))) return deferAdmission(key, stage, Wait.CACHE);
         boolean idle = !cacheOnly && !surface && idleWork(key);
         if (idle && (!idleAdmissionReady() || !idlePending.isEmpty())) return deferAdmission(key, stage, Wait.IDLE);
@@ -8076,6 +8194,7 @@ public final class PredictionTileManager implements AutoCloseable {
                             buildAdmitted = true;
                             var completed = saved.restore(meshIds.incrementAndGet(),
                                     scopePromoted && (voxelResident == null || voxelResident.scopeOnly()),voxelResident);
+                            completed.data().restored = true;
                             if (publishTile(completed,reservation,revision,captureEpoch,false,false,true,PredictionRelief.of(completed))) {
                                 reservation.completeBuild(completed.retainedHeapBytes(),0,false); reservation = null;
                                 followSettledChildren(key, false);
@@ -8158,10 +8277,13 @@ public final class PredictionTileManager implements AutoCloseable {
                         if (!complete && !approximateSurface && retainSurface)
                             completed.data().weatherPending = PredictionVoxelCache.weatherStillPending(surfaceVoxels, previousTerrain);
                         decorationNanos.add(System.nanoTime() - surfaceStarted);
+                        // Plants read from the vegetation cache are no planting.
+                        completed.data().restored = cacheOnly && previousTerrain.data().restored;
                         if (publishTile(completed, reservation, revision, captureEpoch, true, complete && !approximateSurface,
                                 storedTiles.contains(key), PredictionRelief.of(completed))) {
                             reservation.completeBuild(completed.retainedHeapBytes(), 0, false);
                             reservation = null;
+                            if (!cacheOnly && previousTerrain.data().restored) restoresReplanted.increment();
                             if(promote)flightExactPromotions.increment();
                             // A partial cache hit can be the only visible stand of trees.
                             // Retain its boxes at stage zero without certifying weather.
@@ -8444,6 +8566,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 mesh.hintedTerrain = hintedTerrain || retainedPlants && resident.data().hintedTerrain;
                 mesh.provisional = provisional == null ? null : provisional.look();
                 mesh.templatesOnly = retainedPlants && resident.data().templatesOnly;
+                mesh.plantAgain = mesh.templatesOnly;
                 mesh.plantsFollow = resident != null && resident.cellAxis() == cellAxis
                         && (resident.data().plantsFollow || plantsComplete(resident));
                 if(sampler.stagedSurface() && PredictionSurfaceRefinement.pending(samples))mesh.surfaceRefinement=samples;
@@ -9422,7 +9545,7 @@ public final class PredictionTileManager implements AutoCloseable {
         residentMemory.clear();
         pending.clear();
         cachePending.clear();
-        cacheCandidates.clear(); horizonCandidates.clear();
+        clearRestoreQueue();
         startupGenerationPending = null;
         scopePending.clear();
         scopeCandidates.clear(); preparedWork.clear(); preparedReclaim.clear(); clearValidatedReclaim(); reclaimTarget = reclaimAdmissionTarget = null; scheduledHints = Map.of();
@@ -9464,6 +9587,7 @@ public final class PredictionTileManager implements AutoCloseable {
         mediumCoverageLevelBias = 0;
         authoritativeCells.clear();
         editedCells.clear();
+        formerlyEditedCells.clear();
         captureEpochs.clear();
         captureRefresh.clear();
         dirtyTiles.clear();

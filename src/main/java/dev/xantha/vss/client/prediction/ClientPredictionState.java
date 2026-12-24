@@ -53,6 +53,87 @@ public final class ClientPredictionState {
     private record PreparedProfile(ClientWorldgenProfileDecoder.Session decoder, long generation,
                                    PredictionCacheStorage storage) { }
 
+    /** Client side of one decode: runs its tasks in order and knows since when its profile counts as received. */
+    private static class Delivery implements java.util.concurrent.Executor {
+        final Minecraft minecraft;
+        final PredictionFailureState failures;
+        volatile long receivedNanos;
+        /** A generator was delivered, or there is none for this dimension. Decoding the same profile again changes neither. */
+        volatile boolean decoded;
+
+        Delivery(Minecraft minecraft, PredictionFailureState failures, long receivedNanos) {
+            this.minecraft = minecraft;
+            this.failures = failures;
+            this.receivedNanos = receivedNanos;
+        }
+
+        @Override public void execute(Runnable task) { onClient(minecraft, task); }
+    }
+
+    /** Handed to the client thread and not run yet. */
+    private static final Set<Runnable> clientTasks = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /**
+     * Runs the task on the client thread, once. Leaving a world clears Minecraft's task queue before it announces the
+     * logout; what a task carries (decoder, sampler, open cache) would stay open, so a reset runs the tasks left here.
+     */
+    private static void onClient(Minecraft minecraft, Runnable task) {
+        clientTasks.add(task);
+        minecraft.execute(() -> { if (clientTasks.remove(task)) task.run(); });
+    }
+
+    /** Client thread, once no queued task is current any more: each one only closes what it carries. */
+    private static void closeClientTasks() {
+        for (Runnable task : clientTasks.toArray(Runnable[]::new)) {
+            if (!clientTasks.remove(task)) continue;
+            try { task.run(); }
+            catch (RuntimeException failure) { VSSLogger.error("VSS prediction could not close an outdated installation", failure); }
+        }
+    }
+
+    /**
+     * A decode that starts before the server's packet can arrive. Its client tasks are held until that packet confirms the
+     * same worldgen, so nothing shows before the session and a busy client thread is left alone. Every task checks its
+     * generation: released after a reset, it only closes what it carries.
+     */
+    private static final class LoginRun extends Delivery implements java.util.function.BooleanSupplier {
+        final WorldgenProfileS2CPayload payload;
+        final ResourceKey<Level> dimension;
+        final long generation = DECODE_GENERATION.get(), levelGeneration = LEVEL_GENERATION.get();
+        private java.util.ArrayDeque<Runnable> held = new java.util.ArrayDeque<>();
+
+        LoginRun(Minecraft minecraft, WorldgenProfileS2CPayload payload, ResourceKey<Level> dimension) {
+            super(minecraft, new PredictionFailureState(), System.nanoTime());
+            this.payload = payload;
+            this.dimension = dimension;
+        }
+
+        /** Whether the login it started for is still the current one. */
+        @Override public boolean getAsBoolean() {
+            return generation == DECODE_GENERATION.get() && levelGeneration == LEVEL_GENERATION.get();
+        }
+
+        @Override public void execute(Runnable task) {
+            synchronized (this) {
+                if (held != null) { held.add(task); return; }
+            }
+            super.execute(task);
+        }
+
+        /** Hands over what is held; later tasks follow directly. A released task may reset the state and come back here. */
+        void release() {
+            for (Runnable task; (task = next()) != null; ) super.execute(task);
+        }
+
+        private synchronized Runnable next() {
+            Runnable task = held == null ? null : held.poll();
+            if (task == null) held = null;
+            return task;
+        }
+    }
+    // Client thread. Set from login until the packet has confirmed the run and the run has ended.
+    private static LoginRun loginRun;
+
     /** Immutable metadata already received from the server, for explicit reference export. */
     static WorldgenProfileS2CPayload referenceProfile() { return acceptedProfile; }
     private static final Map<CellKey, CellState> cellStates = new ConcurrentHashMap<>();
@@ -119,6 +200,7 @@ public final class ClientPredictionState {
         if (payload != null && acceptedProfile != null && payload.revision() < revision) return;
         if (payload != null && payload.formatVersion() == WorldgenProfileS2CPayload.FORMAT_VERSION
                 && !payload.dimensions().isEmpty() && payload.registries().length != 0) dimensionProfiles.remember(payload);
+        if (confirmLogin(payload)) return;
         if (payload != null && payload.sameWorldgen(acceptedProfile)) {
             revision = Math.max(revision, payload.revision());
             return;
@@ -161,7 +243,7 @@ public final class ClientPredictionState {
                 decoder = ClientWorldgenProfileDecoder.prepare(payload, clientRegistries,
                         () -> generation == DECODE_GENERATION.get(), inputs);
                 var preparedDecoder = decoder;
-                minecraft.execute(() -> {
+                onClient(minecraft, () -> {
                     if (generation != DECODE_GENERATION.get()) {
                         PROFILE_DECODER.execute(preparedDecoder::close);
                         ClientWorldgenProfileDecoder.warn(preferred, "registry-install", "profile superseded before installation", null);
@@ -187,6 +269,96 @@ public final class ClientPredictionState {
                 if (decoder != null) decoder.close();
             }
         });
+    }
+
+    /**
+     * Prepares a singleplayer world's generator and cache at login, from the profile the integrated server has already
+     * built. Registries and tags are bound by then, while the handshake that brings the same profile waits for the first
+     * client tick, which recipe viewers can hold up for half a minute. {@link #accept} takes the result over; a run that
+     * failed leaves the packet to start from nothing, and one whose login ended is dropped. Client thread.
+     *
+     * @param saved where the player left this dimension (blocks), for the cache's read-ahead; null if the save does not say
+     * @param joined the server's answer where the player stands now, null if it does not know. A busy server answers late,
+     *     so nothing waits for it: it corrects the read-ahead when it comes
+     */
+    public static void prepareAtLogin(WorldgenProfileS2CPayload payload, net.minecraft.core.BlockPos saved,
+            java.util.concurrent.CompletionStage<net.minecraft.core.BlockPos> joined) {
+        Minecraft minecraft = Minecraft.getInstance();
+        ResourceKey<Level> key = VoxyPredictionBridge.isLevelActive(minecraft.level) ? minecraft.level.dimension() : null;
+        // The save folder names a singleplayer cache; the session identity that arrives later has no part in it.
+        PredictionCacheStorage storage = PredictionCacheStorage.current();
+        if (loginRun != null || acceptedProfile != null || storage == null || minecraft.getConnection() == null
+                || !VSSClientConfig.CONFIG.isPredictionLoadingEnabled() || !PredictionDimensionProfiles.contains(payload, key)) {
+            VSSLogger.debug("VSS prediction waits for the handshake: loading is off, a profile is already in use, "
+                    + "or this level has no profile or cache folder");
+            return;
+        }
+        RegistryAccess clientRegistries = minecraft.getConnection().registryAccess();
+        if (connectionInputs == null) connectionInputs = new RustWorldgenDocument.SharedInputs();
+        var inputs = connectionInputs;
+        var run = new LoginRun(minecraft, payload, key);
+        loginRun = run;
+        VSSLogger.info("VSS prediction prepares at login: dimension=" + key.location() + ", revision=" + payload.revision()
+                + ", savedPosition=" + (saved != null));
+        PROFILE_DECODER.execute(() -> {
+            ClientWorldgenProfileDecoder.Session decoder = null;
+            try {
+                // Release the previous world's workers/native sampler before allocating a new registry snapshot.
+                PredictionResources.awaitRetired();
+                decoder = ClientWorldgenProfileDecoder.prepare(payload, clientRegistries, run, inputs);
+                var prepared = new PreparedProfile(decoder, run.generation, storage);
+                run.execute(() -> {
+                    if (prepared.generation() == DECODE_GENERATION.get()) {
+                        preparedProfile = prepared;
+                        return;
+                    }
+                    PROFILE_DECODER.execute(prepared.decoder()::close);
+                    ClientWorldgenProfileDecoder.warn(key, "registry-install", "profile superseded before installation", null);
+                });
+                decoder = null; // The held installation now owns the session.
+                dimensionDecode(prepared, key, run, run,
+                        () -> new PredictionCacheSampler.Warmup(storage, saved, joined)).run();
+            } catch (CancellationException cancelled) {
+                ClientWorldgenProfileDecoder.warn(key, "registry-prepare", "preparation cancelled", cancelled);
+            } catch (Exception failure) {
+                ClientWorldgenProfileDecoder.warn(key, "registry-prepare", "preparation failed", failure);
+            } catch (Error failure) {
+                run.failures.failRegistry(key, run, failure);
+            } finally {
+                if (decoder != null) decoder.close();
+                run.execute(() -> finishLogin(run));
+            }
+        });
+    }
+
+    /** The packet brought what the login run works on: the run is now this profile's decode. */
+    private static boolean confirmLogin(WorldgenProfileS2CPayload payload) {
+        LoginRun run = loginRun;
+        if (run == null || acceptedProfile != null || payload == null || !payload.sameWorldgen(run.payload)) return false;
+        long now = System.nanoTime();
+        VSSLogger.info("VSS prediction profile accepted: dimensions=" + payload.dimensions().size()
+                + ", revision=" + payload.revision() + ", first=" + run.dimension.location()
+                + ", preparingSinceLoginMs=" + (now - run.receivedNanos) / 1_000_000L);
+        seed = payload.seed();
+        revision = payload.revision();
+        acceptedProfile = payload;
+        failures = run.failures;
+        requestedDimensions.add(run.dimension);
+        dimensionInitializing = true;
+        run.receivedNanos = now;
+        run.release();
+        return true;
+    }
+
+    /** Last task of a login run. One that failed or was cancelled starts again from the confirmed profile. */
+    private static void finishLogin(LoginRun run) {
+        if (loginRun != run) return;
+        loginRun = null;
+        if (run.decoded) return;
+        ClientWorldgenProfileDecoder.warn(run.dimension, "login-prepare", "starting again from the server's profile", null);
+        var confirmed = acceptedProfile;
+        reset(false);
+        accept(confirmed);
     }
 
     private static void retireUnusedBackends(Minecraft minecraft, PredictionDiskCache cache,
@@ -216,15 +388,24 @@ public final class ClientPredictionState {
         int joinX = minecraft.player == null ? 0 : minecraft.player.getBlockX();
         int joinZ = minecraft.player == null ? 0 : minecraft.player.getBlockZ();
         dimensionInitializing = true;
-        PROFILE_DECODER.execute(() -> {
+        PROFILE_DECODER.execute(dimensionDecode(prepared, key, active, new Delivery(minecraft, profileFailures, requestedNanos),
+                () -> new PredictionCacheSampler.Warmup(prepared.storage(), joinX, joinZ)));
+    }
+
+    /** For the decoder thread. Client state changes only through the delivery. */
+    private static Runnable dimensionDecode(PreparedProfile prepared, ResourceKey<Level> key,
+            java.util.function.BooleanSupplier active, Delivery client,
+            java.util.function.Supplier<PredictionCacheSampler.Warmup> warmups) {
+        Minecraft minecraft = client.minecraft;
+        return () -> {
             try {
-                profileFailures.run(key, active, () -> {
+                client.failures.run(key, active, () -> {
                     if (!active.getAsBoolean()) {
                         ClientWorldgenProfileDecoder.warn(key, "dimension-decode", "profile or level superseded before decoding", null);
                         return;
                     }
                     PredictionResources.awaitRetired();
-                    try (var warmup = new PredictionCacheSampler.Warmup(prepared.storage(), joinX, joinZ)) {
+                    try (var warmup = warmups.get()) {
                         var earlyManager = new java.util.concurrent.atomic.AtomicReference<PredictionTileManager>();
                         prepared.decoder().decode(key, active, (dimension, sampler) -> {
                             var timing = new PredictionInitializationTiming(dimension.location() + " install");
@@ -233,7 +414,7 @@ public final class ClientPredictionState {
                                 sampler.bindCacheFingerprint(early.sampler().cacheFingerprint());
                                 // Placement is prepared by its first admitted worker, independently of terrain startup.
                                 PredictionVegetation vegetation = null;
-                                minecraft.execute(() -> {
+                                client.execute(() -> {
                                     if (!acceptInstall(minecraft, dimension, active, "generation-install")) {
                                         PredictionResources.retireUnusedSampler(sampler);
                                         return;
@@ -250,8 +431,9 @@ public final class ClientPredictionState {
                                             + ", " + sampler.predictionBackendDiagnostics()
                                             + ", diskCache=open"
                                             + ", residentTiles=" + early.readyCount()
-                                            + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
+                                            + ", receivedToReadyMs=" + (System.nanoTime() - client.receivedNanos) / 1_000_000L);
                                 });
+                                client.decoded = true;
                                 timing.finish();
                                 return;
                             }
@@ -259,7 +441,7 @@ public final class ClientPredictionState {
                                 earlyManager.set(null);
                                 // Either the pending install rejects and closes it, or the client
                                 // removes the published manager. Never close a live entry on this worker.
-                                minecraft.execute(() -> {
+                                client.execute(() -> {
                                     if (MANAGERS.remove(dimension, early)) {
                                         early.close();
                                         profileReady = !MANAGERS.isEmpty();
@@ -275,26 +457,24 @@ public final class ClientPredictionState {
                             }
                             timing.mark("cacheAndManager");
                             long queued = System.nanoTime();
-                            minecraft.execute(() -> {
+                            client.execute(() -> {
                                 if (!acceptInstall(minecraft, dimension, active, "dimension-install")) {
                                     manager.close();
                                     if (active.getAsBoolean()) requestedDimensions.remove(dimension);
                                     return;
                                 }
-                                var previous = MANAGERS.put(dimension, manager);
-                                if (previous != null) previous.close();
-                                manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
-                                profileReady = true;
+                                install(dimension, manager);
                                 retireUnusedBackends(minecraft, cache, active);
                                 String disk = cache != null ? "open" : VSSClientConfig.CONFIG.rememberTerrain ? "unavailable" : "disabled";
                                 VSSLogger.info("VSS prediction dimension ready: dimension=" + dimension.location()
                                         + ", rust=" + (sampler instanceof RustTerrainSampler)
                                         + ", " + sampler.predictionBackendDiagnostics()
                                         + ", diskCache=" + disk
-                                        + ", receivedToReadyMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
+                                        + ", receivedToReadyMs=" + (System.nanoTime() - client.receivedNanos) / 1_000_000L);
                                 if (VSSClientConfig.CONFIG.debugLogging) VSSLogger.debug("VSS prediction init installQueueMs="
                                         + (System.nanoTime() - queued) / 1_000_000L + ", dimension=" + dimension.location());
                             });
+                            client.decoded = true;
                             timing.finish();
                         }, prepared.storage() == null ? null : (dimension, sampler) -> {
                             PredictionDiskCache cache = sampler instanceof PredictionCacheSampler draft ? draft.takePrepared() : null;
@@ -304,39 +484,46 @@ public final class ClientPredictionState {
                             try { manager = new PredictionTileManager(dimension, sampler, PredictionMemoryBudget.SHARED, cache); }
                             catch (RuntimeException | Error failure) { cache.close(); throw failure; }
                             earlyManager.set(manager);
-                            minecraft.execute(() -> {
+                            client.execute(() -> {
                                 // A different cache namespace may have already selected the full manager.
                                 if (earlyManager.get() != manager
                                         || !acceptInstall(minecraft, dimension, active, "early-cache-install")) {
                                     manager.close();
                                     return;
                                 }
-                                var previous = MANAGERS.put(dimension, manager);
-                                if (previous != null) previous.close();
-                                manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
-                                profileReady = true;
+                                install(dimension, manager);
                                 VSSLogger.info("VSS prediction cache ready: dimension=" + dimension.location()
-                                        + ", receivedToCacheMs=" + (System.nanoTime() - requestedNanos) / 1_000_000L);
+                                        + ", receivedToCacheMs=" + (System.nanoTime() - client.receivedNanos) / 1_000_000L);
                             });
                         });
                     }
+                    if (prepared.decoder().unsupported(key)) client.decoded = true;
                 });
             } catch (CancellationException cancelled) {
                 ClientWorldgenProfileDecoder.warn(key, "dimension-decode", active.getAsBoolean()
                         ? "cancelled while profile and level were current" : "profile or level superseded during decoding", cancelled);
                 // Allow one retry per level, not an unbounded decode loop on each tick.
-                minecraft.execute(() -> {
+                client.execute(() -> {
                     if (active.getAsBoolean() && !MANAGERS.containsKey(key) && retriedCancellations.add(key))
                         requestedDimensions.remove(key);
                 });
             } catch (Exception failure) {
                 ClientWorldgenProfileDecoder.warn(key, "dimension-decode", "initialization failed", failure);
             } finally {
-                minecraft.execute(() -> {
+                client.execute(() -> {
                     if (active.getAsBoolean()) dimensionInitializing = false;
                 });
             }
-        });
+        };
+    }
+
+    /** Client thread. The manager is now the one that ticks and draws this dimension. */
+    private static void install(ResourceKey<Level> dimension, PredictionTileManager manager) {
+        var previous = MANAGERS.put(dimension, manager);
+        if (previous != null) previous.close();
+        manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
+        profileReady = true;
+        if (manager.diskCache() != null) manager.diskCache().installed();
     }
 
     private static boolean acceptInstall(Minecraft minecraft, ResourceKey<Level> dimension,
@@ -939,6 +1126,8 @@ public final class ClientPredictionState {
     public static void onLevelUnload(ClientLevel level) {
         VoxyPredictionBridge.levelUnloaded(level);
         LEVEL_GENERATION.incrementAndGet();
+        // A login run belongs to the level it started in; a confirmed profile stays remembered for a return.
+        if (loginRun != null) reset(false);
         dimensionInitializing = false;
         requestedDimensions.clear();
         retriedCancellations.clear();
@@ -971,6 +1160,8 @@ public final class ClientPredictionState {
     }
 
     public static void tagsChanged() {
+        // Until the server's packet confirms it, a login run is only worth keeping while its inputs still hold.
+        if (loginRun != null && acceptedProfile == null) reset(false);
         PredictionVegetationTraits.invalidate();
         MANAGERS.values().forEach(PredictionTileManager::invalidateContent);
     }
@@ -987,6 +1178,8 @@ public final class ClientPredictionState {
         }
         acceptedProfile = null;
         DECODE_GENERATION.incrementAndGet();
+        LoginRun oldLogin = loginRun;
+        loginRun = null;
         failures = new PredictionFailureState();
         PreparedProfile oldProfile = preparedProfile;
         preparedProfile = null;
@@ -1003,6 +1196,8 @@ public final class ClientPredictionState {
         seed = 0L;
         revision = 0L;
         profileReady = false;
+        if (oldLogin != null) oldLogin.release();
+        closeClientTasks();
     }
 
     private static void clearLevelTracking() {

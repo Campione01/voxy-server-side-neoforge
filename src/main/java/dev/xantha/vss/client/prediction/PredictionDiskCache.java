@@ -131,7 +131,9 @@ final class PredictionDiskCache implements AutoCloseable {
         final CompletableFuture<Boolean> result;
         VoxelWrite(VoxelIdentity identity, byte[] content, PredictionTileManager.PredictionTile tile,
                    PredictionVoxySource.Tile raw, CompletableFuture<Boolean> result) {
-            this.arrivalMargin=PredictionTileManager.arrivalMargin(raw);
+            // Such a record never proves exact placement, so nothing beyond the reach of its templates can date it.
+            this.arrivalMargin=PredictionTileManager.arrivalMargin(PredictionVoxelCache.onlyTemplates(raw)
+                    ? PredictionFarDecorations.asPreview(raw) : raw);
             this.identity=identity; this.savedContent=content;
             this.tile=new java.lang.ref.WeakReference<>(tile);
             this.payload=new java.lang.ref.WeakReference<>(tile==null?null:tile.data()); this.result=result;
@@ -159,11 +161,23 @@ final class PredictionDiskCache implements AutoCloseable {
         final int version;
         final Encoder encoder;
         final long bytes;
+        /** What it may replace; can rank above its content. */
         int quality;
+        /** What a later read of the record finds, where that differs from {@link #quality}; else 0. */
+        int storedQuality;
         VoxelIdentity namespace;
         final CompletableFuture<Boolean> result = new CompletableFuture<>();
         PendingWrite(Lease lease, int version, Encoder encoder, long bytes) {
             this.lease = lease; this.version = version; this.encoder = encoder; this.bytes = bytes;
+        }
+    }
+    /** A voxel write knows the rank of its content before it takes the snapshot. */
+    private record VoxelSnapshot(int storedQuality, java.util.function.Supplier<PendingWrite> snapshot)
+            implements java.util.function.Supplier<PendingWrite> {
+        @Override public PendingWrite get() {
+            var write = snapshot.get();
+            write.storedQuality = storedQuality;
+            return write;
         }
     }
     private final java.util.concurrent.atomic.AtomicBoolean loggedError = new java.util.concurrent.atomic.AtomicBoolean();
@@ -435,11 +449,11 @@ final class PredictionDiskCache implements AutoCloseable {
             int gridColumns = (tile.cellAxis() + 2) * (tile.cellAxis() + 2);
             int checkpointAdvance = (quality % stride) / stages < gridColumns
                     ? PredictionSurfaceRefinement.checkpointColumns(gridColumns) * stages : 0;
-            var result = defer(lease, bytes, quality, stride, checkpointAdvance, () -> {
+            var result = defer(lease, bytes, quality, stride, checkpointAdvance, new VoxelSnapshot(PredictionVoxelCache.storedQuality(tile), () -> {
                 var snapshot = PredictionVoxelCache.Data.snapshot(tile);
                 return new PendingWrite(retain(lease),PredictionVoxelCache.VERSION,
                         output -> PredictionVoxelCache.writeAndDigest(output,snapshot,settings,identity,templateIdentity,this,tile.data()),bytes);
-            });
+            }));
             var stamp=new VoxelWrite(namespace,digest,tile,voxels,result);
             synchronized(shared) {
                 if(lease.valid()) {
@@ -505,13 +519,19 @@ final class PredictionDiskCache implements AutoCloseable {
             shared.owner = this;
         }
         previousView = RejoinView.read(root, fingerprint);
-        // Inspect existing regions after the initial world load, without adding to login latency.
+    }
+
+    /**
+     * The cache is now in use by a world on screen; call once. Inspects existing regions after the initial world load,
+     * which a cache opened at login would otherwise meet: a large pack can stand still for longer than the delay.
+     */
+    void installed() {
         COMPACTIONS.schedule(() -> {
             if (!maintenanceCurrent()) return;
             try { shared.regions.discoverMaintenance(this::maintenanceCurrent, this::error); }
             catch (IOException | RuntimeException failure) { error(failure); }
             scheduleMaintenance();
-        }, 30, TimeUnit.SECONDS);
+        }, MAINTENANCE_DELAY_SECONDS, TimeUnit.SECONDS);
     }
 
     static boolean backendInUse(Path root) {
@@ -659,7 +679,18 @@ final class PredictionDiskCache implements AutoCloseable {
         return data;
     }
 
-    TerrainData decodeTerrain(DataInputStream input, int version, int count) throws IOException {
+    /**
+     * Decode a terrain record that is the rest of the stream. Compatibility modules look this signature up.
+     * @param count expected number of samples, or 0 for any
+     */
+    TerrainData decodeTerrain(DataInputStream stream, int version, int count) throws IOException {
+        var input = new PredictionRecordInput(stream, null);
+        var data = decodeTerrain(input, version, count);
+        if (!input.ended()) { missCorrupt.increment(); throw new IOException("trailing cache data"); }
+        return data;
+    }
+
+    TerrainData decodeTerrain(PredictionRecordInput input, int version, int count) throws IOException {
         int size = bounded(input.readInt(), MAX_COLUMNS);
         if (count > 0 && size != count) throw new IOException("grid size changed");
         int paletteSize = bounded(input.readInt(), MAX_COLUMNS * 3);
@@ -866,8 +897,9 @@ final class PredictionDiskCache implements AutoCloseable {
                     int previousQuality = Math.max(terrainWriteColumns.getOrDefault(lease.key, 0),
                             Math.max(pendingQuality(pendingWrites.get(lease.key), lease), pendingQuality(activeWrite, lease)));
                     if (columns > 0 && columns < previousQuality) return CompletableFuture.completedFuture(false);
-                    boolean decorationCompleted = lease.key.kind == 4
-                            && columns % PredictionVoxelCache.STAGES > previousQuality % PredictionVoxelCache.STAGES;
+                    // By content: older plants on new ground rank as finished with every slice of that ground.
+                    boolean decorationCompleted = snapshot instanceof VoxelSnapshot voxels
+                            && voxels.storedQuality() % PredictionVoxelCache.STAGES > storedStage(lease);
                     if (checkpointAdvance > 0 && previousQuality > 0 && columns / stride == previousQuality / stride
                             && columns - previousQuality < checkpointAdvance && !decorationCompleted)
                         return CompletableFuture.completedFuture(false);
@@ -919,6 +951,14 @@ final class PredictionDiskCache implements AutoCloseable {
     private int pendingQuality(PendingWrite write, Lease lease) {
         return write != null && write.lease.key.equals(lease.key) && write.lease.entry == lease.entry
                 && Objects.equals(write.namespace, voxelWriteIdentities.get(lease.key)) ? write.quality : 0;
+    }
+
+    /** Decoration stage of the newest record of a voxel key, written or on its way. Both locks held. */
+    private int storedStage(Lease lease) {
+        var queued = pendingWrites.get(lease.key);
+        int quality = pendingQuality(queued, lease) > 0 ? queued.storedQuality
+                : pendingQuality(activeWrite, lease) > 0 ? activeWrite.storedQuality : terrainWriteColumns.getOrDefault(lease.key, 0);
+        return quality % PredictionVoxelCache.STAGES;
     }
 
     private void rememberWriteColumns(Key key, int columns) {
@@ -978,8 +1018,11 @@ final class PredictionDiskCache implements AutoCloseable {
             if (temporary != null) committed = commit(write.lease, temporary);
             if (committed && write.quality > 0) {
                 synchronized (shared) {
-                    if (write.lease.valid() && Objects.equals(write.namespace, voxelWriteIdentities.get(key)))
-                        rememberWriteColumns(key, write.quality);
+                    if (write.lease.valid() && Objects.equals(write.namespace, voxelWriteIdentities.get(key))) {
+                        // The record it replaced no longer counts.
+                        if (write.storedQuality > 0) terrainWriteColumns.remove(key);
+                        rememberWriteColumns(key, write.storedQuality > 0 ? write.storedQuality : write.quality);
+                    }
                 }
             }
         } catch (IOException | RuntimeException failure) { error(failure); }
@@ -1039,7 +1082,14 @@ final class PredictionDiskCache implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLongArray absentByRing =
             new java.util.concurrent.atomic.AtomicLongArray(9);
 
-    void startupOrigin(double x, double z) { startupOrigin = new Origin(x, z); }
+    void startupOrigin(double x, double z) {
+        startupOrigin = new Origin(x, z);
+        synchronized (shared) {
+            // From here on the camera decides what is read first.
+            cameraSeen = true;
+            priming = false;
+        }
+    }
 
     private void absent(Key key) {
         missAbsent.increment();
@@ -1074,7 +1124,8 @@ final class PredictionDiskCache implements AutoCloseable {
     private final Map<Key, PredictionRegionStorage.Record> readAhead = new HashMap<>();
     private final Set<Key> visibleWide = new LinkedHashSet<>();
     private boolean visibleQueued;
-    private boolean priming;
+    private boolean priming, cameraSeen;
+    private Origin primed;
     private Key heldWide;
     private final Set<Key> firstCovers = new LinkedHashSet<>();
 
@@ -1185,8 +1236,11 @@ final class PredictionDiskCache implements AutoCloseable {
 
     int previousViewCount() { return previousView.keys().size(); }
 
+    /** Two positions this close see the same view for the purpose of reading ahead. */
+    private static final double SAME_VIEW_BLOCKS = 128;
+
     List<Key> previousView(double x, double z) {
-        return Math.hypot(x - previousView.x(), z - previousView.z()) <= 128
+        return Math.hypot(x - previousView.x(), z - previousView.z()) <= SAME_VIEW_BLOCKS
                 ? previousView.keys() : List.of();
     }
 
@@ -1217,6 +1271,22 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
+    /** Corrects the read-ahead once the server knows where the player stands. Neither side waits; null says it does not know. */
+    void primeAt(CompletionStage<BlockPos> joined) {
+        joined.whenCompleteAsync((at, failure) -> {
+            if (failure != null) {
+                VSSLogger.debug("VSS early cache: the server did not tell the player's position: " + failure);
+                return;
+            }
+            try { if (at != null) prime(at.getX(), at.getZ()); }
+            catch (RuntimeException unexpected) { error(unexpected); }
+        }, PROBES);
+    }
+
+    /**
+     * Reads the records around a position (blocks) before there is a camera. A second position far from the first starts
+     * over there; after the first camera there is nothing left to correct.
+     */
     void prime(int x, int z) {
         List<Key> nearby = new ArrayList<>(previousView(x, z));
         int horizon = Math.clamp(VSSClientConfig.CONFIG.predictionDistanceBlocks,
@@ -1229,10 +1299,20 @@ final class PredictionDiskCache implements AutoCloseable {
             if (span >= horizon) break;
         }
         synchronized (shared) {
-            if (closed || shared.owner != this || priming || !readAhead.isEmpty()) return;
+            if (closed || shared.owner != this || cameraSeen
+                    || primed != null && Math.hypot(x - primed.x(), z - primed.z()) <= SAME_VIEW_BLOCKS) return;
+            boolean elsewhere = primed != null;
+            var from = new Origin(x, z);
+            primed = from;
             priming = true;
+            readAhead.clear();
+            heldWide = null;
             probeTerrain(nearby);
-            probesFinished.thenRunAsync(() -> prefetch(readAheadOrder(nearby, x, z), false), PROBES);
+            probesFinished.thenRunAsync(() -> {
+                // What was read for the wrong place is gone, so it does not count against this one.
+                if (elsewhere) fetchedBytes = 0;
+                prefetch(readAheadOrder(nearby, x, z), from);
+            }, PROBES);
         }
     }
 
@@ -1247,11 +1327,12 @@ final class PredictionDiskCache implements AutoCloseable {
     private void prefetchVisible() {
         List<Key> holes;
         synchronized (shared) { holes = List.copyOf(visibleWide); }
-        prefetch(holes, true);
+        prefetch(holes, null);
     }
 
-    private boolean activeReadAhead(Key tile, boolean visible) {
-        return !closed && shared.owner == this && (visible ? visibleWide.contains(tile) : priming);
+    /** @param from the position a login pass reads around, null for the pass over the first visible holes */
+    private boolean activeReadAhead(Key tile, Origin from) {
+        return !closed && shared.owner == this && (from == null ? visibleWide.contains(tile) : priming && primed == from);
     }
 
     private static Key voxelKey(Key tile) { return Key.voxels(tile.x, tile.z, tile.detail); }
@@ -1267,7 +1348,8 @@ final class PredictionDiskCache implements AutoCloseable {
                 < ((long) previous.compressedBytes() << (2 * tile.detail));
     }
 
-    private void prefetch(List<Key> candidates, boolean visible) {
+    private void prefetch(List<Key> candidates, Origin from) {
+        boolean visible = from == null;
         int nearAttempts = 0, nearCount = 0, nearBytes = 0, wideAttempts = 0;
         int threshold = visible ? READ_AHEAD_IO_THRESHOLD : READ_AHEAD_IO_THRESHOLD / 2;
         for (Key tile : candidates) {
@@ -1279,7 +1361,7 @@ final class PredictionDiskCache implements AutoCloseable {
             Key key = voxelKey(tile);
             TerrainHint hint;
             synchronized (shared) {
-                if (!activeReadAhead(tile, visible)) return;
+                if (!activeReadAhead(tile, from)) return;
                 hint = terrainHints.get(tile);
                 if (hint == null || hint.voxelQuality() != TerrainHint.UNCHECKED
                         || readAhead.containsKey(key) || shared.active.containsKey(key)) continue;
@@ -1296,7 +1378,7 @@ final class PredictionDiskCache implements AutoCloseable {
                 var observed = new TerrainHint(hint.axis(), hint.voxelQuality(),
                         prefixStage(key, hint.axis(), record.bytes()), size);
                 synchronized (shared) {
-                    if (!activeReadAhead(tile, visible)) return;
+                    if (!activeReadAhead(tile, from)) return;
                     if (!token.valid() || terrainHints.get(tile) != hint) continue;
                     rememberTerrain(tile, observed);
                     if (visible) readyProbeRevision++;
@@ -1669,6 +1751,7 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
+    static final long MAINTENANCE_DELAY_SECONDS = 30;
     private static final long MAINTENANCE_RETRY_NANOS = TimeUnit.SECONDS.toNanos(5);
     private volatile boolean maintenanceStopped;
     private final PredictionRegionStorage.CompactionStats maintenanceAtOpen;

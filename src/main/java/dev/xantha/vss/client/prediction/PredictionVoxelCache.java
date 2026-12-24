@@ -24,6 +24,8 @@ final class PredictionVoxelCache {
     static final int SPLIT_SAMPLE_FLAGS = 1 << 29;
     // Only stage 1/2 records embed preview planting decisions. Revision 1 used bit 27 alone.
     private static final int PLANTING_MASK = 3 << 27;
+    // Finished templates are not planted again. A change to where they stand or what they look like must take another
+    // value here, or saved tiles keep the old plants. Only 2 << 27 is unused, and it also drops the saved terrain.
     private static final int PLANTING_VERSION = 3 << 27;
     static final int FEATURE_PAGE_SIZE = 4096, MAX_FEATURES = 2_097_152;
     private static final int MAX_STATES = 262_144, MAX_RUNS = 1_048_576;
@@ -244,6 +246,15 @@ final class PredictionVoxelCache {
                 && tile.boxCount() <= MAX_FEATURES;
     }
 
+    /**
+     * Whether a finished tile has no plants but templates. A record does not say whether exact placement also ran and
+     * found nothing, so such a tile is never proof of a mixed placement.
+     */
+    static boolean onlyTemplates(PredictionVoxySource.Tile tile) {
+        return tile.approximateDecorations() && tile.surfaceComplete()
+                && tile.features().size() == tile.cityFeatures() + tile.templateFeatures();
+    }
+
     private static boolean persistablePreview(PredictionVoxySource.Tile tile) {
         return finePreview(tile) || layered(tile);
     }
@@ -254,13 +265,28 @@ final class PredictionVoxelCache {
     }
 
     static PredictionTile persistable(PredictionTile tile, PredictionDecorationRange window) {
+        return persistable(tile, window, () -> false);
+    }
+
+    /**
+     * What a record of this tile holds.
+     *
+     * @param plantsSkipped some chunks were planted around, for blocks the next session may not have: finished templates
+     *     are then saved as a preview, which that session shows and plants again. Only asked for a tile that would
+     *     otherwise be saved as finished templates
+     */
+    static PredictionTile persistable(PredictionTile tile, PredictionDecorationRange window,
+                                      java.util.function.BooleanSupplier plantsSkipped) {
         var data = tile.data();
         var voxels = data.voxyTile;
         if (persistablePreview(voxels) && window.contains(voxels.baseX(), voxels.baseZ(), voxels.span())
                 && !PredictionDecorationRange.partial(voxels) && reproducibleSlope(voxels, tile.samples())) {
-            if (!data.templatesOnly || !voxels.surfaceComplete()) return tile;
-            // Restoring a template-only result must not suppress the mixed placement pass.
-            return forStorage(tile, PredictionFarDecorations.asPreview(voxels));
+            if (!data.templatesOnly || !voxels.surfaceComplete()
+                    || onlyTemplates(voxels) && !data.plantAgain && !plantsSkipped.getAsBoolean()) return tile;
+            // Beside exact plants the record would read as a finished mixed placement.
+            var preview = forStorage(tile, PredictionFarDecorations.asPreview(voxels));
+            preview.data().plantAgain = true;
+            return preview;
         }
         if (!voxels.approximateDecorations() && (!(voxels.surfaceComplete() || voxels.hasVegetation())
                 || window.contains(voxels.baseX(), voxels.baseZ(), voxels.span()))) return tile;
@@ -350,11 +376,14 @@ final class PredictionVoxelCache {
             var meshSamples = result == voxels ? samples :
                     PredictionSnowCover.withWeather(samples, result, PredictionVegetation.Tile.EMPTY, previous);
             var payload = PredictionVoxelData.forVoxy(result);
-            if(result==voxels)payload.cacheContentIdentity=cacheIdentity;
-            else {
+            if(result==voxels) {
+                payload.cacheContentIdentity=cacheIdentity;
+                payload.templatesOnly = onlyTemplates(voxels);
+            } else {
                 // The saved grid is clean, but its retained plants may still depend on a hint.
                 payload.hintedTerrain = previous.data().hintedTerrain;
                 payload.templatesOnly = result.approximateDecorations() && previous.data().templatesOnly;
+                payload.plantAgain = payload.templatesOnly;
             }
             payload.surfaceRefinement = refinement;
             // Retained plants claim complete placement, but new grid points have no weather result.
@@ -396,8 +425,14 @@ final class PredictionVoxelCache {
     static int quality(Data data) {
         return quality(data.voxels(),data.refinement() == null ? data.samples() : data.refinement());
     }
-    static int quality(PredictionTile tile) {
+    /** What a read of this tile's record will find. */
+    static int storedQuality(PredictionTile tile) {
         return quality(tile.data().voxyTile,tile.data().surfaceRefinement == null ? tile.samples() : tile.data().surfaceRefinement);
+    }
+    static int quality(PredictionTile tile) {
+        int quality = storedQuality(tile);
+        // Ranked as the finished tile it was made from. Else its new ground could not replace the record of that tile.
+        return tile.data().plantAgain && quality % STAGES == 1 ? quality + 1 : quality;
     }
     private static int quality(PredictionVoxySource.Tile tile, ClientColumnSample[] progress) {
         int complete = 0;
@@ -520,7 +555,7 @@ final class PredictionVoxelCache {
         }
     }
 
-    private static PredictionVoxyBoxes readLayer(DataInputStream in, BlockState[] states, int span,
+    private static PredictionVoxyBoxes readLayer(PredictionRecordInput in, BlockState[] states, int span,
             int step, int remaining, int[] bounds) throws IOException {
         int size = count(in.readInt(), remaining);
         var boxes = new PredictionVoxyBoxes.Builder();
@@ -616,11 +651,12 @@ final class PredictionVoxelCache {
         }
     }
 
-    static Data read(DataInputStream in, PredictionTileKey key, int settings, byte[] identity, byte[] catalog,
+    /** The record must be the rest of the stream: the body is read ahead. */
+    static Data read(DataInputStream stream, PredictionTileKey key, int settings, byte[] identity, byte[] catalog,
                      PredictionDiskCache disk, int version) throws IOException {
-        int axis = count(in.readInt(), 64);
+        int axis = count(stream.readInt(), 64);
         if (axis == 0 || (axis & (axis-1)) != 0) throw new IOException("voxel axis invalid");
-        int header = in.readInt();
+        int header = stream.readInt();
         int planting = header & PLANTING_MASK;
         boolean legacyFlags = version == VERSION && (header & SPLIT_SAMPLE_FLAGS) == 0;
         int storedSettings = header & ~(PLANTING_MASK | SPLIT_SAMPLE_FLAGS);
@@ -629,12 +665,12 @@ final class PredictionVoxelCache {
             mismatch(disk, key, "settings");
             throw new IOException("voxel settings changed");
         }
-        byte[] storedIdentity = in.readNBytes(32);
+        byte[] storedIdentity = stream.readNBytes(32);
         if (!Arrays.equals(identity, storedIdentity)) {
             mismatch(disk, key, differences(storedIdentity, identity));
             throw new IOException("voxel world or tag identity changed");
         }
-        byte[] storedCatalog = in.readBoolean() ? in.readNBytes(32) : null;
+        byte[] storedCatalog = stream.readBoolean() ? stream.readNBytes(32) : null;
         boolean renumbered = !Arrays.equals(catalog, storedCatalog);
         if (renumbered) {
             if (!Arrays.equals(templateHalf(catalog), templateHalf(storedCatalog))) {
@@ -650,7 +686,7 @@ final class PredictionVoxelCache {
         try { digest = MessageDigest.getInstance("SHA-256"); }
         catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
         digest.update(ByteBuffer.allocate(41).putInt(axis).putInt(planting | SPLIT_SAMPLE_FLAGS).array());
-        in = new DataInputStream(new BufferedInputStream(new java.security.DigestInputStream(in, digest),32*1024));
+        var in = new PredictionRecordInput(stream, digest);
         int span = in.readInt(), expected = VssLodLayout.BASE_TILE_BLOCKS << key.lod();
         if (span != expected || span % axis != 0) throw new IOException("voxel layout changed");
         boolean complete = in.readBoolean(); int cities = in.readInt();
@@ -750,7 +786,7 @@ final class PredictionVoxelCache {
             } else levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
         }
-        if (in.read() != -1) throw new IOException("voxel record has trailing data");
+        if (!in.ended()) throw new IOException("voxel record has trailing data");
         if (renumbered) {
             // The plants that decided where snow lies are not kept.
             Arrays.asList(samples).replaceAll(PredictionSnowCover::terrainSample);

@@ -6,6 +6,7 @@ import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.resources.ResourceLocation;
@@ -44,6 +45,50 @@ class PredictionVoxelCacheIntegrationTest {
             assertTrue(manager.readyVoxelBytes()>0);
             manager.connectVoxy();assertSame(restored,manager.readyTiles().iterator().next(),"renderer reconnection retains restored data");
         }
+        // The snow pass of the restored tile is not pending work, and closing does not wait for it.
+        PredictionCacheTestFiles.awaitBackgroundClose();
+        assertEquals(0,budget.usedBytes());assertEquals(0,budget.activeBuildCount());
+    }
+
+    @Test void aSnowPassStillRunningAtCloseReturnsItsBudgetWhenItEnds() throws Exception {
+        var key=new PredictionTileKey(PROFILE.levelKey(),-1,-1,1);
+        var original=PredictionVoxelCacheTest.tile(key,64,true);
+        var requests=new AtomicInteger();
+        var entered=new CountDownLatch(1);var release=new CountDownLatch(1);
+        var sampler=new ClientTerrainSampler(PROFILE.seed(),PROFILE) {
+            @Override SamplingScope terrainRequest() {
+                // The restore asks first. The snow pass that every restored tile gets is next.
+                if(requests.incrementAndGet()==2) {
+                    entered.countDown();
+                    boolean interrupted=false;
+                    while(true) {
+                        try { release.await();break; }
+                        catch(InterruptedException closing) { interrupted=true; }
+                    }
+                    if(interrupted)Thread.currentThread().interrupt();
+                }
+                return super.terrainRequest();
+            }
+        };
+        int value = 3 | PredictionVegetation.runtimeSettings(PROFILE.dimension());
+        try(var cache=new PredictionDiskCache(directory,77);var lease=cache.lease(PredictionDiskCache.Key.voxels(-1,-1,1))) {
+            assertTrue(cache.writeVoxelsLater(lease,original,value,PredictionVoxelCache.identity(sampler)).get(5,TimeUnit.SECONDS));
+        }
+        var budget=new PredictionMemoryBudget(512L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1);
+        try {
+            try(var cache=new PredictionDiskCache(directory,77);var manager=new PredictionTileManager(PROFILE.levelKey(),sampler,budget,cache,
+                    new PredictionCpuBudget(()->1, System::nanoTime))) {
+                setup(manager,key,32);
+                cache.probeTerrain(List.of(PredictionDiskCache.Key.terrain(-1,-1,1)));cache.flush();
+                enqueue(manager,key,true);
+                assertTrue(entered.await(5,TimeUnit.SECONDS));
+                await(manager);
+                assertTrue(field("snowScheduled").getBoolean(manager));
+            }
+            assertEquals(PredictionMemoryBudget.BUILD_BYTES,budget.usedBytes(),"closing does not wait for the pass");
+            assertEquals(1,budget.activeBuildCount());
+        } finally { release.countDown(); }
+        PredictionCacheTestFiles.awaitBackgroundClose();
         assertEquals(0,budget.usedBytes());assertEquals(0,budget.activeBuildCount());
     }
 
@@ -95,6 +140,7 @@ class PredictionVoxelCacheIntegrationTest {
             assertEquals(0,calls.get());assertTrue(((Set<?>)field("surfaceReady").get(manager)).contains(key));
             assertEquals(1,((java.util.concurrent.atomic.LongAdder)field("voxelRestores").get(manager)).sum());
         }
+        PredictionCacheTestFiles.awaitBackgroundClose();
         assertEquals(0,budget.usedBytes());assertEquals(0,budget.activeBuildCount());
     }
 

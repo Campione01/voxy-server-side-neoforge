@@ -16,6 +16,9 @@ public final class WorldgenProfileHolder {
     private static MinecraftServer owner;
     private static final java.util.LinkedHashMap<ResourceKey<Level>, WorldgenProfileS2CPayload>
             payloads = new java.util.LinkedHashMap<>(8, .75f, true);
+    /** What the last build left, for a reader that must not wait for the class lock a build holds. */
+    private record Finished(MinecraftServer owner, java.util.Map<ResourceKey<Level>, WorldgenProfileS2CPayload> payloads) { }
+    private static volatile Finished finished;
 
     private WorldgenProfileHolder() {
     }
@@ -40,6 +43,7 @@ public final class WorldgenProfileHolder {
         payloads.put(dimension, built);
         // Bounded by payload bytes, not by four dimensions: with more dimensions in rotation every arrival was a build.
         while (WorldgenProfileCache.overBound(payloads)) payloads.remove(payloads.keySet().iterator().next());
+        finished = new Finished(server, new java.util.HashMap<>(payloads));
         WorldgenProfileCache.summary(dimension, millis, built, payloads);
         VSSLogger.info("VSS built worldgen profile for " + built.dimensions().size()
                 + " dimensions in " + ((System.nanoTime() - started) / 1_000_000L) + " ms");
@@ -60,10 +64,20 @@ public final class WorldgenProfileHolder {
         return cached;
     }
 
+    /**
+     * A profile this server has already built, or null. Any thread; never builds and never waits for a build.
+     * The revision is that of the build, so compare the content with {@link WorldgenProfileS2CPayload#sameWorldgen}.
+     */
+    static WorldgenProfileS2CPayload finishedFor(MinecraftServer server, ResourceKey<Level> dimension) {
+        Finished current = finished;
+        return current == null || current.owner() != server ? null : current.payloads().get(dimension);
+    }
+
     public static synchronized void clear() {
         WorldgenSectionCache.clear();
         owner = null;
         payloads.clear();
+        finished = null;
         StructureTemplateService.clear();
         WorldgenTemplateCatalog.clear();
     }

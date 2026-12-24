@@ -118,7 +118,15 @@ final class ClientWorldgenProfileDecoder {
         private final ClientWorldgenRegistries registries;
         private final RustWorldgenDocument.SharedInputs shared;
         private final boolean ownsInputs;
+        private final java.util.Set<ResourceKey<Level>> unsupported = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private boolean closed;
+
+        /**
+         * Whether decoding found that this profile has no generator for the dimension. False after a failure that was
+         * only logged: something may not have been ready, and another decode can succeed.
+         */
+        boolean unsupported(ResourceKey<Level> dimension) { return unsupported.contains(dimension); }
+
         Session(WorldgenProfileS2CPayload payload, RegistryAccess clientRegistries,
                 JsonObject registryRoot, ClientWorldgenRegistries registries, RustWorldgenDocument.SharedInputs inputs,
                 java.util.function.Supplier<String> legacyRegistryHash) {
@@ -137,7 +145,11 @@ final class ClientWorldgenProfileDecoder {
                 java.util.function.BiConsumer<ResourceKey<Level>, ClientTerrainSampler> cacheReady) throws IOException {
             if (closed) throw new java.util.concurrent.CancellationException("Closed profile session");
             var profiles = payload.dimensions().stream().filter(p -> p.levelKey().equals(dimension)).toList();
-            if (profiles.isEmpty()) warn(dimension, "decode", "accepted profile has no snapshot for dimension", null);
+            if (profiles.isEmpty()) {
+                warn(dimension, "decode", "accepted profile has no snapshot for dimension", null);
+                unsupported.add(dimension);
+            }
+            long failedOpens = PredictionTerrainBackends.failedOpens();
             for (DimensionProfile profile : profiles) {
                 checkActive(active);
                 var dimensionTiming = new PredictionInitializationTiming(profile.dimension().toString());
@@ -191,11 +203,13 @@ final class ClientWorldgenProfileDecoder {
                     }
                     if (generatorRoot == null) {
                         warn(dimension, "decode", "generator supplied no reproducible snapshot (" + profile.generatorType() + ")", null);
+                        if (failedOpens == PredictionTerrainBackends.failedOpens()) unsupported.add(dimension);
                         continue;
                     }
-                    String unsupported = PredictionWorldgenCapabilities.rejection(generatorRoot);
-                    if (unsupported != null) {
-                        warn(dimension, "capabilities", unsupported, null);
+                    String rejection = PredictionWorldgenCapabilities.rejection(generatorRoot);
+                    if (rejection != null) {
+                        warn(dimension, "capabilities", rejection, null);
+                        if (failedOpens == PredictionTerrainBackends.failedOpens()) unsupported.add(dimension);
                         continue;
                     }
                     backend = "java";
