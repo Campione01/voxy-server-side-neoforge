@@ -1,0 +1,195 @@
+package dev.xantha.vss.client.prediction;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
+import dev.xantha.vss.client.prediction.PredictionVoxySource.Box;
+import dev.xantha.vss.client.prediction.PredictionVoxySource.Tile;
+import dev.xantha.vss.client.prediction.RtfDecoratorsTest.Scene.Region;
+import dev.xantha.vss.client.prediction.RtfDecoratorsTest.Scene.World;
+import dev.xantha.vss.compat.VoxyPredictionBridge;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.stream.Stream;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.configurations.NoneFeatureConfiguration;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+
+/**
+ * The snow of a chunk as ReTerraForged raises it and as the finest distant terrain shows it, with -PvssReTerraForgedJar and the
+ * classes of the prediction add-on on the class path, whose hook answers for ReTerraForged.
+ */
+@EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
+@EnabledIf("addonPresent")
+class RtfSnowLayersTest {
+    private static final String ADDON = "com/localcompat/vssrtfcompat/";
+    static final String HOOK = """
+            {"required": true, "package": "com.localcompat.vssrtfcompat.mixin", "compatibilityLevel": "JAVA_21",
+             "client": ["phased.SnowDepthMixin"], "injectors": {"defaultRequire": 1}}""";
+
+    static boolean hooked() { return present("mixin/phased/SnowDepthMixin"); }
+
+    static boolean addonPresent() { return present("phased/PhasedSnowDepth"); }
+
+    private static boolean present(String type) { return RtfSnowLayersTest.class.getClassLoader().getResource(ADDON + type + ".class") != null; }
+
+    @BeforeAll static void applyRtfsMixins() throws Exception { RtfPreviewNoiseTest.applyRtfsMixins(); }
+
+    @Test void distantSnowHasTheLayersThatRtfLays() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "layers", false); }
+
+    @Test void distantSnowLeavesTheSlopesThatRtfBares() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "naturalSnow", false); }
+
+    @Test void aWorldWithoutTheOptionIsShownAsBefore() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "off", false); }
+
+    static final class Scene {
+        private static final String RTF = "raccoonman.reterraforged.";
+        private static final int AXIS = 64, GRID = AXIS + 2, SEA = RtfDecoratorsTest.Scene.SEA;
+        private static final VoxyPredictionBridge.Mapper MAPPER = (state, biome) -> (long) Block.getId(state) << 27;
+
+        static void layers() throws Exception { compare(world(true, false), 0, 120); }
+
+        static void naturalSnow() throws Exception { compare(world(true, true), 16, 40); }
+
+        static void off() throws Exception {
+            var world = world(false, false);
+            assertNull(world.sampler().snowDepth());
+            var at = new ChunkPos(-4 * 170 + 1, 4 * 5 + 2);
+            var samples = samples(new PredictionSurfaceTerrainSampler(world.sampler()), at);
+            for (var sample : samples) assertEquals(sample.withoutSnowDepth(), sample);
+        }
+
+        /** Snowy land with RTF's firs. The pack's values: 8 layers, waves of 3, 40 blocks wide, up to 50 degrees. */
+        private static World world(boolean layers, boolean naturalSnow) throws Exception {
+            var world = RtfDecoratorsTest.Scene.open(Biomes.SNOWY_PLAINS, (biome, rtf) -> Stream.of(rtf.apply("fir_trees"),
+                    Holder.direct(new PlacedFeature(Holder.direct(new ConfiguredFeature<>(Feature.FREEZE_TOP_LAYER, NoneFeatureConfiguration.INSTANCE)), List.of()))));
+            var presetOf = world.context().getClass().getField("preset");
+            Object preset = presetOf.get(world.context());
+            if (naturalSnow) preset = preset.getClass().getMethod("forNewWorld").invoke(preset);
+            Object miscellaneous = preset.getClass().getMethod("miscellaneous").invoke(preset);
+            miscellaneous.getClass().getField("naturalSnowDecorator").setBoolean(miscellaneous, naturalSnow);
+            miscellaneous.getClass().getField("smoothLayerDecorator").setBoolean(miscellaneous, false);
+            miscellaneous.getClass().getField("snowLayers").set(miscellaneous, Class.forName(RTF + "data.worldgen.preset.settings.SnowLayerSettings")
+                    .getConstructor(boolean.class, int.class, int.class, int.class, int.class).newInstance(layers, 8, 3, 40, 50));
+            presetOf.set(world.context(), preset);
+            return world;
+        }
+
+        /** The first chunk of a coarse walk with trees, enough deep snow and enough slopes that lost theirs, away from the edge of its tile. */
+        private static void compare(World world, int leastBared, int leastDeep) throws Exception {
+            var raise = Class.forName(RTF + "world.worldgen.feature.SnowLayers").getMethod("raise", WorldGenLevel.class, ChunkAccess.class);
+            var walked = new TreeMap<String, String>();
+            for (int i = 0; i < 160; i++) {
+                var at = new ChunkPos((i % 16 * 23 - 170) * 4 + 1, (i / 16 * 29 + 5) * 4 + 2);
+                int low = Integer.MAX_VALUE, high = Integer.MIN_VALUE;
+                for (int dx = 0; dx < 16; dx += 5) for (int dz = 0; dz < 16; dz += 5) {
+                    int y = world.sampler().surfaceY(at.getMinBlockX() + dx, at.getMinBlockZ() + dz);
+                    low = Math.min(low, y);
+                    high = Math.max(high, y);
+                }
+                if (low <= SEA + 1 || high - low < (leastBared > 0 ? 14 : 5)) continue;
+                var region = Region.generate(world, at);
+                world.generator().applyBiomeDecoration(region, region.center(), region.structures);
+                var frozen = shown(at, (x, y, z) -> region.center().getBlockState(new BlockPos(x, y, z)), world);
+                raise.invoke(null, region, region.center());
+                var real = shown(at, (x, y, z) -> region.center().getBlockState(new BlockPos(x, y, z)), world);
+                int deep = 0, bared = 0, bare = 0;
+                for (var entry : real.entrySet()) {
+                    int layers = entry.getValue().layers;
+                    if (layers > 1) deep++;
+                    if (layers == 0) bare++;
+                    if (layers == 0 && frozen.get(entry.getKey()).layers == 1) bared++;
+                }
+                walked.put(at.toString(), deep + " deep, " + bared + " bared, " + bare + " bare");
+                if (deep < leastDeep || bared < leastBared || bare - bared < 4) continue;
+                assertEquals(real, predicted(world, at), "chunk " + at + ": " + walked.get(at.toString()));
+                System.out.println("RTF snow " + at + ": " + walked.get(at.toString()) + ", layers " + spread(real));
+                return;
+            }
+            fail("no such chunk, but " + walked);
+        }
+
+        private interface Blocks3 { BlockState at(int x, int y, int z); }
+
+        /** The snow on a column's ground, 0 for none, and the block of the ground where nothing else stands on it. */
+        private record Shown(int layers, String ground) { }
+
+        private static Map<Integer, Shown> shown(ChunkPos at, Blocks3 blocks, World world) {
+            var result = new TreeMap<Integer, Shown>();
+            for (int column = 0; column < 256; column++) {
+                int x = at.getBlockX(column & 15), z = at.getBlockZ(column >> 4), y = world.sampler().surfaceY(x, z);
+                var above = blocks.at(x, y, z);
+                int layers = above.getOptionalValue(SnowLayerBlock.LAYERS).orElse(0);
+                result.put(column, new Shown(layers, layers > 0 || above.isAir() ? blocks.at(x, y - 1, z).toString() : ""));
+            }
+            return result;
+        }
+
+        private static Map<Integer, Integer> spread(Map<Integer, Shown> columns) {
+            var result = new TreeMap<Integer, Integer>();
+            columns.values().forEach(shown -> result.merge(shown.layers, 1, Integer::sum));
+            return result;
+        }
+
+        private static PredictionTileKey key(ChunkPos at) { return new PredictionTileKey(Level.OVERWORLD, 0, at.x >> 2, at.z >> 2); }
+
+        private static ClientColumnSample[] samples(ClientTerrainSampler terrain, ChunkPos at) {
+            int baseX = (at.x >> 2) * AXIS, baseZ = (at.z >> 2) * AXIS;
+            var samples = new ClientColumnSample[GRID * GRID];
+            for (int i = 0; i < samples.length; i++) samples[i] = terrain.sample(baseX + i % GRID - 1, baseZ + i / GRID - 1);
+            terrain.resolveBiomeIndices(samples, GRID, baseX, baseZ, 1);
+            terrain.finishWater(samples, GRID, baseX, baseZ, 1);
+            terrain.finishSnow(samples, GRID, baseX, baseZ, 1);
+            return samples;
+        }
+
+        /** The compared chunk of the tile that holds it. As in the region, no other chunk of the tile has been decorated. */
+        private static Map<Integer, Shown> predicted(World world, ChunkPos at) {
+            var terrain = new PredictionSurfaceTerrainSampler(world.sampler());
+            var samples = samples(terrain, at);
+            var key = key(at);
+            var raw = PredictionVoxySource.build(key, samples, GRID, 1, terrain, PredictionVegetation.Tile.EMPTY, null, true);
+            var placed = new PredictionVegetation(terrain).chunk(at.x, at.z);
+            var boxes = new ArrayList<Box>();
+            placed.forEach((pos, state) -> {
+                int x = pos.getX() - raw.baseX(), z = pos.getZ() - raw.baseZ();
+                if (x >= 0 && z >= 0 && x < AXIS && z < AXIS) boxes.add(new Box(x, pos.getY(), z, x + 1, pos.getY() + 1, z + 1, state));
+            });
+            var decoration = mock(PredictionVegetation.Tile.class);
+            when(decoration.blocks()).thenReturn(placed);
+            when(decoration.weatherVerified(anyInt(), anyInt())).thenAnswer(call ->
+                    (int) call.getArgument(0) >> 4 == at.x && (int) call.getArgument(1) >> 4 == at.z);
+            var kept = new ClientColumnSample[(AXIS + 1) * (AXIS + 1)];
+            for (int z = 0; z <= AXIS; z++) System.arraycopy(samples, (z + 1) * GRID + 1, kept, z * (AXIS + 1), AXIS + 1);
+            var tile = new Tile(key, raw.baseX(), raw.baseZ(), AXIS, AXIS, 1, raw.columns(), boxes, raw.terrainBytes(), true, 0);
+            try (var source = new PredictionVoxySource()) {
+                source.put(PredictionSnowCover.preview(tile, PredictionSnowCover.withWeather(kept, tile, decoration, null), terrain));
+                return shown(at, (x, y, z) -> {
+                    var section = source.section(VoxyPredictionBridge.position(0, x >> 5, y >> 5, z >> 5), MAPPER);
+                    return section == null ? Blocks.AIR.defaultBlockState()
+                            : Block.stateById((int) (section[(y & 31) << 10 | (z & 31) << 5 | x & 31] >>> 27 & 0xfffff));
+                }, world);
+            }
+        }
+    }
+}

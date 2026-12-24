@@ -144,7 +144,7 @@ public record ClientColumnSample(
     /** Whether the ground is not the terrain that the generator lays deep snow on, so that the snow around runs out towards it. */
     boolean snowOnOtherGround() { return (flags & FLAG_SNOW_OTHER_GROUND) != 0; }
 
-    /** @param answer as {@link PredictionSnowDepth#openLayers} returns it */
+    /** @param answer as {@link PredictionSnowDepth.Chunk#openLayers} returns it */
     ClientColumnSample withSnowDepth(int answer) {
         int depth = switch (answer) {
             case PredictionSnowDepth.SLIDES_OFF -> FLAG_SNOW_SLIDES;

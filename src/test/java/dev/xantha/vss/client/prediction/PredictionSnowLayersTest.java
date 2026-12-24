@@ -149,11 +149,14 @@ class PredictionSnowLayersTest {
         samples[at(5, 3)] = captured(1);
         samples[at(6, 3)] = null;
         sampler.finishSnow(samples, GRID, 0, 0, 1);
-        assertEquals(GRID * GRID - 4, sampler.asked);
+        int shown = (AXIS + 1) * (AXIS + 1);
+        assertEquals(shown - 4, sampler.asked);
+        assertEquals(25, sampler.chunks, "each chunk is looked up once");
         assertFalse(samples[at(3, 3)].snowDepthKnown());
         assertTrue(samples[at(7, 3)].snowDepthKnown());
         sampler.finishSnow(samples, GRID, 0, 0, 1);
-        assertEquals(GRID * GRID - 4, sampler.asked, "kept samples have their answer");
+        assertEquals(shown - 4, sampler.asked, "kept samples have their answer");
+        assertEquals(25, sampler.chunks);
     }
 
     @Test void realSnowKeepsItsLayersAndMeetsPredictedSnowWithoutAStep() {
@@ -224,15 +227,19 @@ class PredictionSnowLayersTest {
     /** Snowy plains whose generator lays the given depth; null lays one layer everywhere. */
     private static final class Sampler extends ClientTerrainSampler {
         private final PredictionSnowDepth depth;
-        int asked;
+        int asked, chunks;
 
         Sampler(IntBinaryOperator open, int reach) {
             super(42, PredictionDecorationQueryTest.PROFILE);
             depth = open == null ? null : new PredictionSnowDepth() {
-                @Override public int openLayers(int x, int surfaceY, int z) {
-                    assertEquals(GROUND, surfaceY);
-                    asked++;
-                    return open.applyAsInt(x, z);
+                @Override public Chunk chunk(int chunkX, int chunkZ) {
+                    chunks++;
+                    return (x, surfaceY, z) -> {
+                        assertEquals(GROUND, surfaceY);
+                        assertTrue(x >> 4 == chunkX && z >> 4 == chunkZ);
+                        asked++;
+                        return open.applyAsInt(x, z);
+                    };
                 }
                 @Override public int reachBlocks() { return reach; }
                 @Override public int mostLayers(int squared) { return 1 + Math.round(2 * ((float) Math.sqrt(squared) - 1)); }

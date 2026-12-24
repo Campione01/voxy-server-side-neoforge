@@ -27,22 +27,31 @@ final class PredictionSnowLayers {
 
     /**
      * Asks the generator once for the open snow of each predicted column that can have any. The first sample stands one step, in
-     * blocks, before baseX and baseZ; the array changes in place.
+     * blocks, before baseX and baseZ; the array changes in place. No tile keeps that first row and column, so they are not asked for.
      */
     static void sample(ClientTerrainSampler sampler, ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
         var source = step == 1 ? sampler.decorationContext().snowDepth() : null;
-        var pos = new BlockPos.MutableBlockPos();
         for (int i = 0; i < samples.length; i++) {
             var sample = samples[i];
             if (sample == null || step == 1 && sample.captured()) continue;
-            if (source == null || !exactLand(sample)) {
-                // A sample can come from another grid, or stand for terrain that is not read yet.
-                samples[i] = sample.withoutSnowDepth();
-                continue;
+            // A sample can come from another grid, or stand for terrain that is not read yet.
+            if (source == null || !exactLand(sample)) samples[i] = sample.withoutSnowDepth();
+        }
+        if (source == null) return;
+        var pos = new BlockPos.MutableBlockPos();
+        int lastX = baseX + grid - 2, lastZ = baseZ + grid - 2;
+        for (int chunkZ = baseZ >> 4; chunkZ <= lastZ >> 4; chunkZ++) for (int chunkX = baseX >> 4; chunkX <= lastX >> 4; chunkX++) {
+            PredictionSnowDepth.Chunk chunk = null;
+            for (int z = Math.max(baseZ, chunkZ << 4); z <= Math.min(lastZ, (chunkZ << 4) + 15); z++) {
+                for (int x = Math.max(baseX, chunkX << 4); x <= Math.min(lastX, (chunkX << 4) + 15); x++) {
+                    int i = (z - baseZ + 1) * grid + x - baseX + 1;
+                    var sample = samples[i];
+                    if (sample == null || sample.captured() || sample.snowDepthKnown() || !exactLand(sample)
+                            || !cold(sampler, sample, pos.set(x, sample.surfaceY(), z))) continue;
+                    if (chunk == null) chunk = source.chunk(chunkX, chunkZ);
+                    samples[i] = sample.withSnowDepth(chunk.openLayers(x, sample.surfaceY(), z));
+                }
             }
-            if (sample.snowDepthKnown()) continue;
-            int x = baseX + i % grid - 1, z = baseZ + i / grid - 1;
-            if (cold(sampler, sample, pos.set(x, sample.surfaceY(), z))) samples[i] = sample.withSnowDepth(source.openLayers(x, sample.surfaceY(), z));
         }
     }
 

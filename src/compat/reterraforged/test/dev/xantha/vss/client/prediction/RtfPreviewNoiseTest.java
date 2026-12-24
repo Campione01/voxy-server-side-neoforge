@@ -74,6 +74,8 @@ class RtfPreviewNoiseTest {
                 {"required": true, "package": "raccoonman.reterraforged.mixin", "compatibilityLevel": "JAVA_17",
                  "mixins": %s, "injectors": {"defaultRequire": 1}}""".formatted(new Gson().toJson(own)));
         mixins.addConfiguration("vss.compat.test.mixins.json", shippedFeatureMixins());
+        boolean snowDepth = RtfSnowLayersTest.hooked();
+        if (snowDepth) mixins.addConfiguration("addon.snow.test.mixins.json", RtfSnowLayersTest.HOOK);
         mixins.initialize();
         Class.forName("com.llamalad7.mixinextras.MixinExtrasBootstrap").getMethod("init").invoke(null);
         var targets = new ArrayList<>(List.of(LEVELGEN + "RandomState", LEVELGEN + "NoiseChunk"));
@@ -81,6 +83,7 @@ class RtfPreviewNoiseTest {
                 "chance.BiomeEdgeChanceModifier", "chance.ElevationChanceModifier"))
             targets.add("raccoonman.reterraforged.world.worldgen.feature." + feature);
         for (String feature : HOOKED_FEATURES) targets.add(LEVELGEN + "feature." + feature);
+        if (snowDepth) targets.add("dev.xantha.vss.client.prediction.ClientTerrainSampler");
         for (String target : targets) MIXED.put(target, mixins.apply(target));
     }
 
