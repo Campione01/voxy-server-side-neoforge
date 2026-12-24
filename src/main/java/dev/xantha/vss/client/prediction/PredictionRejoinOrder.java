@@ -11,6 +11,11 @@ final class PredictionRejoinOrder {
     private final Set<PredictionTileKey> direct = new HashSet<>();
     private final Set<PredictionTileKey> open = new LinkedHashSet<>();
     private final Map<PredictionTileKey,Integer> children = new HashMap<>();
+    // Hints stop at this level. Wider tiles are bare relief of a few kilobytes.
+    private static final int SECTOR_LOD = 4;
+    // The wide tiles above the finest level of the last view. They wait for that detail like any parent.
+    private final Set<PredictionTileKey> fineAreas = new HashSet<>();
+    private int finestLod, fineLeft;
     private final int levels;
     private final int read;
     private final long start;
@@ -39,12 +44,19 @@ final class PredictionRejoinOrder {
         // A hint describes last session's plants, not all the terrain needed to
         // subdivide to them. Probe siblings too, including across negative axes.
         var sectors = new LinkedHashSet<PredictionTileKey>();
-        int root = Math.min(4, levels-1);
+        int root = Math.min(SECTOR_LOD, levels-1);
+        finestLod = hints.stream().mapToInt(PredictionTileKey::lod).min().orElse(0);
+        for (var key : hints) {
+            if (key.lod() != finestLod) continue;
+            fineLeft++;
+            for (var area=parent(key); area.lod()<levels; area=parent(area))
+                if (area.lod() > SECTOR_LOD) fineAreas.add(area);
+        }
         for (var key : hints) {
             while (key.lod() < root) key = parent(key);
             sectors.add(key);
         }
-        if (root == 4) {
+        if (root == SECTOR_LOD) {
             var nearest = new ArrayList<>(hints);
             nearest.sort(Comparator.comparingDouble(k -> PredictionWorkOrder.distanceSquared(k,layout,x,z)));
             for (var key : nearest) {
@@ -98,6 +110,10 @@ final class PredictionRejoinOrder {
 
     boolean contains(PredictionTileKey key) { return open.contains(key); }
     boolean waitingForChildren(PredictionTileKey key) { return children.containsKey(key); }
+    /** Whether this wide tile may be read before the last view: it covers the horizon, not the detail around the camera. */
+    boolean farCover(PredictionTileKey key) { return key.lod() > SECTOR_LOD && !fineAreas.contains(key); }
+    /** Whether finest tiles of the last view are still missing. */
+    boolean fineOpen() { return fineLeft > 0; }
     // Release a stalled dependency even if the ordinary two-minute last-view
     // queue still has time to retry (e.g. sustained memory pressure).
     boolean prefersFine(long now) { return now-start < 30_000_000_000L; }
@@ -105,6 +121,7 @@ final class PredictionRejoinOrder {
 
     private boolean resolve(PredictionTileKey key) {
         if (!open.remove(key)) return false;
+        if (key.lod() == finestLod && direct.contains(key)) fineLeft--;
         covers.remove(key);
         for (var ancestor=key; ancestor.lod()+1<levels; ) {
             ancestor = parent(ancestor);

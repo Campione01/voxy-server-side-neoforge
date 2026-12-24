@@ -2212,7 +2212,7 @@ public final class PredictionTileManager implements AutoCloseable {
         component(line,"store",stored,184L*stored);
         int tasks=executor.getQueue().size()+cacheExecutor.getQueue().size()+decorationUpdates.size();
         long hints=(long)preparedWork.size()+preparedReclaim.size()+scopeCandidates.size()+cacheCandidates.size()
-                +horizonCandidates.size()+voxyDetailWork.size()+visibleSurfaceWork.size()+canopyWork.size()
+                +horizonCandidates.size()+farCovers.size()+voxyDetailWork.size()+visibleSurfaceWork.size()+canopyWork.size()
                 +nearbyRendererWork.size()+nearbyRendererGridWork.size()+flightWork.size();
         component(line,"queued",tasks+hints,256L*tasks+64L*hints);
         component(line,"snowQueue",restoredSnow.size(),64L*restoredSnow.size());
@@ -3328,6 +3328,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Set<PredictionTileKey> cachePending = tileStates.flag(5);
     private final java.util.ArrayDeque<PredictionTileKey> cacheCandidates = new java.util.ArrayDeque<>();
     private final ArrayDeque<PredictionTileKey> horizonCandidates = new ArrayDeque<>();
+    private final ArrayDeque<PredictionTileKey> farCovers = new ArrayDeque<>();
     private PredictionTileKey coverAdmission;
     private final ArrayDeque<PredictionTileKey> rejoinCandidates = new ArrayDeque<>();
     private PredictionRejoinOrder rejoin;
@@ -3936,7 +3937,7 @@ public final class PredictionTileManager implements AutoCloseable {
         displayGoals = Map.of();
         drawableCovers = Set.of(); arrivingCovers.clear(); drawableCursor = 0;
         loadingDisplayProgress = PredictionLoadingProgress.INITIALIZING; loadingDisplayAt = 0; loadingDisplayCurrent = false;
-        preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear(); preparedReclaim.clear();
+        preparedWork.clear(); scopeCandidates.clear(); clearRestoreQueue(); preparedReclaim.clear();
         finishLastView("navigation");
         nearGenerationAdmissions=nearCacheAdmissions=fairGenerationLane=0;
         nextSmallTurn=generationEnqueues;
@@ -4450,7 +4451,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 PredictionPlanningValidity.schedule(candidate.input(), planningState(), scheduledPlan));
         if (result != null) {
             synchronized (this) {
-                preparedWork.clear(); scopeCandidates.clear(); cacheCandidates.clear(); horizonCandidates.clear();
+                preparedWork.clear(); scopeCandidates.clear(); clearRestoreQueue();
                 preparedReclaim.clear(); preparedReclaim.addAll(result.reclaim());
                 clearValidatedReclaim(); reclaimTarget = null;
                 scheduledHints = result.hints(); queuedRefresh = executor.getQueue().toArray(Runnable[]::new); queuedRefreshIndex = 0;
@@ -7366,7 +7367,11 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean restoreQueueEmpty() {
-        return cacheCandidates.isEmpty() && horizonCandidates.isEmpty();
+        return cacheCandidates.isEmpty() && horizonCandidates.isEmpty() && farCovers.isEmpty();
+    }
+
+    private void clearRestoreQueue() {
+        cacheCandidates.clear(); horizonCandidates.clear(); farCovers.clear();
     }
 
     private record HorizonRead(PredictionTileKey key,int band,long cost) implements Comparable<HorizonRead> {
@@ -7380,7 +7385,14 @@ public final class PredictionTileManager implements AutoCloseable {
         // Rank visible holes by stage, distance band and compressed cost per
         // footprint. Keep the three near turns and stable order on ties.
         var covers = new ArrayList<HorizonRead>();
+        var wide = new ArrayList<PredictionTileKey>();
         for (var key:sorted) {
+            if (rejoin != null) {
+                if (rejoin.farCover(key) && !ready.containsKey(key)) { wide.add(key); continue; }
+                // The last view reads its own keys. A parent that has to wait would only take turns
+                // from the keys behind it. The next schedule lists it again.
+                if (rejoin.contains(key) || waitsForFiner(key)) continue;
+            }
             if (!horizonKey(key) || !visibleCacheHole(key)) {
                 cacheCandidates.addLast(key);
                 continue;
@@ -7394,6 +7406,20 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         java.util.Collections.sort(covers);
         for (var candidate:covers) horizonCandidates.addLast(candidate.key());
+        // The smallest of them replace each other least when they arrive first.
+        wide.sort(Comparator.comparingInt(PredictionTileKey::lod));
+        farCovers.addAll(wide);
+    }
+
+    // Finer saved coverage goes first. Every lane refuses the key until then.
+    private boolean waitsForFiner(PredictionTileKey key) {
+        return rejoin != null && rejoin.waitingForChildren(key) && rejoin.prefersFine(System.nanoTime());
+    }
+
+    // Visible holes that may share turns with the last view: those beside it, and the horizon once
+    // its finest tiles are back. Anything else gets the slots that the last view cannot fill.
+    private boolean sharesTurns() {
+        return nearHoleWaiting() || !horizonCandidates.isEmpty() && (rejoin == null || !rejoin.fineOpen());
     }
 
     private boolean nearHoleWaiting() {
@@ -7519,36 +7545,49 @@ public final class PredictionTileManager implements AutoCloseable {
         return false;
     }
 
-    private boolean restoreLastView(int cx, int cz) {
+    // Most keys of the list are siblings without a record, or parents of tiles still on their way.
+    // Passing one over is not a turn. Only the time of the pass limits how many are looked at.
+    private enum LastViewTurn { PASSED, REFUSED, ADMITTED }
+
+    private LastViewTurn restoreLastView(int cx, int cz) {
         var key = rejoinCandidates.removeFirst();
-        if (!lastViewKey(key)) return false;
+        if (!lastViewKey(key)) return LastViewTurn.PASSED;
         if (dirtyTiles.contains(key) || voxyOwnedTiles.contains(key) || !decorationAllowed(key)) {
             rejoin.skip(key);
-            return false;
+            return LastViewTurn.PASSED;
         }
         var record = diskKey(key);
         if (pending.contains(key) || diskCache.terrainProbePending(record)) {
             rejoinCandidates.addLast(key);
-            return false;
+            return LastViewTurn.PASSED;
         }
         if (diskCache.cachedTerrainHint(record).voxelQuality() == 0) {
             rejoin.absent(key);
-            return false;
+            return LastViewTurn.PASSED;
         }
         if (ready.containsKey(key) && !cachedUpgrade(key)) {
             rejoin.skip(key);
-            return false;
+            return LastViewTurn.PASSED;
         }
         // Keep the claim until publication, not merely executor admission.
         // This also retries transient workspace or capture handoff refusals.
         rejoinCandidates.addLast(key);
+        if (waitsForFiner(key)) return LastViewTurn.PASSED;
         if (enqueue(key, cx, cz, false, true) == Admission.QUEUED) {
             desiredGrace.put(key, System.nanoTime());
             rejoin.admitted(key,0);
             rejoinBurst++;
-            return true;
+            return LastViewTurn.ADMITTED;
         }
-        return false;
+        return LastViewTurn.REFUSED;
+    }
+
+    private void restoreFarCover(int cx, int cz) {
+        var key = farCovers.removeFirst();
+        if (pending.contains(key) || ready.containsKey(key) || !effectivelyDesired(key)) return;
+        coverAdmission = key;
+        try { enqueue(key,cx,cz,false,true); }
+        finally { coverAdmission = null; }
     }
 
     private synchronized void restoreCached(int centerChunkX, int centerChunkZ) {
@@ -7563,12 +7602,20 @@ public final class PredictionTileManager implements AutoCloseable {
         int prior = rejoinCandidates.size();
         while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT
                 && inspected++ < maxInspected && System.nanoTime() < until) {
+            if (!farCovers.isEmpty()) {
+                restoreFarCover(centerChunkX, centerChunkZ);
+                continue;
+            }
             // Independent of planner refreshes and the five-second generation
             // head start. Give ordinary holes at least one in three turns.
-            if (prior > 0 && (rejoinBurst < 2 || restoreQueueEmpty())) {
+            if (prior > 0 && (rejoinBurst < 2 || !sharesTurns())) {
                 if (restoreFirstCover(centerChunkX, centerChunkZ)) continue;
-                prior--;
-                if (restoreLastView(centerChunkX, centerChunkZ) || restoreQueueEmpty()) continue;
+                LastViewTurn turn;
+                do {
+                    prior--;
+                    turn = restoreLastView(centerChunkX, centerChunkZ);
+                } while (turn == LastViewTurn.PASSED && prior > 0 && System.nanoTime() < until);
+                if (turn == LastViewTurn.ADMITTED || prior > 0 && !sharesTurns()) continue;
             }
             if (restoreQueueEmpty()) break;
             // Preserve the three nearby admissions across schedule refreshes.
@@ -7713,8 +7760,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (voxyOwnedTiles.contains(key)) return Admission.DEFERRED;
         // Apply the same ordering to ordinary plan, fallback and generation
         // admissions. A coarse task must not bypass a queued fine disk read.
-        if (!surface && rejoin != null && !(cacheOnly && key.equals(coverAdmission)) && rejoin.waitingForChildren(key)
-                && rejoin.prefersFine(System.nanoTime()) && reclaimAdmissionTarget == null)
+        if (!surface && !(cacheOnly && key.equals(coverAdmission)) && reclaimAdmissionTarget == null && waitsForFiner(key))
             return deferAdmission(key,stage,Wait.CACHE);
         if (captureHandoff.blocked(key)) { detailEvent(key, "capture-wait"); return deferAdmission(key, stage, Wait.CAPTURE); }
         // Queued refinements can enter the preview window before admission. Do not
@@ -7732,6 +7778,7 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!cacheOnly && deferBackground(key, surface)) { detailEvent(key,"view-deferred");viewDeferredAdmissions.increment(); return deferAdmission(key, stage, Wait.VIEW); }
         if (cacheOnly && (cachePending.size() >= CACHE_RESTORE_IN_FLIGHT
                 || (nearHoleWaiting() || !horizonCandidates.isEmpty()) && !visibleCacheHole(key) && !lastViewKey(key)
+                    && !key.equals(coverAdmission)
                 || (surface ? !surfaceBuildReady(key) : !cachedUpgrade(key)))) return deferAdmission(key, stage, Wait.CACHE);
         boolean idle = !cacheOnly && !surface && idleWork(key);
         if (idle && (!idleAdmissionReady() || !idlePending.isEmpty())) return deferAdmission(key, stage, Wait.IDLE);
@@ -9422,7 +9469,7 @@ public final class PredictionTileManager implements AutoCloseable {
         residentMemory.clear();
         pending.clear();
         cachePending.clear();
-        cacheCandidates.clear(); horizonCandidates.clear();
+        clearRestoreQueue();
         startupGenerationPending = null;
         scopePending.clear();
         scopeCandidates.clear(); preparedWork.clear(); preparedReclaim.clear(); clearValidatedReclaim(); reclaimTarget = reclaimAdmissionTarget = null; scheduledHints = Map.of();
