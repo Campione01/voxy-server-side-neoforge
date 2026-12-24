@@ -246,6 +246,25 @@ class PredictionLoginPreparationTest {
         assertEquals(false, state("dimensionInitializing"));
     }
 
+    @Test void theMaintenanceDelayStartsWhenTheCacheIsInstalled() throws Exception {
+        var storage = PredictionCacheStorage.current();
+        var draft = spy(PredictionCacheStartupTest.cacheSampler(overworld));
+        var disk = mock(PredictionDiskCache.class,
+                org.mockito.AdditionalAnswers.delegatesTo(storage.openExisting(draft)));
+        decode = (active, cached, ready) -> {
+            doReturn(disk).when(draft).takePrepared();
+            cached.accept(Level.OVERWORLD, draft);
+            ready.accept(Level.OVERWORLD, generator());
+        };
+        ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
+        onDecoder(() -> null);
+        verify(disk, never()).installed();
+        ClientPredictionState.accept(profile(1, 42));
+        settle();
+        assertSame(disk, managers().get(Level.OVERWORLD).diskCache());
+        verify(disk).installed();
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void aDimensionWithoutAGeneratorIsNotDecodedTwice(boolean cache) throws Exception {
         decode = (active, cached, ready) -> {

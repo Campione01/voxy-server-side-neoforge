@@ -442,10 +442,7 @@ public final class ClientPredictionState {
                                     if (active.getAsBoolean()) requestedDimensions.remove(dimension);
                                     return;
                                 }
-                                var previous = MANAGERS.put(dimension, manager);
-                                if (previous != null) previous.close();
-                                manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
-                                profileReady = true;
+                                install(dimension, manager);
                                 retireUnusedBackends(minecraft, cache, active);
                                 String disk = cache != null ? "open" : VSSClientConfig.CONFIG.rememberTerrain ? "unavailable" : "disabled";
                                 VSSLogger.info("VSS prediction dimension ready: dimension=" + dimension.location()
@@ -473,10 +470,7 @@ public final class ClientPredictionState {
                                     manager.close();
                                     return;
                                 }
-                                var previous = MANAGERS.put(dimension, manager);
-                                if (previous != null) previous.close();
-                                manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
-                                profileReady = true;
+                                install(dimension, manager);
                                 VSSLogger.info("VSS prediction cache ready: dimension=" + dimension.location()
                                         + ", receivedToCacheMs=" + (System.nanoTime() - client.receivedNanos) / 1_000_000L);
                             });
@@ -500,6 +494,15 @@ public final class ClientPredictionState {
                 });
             }
         };
+    }
+
+    /** Client thread. The manager is now the one that ticks and draws this dimension. */
+    private static void install(ResourceKey<Level> dimension, PredictionTileManager manager) {
+        var previous = MANAGERS.put(dimension, manager);
+        if (previous != null) previous.close();
+        manager.setPaused(!VSSClientConfig.CONFIG.isPredictionLoadingEnabled());
+        profileReady = true;
+        if (manager.diskCache() != null) manager.diskCache().installed();
     }
 
     private static boolean acceptInstall(Minecraft minecraft, ResourceKey<Level> dimension,

@@ -507,13 +507,19 @@ final class PredictionDiskCache implements AutoCloseable {
             shared.owner = this;
         }
         previousView = RejoinView.read(root, fingerprint);
-        // Inspect existing regions after the initial world load, without adding to login latency.
+    }
+
+    /**
+     * The cache is now in use by a world on screen; call once. Inspects existing regions after the initial world load,
+     * which a cache opened at login would otherwise meet: a large pack can stand still for longer than the delay.
+     */
+    void installed() {
         COMPACTIONS.schedule(() -> {
             if (!maintenanceCurrent()) return;
             try { shared.regions.discoverMaintenance(this::maintenanceCurrent, this::error); }
             catch (IOException | RuntimeException failure) { error(failure); }
             scheduleMaintenance();
-        }, 30, TimeUnit.SECONDS);
+        }, MAINTENANCE_DELAY_SECONDS, TimeUnit.SECONDS);
     }
 
     static boolean backendInUse(Path root) {
@@ -1721,6 +1727,7 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
+    static final long MAINTENANCE_DELAY_SECONDS = 30;
     private static final long MAINTENANCE_RETRY_NANOS = TimeUnit.SECONDS.toNanos(5);
     private volatile boolean maintenanceStopped;
     private final PredictionRegionStorage.CompactionStats maintenanceAtOpen;
