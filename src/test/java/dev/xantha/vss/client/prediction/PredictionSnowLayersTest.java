@@ -219,6 +219,47 @@ class PredictionSnowLayersTest {
         assertEquals(asked, sampler.asked, "kept samples have their answer");
     }
 
+    @Test void aCoarserGridAsksOnceWhetherItsSnowSlidesOffAndItsRecordKeepsTheAnswer(@TempDir Path directory) throws Exception {
+        for (int step : new int[]{2, 8, 64}) {
+            var sampler = new Sampler((x, z) -> x % (3 * step) == 0 ? PredictionSnowDepth.SLIDES_OFF : 5, 4);
+            var samples = land();
+            samples[at(3, 3)] = PredictionSurfaceRefinement.basic(samples[at(3, 3)]);
+            samples[at(5, 3)] = samples[at(5, 3)].withFlags(samples[at(5, 3)].flags() | ClientColumnSample.FLAG_TERRAIN_HINT);
+            sampler.finishSnow(samples, GRID, 0, 0, step);
+            int asked = (AXIS + 1) * (AXIS + 1) - 2;
+            assertEquals(asked, sampler.asked);
+            var first = samples.clone();
+            sampler.finishSnow(samples, GRID, 0, 0, step);
+            assertEquals(asked, sampler.asked, "a rebuild at step " + step + " asks again");
+            assertArrayEquals(first, samples);
+            // A slice of the refinement finishes one more column, which must not have an answer from before.
+            samples[at(3, 3)] = samples[at(3, 3)].withFlags(samples[at(3, 3)].flags() & ~ClientColumnSample.FLAG_SURFACE_PENDING);
+            sampler.finishSnow(samples, GRID, 0, 0, step);
+            assertEquals(asked + 1, sampler.asked, "only the new column at step " + step);
+
+            samples[at(5, 3)] = samples[at(5, 3)].withFlags(samples[at(5, 3)].flags() & ~ClientColumnSample.FLAG_TERRAIN_HINT);
+            sampler.finishSnow(samples, GRID, 0, 0, step);
+            assertEquals(asked + 2, sampler.asked, "and the one that stood for terrain not read yet");
+            int lod = Integer.numberOfTrailingZeros(step);
+            var tile = tile(new PredictionTileKey(Level.OVERWORLD, 0, 0, lod), crop(samples), step);
+            var folder = java.nio.file.Files.createDirectory(directory.resolve("step" + step));
+            var identity = new byte[32];
+            var disk = PredictionDiskCache.Key.voxels(0, 0, lod);
+            try (var cache = new PredictionDiskCache(folder, 77); var lease = cache.lease(disk)) {
+                assertTrue(cache.writeVoxelsLater(lease, tile, 3, identity).get(15, TimeUnit.SECONDS));
+            }
+            var restored = land();
+            try (var cache = new PredictionDiskCache(folder, 77); var lease = cache.lease(disk)) {
+                var read = cache.readVoxels(lease, tile.key(), 3, identity).restore(1, false).samples();
+                for (int z = 0; z <= AXIS; z++) System.arraycopy(read, z * (AXIS + 1), restored, at(0, z), AXIS + 1);
+            }
+            var rejoined = new Sampler((x, z) -> 5, 4);
+            rejoined.finishSnow(restored, GRID, 0, 0, step);
+            assertEquals(0, rejoined.asked, "a restored grid at step " + step + " asks again");
+            assertArrayEquals(crop(samples), crop(restored));
+        }
+    }
+
     @Test void onlyTheSlideOfASampleReachesACoarserGrid() {
         var sampler = new Sampler((x, z) -> x == 8 ? PredictionSnowDepth.SLIDES_OFF : 5, 4);
         var samples = land();
@@ -332,6 +373,7 @@ class PredictionSnowLayersTest {
                 }
                 @Override public boolean slidesOff(int x, int surfaceY, int z) {
                     assertEquals(GROUND, surfaceY);
+                    asked++;
                     return open.applyAsInt(x, z) == SLIDES_OFF;
                 }
                 @Override public int reachBlocks() { return reach; }
@@ -369,15 +411,17 @@ class PredictionSnowLayersTest {
         return kept;
     }
 
-    private static PredictionTile tile(ClientColumnSample[] samples) {
+    private static PredictionTile tile(ClientColumnSample[] samples) { return tile(KEY, samples, 1); }
+
+    private static PredictionTile tile(PredictionTileKey key, ClientColumnSample[] samples, int step) {
         var grid = land();
         for (int z = 0; z <= AXIS; z++) System.arraycopy(samples, z * (AXIS + 1), grid, at(0, z), AXIS + 1);
-        var voxels = PredictionVoxySource.build(KEY, grid, GRID, 1, new Sampler(null, 0), PredictionVegetation.Tile.EMPTY, null, true);
+        var voxels = PredictionVoxySource.build(key, grid, GRID, step, new Sampler(null, 0), PredictionVegetation.Tile.EMPTY, null, true);
         var heights = new int[samples.length];
         Arrays.fill(heights, GROUND);
         var data = PredictionVoxelData.forVoxy(voxels);
         data.retainedSampleObjects = 1;
-        return new PredictionTile(KEY, heights, heights, samples, data, new PredictionDepthBound(-64, GROUND + 1), 0, 1, AXIS, 1);
+        return new PredictionTile(key, heights, heights, samples, data, new PredictionDepthBound(-64, GROUND + 1), 0, 1, AXIS, step);
     }
 
     /** What the view keeps of a real column with this snow. */

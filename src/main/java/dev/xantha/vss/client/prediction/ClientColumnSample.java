@@ -55,6 +55,8 @@ public record ClientColumnSample(
     static final int FLAG_SNOW_SLIDES = 1 << 6;
     static final int FLAG_SNOW_DEPTH_KNOWN = 1 << 7;
     static final int FLAG_SNOW_OTHER_GROUND = 1 << 8;
+    /** In the bits of the layers while the depth is not known: a coarser grid has asked whether the snow slides off. */
+    private static final int SNOW_SLIDES_KNOWN = 1 << SNOW_LAYERS_SHIFT;
     /** Leave these bits out when all flags of two columns are compared: they change neither the shape nor the ground. */
     static final int SNOW_DEPTH_MASK = 7 << SNOW_LAYERS_SHIFT | FLAG_SNOW_SLIDES | FLAG_SNOW_DEPTH_KNOWN | FLAG_SNOW_OTHER_GROUND;
     // Snow verification uses bits 15 and 17. Exterior profile spacing uses bits 21-22.
@@ -133,13 +135,16 @@ public record ClientColumnSample(
     }
 
     /** Snow layers, 1 to 8, wherever snow lies on this column. A predicted column has them as in open snow. */
-    int snowLayers() { return ((flags & 7 << SNOW_LAYERS_SHIFT) >> SNOW_LAYERS_SHIFT) + 1; }
+    int snowLayers() { return snowDepthKnown() ? ((flags & 7 << SNOW_LAYERS_SHIFT) >> SNOW_LAYERS_SHIFT) + 1 : 1; }
 
     /** Whether the generator takes the snow of this column away again. */
     boolean snowSlides() { return (flags & FLAG_SNOW_SLIDES) != 0; }
 
     /** Whether the generator has been asked, so that one layer is its answer. */
     boolean snowDepthKnown() { return (flags & FLAG_SNOW_DEPTH_KNOWN) != 0; }
+
+    /** Whether the generator has been asked if this snow slides off, for its depth or for that alone. */
+    boolean snowSlidesKnown() { return snowDepthKnown() || (flags & SNOW_SLIDES_KNOWN) != 0; }
 
     /** Whether the ground is not the terrain that the generator lays deep snow on, so that the snow around runs out towards it. */
     boolean snowOnOtherGround() { return (flags & FLAG_SNOW_OTHER_GROUND) != 0; }
@@ -155,9 +160,14 @@ public record ClientColumnSample(
         return withFlags(flags & ~SNOW_DEPTH_MASK | FLAG_SNOW_DEPTH_KNOWN | depth);
     }
 
-    /** Only whether the snow slides off, for a grid that shows no depth and for a preview. The finest grid still asks for the rest. */
+    /** Whether the snow slides off as a preview guesses it. Once finished, the column asks again. */
     ClientColumnSample withSnowSlides(boolean slides) {
         return withFlags(flags & ~SNOW_DEPTH_MASK | (slides ? FLAG_SNOW_SLIDES : 0));
+    }
+
+    /** The generator's answer for a finished column of a grid that shows no depth. Such grids keep it; the finest one asks for the depth. */
+    ClientColumnSample withKnownSnowSlides(boolean slides) {
+        return withFlags(flags & ~SNOW_DEPTH_MASK | SNOW_SLIDES_KNOWN | (slides ? FLAG_SNOW_SLIDES : 0));
     }
 
     ClientColumnSample withoutSnowDepth() { return withFlags(flags & ~SNOW_DEPTH_MASK); }

@@ -45,14 +45,15 @@ final class PredictionSnowLayers {
                 samples[i] = sample.withSnowSlides(sample.snowSlides());
                 continue;
             }
-            if (sample.snowDepthKnown()) {
-                if (step > 1) samples[i] = sample.withSnowSlides(sample.snowSlides());
+            if (step > 1 && sample.snowSlidesKnown()) {
+                samples[i] = sample.withKnownSnowSlides(sample.snowSlides());
                 continue;
             }
+            if (sample.snowDepthKnown()) continue;
             int x = baseX + (i % grid - 1) * step, y = sample.surfaceY(), z = baseZ + (i / grid - 1) * step;
             if (x < baseX || z < baseZ || !cold(sampler, sample, pos.set(x, y, z))) samples[i] = sample.withoutSnowDepth();
             else if (step == 1) samples[i] = sample.withSnowDepth(source.openLayers(x, y, z));
-            else samples[i] = sample.withSnowSlides(source.slidesOff(x, y, z));
+            else samples[i] = sample.withKnownSnowSlides(source.slidesOff(x, y, z));
         }
     }
 
