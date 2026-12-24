@@ -9063,6 +9063,8 @@ public final class PredictionTileManager implements AutoCloseable {
                     for (int i = 0; i < samples.length; i++) heights[i] = samples[i].surfaceY();
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
                 sampler.resolveBiomeIndices(samples, gridSize, baseBlockX, baseBlockZ, stepBlocks);
+                // Records and the tiles that a parent is reduced from have been through this.
+                if (!diskHit && derivedParent == null) sampler.finishWater(samples, gridSize, baseBlockX, baseBlockZ, stepBlocks);
                 exteriorNanos.add(System.nanoTime() - exteriorStartedNanos);
                 if (captureEpoch != captureEpochs.getOrDefault(key, 0L)) { captureEarlyExits.increment(); return; }
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);

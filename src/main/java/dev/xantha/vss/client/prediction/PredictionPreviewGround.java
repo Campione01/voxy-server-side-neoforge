@@ -212,7 +212,9 @@ final class PredictionPreviewGround {
         int top = Integer.MIN_VALUE, water = Integer.MIN_VALUE, block = ClientColumnSample.NO_BLOCK;
         for (var run : column.runs()) {
             if (run.state().isAir()) continue;
-            if (!run.state().getFluidState().isEmpty()) water = Math.max(water,run.top());
+            // The ice of a frozen sea is no ground to plant on: the column stays water down to its bed.
+            if (!run.state().getFluidState().isEmpty() || run.state().is(Blocks.ICE) && water >= run.bottom())
+                water = Math.max(water,run.top());
             else if (run.top()>=top) {
                 top=run.top();
                 block=BuiltInRegistries.BLOCK.getId(run.state().getBlock());

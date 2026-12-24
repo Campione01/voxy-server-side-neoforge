@@ -264,6 +264,7 @@ final class PredictionProvisionalTerrain {
             for (var sample : drawn) if (sample == null) throw new PredictionWorkDeferred();
             int margin = VssLodLayout.SAMPLE_MARGIN * step;
             source.resolveBiomeIndices(drawn, size, x + margin, z + margin, step);
+            source.finishWater(drawn, size, x + margin, z + margin, step);
             // Every column needs a biome of this sampler's palette, or it is asked about the biome there and puts the tile off.
             var palette = sampler.cacheBiomes();
             var names = source.cacheBiomes();
