@@ -151,6 +151,24 @@ class PredictionTemplateRecordTest {
         assertFalse(plantsWait());
     }
 
+    @Test void aHalfPlantedTileIsPlantedAgain() throws Exception {
+        open(16);
+        var half = finished(64, false);
+        half.data().voxyTile = PredictionFarDecorations.asPreview(half.data().voxyTile);
+        residents(manager).put(key, half);
+        invoke(manager, "persistVoxels", half, ((java.util.concurrent.atomic.AtomicLong) get(manager, "meshRevision")).get(),
+                0L, get(manager, "surfaceSettings"), invoke(manager, "voxelContentIdentity"));
+        var restored = rejoin(16);
+        assertEquals(half.data().voxyTile.features(), restored.data().voxyTile.features());
+        assertFalse(restored.data().voxyTile.surfaceComplete());
+        assertFalse(keys(manager, "surfaceReady").contains(key));
+        assertTrue(plantsWait());
+        set(manager, "admissionBatch", false);
+        var planted = build(true, false);
+        assertTrue(planted.data().voxyTile.surfaceComplete());
+        assertNotEquals(half.data().voxyTile.features(), planted.data().voxyTile.features());
+    }
+
     @Test void theMixedModeStillAddsItsExactPlants() throws Exception {
         open(16);
         plant();
