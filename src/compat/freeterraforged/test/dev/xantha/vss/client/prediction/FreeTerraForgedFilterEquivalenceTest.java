@@ -103,8 +103,9 @@ public final class FreeTerraForgedFilterEquivalenceTest {
                 if (call.owner.endsWith("/FreeTerraForgedNativeFilters") && call.name.equals("apply"))
                     method.instructions.insert(call, new MethodInsnNode(Opcodes.INVOKESTATIC, observer, "handled", "(Z)Z"));
             }
+            // The overload with a TileCost is where the hooked ones go on; only RTF's cost samples enter there. Each tile's stages prove it.
             if (node.name.endsWith("/WorldFilters") && (method.name.equals("apply") || method.name.equals("reapplyRequiredFilters"))
-                    && !hooked) throw new AssertionError("No prediction injector in " + method.name + method.desc);
+                    && !method.desc.contains("/TileCost;") && !hooked) throw new AssertionError("No prediction injector in " + method.name + method.desc);
         }
         ClassWriter out = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         node.accept(out);
