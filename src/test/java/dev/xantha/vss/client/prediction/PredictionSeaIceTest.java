@@ -19,17 +19,20 @@ import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.util.RandomSource;
 import net.minecraft.util.valueproviders.UniformInt;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.configurations.*;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
+import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProviderType;
 import net.minecraft.world.level.levelgen.placement.*;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -82,9 +85,9 @@ class PredictionSeaIceTest {
                 InSquarePlacement.spread(), HeightmapPlacement.onHeightmap(Heightmap.Types.WORLD_SURFACE_WG), BiomeFilter.biome())));
     }
 
-    private static Holder<Biome> biome(Holder<PlacedFeature> last) {
+    @SafeVarargs private static Holder<Biome> biome(Holder<PlacedFeature>... last) {
         var features = new BiomeGenerationSettings.PlainBuilder();
-        if (last != null) features.addFeature(GenerationStep.Decoration.TOP_LAYER_MODIFICATION, last);
+        for (var feature : last) features.addFeature(GenerationStep.Decoration.TOP_LAYER_MODIFICATION, feature);
         return Holder.direct(new Biome.BiomeBuilder().hasPrecipitation(true).temperature(0.8f).downfall(0.4f)
                 .specialEffects(new BiomeSpecialEffects.Builder().fogColor(0).waterColor(0).waterFogColor(0).skyColor(0).build())
                 .mobSpawnSettings(MobSpawnSettings.EMPTY).generationSettings(features.build()).build());
@@ -124,7 +127,7 @@ class PredictionSeaIceTest {
 
     /** The biome ends at the edge of the second tile, which has none of it in its own samples. */
     @Test void theIceDoesNotStopAtTheEdgeOfATile() {
-        Holder<Biome> icing = biome(ice(256)), open = biome(null);
+        Holder<Biome> icing = biome(ice(256)), open = biome();
         var context = world(icing, open);
         try {
             int frozen = context.captureBiomeIndex(icing, -1), clear = context.captureBiomeIndex(open, -1);
@@ -143,7 +146,7 @@ class PredictionSeaIceTest {
     }
 
     @Test void waterFreezesAsFarFromTheBiomeAsItsFeatureReaches() {
-        Holder<Biome> icing = biome(ice(256)), open = biome(null);
+        Holder<Biome> icing = biome(ice(256)), open = biome();
         var context = world(icing, open);
         try {
             int[] index = {context.captureBiomeIndex(icing, -1), context.captureBiomeIndex(open, -1)};
@@ -177,8 +180,28 @@ class PredictionSeaIceTest {
         } finally { context.close(); }
     }
 
+    /** A feature that cannot name its block lays no ice, and the other features of the biome still do. */
+    @Test void aBrokenFeatureDoesNotStopTheWater() {
+        int[] asked = {0};
+        var broken = new BlockStateProvider() {
+            @Override protected BlockStateProviderType<?> type() { throw new UnsupportedOperationException(); }
+            @Override public BlockState getState(RandomSource random, BlockPos pos) { asked[0]++; throw new NoSuchMethodError("other mod"); }
+        };
+        Holder<PlacedFeature> feature = Holder.direct(new PlacedFeature(Holder.direct(new ConfiguredFeature<>(Feature.SIMPLE_BLOCK,
+                new SimpleBlockConfiguration(broken))), List.of()));
+        Holder<Biome> icing = biome(feature, ice(256)), open = biome(feature);
+        var context = world(icing, open);
+        try {
+            int frozen = context.captureBiomeIndex(icing, -1), clear = context.captureBiomeIndex(open, -1);
+            var samples = finished(context, 1, frozen, clear);
+            assertTrue(Arrays.stream(samples).anyMatch(ClientColumnSample::ice));
+            assertFalse(samples[samples.length - 1].ice());
+            assertEquals(1, asked[0], "one warning");
+        } finally { context.close(); }
+    }
+
     @Test void waterOfAnotherLevelAndScatteredFloesStayOpen() {
-        Holder<Biome> icing = biome(ice(256)), open = biome(null);
+        Holder<Biome> icing = biome(ice(256)), open = biome();
         var context = world(icing, open);
         try {
             int frozen = context.captureBiomeIndex(icing, -1), clear = context.captureBiomeIndex(open, -1);

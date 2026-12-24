@@ -15,7 +15,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -95,8 +94,7 @@ final class PredictionBedPatches {
     }
 
     private void warn(PlacedFeature feature, Throwable failure) {
-        VSSLogger.warn("VSS leaves " + context.decorationAccess().registryOrThrow(Registries.PLACED_FEATURE).getKey(feature)
-                + " out of distant sea beds, because its placement fails", failure);
+        VSSLogger.warn("VSS leaves " + PredictionSeaIce.name(context, feature) + " out of distant sea beds, because its placement fails", failure);
     }
 
     /** A bed of one kind of block below zero, under water. */

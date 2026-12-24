@@ -14,6 +14,7 @@ import java.util.concurrent.CancellationException;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
@@ -57,7 +58,6 @@ final class PredictionSeaIce {
             var steps = context.generatorContext().getBiomeGenerationSettings(biome).features();
             if (steps.size() <= TOP_LAYER) continue;
             for (var feature : steps.get(TOP_LAYER)) {
-                if (!laysIce(feature.value())) continue;
                 var reach = measured.computeIfAbsent(feature.value(), placed -> measure(placed, biome)).orElse(null);
                 if (reach == null) continue;
                 icing.add(biome.value());
@@ -191,21 +191,31 @@ final class PredictionSeaIce {
                 && block.toPlace().getState(RandomSource.create(0), BlockPos.ZERO).is(Blocks.ICE));
     }
 
-    /** Places the feature for one chunk of an endless flat sea of its biome. Empty where it leaves too much of that chunk open. */
+    /** Empty for a feature that lays no ice, or that fails. */
     private Optional<Reach> measure(PlacedFeature feature, Holder<Biome> biome) {
-        var sea = new Sea(context, biome);
-        var random = new WorldgenRandom(new XoroshiroRandomSource(0));
         try {
-            PredictionPlacementExecutor.visit(feature, new PlacementContext(sea, context.generatorContext(), Optional.of(feature)), random,
-                    new BlockPos(0, sea.getMinBuildHeight(), 0), pos -> PredictionConfiguredFeaturePlacement.place(
-                            feature.feature().value(), sea, context.generatorContext(), random, pos));
+            return laysIce(feature) ? reach(feature, biome) : Optional.empty();
         } catch (CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure passed) {
             throw passed;
         } catch (RuntimeException | LinkageError failure) {
-            VSSLogger.warn("VSS leaves distant water open where " + context.decorationAccess().registryOrThrow(Registries.PLACED_FEATURE).getKey(feature)
-                    + " would ice it, because its placement fails", failure);
+            VSSLogger.warn("VSS leaves distant water open where " + name(context, feature) + " would ice it, because its placement fails", failure);
             return Optional.empty();
         }
+    }
+
+    /** For a warning, so it may not fail itself: null for a feature or a registry that the client was not sent. */
+    static ResourceLocation name(ClientTerrainSampler context, PlacedFeature feature) {
+        var access = context.decorationAccess();
+        return access == null ? null : access.registry(Registries.PLACED_FEATURE).map(features -> features.getKey(feature)).orElse(null);
+    }
+
+    /** Places a feature of ice for one chunk of an endless flat sea of its biome. Empty where it leaves too much of that chunk open. */
+    private Optional<Reach> reach(PlacedFeature feature, Holder<Biome> biome) {
+        var sea = new Sea(context, biome);
+        var random = new WorldgenRandom(new XoroshiroRandomSource(0));
+        PredictionPlacementExecutor.visit(feature, new PlacementContext(sea, context.generatorContext(), Optional.of(feature)), random,
+                new BlockPos(0, sea.getMinBuildHeight(), 0), pos -> PredictionConfiguredFeaturePlacement.place(
+                        feature.feature().value(), sea, context.generatorContext(), random, pos));
         int iced = 0, lower = 0, higher = 0;
         for (var cell : sea.placed().entrySet()) {
             var pos = cell.getKey();
