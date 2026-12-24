@@ -423,8 +423,12 @@ final class PredictionVoxelCache {
     static int quality(Data data) {
         return quality(data.voxels(),data.refinement() == null ? data.samples() : data.refinement());
     }
+    /** What a read of this tile's record will find. */
+    static int storedQuality(PredictionTile tile) {
+        return quality(tile.data().voxyTile,tile.data().surfaceRefinement == null ? tile.samples() : tile.data().surfaceRefinement);
+    }
     static int quality(PredictionTile tile) {
-        int quality = quality(tile.data().voxyTile,tile.data().surfaceRefinement == null ? tile.samples() : tile.data().surfaceRefinement);
+        int quality = storedQuality(tile);
         // Ranked as the finished tile it was made from. Else its new ground could not replace the record of that tile.
         return tile.data().plantAgain && quality % STAGES == 1 ? quality + 1 : quality;
     }

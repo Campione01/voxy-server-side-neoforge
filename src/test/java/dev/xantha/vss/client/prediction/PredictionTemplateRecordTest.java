@@ -291,6 +291,34 @@ class PredictionTemplateRecordTest {
         }
     }
 
+    @Test void slicesUnderOlderPlantsWaitForACheckpointButFinishedPlantsDoNot() throws Exception {
+        byte[] id = new byte[32];
+        var diskKey = PredictionDiskCache.Key.voxels(key.tileX(), key.tileZ(), key.lod());
+        var complete = PredictionVoxelFixtures.sample(64);
+        var progress = new ClientColumnSample[66 * 66];
+        java.util.Arrays.fill(progress, PredictionSurfaceRefinement.basic(complete));
+        try (var disk = new PredictionDiskCache(directory, 77); var lease = disk.lease(diskKey)) {
+            assertTrue(saveSlice(disk, lease, progress, true, id));
+            progress[0] = complete;
+            assertFalse(saveSlice(disk, lease, progress, true, id), "one column more is no checkpoint");
+            assertTrue(saveSlice(disk, lease, progress, false, id), "the plants were finished on this ground");
+            assertTrue(disk.readVoxels(lease, key, 3, id).voxels().surfaceComplete());
+            progress[1] = complete;
+            assertFalse(saveSlice(disk, lease, progress, true, id));
+            java.util.Arrays.fill(progress, 0, 140, complete);
+            assertTrue(saveSlice(disk, lease, progress, true, id), "a checkpoint still replaces the finished record");
+            assertFalse(disk.readVoxels(lease, key, 3, id).voxels().surfaceComplete());
+        }
+    }
+
+    private boolean saveSlice(PredictionDiskCache disk, PredictionDiskCache.Lease lease, ClientColumnSample[] progress,
+                              boolean olderPlants, byte[] id) throws Exception {
+        var tile = finished(64, false);
+        tile.data().surfaceRefinement = progress.clone();
+        tile.data().plantAgain = olderPlants;
+        return disk.writeVoxelsLater(lease, PredictionVoxelCache.persistable(tile, FULL), 3, id).get(10, TimeUnit.SECONDS);
+    }
+
     @Test void templatesBesideExactPlantsStayAPreview() {
         var both = finished(64, true);
         assertFalse(PredictionVoxelCache.persistable(both, FULL).data().voxyTile.surfaceComplete());

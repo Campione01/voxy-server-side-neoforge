@@ -171,6 +171,15 @@ final class PredictionDiskCache implements AutoCloseable {
             this.lease = lease; this.version = version; this.encoder = encoder; this.bytes = bytes;
         }
     }
+    /** A voxel write knows the rank of its content before it takes the snapshot. */
+    private record VoxelSnapshot(int storedQuality, java.util.function.Supplier<PendingWrite> snapshot)
+            implements java.util.function.Supplier<PendingWrite> {
+        @Override public PendingWrite get() {
+            var write = snapshot.get();
+            write.storedQuality = storedQuality;
+            return write;
+        }
+    }
     private final java.util.concurrent.atomic.AtomicBoolean loggedError = new java.util.concurrent.atomic.AtomicBoolean();
     // Only a voxel record at the best axis can improve a resident at that axis.
     // A read-ahead prefix can rank previews, but only the validated read knows
@@ -440,13 +449,11 @@ final class PredictionDiskCache implements AutoCloseable {
             int gridColumns = (tile.cellAxis() + 2) * (tile.cellAxis() + 2);
             int checkpointAdvance = (quality % stride) / stages < gridColumns
                     ? PredictionSurfaceRefinement.checkpointColumns(gridColumns) * stages : 0;
-            var result = defer(lease, bytes, quality, stride, checkpointAdvance, () -> {
+            var result = defer(lease, bytes, quality, stride, checkpointAdvance, new VoxelSnapshot(PredictionVoxelCache.storedQuality(tile), () -> {
                 var snapshot = PredictionVoxelCache.Data.snapshot(tile);
-                var write = new PendingWrite(retain(lease),PredictionVoxelCache.VERSION,
+                return new PendingWrite(retain(lease),PredictionVoxelCache.VERSION,
                         output -> PredictionVoxelCache.writeAndDigest(output,snapshot,settings,identity,templateIdentity,this,tile.data()),bytes);
-                write.storedQuality = PredictionVoxelCache.quality(snapshot);
-                return write;
-            });
+            }));
             var stamp=new VoxelWrite(namespace,digest,tile,voxels,result);
             synchronized(shared) {
                 if(lease.valid()) {
@@ -890,8 +897,9 @@ final class PredictionDiskCache implements AutoCloseable {
                     int previousQuality = Math.max(terrainWriteColumns.getOrDefault(lease.key, 0),
                             Math.max(pendingQuality(pendingWrites.get(lease.key), lease), pendingQuality(activeWrite, lease)));
                     if (columns > 0 && columns < previousQuality) return CompletableFuture.completedFuture(false);
-                    boolean decorationCompleted = lease.key.kind == 4
-                            && columns % PredictionVoxelCache.STAGES > previousQuality % PredictionVoxelCache.STAGES;
+                    // By content: older plants on new ground rank as finished with every slice of that ground.
+                    boolean decorationCompleted = snapshot instanceof VoxelSnapshot voxels
+                            && voxels.storedQuality() % PredictionVoxelCache.STAGES > storedStage(lease);
                     if (checkpointAdvance > 0 && previousQuality > 0 && columns / stride == previousQuality / stride
                             && columns - previousQuality < checkpointAdvance && !decorationCompleted)
                         return CompletableFuture.completedFuture(false);
@@ -943,6 +951,14 @@ final class PredictionDiskCache implements AutoCloseable {
     private int pendingQuality(PendingWrite write, Lease lease) {
         return write != null && write.lease.key.equals(lease.key) && write.lease.entry == lease.entry
                 && Objects.equals(write.namespace, voxelWriteIdentities.get(lease.key)) ? write.quality : 0;
+    }
+
+    /** Decoration stage of the newest record of a voxel key, written or on its way. Both locks held. */
+    private int storedStage(Lease lease) {
+        var queued = pendingWrites.get(lease.key);
+        int quality = pendingQuality(queued, lease) > 0 ? queued.storedQuality
+                : pendingQuality(activeWrite, lease) > 0 ? activeWrite.storedQuality : terrainWriteColumns.getOrDefault(lease.key, 0);
+        return quality % PredictionVoxelCache.STAGES;
     }
 
     private void rememberWriteColumns(Key key, int columns) {
