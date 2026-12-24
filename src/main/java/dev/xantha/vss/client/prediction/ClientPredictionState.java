@@ -497,7 +497,7 @@ public final class ClientPredictionState {
                             });
                         });
                     }
-                    client.decoded = true;
+                    if (prepared.decoder().unsupported(key)) client.decoded = true;
                 });
             } catch (CancellationException cancelled) {
                 ClientWorldgenProfileDecoder.warn(key, "dimension-decode", active.getAsBoolean()

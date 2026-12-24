@@ -13,8 +13,16 @@ import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionPro
 public final class PredictionTerrainBackends {
     private static final List<PredictionTerrainBackend> BACKENDS = new CopyOnWriteArrayList<>();
 
+    private static final java.util.concurrent.atomic.AtomicLong FAILED_OPENS = new java.util.concurrent.atomic.AtomicLong();
+
     private PredictionTerrainBackends() {
     }
+
+    /**
+     * How often a backend threw instead of giving or declining a sampler. The next one is asked then, so an empty
+     * result only means that no backend knows the dimension if this did not change.
+     */
+    static long failedOpens() { return FAILED_OPENS.get(); }
 
     public static void register(PredictionTerrainBackend backend) {
         if (backend == null) throw new IllegalArgumentException("backend is null");
@@ -54,10 +62,12 @@ public final class PredictionTerrainBackends {
                 sampler = backend.open(profile, seed, registries, worldgen, inputs).orElse(null);
             } catch (java.util.concurrent.CancellationException cancelled) {
                 if (active == null || Thread.currentThread().isInterrupted() || !active.getAsBoolean()) throw cancelled;
+                FAILED_OPENS.incrementAndGet();
                 ClientWorldgenProfileDecoder.warn(profile.levelKey(), "backend-open",
                         id + " cancelled its attempt while the profile was current", cancelled);
                 continue;
             } catch (RuntimeException | LinkageError failure) {
+                FAILED_OPENS.incrementAndGet();
                 // Try all providers before reporting a terminal error for a profile with no Java snapshot.
                 if (failure instanceof LinkageError linkage && active != null && profile.generatorRawSize() == 0
                         && unavailable == null) {

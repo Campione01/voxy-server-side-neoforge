@@ -57,6 +57,7 @@ class PredictionLoginPreparationTest {
         ready.accept(Level.OVERWORLD, generator());
     };
     private volatile IOException unprepared;
+    private volatile boolean unsupported, realDecoder;
 
     private interface Decode {
         void run(BooleanSupplier active, BiConsumer<ResourceKey<Level>, ClientTerrainSampler> cached,
@@ -94,12 +95,16 @@ class PredictionLoginPreparationTest {
             decoders.when(() -> ClientWorldgenProfileDecoder.prepare(any(), any(), any(), any())).thenAnswer(call -> {
                 prepares.incrementAndGet();
                 if (unprepared != null) throw unprepared;
+                // Without a snapshot the backends alone decide; the decoder itself is the real one.
+                if (realDecoder) return new ClientWorldgenProfileDecoder.Session(call.getArgument(0),
+                        net.minecraft.core.RegistryAccess.EMPTY, new com.google.gson.JsonObject(), null, null, () -> "test");
                 var session = mock(ClientWorldgenProfileDecoder.Session.class);
                 doAnswer(decoding -> {
                     decodes.incrementAndGet();
                     decode.run(decoding.getArgument(1), decoding.getArgument(3), decoding.getArgument(2));
                     return null;
                 }).when(session).decode(any(), any(), any(), any());
+                when(session.unsupported(Level.OVERWORLD)).thenReturn(unsupported);
                 sessions.add(session);
                 return session;
             });
@@ -287,8 +292,46 @@ class PredictionLoginPreparationTest {
         verify(disk).installed();
     }
 
+    /** The decoder only logs both failures. Another mod's data may simply not have been there at login. */
+    @ParameterizedTest @ValueSource(strings = {"backend", "reconstruction", "unknown generator"})
+    void onlyAFailureIsDecodedAgain(String cause) throws Exception {
+        realDecoder = true;
+        var opens = new AtomicInteger();
+        PredictionTerrainBackends.register(new PredictionTerrainBackend() {
+            @Override public String id() { return "test:login"; }
+            @Override public int priority() { return Integer.MAX_VALUE; }
+            @Override public Optional<ClientTerrainSampler> open(DimensionProfile profile, long seed,
+                                                                 net.minecraft.core.RegistryAccess registries) {
+                boolean login = opens.incrementAndGet() == 1;
+                if (cause.equals("unknown generator")) return Optional.empty();
+                if (!login) return Optional.of(generator());
+                if (cause.equals("backend")) throw new IllegalStateException("not ready at login");
+                return Optional.of(new ClientTerrainSampler(42, overworld) {
+                    @Override void bindDimensionType(com.google.gson.JsonObject root) {
+                        throw new IllegalStateException("not ready at login");
+                    }
+                });
+            }
+        });
+        try {
+            ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
+            onDecoder(() -> null);
+            assertEquals(1, opens.get());
+            ClientPredictionState.accept(profile(1, 42));
+            settle();
+            boolean again = !cause.equals("unknown generator");
+            assertEquals(again ? 2 : 1, opens.get());
+            assertEquals(again ? 2 : 1, prepares.get());
+            var manager = managers().get(Level.OVERWORLD);
+            assertEquals(again, manager != null && manager.generationReady());
+            assertNull(state("loginRun"));
+            assertEquals(false, state("dimensionInitializing"));
+        } finally { PredictionTerrainBackends.unregister("test:login"); }
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void aDimensionWithoutAGeneratorIsNotDecodedTwice(boolean cache) throws Exception {
+        unsupported = true;
         decode = (active, cached, ready) -> {
             if (cache) cached.accept(Level.OVERWORLD, PredictionCacheStartupTest.cacheSampler(overworld));
         };
