@@ -28,13 +28,16 @@ import org.junit.jupiter.api.*;
 /** A biome source that has to generate terrain first, as after joining a world again, must not keep the snow away. */
 @SuppressWarnings("unchecked")
 class PredictionRestoredSnowTest {
-    private static final int SPAN = 64, GROUND = 64, CROWN = 76;
+    /** Level of tiles that are restored with their snow, and of tiles that get it afterwards. */
+    private static final int NARROW = 3, WIDE = 4;
+    /** Every tile is described in 64 parts of its width, west to east. */
+    private static final int PARTS = 64, GROUND = 64, CROWN = 76;
     private final CountDownLatch source = new CountDownLatch(1);
     private final PredictionMemoryBudget budget = new PredictionMemoryBudget(1024L * PredictionMemoryBudget.MIB, 0,
             () -> Long.MAX_VALUE, System::nanoTime, 2);
-    /** Blocks from the west edge of each tile up to which the source is cold. */
-    private volatile int coldBlocks = SPAN;
-    private volatile boolean summer;
+    /** Part of each tile of the tested level up to which the source is cold. */
+    private volatile int coldParts = PARTS, level = NARROW;
+    private volatile boolean summer, undecided;
     private VSSClientConfig saved;
     private PredictionTileManager manager;
 
@@ -61,12 +64,13 @@ class PredictionRestoredSnowTest {
             @Override protected com.mojang.serialization.MapCodec<? extends BiomeSource> codec() { throw new UnsupportedOperationException(); }
             @Override protected java.util.stream.Stream<Holder<Biome>> collectPossibleBiomes() { return java.util.stream.Stream.of(cold, warm); }
             @Override public Holder<Biome> getNoiseBiome(int x, int y, int z, Climate.Sampler climate) {
+                if (undecided) throw PredictionWorkDeferred.awaiting(0);
                 try {
                     source.await();
                 } catch (InterruptedException stopped) {
                     Thread.currentThread().interrupt();
                 }
-                return coldBlocks == SPAN || Math.floorMod(x << 2, SPAN) < coldBlocks ? cold : warm;
+                return coldParts == PARTS || Math.floorMod(x << 2, PARTS << level) < coldParts << level ? cold : warm;
             }
         };
         var lookup = VanillaRegistries.createLookup();
@@ -78,10 +82,10 @@ class PredictionRestoredSnowTest {
         };
     }
 
-    /** One crown over the whole tile. The columns west of coldBlocks are snowy plains. */
-    private static PredictionTile forest(int tileX, int coldBlocks) {
-        var key = new PredictionTileKey(Level.OVERWORLD, tileX, 0, 0);
-        int axis = 8, step = SPAN / axis;
+    /** One crown over the whole tile. The columns west of coldParts are snowy plains. */
+    private PredictionTile forest(int tileX, int axis, int coldParts) {
+        var key = new PredictionTileKey(Level.OVERWORLD, tileX, 0, level);
+        int span = PARTS << level, step = span / axis;
         var samples = new ClientColumnSample[(axis + 1) * (axis + 1)];
         Arrays.fill(samples, PredictionVoxelFixtures.sample(GROUND));
         var heights = new int[samples.length];
@@ -89,16 +93,17 @@ class PredictionRestoredSnowTest {
         var columns = new Column[axis * axis];
         for (int i = 0; i < columns.length; i++)
             columns[i] = new Column(List.of(new Run(-64, GROUND, Blocks.DIRT.defaultBlockState())),
-                    i % axis * step < coldBlocks ? "minecraft:snowy_plains" : "minecraft:plains");
-        var crown = new Box(0, 70, 0, SPAN, CROWN, SPAN, Blocks.OAK_LEAVES.defaultBlockState());
-        var data = PredictionVoxelData.forVoxy(new Tile(key, tileX * SPAN, 0, SPAN, axis, step, columns, List.of(crown), 1024, true, 0));
+                    i % axis * step < coldParts << level ? "minecraft:snowy_plains" : "minecraft:plains");
+        var crown = new Box(0, 70, 0, span, CROWN, span, Blocks.OAK_LEAVES.defaultBlockState());
+        var data = PredictionVoxelData.forVoxy(new Tile(key, tileX * span, 0, span, axis, step, columns, List.of(crown), 1024, true, 0));
         data.retainedSampleObjects = 1;
         return new PredictionTile(key, heights, heights, samples, data, new PredictionDepthBound(-64, CROWN), 0, 1, axis, step);
     }
 
-    private PredictionTile restore(int tileX, int coldBlocks) throws Exception {
-        var tile = forest(tileX, coldBlocks);
-        ((Set<PredictionTileKey>) get(manager, "desiredKeys")).add(tile.key());
+    private PredictionTile restore(int tileX, int coldParts) throws Exception { return publish(forest(tileX, 8, coldParts), true); }
+
+    private PredictionTile publish(PredictionTile tile, boolean stored) throws Exception {
+        keys("desiredKeys").add(tile.key());
         var publish = PredictionTileManager.class.getDeclaredMethod("publishTile", PredictionTile.class,
                 PredictionMemoryBudget.Reservation.class, long.class, long.class, boolean.class, boolean.class,
                 boolean.class, PredictionRelief.class);
@@ -106,19 +111,35 @@ class PredictionRestoredSnowTest {
         var reservation = budget.tryReserveRestore();
         assertNotNull(reservation);
         assertEquals(true, publish.invoke(manager, tile, reservation, ((AtomicLong) get(manager, "meshRevision")).get(), 0L,
-                false, false, true, PredictionRelief.of(tile)));
+                false, false, stored, PredictionRelief.of(tile)));
         reservation.completeBuild(tile.retainedHeapBytes(), 0, false);
         return tile;
     }
 
-    /** Offers snow work like the scheduler does, until the condition holds or ten seconds are over. */
-    private void offerUntil(BooleanSupplier done) throws Exception {
+    private Set<PredictionTileKey> keys(String field) throws ReflectiveOperationException {
+        return (Set<PredictionTileKey>) get(manager, field);
+    }
+
+    private void offer() throws Exception {
         var offer = PredictionTileManager.class.getDeclaredMethod("offerRestoredSnow");
         offer.setAccessible(true);
+        offer.invoke(manager);
+    }
+
+    /** Offers snow work like the scheduler does, until the condition holds or ten seconds are over. */
+    private void offerUntil(BooleanSupplier done) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (!done.getAsBoolean() && System.nanoTime() - until < 0) {
-            offer.invoke(manager);
+            offer();
             Thread.sleep(5);
+        }
+    }
+
+    private boolean idle() {
+        try {
+            synchronized (manager) { return !(boolean) get(manager, "snowScheduled"); }
+        } catch (ReflectiveOperationException missing) {
+            throw new AssertionError(missing);
         }
     }
 
@@ -134,34 +155,46 @@ class PredictionRestoredSnowTest {
         }
     }
 
-    private static boolean crownSnow(Tile shown, int x) {
+    private static boolean crownSnow(Tile shown, int part) {
+        int x = part * shown.span() / PARTS, z = shown.span() / 2;
         return shown.features().stream().anyMatch(box -> box.state().is(Blocks.SNOW) && box.minY() == CROWN
-                && box.minX() <= x && x < box.maxX() && box.minZ() <= 32 && 32 < box.maxZ());
+                && box.minX() <= x && x < box.maxX() && box.minZ() <= z && z < box.maxZ());
     }
 
-    private static boolean groundSnow(Tile shown, int x) {
-        var top = shown.columns()[4 * shown.axis() + x / shown.step()].runs().getLast();
+    private static boolean groundSnow(Tile shown, int part) {
+        var top = shown.columns()[shown.axis() / 2 * shown.axis() + part * shown.axis() / PARTS].runs().getLast();
         return top.state().is(Blocks.SNOW) && top.bottom() == GROUND;
     }
 
-    @Test void snowReturnsWhileTheBiomeSourceIsStillBusy() throws Exception {
+    private static void assertColumnSnow(PredictionTile tile) {
+        var shown = tile.data().displayTerrain();
+        assertTrue(crownSnow(shown, 16) && groundSnow(shown, 16), "snowy side of " + tile.key());
+        assertFalse(crownSnow(shown, 48) || groundSnow(shown, 48), "warm side of " + tile.key());
+        assertFalse(crownSnow(tile.data().voxyTile, 16), "stored terrain keeps no weather");
+    }
+
+    @Test void aTileComesBackWithItsSnowWhileTheBiomeSourceIsStillBusy() throws Exception {
+        var tile = restore(0, 32);
+        assertColumnSnow(tile);
+        assertEquals(Set.of(tile.key()), waiting(), "the exact climate has still to come");
+        assertEquals(0, ((PredictionSurfaceQueue<?>) get(manager, "columnSnow")).size());
+    }
+
+    @Test void wideTilesGetTheirSnowAfterwardsWhileTheBiomeSourceIsStillBusy() throws Exception {
+        level = WIDE;
         var tiles = new ArrayList<PredictionTile>();
         var keys = new HashSet<PredictionTileKey>();
-        for (int x = 0; x < 6; x++) {
+        for (int x = 0; x < 3; x++) {
             tiles.add(restore(x, 32));
+            assertFalse(shown(tiles.getLast()), "a wide tile must not hold up the view");
             keys.add(tiles.getLast().key());
         }
         offerUntil(() -> tiles.stream().allMatch(this::shown));
-        for (var tile : tiles) {
-            var shown = tile.data().displayTerrain();
-            assertTrue(crownSnow(shown, 16) && groundSnow(shown, 16), "snowy side of " + tile.key());
-            assertFalse(crownSnow(shown, 48) || groundSnow(shown, 48), "warm side of " + tile.key());
-            assertFalse(crownSnow(tile.data().voxyTile, 16), "stored terrain keeps no weather");
-        }
+        tiles.forEach(PredictionRestoredSnowTest::assertColumnSnow);
         assertEquals(keys, waiting(), "the exact climate has still to come");
 
         // The true border lies further east than the columns can tell.
-        coldBlocks = 44;
+        coldParts = 44;
         source.countDown();
         offerUntil(() -> waiting().isEmpty());
         assertEquals(Set.of(), waiting());
@@ -173,8 +206,7 @@ class PredictionRestoredSnowTest {
     }
 
     @Test void theExactClimateReplacesOnlySnowThatDiffers() throws Exception {
-        var same = restore(0, SPAN);
-        offerUntil(() -> shown(same));
+        var same = restore(0, PARTS);
         var first = same.data().displayTerrain();
         assertTrue(crownSnow(first, 16));
         source.countDown();
@@ -184,8 +216,7 @@ class PredictionRestoredSnowTest {
     }
 
     @Test void theExactClimateTakesSnowAwayAfterTheSeasonChanged() throws Exception {
-        var tile = restore(0, SPAN);
-        offerUntil(() -> shown(tile));
+        var tile = restore(0, PARTS);
         assertTrue(crownSnow(tile.data().displayTerrain(), 16));
         summer = true;
         source.countDown();
@@ -194,18 +225,45 @@ class PredictionRestoredSnowTest {
         assertSame(tile.data().voxyTile, tile.data().displayTerrain());
     }
 
-    @Test void theLastViewComesBackBeforeItsSnow() throws Exception {
-        var tile = restore(0, SPAN);
-        var other = new PredictionTileKey(Level.OVERWORLD, 9, 9, 0);
-        var restoring = (Set<PredictionTileKey>) get(manager, "cachePending");
+    @Test void theLastViewComesBackBeforeTheSnowOfWideTilesUnlessThePlayerFliesAway() throws Exception {
+        level = WIDE;
+        var tile = restore(0, PARTS);
         set(manager, "rejoin", new PredictionRejoinOrder(1, 5, System.nanoTime()));
-        restoring.add(other);
-        var offer = PredictionTileManager.class.getDeclaredMethod("offerRestoredSnow");
-        offer.setAccessible(true);
-        offer.invoke(manager);
-        assertEquals(false, get(manager, "snowScheduled"));
+        keys("cachePending").add(new PredictionTileKey(Level.OVERWORLD, 9, 9, 0));
+        offer();
+        assertTrue(idle());
         assertFalse(shown(tile));
-        restoring.remove(other);
+        // In flight tiles are read all the time, and the last view is no longer what the player looks at.
+        set(get(manager, "flight"), "speed", 200.0);
+        offerUntil(() -> shown(tile));
+        assertTrue(crownSnow(tile.data().displayTerrain(), 16));
+    }
+
+    @Test void aTileBuiltAgainKeepsItsSnowWhileTheSourceIsUndecided() throws Exception {
+        for (int level : new int[]{NARROW, WIDE}) {
+            this.level = level;
+            var tile = restore(0, 32);
+            offerUntil(() -> shown(tile));
+            assertColumnSnow(tile);
+            undecided = true;
+            var finer = publish(forest(0, 16, 32), false);
+            assertSame(finer, ((Map<?, ?>) get(manager, "ready")).get(finer.key()));
+            assertColumnSnow(finer);
+            assertTrue(waiting().contains(finer.key()), "the exact climate has still to come");
+            assertFalse(shown(publish(forest(5, 8, 32), false)), "a tile generated for the first time waits for the exact climate");
+            undecided = false;
+        }
+    }
+
+    @Test void aTileItsWorkerStillPublishesGetsNoSnowInBetween() throws Exception {
+        level = WIDE;
+        var tile = restore(0, PARTS);
+        keys("pending").add(tile.key());
+        offer();
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!idle() && !shown(tile) && System.nanoTime() - until < 0) Thread.sleep(5);
+        assertFalse(shown(tile));
+        keys("pending").remove(tile.key());
         offerUntil(() -> shown(tile));
         assertTrue(crownSnow(tile.data().displayTerrain(), 16));
     }

@@ -5110,8 +5110,13 @@ public final class PredictionTileManager implements AutoCloseable {
     /** The System.nanoTime() from which the climate over a tile of restoredSnow may be asked for again. A tile without one is due. */
     private final Map<PredictionTileKey, Long> snowRetryAfter = new java.util.HashMap<>();
     /**
-     * The tiles of restoredSnow that show no snow at all yet. They first get the snow that their own columns decide, because
-     * the exact crown climate takes the terrain source minutes for a whole restored view.
+     * Restored tiles up to this width appear with the snow that their own columns decide. That costs 1 to 25 ms a tile, for
+     * the whole view less than a tenth of its restore. The wider ones cost two thirds of all the snow and follow later.
+     */
+    private static final int SNOW_WITH_RESTORE_BLOCKS = 512;
+    /**
+     * The wide tiles of restoredSnow that show no snow at all yet. They get the snow of their columns before any exact
+     * climate is asked for, because that takes the terrain source minutes for a whole restored view.
      */
     private final PredictionSurfaceQueue<PredictionTileKey> columnSnow = new PredictionSurfaceQueue<>(this::snowPriority);
     /** After this long the snow job starts no further tile, so that its worker and its memory come free. */
@@ -5138,7 +5143,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     /** The view of the last session comes back first, then its snow. */
-    private boolean snowAwaitsRestores() { return rejoin != null && !cachePending.isEmpty() && !columnSnow.isEmpty(); }
+    private boolean snowAwaitsRestores() { return lastViewLeads() && !cachePending.isEmpty() && !columnSnow.isEmpty(); }
 
     private boolean snowDue(PredictionTileKey key, long now) {
         Long retryAt = snowRetryAfter.get(key);
@@ -5318,7 +5323,8 @@ public final class PredictionTileManager implements AutoCloseable {
                         var candidate = columnSnow.removeFirst();
                         var resident = ready.get(candidate);
                         if (resident == null) continue;
-                        if (dirtyTiles.contains(candidate) || cachePending.contains(candidate)
+                        // The worker that published a pending tile may still be handing it over without its snow.
+                        if (dirtyTiles.contains(candidate) || pending.contains(candidate)
                                 || !effectivelyDesired(candidate)) later.add(candidate);
                         else tile = resident;
                     }
@@ -5472,7 +5478,7 @@ public final class PredictionTileManager implements AutoCloseable {
             sameDisplay = sameTerrain && canonical == observed.data().voxyTile;
             if (timing!=null) timing.startPhase();
             var prepared = canonical;
-            boolean snowLater = restoring;
+            boolean snowLater = restoring, covered = false;
             PredictionWorkDeferred snowWaits = null;
             if (!sameDisplay && !restoring) {
                 try (var scope = new PredictionSnowCover.Scope(current)) {
@@ -5481,6 +5487,18 @@ public final class PredictionTileManager implements AutoCloseable {
                     // The terrain itself is complete. Publish it, and let the snow worker add its cover.
                     snowLater = true;
                     snowWaits = deferred;
+                }
+            }
+            // Snow that is on screen must not go away until the exact climate comes.
+            if (!sameDisplay && snowLater && (restoring && canonical.span() <= SNOW_WITH_RESTORE_BLOCKS
+                    || observed != null && observed.data().snowPreview != null)) {
+                try (var scope = new PredictionSnowCover.Scope(current)) {
+                    prepared = PredictionSnowCover.fromColumns(canonical, tile.samples(), sampler);
+                    covered = true;
+                } catch (java.util.concurrent.CancellationException expired) {
+                    // The check below ends an expired publication.
+                } catch (RuntimeException failure) {
+                    dev.xantha.vss.common.VSSLogger.error("VSS column weather failed: "+tile.key(),failure);
                 }
             }
             if (timing!=null) timing.endSnow();
@@ -5511,7 +5529,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (!sameDisplay) {
                     if (snowLater) queueSnow(tile.key(),snowWaits);
                     else forgetSnow(tile.key());
-                    if (restoring) columnSnow.add(tile.key());
+                    if (covered) columnSnow.remove(tile.key());
+                    else if (restoring) columnSnow.add(tile.key());
                 }
                 lifecycle(observed==null?"publish":"replace", restoring ? stored || surface ? "restore" : "restore-terrain"
                         : surface ? "placement" : invalidated ? "invalidated-terrain" : "refinement",

@@ -21,7 +21,8 @@ import org.mockito.ArgumentCaptor;
 @SuppressWarnings("unchecked")
 class PredictionDeferredSnowTest {
     private final DimensionProfile profile=new DimensionProfile(Level.OVERWORLD.location(),42,-64,384,"noise","overworld",77);
-    private final PredictionTileKey key=new PredictionTileKey(Level.OVERWORLD,-1,0,0);
+    // Wide enough to be restored without its snow.
+    private final PredictionTileKey key=new PredictionTileKey(Level.OVERWORLD,-1,0,4);
     private final AtomicReference<Thread> observed=new AtomicReference<>();
     private final PredictionMemoryBudget budget=new PredictionMemoryBudget(1024L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,2);
     private boolean snowyCrown;
@@ -173,8 +174,8 @@ class PredictionDeferredSnowTest {
             log.verify(()->VSSLogger.warn(events.capture()),times(4));
             var lines=events.getAllValues();
             assertTrue(lines.get(0).contains("event=replace reason=restore"));
-            assertTrue(lines.get(0).contains("from=-1/0/0:partial@8"));
-            assertTrue(lines.get(0).contains("to=-1/0/0:exact@4"));
+            assertTrue(lines.get(0).contains("from=-1/0/4:partial@128"));
+            assertTrue(lines.get(0).contains("to=-1/0/4:exact@64"));
             assertTrue(lines.get(1).contains("event=invalidate"));
             assertTrue(lines.get(2).contains("event=retire"));
             assertTrue(lines.get(3).contains("event=publish"));
