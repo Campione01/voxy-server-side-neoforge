@@ -251,8 +251,7 @@ public final class VSSVoxyOptionsIntegration {
                 invokeByName(cpuPage, "setName", Component.translatable("vss.voxy_options.advanced_cpu"));
                 invokeByName(cpuPage, "addOptionGroup", sodium08Group(configBuilder, "vss.voxy_options.advanced_cpu",
                      sodium08IntOption(configBuilder, "prediction_core_mode", "vss.voxy_options.prediction_core_mode",
-                             "vss.voxy_options.prediction_core_mode.tooltip", "HIGH", configuredCoreMode(new VSSClientConfig()),
-                             0, maxCoreMode(), 1,
+                             "vss.voxy_options.prediction_core_mode.tooltip", "HIGH", 0, 0, maxCoreMode(), 1,
                              value -> VSSClientConfig.CONFIG.predictionCoreMode = coreMode(value).configName(),
                              () -> configuredCoreMode(VSSClientConfig.CONFIG),
                              VSSVoxyOptionsIntegration::formatCoreMode, VSSVoxyOptionsIntegration::saveClientConfig),
@@ -575,23 +574,20 @@ public final class VSSVoxyOptionsIntegration {
     }
 
     private static dev.xantha.vss.client.prediction.PredictionCoreAffinity.Mode coreMode(int index) {
-         var modes = dev.xantha.vss.client.prediction.PredictionCoreAffinity.Mode.values();
-         return modes[Math.max(0, Math.min(modes.length - 1, index))];
+         return dev.xantha.vss.client.prediction.PredictionCoreAffinity.Mode.values()[Math.max(0, Math.min(3, index))];
      }
 
     private static int maxCoreMode() {
-        boolean hybrid = Boolean.TRUE.equals(dev.xantha.vss.client.prediction.PredictionCoreAffinity.diagnostics().get("hybrid"));
-        return (hybrid ? dev.xantha.vss.client.prediction.PredictionCoreAffinity.Mode.EFFICIENCY
-                : dev.xantha.vss.client.prediction.PredictionCoreAffinity.Mode.PERFORMANCE).ordinal();
+        return Boolean.TRUE.equals(dev.xantha.vss.client.prediction.PredictionCoreAffinity.diagnostics().get("hybrid")) ? 3 : 2;
     }
 
     private static int configuredCoreMode(VSSClientConfig config) {
         int mode = dev.xantha.vss.client.prediction.PredictionCoreAffinity.Mode.fromName(config.predictionCoreMode).ordinal();
-        return mode <= maxCoreMode() ? mode : dev.xantha.vss.client.prediction.PredictionCoreAffinity.Mode.SYSTEM.ordinal();
+        return mode <= maxCoreMode() ? mode : 0;
     }
 
     private static boolean usesReserve(int mode) {
-        return coreMode(mode).usesReserve();
+        return mode == 1 || mode == 2;
     }
 
     private static Component coreTooltip() {
