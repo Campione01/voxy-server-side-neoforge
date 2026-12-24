@@ -1614,16 +1614,15 @@ final class PredictionDiskCache implements AutoCloseable {
 
     private void fallbackVoxels(IOException failure) throws IOException {
         sqliteFailures.increment();
-        // A short-lived lock must not permanently strand a healthy database.
-        String reason = String.valueOf(failure.getMessage()).toLowerCase(Locale.ROOT);
-        if (reason.contains("locked") || reason.contains("busy")) throw failure;
+        // A failure that passes must not strand a healthy database.
+        if (!shared.voxels.unusable(failure)) throw failure;
         shared.voxels.isolate(shared.regions);
         synchronized (shared) {
             voxelWrites.clear();
             terrainWriteColumns.keySet().removeIf(key -> key.kind == 4);
             terrainHints.clear();
         }
-        warnStorage("VSS prediction SQLite unavailable; using isolated region files. Existing database retained.");
+        warnStorage("VSS prediction SQLite unavailable; using isolated region files until the next start clears the voxel cache.");
         error(failure);
     }
 
