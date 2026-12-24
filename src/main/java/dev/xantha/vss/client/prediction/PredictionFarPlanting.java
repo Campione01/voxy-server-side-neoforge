@@ -190,13 +190,14 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             Integer index = order.get(feature);
             if (index == null) return;
             boolean own = forests != null && forests.covers(feature);
-            // Filters and counts never move a site sideways. Without in_square every attempt
-            // stays at the chunk's corner, where the spatial grid would scatter it.
+            // Filters and counts never move a site sideways, nor does a count of the generator's own.
+            // Without in_square every attempt stays at the chunk's corner, where the spatial grid would scatter it.
             boolean square = false, height = false, corner = true;
             for (var modifier : feature.placement()) {
                 if (modifier instanceof InSquarePlacement) square = true;
                 if (modifier instanceof HeightmapPlacement) height = true;
-                else if (!(modifier instanceof PlacementFilter || modifier instanceof RepeatingPlacement)) corner = false;
+                else if (!(modifier instanceof PlacementFilter || modifier instanceof RepeatingPlacement
+                        || !own && forests != null && forests.mean(modifier).isPresent())) corner = false;
             }
             if (!height || !square && !corner && !own) return;
             var plan = new Plan(feature,index,rule.salt(),!rule.woody());

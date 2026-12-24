@@ -279,9 +279,13 @@ class RtfFarForestsTest {
                     int allowed = view.finished && view.step <= 16 ? 0 : view.step > 16 ? 7 : 3;
                     assertTrue(onBareGround.get(view) * 100 <= trees.size() * allowed, seen);
                 });
-                var same = new HashSet<>(grown);
-                same.retainAll(planted.get(NEAR));
-                assertTrue(same.size() * 4 >= grown.size() * 3, "of " + grown.size() + " trees on finished ground, only the same " + same.size());
+                for (boolean bushes : new boolean[]{false, true}) {
+                    var game = grown.stream().filter(tree -> tree.bush() == bushes).toList();
+                    var same = new HashSet<>(game);
+                    same.retainAll(planted.get(NEAR));
+                    assertTrue(same.size() * 4 >= game.size() * 3, "of " + game.size() + (bushes ? " bushes" : " trees")
+                            + " on finished ground, only the same " + same.size());
+                }
             }
 
             private static double height(List<Tree> trees) { return trees.stream().mapToInt(tree -> tree.root.getY()).average().orElseThrow(); }
