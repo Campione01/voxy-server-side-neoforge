@@ -1605,7 +1605,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     && !farTemplatePreview(key) && !useFarSurface(key);
             boolean preview = !plants && bareSeam(key, tile) && seamPreviewPermit()
                     && generationEnqueues >= nextCanopyTurn && !startupCacheActive()
-                    && (covered || diskCache != null && restoreQueueEmpty() && cachePending.isEmpty()
+                    && (covered || diskCache != null && restoresSettled() && cachePending.isEmpty()
                     && !new SurfaceCacheAttempt(captureEpochs.getOrDefault(key, 0L), meshRevision.get(), surfaceSettings)
                     .equals(surfaceCacheAttempts.get(key)));
             if (previewOnly && !preview && !base && !(retry && tile==null)) {
@@ -3333,6 +3333,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private final ArrayDeque<PredictionTileKey> rejoinCandidates = new ArrayDeque<>();
     private PredictionRejoinOrder rejoin;
     private int rejoinBurst;
+    // The last pass over the saved view ended before it had looked at every key, or met one whose header is not read yet.
+    private boolean lastViewWaiting;
     private long rejoinUntil;
     private int nearCacheAdmissions;
     private static final long STARTUP_CACHE_NANOS = 5_000_000_000L;
@@ -7339,7 +7341,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private void updateStartupCache(long now) {
         if (!startupCacheState.equals("restoring")) return;
         boolean expired = now - startupCacheStarted >= STARTUP_CACHE_NANOS;
-        if (!expired && (!cachePending.isEmpty() || !restoreQueueEmpty() || diskCache.terrainProbesPending()
+        if (!expired && (!cachePending.isEmpty() || !restoresSettled() || diskCache.terrainProbesPending()
                 || diskCache.readyProbeRevision() != scheduledProbeRevision || planning.schedule.pending())) return;
         startupCacheElapsed = now - startupCacheStarted;
         startupCacheState = expired ? "timeout" : "ready";
@@ -7354,7 +7356,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean canGenerateDuringStartup(PredictionTileKey key, boolean surface) {
         // A confirmed hole can make progress while metadata is being checked.
         // Once a restore can run, its read and Voxy handoff get the workers first.
-        return !surface && cachePending.isEmpty() && restoreQueueEmpty()
+        return !surface && cachePending.isEmpty() && restoresSettled()
                 && (startupGenerationPending == null || !pending.contains(startupGenerationPending))
                 && mediumCoverage.paths().contains(key) && !ready.containsKey(key)
                 && diskCache.terrainKnownMissing(diskKey(key));
@@ -7369,6 +7371,12 @@ public final class PredictionTileManager implements AutoCloseable {
     private boolean restoreQueueEmpty() {
         return cacheCandidates.isEmpty() && horizonCandidates.isEmpty() && farCovers.isEmpty();
     }
+
+    // The keys of the saved view are not in the ordinary queues. Generation has to wait for them as well.
+    private boolean restoresSettled() { return restoreQueueEmpty() && !lastViewWaiting; }
+
+    // In flight the view of the last session is already behind the camera, so the ordinary order stays.
+    private boolean lastViewLeads() { return rejoin != null && !flight.flying(); }
 
     private void clearRestoreQueue() {
         cacheCandidates.clear(); horizonCandidates.clear(); farCovers.clear();
@@ -7386,8 +7394,9 @@ public final class PredictionTileManager implements AutoCloseable {
         // footprint. Keep the three near turns and stable order on ties.
         var covers = new ArrayList<HorizonRead>();
         var wide = new ArrayList<PredictionTileKey>();
+        boolean lastViewLeads = lastViewLeads();
         for (var key:sorted) {
-            if (rejoin != null) {
+            if (lastViewLeads) {
                 if (rejoin.farCover(key) && !ready.containsKey(key)) { wide.add(key); continue; }
                 // The last view reads its own keys. A parent that has to wait would only take turns
                 // from the keys behind it. The next schedule lists it again.
@@ -7479,6 +7488,7 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         var keys = rejoin.plan(hints,layout,x,z,radius);
         rejoinCandidates.addAll(keys);
+        lastViewWaiting = true;
         var probes = new ArrayList<PredictionDiskCache.Key>(keys.size());
         for (var key : keys) probes.add(diskKey(key));
         var covers = new ArrayList<PredictionDiskCache.Key>();
@@ -7492,6 +7502,7 @@ public final class PredictionTileManager implements AutoCloseable {
             dev.xantha.vss.common.VSSLogger.warn("VSS last-view: dimension="+dimension.location()+", "
                     +rejoin.summary(System.nanoTime(),reason));
         rejoinCandidates.clear();
+        lastViewWaiting = false;
         rejoin = null;
     }
 
@@ -7547,7 +7558,8 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Most keys of the list are siblings without a record, or parents of tiles still on their way.
     // Passing one over is not a turn. Only the time of the pass limits how many are looked at.
-    private enum LastViewTurn { PASSED, REFUSED, ADMITTED }
+    // UNKNOWN: the headers are read in the order of the list, so nothing behind this key can be judged yet either.
+    private enum LastViewTurn { PASSED, UNKNOWN, REFUSED, ADMITTED }
 
     private LastViewTurn restoreLastView(int cx, int cz) {
         var key = rejoinCandidates.removeFirst();
@@ -7557,9 +7569,14 @@ public final class PredictionTileManager implements AutoCloseable {
             return LastViewTurn.PASSED;
         }
         var record = diskKey(key);
-        if (pending.contains(key) || diskCache.terrainProbePending(record)) {
+        if (pending.contains(key)) {
             rejoinCandidates.addLast(key);
             return LastViewTurn.PASSED;
+        }
+        if (diskCache.terrainProbePending(record)) {
+            if (lastViewLeads()) rejoinCandidates.addFirst(key);
+            else rejoinCandidates.addLast(key);
+            return LastViewTurn.UNKNOWN;
         }
         if (diskCache.cachedTerrainHint(record).voxelQuality() == 0) {
             rejoin.absent(key);
@@ -7582,12 +7599,18 @@ public final class PredictionTileManager implements AutoCloseable {
         return LastViewTurn.REFUSED;
     }
 
-    private void restoreFarCover(int cx, int cz) {
-        var key = farCovers.removeFirst();
-        if (pending.contains(key) || ready.containsKey(key) || !effectivelyDesired(key)) return;
-        coverAdmission = key;
-        try { enqueue(key,cx,cz,false,true); }
-        finally { coverAdmission = null; }
+    /** Offers the next wide cover that can be read now; the others take no turn. False when none is left in this schedule. */
+    private boolean restoreFarCover(int cx, int cz) {
+        while (!farCovers.isEmpty()) {
+            var key = farCovers.removeFirst();
+            // After a failed read cachedUpgrade refuses the key until its retry time.
+            if (pending.contains(key) || ready.containsKey(key) || !effectivelyDesired(key) || !cachedUpgrade(key)) continue;
+            coverAdmission = key;
+            try { enqueue(key,cx,cz,false,true); }
+            finally { coverAdmission = null; }
+            return true;
+        }
+        return false;
     }
 
     private synchronized void restoreCached(int centerChunkX, int centerChunkZ) {
@@ -7600,22 +7623,33 @@ public final class PredictionTileManager implements AutoCloseable {
             else if (System.nanoTime() - rejoinUntil >= 0) finishLastView("deadline");
         }
         int prior = rejoinCandidates.size();
+        boolean leads = lastViewLeads(), unknown = false;
+        if (!leads && !farCovers.isEmpty()) {
+            cacheCandidates.addAll(farCovers);
+            farCovers.clear();
+        }
         while (!closed && !paused && cachePending.size() < CACHE_RESTORE_IN_FLIGHT
                 && inspected++ < maxInspected && System.nanoTime() < until) {
-            if (!farCovers.isEmpty()) {
-                restoreFarCover(centerChunkX, centerChunkZ);
-                continue;
-            }
+            if (restoreFarCover(centerChunkX, centerChunkZ)) continue;
             // Independent of planner refreshes and the five-second generation
             // head start. Give ordinary holes at least one in three turns.
-            if (prior > 0 && (rejoinBurst < 2 || !sharesTurns())) {
+            if (prior > 0 && (rejoinBurst < 2 || (leads ? !sharesTurns() : restoreQueueEmpty()))) {
                 if (restoreFirstCover(centerChunkX, centerChunkZ)) continue;
                 LastViewTurn turn;
                 do {
                     prior--;
                     turn = restoreLastView(centerChunkX, centerChunkZ);
-                } while (turn == LastViewTurn.PASSED && prior > 0 && System.nanoTime() < until);
-                if (turn == LastViewTurn.ADMITTED || prior > 0 && !sharesTurns()) continue;
+                } while (leads && turn == LastViewTurn.PASSED && prior > 0 && System.nanoTime() < until);
+                if (leads && turn == LastViewTurn.UNKNOWN) {
+                    prior = 0;
+                    unknown = true;
+                }
+                if (leads && turn == LastViewTurn.PASSED && prior > 0) {
+                    // Out of time. Only now does passing over count, so that ordinary holes keep their share.
+                    rejoinBurst++;
+                    break;
+                }
+                if (turn == LastViewTurn.ADMITTED || (leads ? prior > 0 && !sharesTurns() : restoreQueueEmpty())) continue;
             }
             if (restoreQueueEmpty()) break;
             // Preserve the three nearby admissions across schedule refreshes.
@@ -7639,6 +7673,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 }
             }
         }
+        lastViewWaiting = leads && (prior > 0 || unknown);
         if (rejoin != null && rejoin.empty()) finishLastView("drained");
     }
 
