@@ -5567,7 +5567,7 @@ public final class PredictionTileManager implements AutoCloseable {
             lease=diskCache.lease(PredictionDiskCache.Key.voxels(tile.key().tileX(),tile.key().tileZ(),tile.key().lod()));
         }
         try (lease) {
-            var saved = PredictionVoxelCache.persistable(tile, window, plantedAroundEdits(tile));
+            var saved = PredictionVoxelCache.persistable(tile, window, () -> plantedAroundEdits(tile));
             if (VSSClientConfig.CONFIG.farDiagnostics) {
                 voxelWriteStages[PredictionVoxelCache.stage(saved.data().voxyTile)].increment();
                 voxelWriteTiles.merge(tile.key(), 1, Integer::sum);

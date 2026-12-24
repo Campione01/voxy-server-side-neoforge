@@ -319,6 +319,20 @@ class PredictionTemplateRecordTest {
         return disk.writeVoxelsLater(lease, PredictionVoxelCache.persistable(tile, FULL), 3, id).get(10, TimeUnit.SECONDS);
     }
 
+    @Test void theEditedChunksAreOnlySearchedForATileThatWouldBeSavedAsFinished() {
+        var asked = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.function.BooleanSupplier skipped = () -> { asked.incrementAndGet(); return true; };
+        var older = finished(64, false);
+        older.data().plantAgain = true;
+        var half = finished(64, false);
+        half.data().voxyTile = PredictionFarDecorations.asPreview(half.data().voxyTile);
+        for (var tile : List.of(ground(key, 64), older, half, finished(64, true)))
+            assertFalse(PredictionVoxelCache.persistable(tile, FULL, skipped).data().voxyTile.surfaceComplete());
+        assertEquals(0, asked.get());
+        assertFalse(PredictionVoxelCache.persistable(finished(64, false), FULL, skipped).data().voxyTile.surfaceComplete());
+        assertEquals(1, asked.get());
+    }
+
     @Test void templatesBesideExactPlantsStayAPreview() {
         var both = finished(64, true);
         assertFalse(PredictionVoxelCache.persistable(both, FULL).data().voxyTile.surfaceComplete());
