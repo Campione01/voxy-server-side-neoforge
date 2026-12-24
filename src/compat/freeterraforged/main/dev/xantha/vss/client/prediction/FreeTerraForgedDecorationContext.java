@@ -11,6 +11,7 @@ import java.util.WeakHashMap;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.WorldGenRegion;
 import net.minecraft.server.packs.PackResources;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
@@ -34,6 +35,11 @@ public final class FreeTerraForgedDecorationContext {
      */
     public static Object positionState(Object world) {
         return world instanceof FeatureStampLevel stamp && !stamp.atWorldPositions() ? null : randomState(world);
+    }
+
+    /** Whether features are generated in a world: in a region of the game, and in a prediction level that knows its generator. */
+    public static boolean generates(Object world) {
+        return world instanceof WorldGenRegion || context(world) != null;
     }
 
     public static Object templateServer(Object world, Class<?> api) {

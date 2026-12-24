@@ -9,7 +9,7 @@ import org.spongepowered.asm.service.MixinService;
 /** Replaces only verified read-only context lookups; upstream placement stays intact. */
 public final class FreeTerraForgedDecorationTransformer {
     private static final String API = "dev/xantha/vss/client/prediction/FreeTerraForgedDecorationContext";
-    private static final String OBJECT = "Ljava/lang/Object;";
+    private static final String OBJECT = "Ljava/lang/Object;", REGION = "net/minecraft/server/level/WorldGenRegion";
     private static final List<String> PREFIXES = List.of("etcodehome/freeterraforged/",
             "raccoonman/reterraforged/", "com/pandaismyname1/ultraterraforged/");
     private static final Set<String> STATE_READERS = Set.of("feature/placement/poisson/FastPoissonModifier",
@@ -57,12 +57,23 @@ public final class FreeTerraForgedDecorationTransformer {
 
     /**
      * Adapts the hooks ReTerraForged 0.0.9 merged into the game's own features, which ask the server world whether a
-     * place lies in a river or lake. Returns the number of adapted lookups.
+     * place lies in a river or lake. Since 0.0.11 they first pass over every level that is not one of the game's own, so
+     * that test takes prediction levels in too. Returns the number of adapted lookups.
      */
     public static int instrumentHooks(List<MethodNode> hooks) {
         int changed = 0;
-        for (var hook : hooks) changed += states(hook, Names.NAMED, "positionState");
+        for (var hook : hooks) {
+            int lookups = states(hook, Names.NAMED, "positionState");
+            if (lookups > 0) regions(hook);
+            changed += lookups;
+        }
         return changed;
+    }
+
+    private static void regions(MethodNode hook) {
+        for (var instruction : hook.instructions.toArray())
+            if (instruction instanceof TypeInsnNode test && test.getOpcode() == Opcodes.INSTANCEOF && test.desc.equals(REGION))
+                hook.instructions.set(test, new MethodInsnNode(Opcodes.INVOKESTATIC, API, "generates", "(" + OBJECT + ")Z", false));
     }
 
     /** Whether a hook itself asks its level for the server world, which a prediction level does not have. */

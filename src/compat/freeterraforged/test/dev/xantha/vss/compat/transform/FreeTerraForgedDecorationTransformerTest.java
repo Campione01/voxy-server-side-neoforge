@@ -109,4 +109,40 @@ class FreeTerraForgedDecorationTransformerTest {
         assertTrue(FreeTerraForgedDecorationTransformer.askServerWorld(java.util.List.of(other, asks)));
         assertFalse(FreeTerraForgedDecorationTransformer.askServerWorld(java.util.List.of(other)));
     }
+
+    // The shape of ReTerraForged 0.0.11's hooks.
+    @Test void aHookThatPassesOverUnknownLevelsStillAnswersPredictionLevels() throws Exception {
+        String level = "net/minecraft/world/level/WorldGenLevel", server = "net/minecraft/server/level/ServerLevel",
+                chunks = "net/minecraft/server/level/ServerChunkCache", state = "net/minecraft/world/level/levelgen/RandomState";
+        var hook = new MethodNode(org.objectweb.asm.Opcodes.ACC_STATIC, "hook", "(L" + level + ";)Ljava/lang/Object;", null, null);
+        LabelNode ask = new LabelNode(), pass = new LabelNode();
+        for (var instruction : List.of(
+                new VarInsnNode(org.objectweb.asm.Opcodes.ALOAD, 0),
+                new TypeInsnNode(org.objectweb.asm.Opcodes.INSTANCEOF, "net/minecraft/server/level/WorldGenRegion"),
+                new JumpInsnNode(org.objectweb.asm.Opcodes.IFNE, ask),
+                new VarInsnNode(org.objectweb.asm.Opcodes.ALOAD, 0),
+                new TypeInsnNode(org.objectweb.asm.Opcodes.INSTANCEOF, server),
+                new JumpInsnNode(org.objectweb.asm.Opcodes.IFEQ, pass),
+                ask,
+                new VarInsnNode(org.objectweb.asm.Opcodes.ALOAD, 0),
+                new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEINTERFACE, level, "getLevel", "()L" + server + ";", true),
+                new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL, server, "getChunkSource", "()L" + chunks + ";", false),
+                new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL, chunks, "randomState", "()L" + state + ";", false),
+                new InsnNode(org.objectweb.asm.Opcodes.ARETURN),
+                pass,
+                new InsnNode(org.objectweb.asm.Opcodes.ACONST_NULL),
+                new InsnNode(org.objectweb.asm.Opcodes.ARETURN))) hook.instructions.add(instruction);
+        hook.maxLocals = hook.maxStack = 1;
+
+        assertEquals(1, FreeTerraForgedDecorationTransformer.instrumentHooks(List.of(hook)));
+        var calls = new java.util.ArrayList<String>();
+        var tests = new java.util.ArrayList<String>();
+        for (var instruction : hook.instructions) {
+            if (instruction instanceof MethodInsnNode call) calls.add(call.name);
+            if (instruction instanceof TypeInsnNode test && test.getOpcode() == org.objectweb.asm.Opcodes.INSTANCEOF) tests.add(test.desc);
+        }
+        assertEquals(List.of("generates", "positionState"), calls);
+        assertEquals(List.of(server), tests);
+        new Analyzer<>(new BasicVerifier()).analyze("example/Hook", hook);
+    }
 }
