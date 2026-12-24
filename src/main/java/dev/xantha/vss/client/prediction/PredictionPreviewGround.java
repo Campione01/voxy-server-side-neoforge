@@ -54,6 +54,8 @@ final class PredictionPreviewGround {
     // The manager retains a one-sample positive margin. Fit the preview's
     // dry cap and tree roots to the same slope. Never interpolate materials.
     static final class Surface {
+        /** From {@link #anchor}: this column stays where it is. */
+        static final int UNMOVED = Integer.MIN_VALUE;
         private final int step, stride;
         private final int[] heights;
 
@@ -100,15 +102,23 @@ final class PredictionPreviewGround {
         }
 
         int displayOffset(PredictionVoxySource.Tile tile, PredictionVoxySource.Column column, int x, int z) {
-            if (tile.step() != step || column.runs().isEmpty()) return 0;
-            var cap = column.runs().getLast();
-            int end = column.runs().getFirst().bottom();
-            for (var run : column.runs()) {
-                if (run.bottom() != end || !run.state().getFluidState().isEmpty() || run.state().isAir()) return 0;
+            int base = anchor(tile, column);
+            return base == UNMOVED ? 0 : offset(x - tile.baseX(), z - tile.baseZ(), base);
+        }
+
+        /** The base that {@link #offset} needs for every block of this column. */
+        int anchor(PredictionVoxySource.Tile tile, PredictionVoxySource.Column column) {
+            var runs = column.runs();
+            int count = runs.size();
+            if (tile.step() != step || count == 0) return UNMOVED;
+            int end = runs.getFirst().bottom();
+            for (int i = 0; i < count; i++) {
+                var run = runs.get(i);
+                if (run.bottom() != end || !run.state().getFluidState().isEmpty() || run.state().isAir()) return UNMOVED;
                 end = run.top();
             }
-            return offset(x - tile.baseX(), z - tile.baseZ(), cap.state().is(net.minecraft.world.level.block.Blocks.SNOW)
-                    ? cap.bottom() : cap.top());
+            var cap = runs.getLast();
+            return cap.state().is(net.minecraft.world.level.block.Blocks.SNOW) ? cap.bottom() : cap.top();
         }
 
         // Interpolated heights cannot exceed their four corners. Include

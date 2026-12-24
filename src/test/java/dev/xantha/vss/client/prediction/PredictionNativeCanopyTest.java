@@ -5,8 +5,12 @@ import dev.xantha.vss.client.prediction.PredictionVoxySource.*;
 import dev.xantha.vss.compat.VoxyPredictionBridge;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Random;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -185,6 +189,91 @@ class PredictionNativeCanopyTest {
                 assertEquals(mapper.map(leaf,"minecraft:forest"),fine[16*1024+z/2*32+x/2]);
             }
         }
+    }
+
+    // One reused reduction, several grids: flat and sloped columns, caves, snow caps and tops the slope does not know.
+    @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")
+    void crownsStandInEveryBlockOfTheGroundBelowThem() throws Exception {
+        var fixture=fixture();
+        var engine=fixture.engine();
+        var section=Class.forName("me.cortex.voxy.common.voxelization.VoxelizedSection");
+        var reduce=Class.forName("me.cortex.voxy.common.voxelization.WorldVoxilizedSectionMipper")
+                .getMethod("mipSection",section,fixture.type());
+        var get=section.getMethod("get",int.class,int.class,int.class,int.class);
+        var materials=new PredictionVoxyMaterials(fixture.mapper());
+        var mip=new PredictionFarProjection.NativeMip(materials);
+        var key=new PredictionTileKey(Level.OVERWORLD,0,0,1);
+        var empty=PredictionVoxyBoxes.of(List.of());
+        var plants=List.of(Blocks.OAK_LEAVES,Blocks.SPRUCE_LEAVES,Blocks.OAK_LOG,Blocks.FERN);
+        var random=new Random(103);
+        int moved=0;
+        for(int step:new int[]{1,2,8,32}) {
+            int axis=128/step;
+            var samples=new ClientColumnSample[(axis+1)*(axis+1)];
+            for(int i=0;i<samples.length;i++)samples[i]=PredictionVoxelFixtures.sample(40+random.nextInt(24));
+            var columns=new Column[axis*axis];
+            for(int i=0;i<columns.length;i++) {
+                int height=samples[i/axis*(axis+1)+i%axis].surfaceY(), rock=1+random.nextInt(20), soil=height-1-random.nextInt(12);
+                var runs=new ArrayList<Run>();
+                runs.add(new Run(0,rock,Blocks.STONE.defaultBlockState()));
+                runs.add(new Run(random.nextInt(4)==0?rock+3:rock,soil,Blocks.ANDESITE.defaultBlockState()));
+                runs.add(new Run(soil,random.nextInt(6)==0?height+2:height,Blocks.GRASS_BLOCK.defaultBlockState()));
+                if(random.nextInt(4)==0)runs.add(new Run(height,height+1,Blocks.SNOW.defaultBlockState()));
+                columns[i]=new Column(List.copyOf(runs),i%3==0?"minecraft:forest":"minecraft:plains");
+            }
+            var main=new ArrayList<Box>();
+            for(int i=0;i<160;i++) {
+                int x=random.nextInt(112), y=30+random.nextInt(50), z=random.nextInt(112);
+                main.add(new Box(x,y,z,x+1+random.nextInt(16),y+1+random.nextInt(16),z+1+random.nextInt(16),
+                        plants.get(random.nextInt(4)).defaultBlockState()));
+            }
+            var tile=new Tile(key,0,0,128,axis,step,columns,main,1024,false,0,null,true,64,main.size(),
+                    new PredictionFarProjection.Levels(empty,empty,30,100,new PredictionPreviewGround.Surface(axis,step,samples)));
+            var expected=new HashMap<Short,Long>();
+            for(int cy=0;cy<128;cy+=16)for(int cz=0;cz<128;cz+=16)for(int cx=0;cx<128;cx+=16) {
+                int x0=cx, y0=cy, z0=cz;
+                var near=main.stream().filter(b -> b.minX()<x0+16 && b.maxX()>x0 && b.minY()<y0+16 && b.maxY()>y0
+                        && b.minZ()<z0+16 && b.maxZ()>z0).toList();
+                if(near.stream().noneMatch(b -> b.state().is(BlockTags.LEAVES) || b.state().is(BlockTags.LOGS)))continue;
+                var nativeSection=section.getMethod("createEmpty").invoke(null);
+                var raw=(long[])section.getField("section").get(nativeSection);
+                int count=0;
+                for(int i=0;i<4096;i++) {
+                    int x=cx+(i&15), y=cy+(i>>8), z=cz+(i>>4&15);
+                    var column=columns[z/step*axis+x/step];
+                    int offset=tile.previewOffset(column,x,z,1);
+                    if(offset!=0)moved++;
+                    BlockState state=null;
+                    for(int r=0;r<column.runs().size();r++) {
+                        var run=column.runs().get(r);
+                        if(y>=run.bottom()+(r==0?0:offset) && y<run.top()+offset)state=run.state();
+                    }
+                    for(var b:near)if(x>=b.minX() && x<b.maxX() && y>=b.minY() && y<b.maxY() && z>=b.minZ() && z<b.maxZ())state=b.state();
+                    raw[i]=state==null ? 15L<<56 : materials.map(state,column.biome());
+                    if(state!=null)count++;
+                }
+                section.getField("lvl0NonAirCount").setInt(nativeSection,count);
+                section.getMethod("setPosition",int.class,int.class,int.class).invoke(nativeSection,cx>>4,cy>>4,cz>>4);
+                reduce.invoke(null,nativeSection,engine);
+                mip.open(engine,15L<<56);
+                for(int level=3;level<=4;level++)for(int y=0;y<16>>level;y++)for(int z=0;z<16>>level;z++)for(int x=0;x<16>>level;x++) {
+                    long word=(long)get.invoke(nativeSection,level,x,y,z);
+                    var state=mip.state(word);
+                    if(state!=null && (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)))
+                        expected.put((short)((level-3)<<12 | cy+(y<<level)<<5 | cz+(z<<level)<<1 | cx+(x<<level)>>3),word);
+                }
+            }
+            var page=mip.open(engine,15L<<56).page(tile,0,0,0,0,0,0,128,128,128);
+            var actual=new HashMap<Short,Long>();
+            for(int i=0;i<page.positions().length;i++) {
+                // Snow on a crown has rules of its own.
+                if(!mip.state(page.values()[i]).is(Blocks.SNOW))actual.put(page.positions()[i],page.values()[i]);
+            }
+            assertTrue(expected.size()>100);
+            assertEquals(expected,actual,"grid "+step);
+            mip.close();
+        }
+        assertTrue(moved>10000,"the slope has to move the ground");
     }
 
     @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")

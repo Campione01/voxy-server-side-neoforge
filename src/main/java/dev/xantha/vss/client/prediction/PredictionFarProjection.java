@@ -1057,20 +1057,10 @@ final class PredictionFarProjection {
 
         private void reduce(PredictionVoxySource.Tile tile, int x, int y, int z, int firstEntry) {
             Arrays.fill(words,0,4096,air);
-            int stride=tile.step(), axis=tile.axis();
             // Include the supporting terrain in the native decision, even
             // though the caller owns the final terrain and liquid encoding.
-            int side = tile.slope()==null ? Math.min(16,stride) : 1;
-            for (int dz=0;dz<16;dz+=side) for (int dx=0;dx<16;dx+=side) {
-                var column=tile.columns()[((z+dz)/stride)*axis+(x+dx)/stride];
-                int offset=tile.previewOffset(column,tile.baseX()+x+dx,tile.baseZ()+z+dz,1);
-                int shift=0;
-                for (var run:column.runs()) {
-                    int low=Math.max(0,run.bottom()+shift-y), high=Math.min(16,run.top()+offset-y);
-                    shift=offset;
-                    if (low<high) fill(dx,low,dz,dx+side,high,dz+side,palette.map(run.state(),column.biome()));
-                }
-            }
+            ground(tile,x,y,z);
+            int stride=tile.step(), axis=tile.axis();
             var boxes=tile.boxes();
             for (int i=firstEntry;i>=0;i=next.getInt(i)) {
                 long entry=entries.getLong(i);
@@ -1101,6 +1091,66 @@ final class PredictionFarProjection {
                 COUNT.invokeExact(section,count);
                 REDUCE.invokeExact(section,mapper);
             } catch(Throwable t) { throw failure(t); }
+        }
+
+        // By a column's first x in the cube: the base of its slope, and the runs [from, end) that its blocks can show here.
+        private final int[] bases=new int[16], froms=new int[16], ends=new int[16];
+
+        /**
+         * A column is read once where all its blocks move alike, and on a slope each block reads only what can show.
+         * Rows stay in order: Voxy numbers a new material when it first meets it.
+         */
+        private void ground(PredictionVoxySource.Tile tile, int x, int y, int z) {
+            final int unmoved=PredictionPreviewGround.Surface.UNMOVED;
+            int stride=tile.step(), axis=tile.axis();
+            var slope=stride==1 ? null : tile.slope();
+            for (int dz=0;dz<16;dz++) {
+                int cz=(z+dz)/stride, back=Math.min(16,(cz+1)*stride-z);
+                boolean first=dz==0 || (z+dz)%stride==0;
+                for (int dx=0,right;dx<16;dx=right) {
+                    int cx=(x+dx)/stride;
+                    right=Math.min(16,(cx+1)*stride-x);
+                    var column=tile.columns()[cz*axis+cx];
+                    if (first) {
+                        int base=slope==null ? unmoved : slope.anchor(tile,column), low=0, high=0;
+                        if (base!=unmoved) {
+                            // Linear in x and in z, so the corners of this part of the cell hold the extremes.
+                            int a=slope.offset(x+dx,z+dz,base), b=slope.offset(x+right-1,z+dz,base);
+                            int c=slope.offset(x+dx,z+back-1,base), d=slope.offset(x+right-1,z+back-1,base);
+                            low=Math.min(Math.min(a,b),Math.min(c,d));
+                            high=Math.max(Math.max(a,b),Math.max(c,d));
+                        }
+                        bases[dx]=low==high ? unmoved : base;
+                        if (low==high) fillRuns(column,0,column.runs().size(),low,y,dx,dz,right,back);
+                        else limitRuns(column,low,high,y,dx);
+                    }
+                    if (bases[dx]!=unmoved) for (int u=dx;u<right;u++)
+                        fillRuns(column,froms[dx],ends[dx],slope.offset(x+u,z+dz,bases[dx]),y,u,dz,u+1,dz+1);
+                }
+            }
+        }
+
+        private void limitRuns(PredictionVoxySource.Column column, int low, int high, int y, int dx) {
+            var runs=column.runs();
+            int from=runs.size(), end=0;
+            for (int r=runs.size()-1;r>=0;r--) {
+                var run=runs.get(r);
+                if (run.bottom()+(r==0 ? 0 : low)-y>=16 || run.top()+high<=y) continue;
+                if (end==0) end=r+1;
+                from=r;
+            }
+            froms[dx]=from;
+            ends[dx]=end;
+        }
+
+        private void fillRuns(PredictionVoxySource.Column column, int from, int end, int offset, int y,
+                              int left, int front, int right, int back) {
+            var runs=column.runs();
+            for (int r=from;r<end;r++) {
+                var run=runs.get(r);
+                int low=Math.max(0,run.bottom()+(r==0 ? 0 : offset)-y), high=Math.min(16,run.top()+offset-y);
+                if (low<high) fill(left,low,front,right,high,back,palette.map(run.state(),column.biome()));
+            }
         }
 
         private void fill(int x,int y,int z,int right,int top,int back,long value) {
