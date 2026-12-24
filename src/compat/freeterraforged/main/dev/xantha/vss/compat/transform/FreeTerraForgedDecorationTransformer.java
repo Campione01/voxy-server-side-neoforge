@@ -76,6 +76,26 @@ public final class FreeTerraForgedDecorationTransformer {
                 hook.instructions.set(test, new MethodInsnNode(Opcodes.INVOKESTATIC, API, "generates", "(" + OBJECT + ")Z", false));
     }
 
+    /**
+     * Whether an adapted hook still tests its level for a class of the game that no prediction level has, and for nothing
+     * that takes prediction levels in: its lookup is adapted, but they never get there.
+     */
+    public static boolean passOverPredictions(List<MethodNode> hooks) {
+        for (var hook : hooks) {
+            boolean adapted = false, tested = false, open = false;
+            for (var instruction : hook.instructions) {
+                if (instruction instanceof MethodInsnNode call && call.owner.equals(API)) {
+                    if (call.name.equals("generates")) open = true;
+                    else adapted = true;
+                }
+                if (instruction instanceof TypeInsnNode test && test.getOpcode() == Opcodes.INSTANCEOF
+                        && test.desc.startsWith("net/minecraft/server/level/")) tested = true;
+            }
+            if (adapted && tested && !open) return true;
+        }
+        return false;
+    }
+
     /** Whether a hook itself asks its level for the server world, which a prediction level does not have. */
     public static boolean askServerWorld(List<MethodNode> hooks) {
         for (var hook : hooks) for (var instruction : hook.instructions)
