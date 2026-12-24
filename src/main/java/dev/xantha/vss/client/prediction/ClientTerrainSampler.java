@@ -584,6 +584,12 @@ public class ClientTerrainSampler implements AutoCloseable {
      */
     boolean decidesIce(int blockX, int blockZ) { return false; }
 
+    /**
+     * How deep the generator of this world lays its snow. Null, the answer here, where all of it is one layer. Compatibility
+     * mods answer for their generators. Cheap, always the same for one sampler, and any thread may ask.
+     */
+    PredictionSnowDepth snowDepth() { return null; }
+
     /** Null only for height-only sources without a biome context. Subclasses may supply their own source. */
     Holder<Biome> noiseBiome(int quartX, int quartY, int quartZ) {
         if (biomeCache != null) return biomeCache.get(quartX, quartY, quartZ);
@@ -855,6 +861,11 @@ public class ClientTerrainSampler implements AutoCloseable {
         }
         bedPatches.apply(samples, grid, baseX, baseZ, step);
         seaIce.apply(samples, grid, baseX, baseZ, step);
+    }
+
+    /** As finishWater, for the depth of the snow. Only the finest grid has any: a coarser voxel would stretch the layers with it. */
+    final void finishSnow(ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
+        PredictionSnowLayers.sample(this, samples, grid, baseX, baseZ, step);
     }
 
     int surfaceColorForLod(int x, int y, int z, boolean preview) {

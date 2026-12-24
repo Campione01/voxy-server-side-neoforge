@@ -31,10 +31,21 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
     }
     record Box(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, BlockState state) { }
+    /** snowLayers has a value of {@link PredictionSnowLayers} for each column of a display tile; null where all snow is one layer. */
     record Tile(PredictionTileKey key, int baseX, int baseZ, int span, int axis, int step,
                 Column[] columns, List<Box> features, long terrainBytes, boolean surfaceComplete, int cityFeatures,
                 PredictionVoxyFeatures featureIndex,boolean approximateDecorations,int decorationStep,int templateFeatures,
-                PredictionFarProjection.Levels levels) {
+                PredictionFarProjection.Levels levels,byte[] snowLayers) {
+        Tile(PredictionTileKey key,int baseX,int baseZ,int span,int axis,int step,Column[] columns,
+             List<Box> features,long terrainBytes,boolean surfaceComplete,int cityFeatures,PredictionVoxyFeatures featureIndex,
+             boolean approximateDecorations,int decorationStep,int templateFeatures,PredictionFarProjection.Levels levels) {
+            this(key,baseX,baseZ,span,axis,step,columns,features,terrainBytes,surfaceComplete,cityFeatures,
+                    featureIndex,approximateDecorations,decorationStep,templateFeatures,levels,null);
+        }
+        Tile withSnowLayers(byte[] layers) {
+            return layers==snowLayers ? this : new Tile(key,baseX,baseZ,span,axis,step,columns,features,terrainBytes,surfaceComplete,
+                    cityFeatures,featureIndex,approximateDecorations,decorationStep,templateFeatures,levels,layers);
+        }
         Tile(PredictionTileKey key,int baseX,int baseZ,int span,int axis,int step,Column[] columns,
              List<Box> features,long terrainBytes,boolean surfaceComplete,int cityFeatures,PredictionVoxyFeatures featureIndex,
              boolean approximateDecorations,int decorationStep,int templateFeatures) {
@@ -62,7 +73,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         long boxBytes() { return boxes().bytes() + (levels == null ? 0 : levels.boxBytes()); }
         long indexBytes() { return featureIndex.bytes() + (levels == null ? 0 : levels.indexBytes()); }
         int boxCount() { return features.size() + (levels == null ? 0 : levels.count()); }
-        public long bytes() {return Math.max(256L+columns.length*4L,terrainBytes)+boxBytes()+indexBytes();}
+        public long bytes() {return Math.max(256L+columns.length*4L,terrainBytes)+boxBytes()+indexBytes()+snowBytes();}
+        long snowBytes() {return snowLayers==null ? 0 : 16L+snowLayers.length;}
         Tile(PredictionTileKey key, int baseX, int baseZ, int span, int axis, int step,
              Column[] columns, List<Box> features, long terrainBytes) {
             this(key, baseX, baseZ, span, axis, step, columns, features, terrainBytes, false, 0);
@@ -250,10 +262,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     && approximateDecorations == previous.approximateDecorations
                     && surfaceComplete == previous.surfaceComplete && cityFeatures == previous.cityFeatures
                     && features.equals(previous.features) && Objects.equals(levels, previous.levels);
-            if (ground && plants) return previous;
+            if (ground && plants && Arrays.equals(snowLayers, previous.snowLayers)) return previous;
             return new Tile(key,baseX,baseZ,span,axis,step,ground ? previous.columns : columns,
                     plants ? previous.features : features,ground ? previous.terrainBytes : terrainBytes,
-                    surfaceComplete,cityFeatures,plants ? previous.featureIndex : featureIndex,approximateDecorations,decorationStep,templateFeatures,levels);
+                    surfaceComplete,cityFeatures,plants ? previous.featureIndex : featureIndex,approximateDecorations,decorationStep,templateFeatures,levels,snowLayers);
         }
 
         Tile withVegetation(PredictionVegetation.Tile plants, dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities) {
@@ -1239,26 +1251,28 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 && observed.span()==tile.span() && observed.axis()==tile.axis() && observed.step()==tile.step();
         boolean sameColumns=sameShape && Arrays.equals(observed.columns(),tile.columns());
         // The source columns can be identical while every rendered height changes.
-        boolean sameTerrain = sameColumns && Objects.equals(observed.slope(), tile.slope());
+        boolean sameSnow = sameShape && Arrays.equals(observed.snowLayers(), tile.snowLayers());
+        boolean sameTerrain = sameColumns && sameSnow && Objects.equals(observed.slope(), tile.slope());
         boolean sameLevels=sameShape && Objects.equals(observed.levels(), tile.levels());
         boolean sameFeatures=sameLevels && observed.decorationStep()==tile.decorationStep() && observed.templateFeatures()==tile.templateFeatures()
                 && observed.approximateDecorations()==tile.approximateDecorations()
                 && observed.surfaceComplete()==tile.surfaceComplete()
                 && observed.cityFeatures()==tile.cityFeatures() && observed.features().equals(tile.features());
-        boolean sameContent=sameColumns && sameFeatures;
-        Footprint affected=!sameColumns && sameFeatures ? changedTerrain(observed,tile) : Footprint.of(tile);
+        boolean sameContent=sameColumns && sameFeatures && sameSnow;
+        // The layers follow the ground and the plants, which rarely stay when they change: no narrower range for them.
+        Footprint affected=!sameColumns && sameFeatures && sameSnow ? changedTerrain(observed,tile) : Footprint.of(tile);
         PredictionTerrainChange terrainChange=null;
         // Stable grids do not change ownership. Compare run intervals before
         // composing any native sections, rather than invalidating solid ground
         // from the dimension floor for a one-block surface edit.
-        if(!sameColumns && sameFeatures && tile.slope()==null && sameFeatureBiomes(observed,tile)) {
+        if(!sameColumns && sameFeatures && sameSnow && tile.slope()==null && sameFeatureBiomes(observed,tile)) {
             terrainChange=new PredictionTerrainChange();
             for(int i=0;i<tile.columns().length;i++)terrainChange.compare(observed.columns()[i],tile.columns()[i]);
         }
         int[] featureChanges=null;
         // Stable vegetation ownership permits a local update. Completion, first
         // coverage and city/vegetation ownership transitions still cover the tile.
-        if(sameColumns && sameLevels && !sameFeatures && observed.surfaceComplete()==tile.surfaceComplete()
+        if(sameColumns && sameSnow && sameLevels && !sameFeatures && observed.surfaceComplete()==tile.surfaceComplete()
                 && observed.approximateDecorations()==tile.approximateDecorations() && observed.decorationStep()==tile.decorationStep()
                 && observed.templateFeatures()==tile.templateFeatures()
                 && observed.cityFeatures()==tile.cityFeatures() && observed.hasVegetation()==tile.hasVegetation()) {
@@ -1268,9 +1282,9 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         }
         // Preserve reduced-column identities when only decoration/completion changed.
         if(sameColumns && observed.columns()!=tile.columns())tile=new Tile(tile.key(),tile.baseX(),tile.baseZ(),tile.span(),
-                tile.axis(),tile.step(),observed.columns(),tile.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),tile.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels());
+                tile.axis(),tile.step(),observed.columns(),tile.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),tile.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels(),tile.snowLayers());
         if(sameFeatures && observed.features()!=tile.features())tile=new Tile(tile.key(),tile.baseX(),tile.baseZ(),tile.span(),
-                tile.axis(),tile.step(),tile.columns(),observed.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),observed.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels());
+                tile.axis(),tile.step(),tile.columns(),observed.features(),tile.terrainBytes,tile.surfaceComplete(),tile.cityFeatures(),observed.featureIndex(),tile.approximateDecorations(),tile.decorationStep(),tile.templateFeatures(),tile.levels(),tile.snowLayers());
         Extent prepared = sameContent ? before : extent(tile, observed, before);
         int[] height;ChangeInput input;boolean rangeReduced;
         synchronized(this) {
@@ -2277,6 +2291,9 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 for(int cz=firstZ;cz<=lastZ;cz++) for(int cx=firstX;cx<=lastX;cx++) {
                 Column column = tile.columns()[cz * tile.axis() + cx];
                 int shift = tile.previewOffset(column, bx + x * step, bz + z * step, step);
+                // A coarser voxel would stretch the layers with it, so all of its snow keeps to one.
+                var laid = step == 1 ? tile.snowLayers() : null;
+                byte layers = laid == null ? PredictionSnowLayers.AS_DRAWN : laid[cz * tile.axis() + cx];
                 // X is contiguous in volumes and Y/Z faces (X faces have only one X).
                 // A shared source column can still have a different height on a finer mesh.
                 if(firstX==lastX && firstZ==lastZ && endX<x1) {
@@ -2287,6 +2304,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         int left=bx+endX*step-tile.baseX();
                         int next=Math.floorDiv(left,tile.step());
                         if(next<0 || next>=tile.axis() || tile.columns()[row+next]!=identity
+                                || laid!=null && laid[row+next]!=layers
                                 || left+step-1 >= (next+1)*tile.step()
                                 || sloped && tile.previewOffset(column,bx+endX*step,bz+z*step,step)!=shift) break;
                         endX++;
@@ -2315,6 +2333,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     boolean wet=lighting==null && water(run) && (value & SKY_MASK)!=0;
                     if(!wet && cap>run.top()) surface=underwaterSky(surface,cap-run.top());
                     byte opacity = lighting == null ? 0 : lighting.opacity(run.state());
+                    if (layers != PredictionSnowLayers.AS_DRAWN && top == endY) {
+                        // Only the uppermost block of a run can change: the layer itself, or the ground right below it.
+                        BlockState shown = PredictionSnowLayers.shown(run.state(), run.top() - 1, column, layers);
+                        if (shown.isAir()) top--;
+                        else if (shown != run.state()) {
+                            int index = outputIndex(width,face,x,--top,z);
+                            Arrays.fill(result,index,index+(endX-x),scratch.materials.map(shown,column.biome()));
+                            if (lighting != null) Arrays.fill(lighting.opacity,index,index+(endX-x),lighting.opacity(shown));
+                        }
+                    }
                     int index = outputIndex(width,face,x,bottom,z);
                     for (int y = bottom; y < top; y++, index += layerStride) {
                         long cell = y==surfaceY ? surface : value;
@@ -2425,6 +2453,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int surfaceY=Math.floorDiv(ey-1-by,step);
             long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,state,ey,step);
             byte opacity = lighting == null ? 0 : lighting.opacity(state);
+            boolean snowy = step == 1 && PredictionSnowLayers.changes(state);
             for(int z=minZ;z<maxZ;z++) for(int x=minX;x<maxX;x++) {
                 int columnIndex=(z-z0)*(x1-x0)+x-x0;
                 Tile selectedOwner=selectedOwners[columnIndex];
@@ -2477,14 +2506,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         }
                         continue;
                     }
-                    long cell=y==surfaceY ? surface : value;
+                    BlockState shown=snowy ? PredictionSnowLayers.shown(state,owners[columnIndex],bx+x,by+y,bz+z) : state;
+                    if(shown.isAir() && !state.isAir())continue;
+                    long cell=shown!=state ? cachedMapper.map(shown,biome) : y==surfaceY ? surface : value;
                     // Placement replaces the material, not the water column's light.
                     if(lighting==null && (result[index]&SKY_MASK)<(cell&SKY_MASK))
                         cell=(cell&~SKY_MASK)|(result[index]&SKY_MASK);
                     result[index]=cell;
-                    if(trace!=null){trace.winner(columnIndex,y,tile);trace.write(columnIndex,y,state,cell);}
+                    if(trace!=null){trace.winner(columnIndex,y,tile);trace.write(columnIndex,y,shown,cell);}
                     if(step>1)scratch.authored.set(index);
-                    if(lighting!=null) lighting.opacity[index]=opacity;
+                    if(lighting!=null) lighting.opacity[index]=shown!=state ? lighting.opacity(shown) : opacity;
                 }
             }
         }

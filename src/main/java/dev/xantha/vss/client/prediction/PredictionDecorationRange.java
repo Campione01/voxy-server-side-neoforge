@@ -105,6 +105,6 @@ record PredictionDecorationRange(boolean enabled, int radius, int centerX, int c
         var columns = PredictionSnowCover.afterClip(tile, kept, cities + templates);
         return new PredictionVoxySource.Tile(tile.key(), tile.baseX(), tile.baseZ(), tile.span(), tile.axis(), tile.step(),
                 columns, kept, tile.terrainBytes(), outside || tile.surfaceComplete(), cities,
-                null, !outside && tile.approximateDecorations(), tile.decorationStep(), templates, levels);
+                null, !outside && tile.approximateDecorations(), tile.decorationStep(), templates, levels, tile.snowLayers());
     }
 }

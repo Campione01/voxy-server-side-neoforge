@@ -220,7 +220,7 @@ final class PredictionSnowCover {
         var display = columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
                 raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels());
-        display = crownSnow(display, sampler, samples, columnBiomes);
+        display = PredictionSnowLayers.lay(crownSnow(display, sampler, samples, columnBiomes), samples, sampler);
         check();
         return PredictionSnowDiagnostics.display(raw, display, sampler, samples);
     }

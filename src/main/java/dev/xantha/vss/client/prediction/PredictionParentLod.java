@@ -181,7 +181,7 @@ final class PredictionParentLod {
         var s = selected;
         return new ClientColumnSample(s.surfaceY(), s.fluidY(), s.biomeIndex(), s.topBlockIndex(), s.structureIndex(),
                 s.treeKind(), s.treeDensity(), s.treeHeight(), s.fluid(),
-                (s.flags() & ~ClientColumnSample.FLAG_CAPTURED) | ClientColumnSample.FLAG_PARENT_LOD,
+                (s.flags() & ~(ClientColumnSample.FLAG_CAPTURED | ClientColumnSample.SNOW_DEPTH_MASK)) | ClientColumnSample.FLAG_PARENT_LOD,
                 s.groundFeatureKind(), s.underBlockIndex(), s.deepBlockIndex(), s.surfaceBottom(),
                 s.lowerTop(), s.lowerBottom(), s.spanFloor(), s.volume());
     }

@@ -10,6 +10,7 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BooleanProperty;
 
@@ -85,6 +86,7 @@ final class ClientCaptureExtractor {
         int underBlock = predicted.underBlockIndex();
         int deepBlock = predicted.deepBlockIndex();
         int groundFeature = 0;
+        int snowLayers = 1;
         boolean fluidFound = false;
 
         for (int y = maxY; y >= minY; y--) {
@@ -120,6 +122,7 @@ final class ClientCaptureExtractor {
                 BlockState above = access.state(x, y + 1, z);
                 if (above != null && above.is(Blocks.SNOW)) {
                     flags |= ClientColumnSample.FLAG_SNOW;
+                    snowLayers = above.getValue(SnowLayerBlock.LAYERS);
                 }
                 if (!fluidFound) {
                     fluidY = topY;
@@ -170,6 +173,8 @@ final class ClientCaptureExtractor {
                 lowerTop,
                 lowerBottom,
                 spanFloor);
+        // Without a generator that lays snow in several layers, all snow of the view stays one layer deep.
+        if (captured.snow() && sampler.decorationContext().snowDepth() != null) captured = captured.withSnowDepth(snowLayers);
         captured = PredictionWallEvidence.inspectCaptured(captured, minY, y -> {
             BlockState state = access.state(x, y, z);
             // Material selection is narrower than occupancy. Ores, mod blocks

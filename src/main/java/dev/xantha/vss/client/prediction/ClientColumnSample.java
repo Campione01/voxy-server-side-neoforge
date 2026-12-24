@@ -50,6 +50,13 @@ public record ClientColumnSample(
     public static final int FLAG_DISPLAY = 1 << 26;
     /** Basic coverage has not executed runtime surface hooks, even at the final grid resolution. */
     public static final int FLAG_SURFACE_PENDING = 1 << 16;
+    // Bits 3 to 8 tell how deep the generator lays snow here if any lies. Older records have none of them: one layer.
+    private static final int SNOW_LAYERS_SHIFT = 3;
+    static final int FLAG_SNOW_SLIDES = 1 << 6;
+    static final int FLAG_SNOW_DEPTH_KNOWN = 1 << 7;
+    static final int FLAG_SNOW_OTHER_GROUND = 1 << 8;
+    /** Leave these bits out when all flags of two columns are compared: they change neither the shape nor the ground. */
+    static final int SNOW_DEPTH_MASK = 7 << SNOW_LAYERS_SHIFT | FLAG_SNOW_SLIDES | FLAG_SNOW_DEPTH_KNOWN | FLAG_SNOW_OTHER_GROUND;
     // Snow verification uses bits 15 and 17. Exterior profile spacing uses bits 21-22.
     /** Session-local server preview. Never resume it as a retained or persisted point. */
     static final int FLAG_TERRAIN_HINT = 1 << 14;
@@ -80,7 +87,7 @@ public record ClientColumnSample(
     boolean cityGround() {
         // Older summaries did not carry a provenance bit. Their dry-fluid sentinel
         // distinguishes them from native dry columns (fluidY == surfaceY).
-        return (flags & FLAG_CITY_GROUND) != 0 || flags == FLAG_SURFACE_ONLY
+        return (flags & FLAG_CITY_GROUND) != 0 || (flags & ~SNOW_DEPTH_MASK) == FLAG_SURFACE_ONLY
                 && fluid == 0 && fluidY == NO_SPAN && surfaceBottom == NO_SPAN
                 && lowerTop == NO_SPAN && lowerBottom == NO_SPAN && spanFloor == NO_SPAN
                 && treeKind == 0 && treeDensity == 0 && treeHeight == 0
@@ -124,4 +131,29 @@ public record ClientColumnSample(
     public boolean ice() {
         return (flags & FLAG_ICE) != 0;
     }
+
+    /** Snow layers, 1 to 8, wherever snow lies on this column. A predicted column has them as in open snow. */
+    int snowLayers() { return ((flags & 7 << SNOW_LAYERS_SHIFT) >> SNOW_LAYERS_SHIFT) + 1; }
+
+    /** Whether the generator takes the snow of this column away again. */
+    boolean snowSlides() { return (flags & FLAG_SNOW_SLIDES) != 0; }
+
+    /** Whether the generator has been asked, so that one layer is its answer. */
+    boolean snowDepthKnown() { return (flags & FLAG_SNOW_DEPTH_KNOWN) != 0; }
+
+    /** Whether the ground is not the terrain that the generator lays deep snow on, so that the snow around runs out towards it. */
+    boolean snowOnOtherGround() { return (flags & FLAG_SNOW_OTHER_GROUND) != 0; }
+
+    /** @param answer as {@link PredictionSnowDepth#openLayers} returns it */
+    ClientColumnSample withSnowDepth(int answer) {
+        int depth = switch (answer) {
+            case PredictionSnowDepth.SLIDES_OFF -> FLAG_SNOW_SLIDES;
+            case PredictionSnowDepth.OTHER_GROUND -> FLAG_SNOW_OTHER_GROUND;
+            case 1, 2, 3, 4, 5, 6, 7, 8 -> answer - 1 << SNOW_LAYERS_SHIFT;
+            default -> throw new IllegalArgumentException("snow layers " + answer);
+        };
+        return withFlags(flags & ~SNOW_DEPTH_MASK | FLAG_SNOW_DEPTH_KNOWN | depth);
+    }
+
+    ClientColumnSample withoutSnowDepth() { return withFlags(flags & ~SNOW_DEPTH_MASK); }
 }
