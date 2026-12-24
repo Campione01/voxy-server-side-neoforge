@@ -350,6 +350,28 @@ class LodRequestManagerDeferredProgressTest {
                 java.util.Arrays.copyOf(f.positions, 6));
     }
 
+    @Test
+    void twoNeighboursThatKeepFailingDoNotKeepTheSlotFromTheirRing() throws Exception {
+        Fixture f = new Fixture();
+        List<Long> ring = ring(32, 1);
+        List<Long> queued = List.of(ring.get(0), ring.get(1), ring.get(10), ring.get(20));
+        assertEquals(1, distance(queued.get(0), queued.get(1)));
+        for (long packed : queued) {
+            f.queue.defer(packed);
+            f.misses.add(packed);
+        }
+        List<Long> started = new ArrayList<>();
+        for (int hour = 1; hour <= 4; hour++) {
+            assertEquals(1, f.drain(window(1, 95), 96));
+            assertTrue(f.allowGeneration[0]);
+            started.add(f.positions[0]);
+            f.manager.onColumnNotGenerated(f.tracker.requestIdFor(f.positions[0]));
+            f.now = System.nanoTime() + hour * 3_600_000_000_000L; // Its backoff is over long before the next one fails.
+            assertEquals(0, f.drain(window(0, 95), 96));
+        }
+        assertEquals(queued, started);
+    }
+
     private static List<Long> ring(int ring, int step) {
         List<Long> columns = new ArrayList<>();
         for (int i = ChebyshevRingOffsets.firstIndexForRing(ring); i < ChebyshevRingOffsets.firstIndexForRing(ring + 1); i += step) {

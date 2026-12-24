@@ -117,6 +117,8 @@ final class DeferredColumnQueue implements Iterable<Long> {
     }
 
     private void offer(long packed, boolean priority) {
+        // It failed, or has changed since. Two neighbours that keep failing would pass a single slot to each other.
+        if (packed == generated) generated = NOWHERE;
         Entry entry = columns.get(packed);
         if (entry == null) {
             if (active.size() >= maxColumns && !makeRoom(packed, priority)) return;
