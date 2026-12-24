@@ -161,7 +161,10 @@ final class PredictionDiskCache implements AutoCloseable {
         final int version;
         final Encoder encoder;
         final long bytes;
+        /** What it may replace; can rank above its content. */
         int quality;
+        /** What a later read of the record finds, where that differs from {@link #quality}; else 0. */
+        int storedQuality;
         VoxelIdentity namespace;
         final CompletableFuture<Boolean> result = new CompletableFuture<>();
         PendingWrite(Lease lease, int version, Encoder encoder, long bytes) {
@@ -439,8 +442,10 @@ final class PredictionDiskCache implements AutoCloseable {
                     ? PredictionSurfaceRefinement.checkpointColumns(gridColumns) * stages : 0;
             var result = defer(lease, bytes, quality, stride, checkpointAdvance, () -> {
                 var snapshot = PredictionVoxelCache.Data.snapshot(tile);
-                return new PendingWrite(retain(lease),PredictionVoxelCache.VERSION,
+                var write = new PendingWrite(retain(lease),PredictionVoxelCache.VERSION,
                         output -> PredictionVoxelCache.writeAndDigest(output,snapshot,settings,identity,templateIdentity,this,tile.data()),bytes);
+                write.storedQuality = PredictionVoxelCache.quality(snapshot);
+                return write;
             });
             var stamp=new VoxelWrite(namespace,digest,tile,voxels,result);
             synchronized(shared) {
@@ -997,8 +1002,11 @@ final class PredictionDiskCache implements AutoCloseable {
             if (temporary != null) committed = commit(write.lease, temporary);
             if (committed && write.quality > 0) {
                 synchronized (shared) {
-                    if (write.lease.valid() && Objects.equals(write.namespace, voxelWriteIdentities.get(key)))
-                        rememberWriteColumns(key, write.quality);
+                    if (write.lease.valid() && Objects.equals(write.namespace, voxelWriteIdentities.get(key))) {
+                        // The record it replaced no longer counts.
+                        if (write.storedQuality > 0) terrainWriteColumns.remove(key);
+                        rememberWriteColumns(key, write.storedQuality > 0 ? write.storedQuality : write.quality);
+                    }
                 }
             }
         } catch (IOException | RuntimeException failure) { error(failure); }

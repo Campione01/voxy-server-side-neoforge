@@ -264,6 +264,11 @@ class PredictionTemplateRecordTest {
                 assertEquals(height, read.heights()[0]);
                 assertEquals(height == 64, read.voxels().surfaceComplete());
             }
+            // The record is a preview now, and other ground with plants of its own ranks no lower.
+            var tile = finished(56, false);
+            tile.data().voxyTile = PredictionFarDecorations.asPreview(tile.data().voxyTile);
+            assertTrue(disk.writeVoxelsLater(lease, PredictionVoxelCache.persistable(tile, FULL), 3, id).get(10, TimeUnit.SECONDS));
+            assertEquals(56, disk.readVoxels(lease, key, 3, id).heights()[0]);
         }
     }
 
