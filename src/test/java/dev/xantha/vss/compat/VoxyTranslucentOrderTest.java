@@ -99,7 +99,20 @@ class VoxyTranslucentOrderTest {
             var mesh = voxy.mesh(offsets(9, 11), roof, ice, iceSide, post, iceBelow, water, nextIce, waterSide, sunken, high, low);
             VoxyTranslucentOrder.sort(mesh);
             // The other buckets keep their order.
-            assertArrayEquals(new long[]{sunken, waterSide, water, iceSide, iceBelow, ice, nextIce, post, roof, high, low}, faces(mesh));
+            assertArrayEquals(new long[]{sunken, waterSide, water, iceBelow, iceSide, nextIce, ice, post, roof, high, low}, faces(mesh));
+        }
+    }
+
+    /** Voxy meshes the liquid of a cell after the block that holds it. */
+    @Test void theWaterInACellIsDrawnBeforeTheIceOfTheCell() throws Exception {
+        try (var voxy = new Voxy("", "")) {
+            long ice = face(UP, 0, 15, 0, 16, 16, ICE), iceSide = face(NORTH, 0, 15, 0, 16, 1, ICE);
+            long water = face(UP, 0, 15, 0, 16, 16, WATER), waterSide = face(NORTH, 0, 15, 0, 16, 1, WATER);
+            for (boolean sides : new boolean[]{false, true}) {
+                var mesh = sides ? voxy.mesh(offsets(4, 4), ice, iceSide, water, waterSide) : voxy.mesh(offsets(2, 2), ice, water);
+                VoxyTranslucentOrder.sort(mesh);
+                assertArrayEquals(sides ? new long[]{waterSide, iceSide, water, ice} : new long[]{water, ice}, faces(mesh));
+            }
         }
     }
 

@@ -36,6 +36,8 @@ final class PredictionVoxyMaterials implements VoxyPredictionBridge.Mapper {
         size = 0; mapper = null; hasLast = false; lastState = null; lastBiome = null;
     }
 
+    @Override public int icedWaterBlock() { return mapper.icedWaterBlock(); }
+
     public long map(BlockState state, String biome) {
         if (hasLast && state == lastState && Objects.equals(biome, lastBiome)) return lastValue;
         int slot = hash(state, biome) & (table.length - 1);

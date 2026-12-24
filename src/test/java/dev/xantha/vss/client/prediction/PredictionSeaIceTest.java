@@ -222,16 +222,81 @@ class PredictionSeaIceTest {
     private static final VoxyPredictionBridge.Mapper MAPPER = (state, biome) ->
             state.is(Blocks.WATER) ? 2L << 27 : state.is(Blocks.ICE) ? 3L << 27 : 1L << 27;
 
-    private static Tile sea(int axis, int step, boolean ice) {
+    /** A Voxy with a block for ice and the water under it in one cell. */
+    private static final int ICED_WATER = 4;
+    private static final VoxyPredictionBridge.Mapper ICED_WATER_MAPPER = new VoxyPredictionBridge.Mapper() {
+        @Override public long map(BlockState state, String biome) { return MAPPER.map(state, biome); }
+        @Override public int icedWaterBlock() { return ICED_WATER; }
+    };
+
+    private static Tile sea(int axis, int step, boolean ice) { return sea(axis, step, ice, SEA); }
+
+    private static Tile sea(int axis, int step, boolean ice, int level) {
         var bed = new Run(-64, BED, Blocks.STONE.defaultBlockState());
-        var water = new Run(BED, SEA, Blocks.WATER.defaultBlockState());
+        var water = new Run(BED, level, Blocks.WATER.defaultBlockState());
         var columns = new Column[axis * axis];
-        Arrays.fill(columns, new Column(ice ? List.of(bed, water, new Run(SEA - 1, SEA, Blocks.ICE.defaultBlockState())) : List.of(bed, water),
+        Arrays.fill(columns, new Column(ice ? List.of(bed, water, new Run(level - 1, level, Blocks.ICE.defaultBlockState())) : List.of(bed, water),
                 "minecraft:ocean"));
         return new Tile(new PredictionTileKey(Level.OVERWORLD, 0, 0, 3), 0, 0, axis * step, axis, step, columns, List.of(), 1024);
     }
 
-    /** Voxy reduces a frozen sea of real chunks to ice at two blocks and to water from four blocks on. */
+    /** Below and beside the ice nothing differs from the open sea. */
+    @Test void theIceKeepsItsWaterAtEverySize() {
+        for (int spacing : new int[]{1, 4, 16}) try (var frozen = new PredictionVoxySource(); var open = new PredictionVoxySource()) {
+            frozen.put(sea(64 / spacing, spacing, true));
+            open.put(sea(64 / spacing, spacing, false));
+            for (int lod = 0; lod <= 4; lod++) {
+                int top = SEA - 1 >> lod, layer = (top & 31) << 10;
+                String where = "spacing " + spacing + " lod " + lod;
+                long pos = VoxyPredictionBridge.position(lod, 0, top >> 5, 0);
+                long[] cells = frozen.section(pos, ICED_WATER_MAPPER), water = open.section(pos, ICED_WATER_MAPPER);
+                long lightAndBiome = water[layer] & ~((1L << 47) - 1);
+                assertEquals(lightAndBiome | (lod < 2 ? 3L << 27 : (long) ICED_WATER << 27 | 16), cells[layer], where);
+                if (lod < 2) continue;
+                water[layer] = cells[layer];
+                assertEquals(water[layer - (32 << 5)], cells[layer - (32 << 5)], where);
+                for (int face = 0; face < 6; face++) {
+                    boolean seen = Arrays.stream(frozen.face(pos, ICED_WATER_MAPPER, face)).anyMatch(cell -> cell == cells[layer]);
+                    // The tile covers the planes at x = 0 and z = 0; the ones across lie beyond it, the level ones above or below.
+                    assertEquals(face == 0 || face == 4, seen, where + " face " + face);
+                }
+            }
+        }
+    }
+
+    /** A cell on the shore holds columns of both, and shows whichever is chosen for it, but never ice without water. */
+    @Test void aFrozenShoreHasNoBareIce() {
+        try (var source = new PredictionVoxySource()) {
+            var frozen = sea(64, 1, true);
+            var columns = frozen.columns().clone();
+            var rock = new Column(List.of(new Run(-64, SEA, Blocks.STONE.defaultBlockState())), "minecraft:ocean");
+            for (int i = 0; i < columns.length; i++) if ((i % 64 * 5 + i / 64 * 3) % 7 < 3) columns[i] = rock;
+            source.put(new Tile(frozen.key(), 0, 0, 64, 64, 1, columns, List.of(), 1024));
+            for (int lod = 2; lod <= 4; lod++) {
+                int layer = (SEA - 1 >> lod) << 10, across = 64 >> lod;
+                var shown = new int[5];
+                long[] iced = source.section(VoxyPredictionBridge.position(lod, 0, 0, 0), ICED_WATER_MAPPER);
+                for (int z = 0; z < across; z++) for (int x = 0; x < across; x++) shown[(int) (iced[layer + z * 32 + x] >>> 27)]++;
+                assertEquals(across * across, shown[1] + shown[ICED_WATER], "lod " + lod + " " + Arrays.toString(shown));
+                assertTrue(shown[ICED_WATER] > 0, "lod " + lod);
+            }
+        }
+    }
+
+    /** As in Voxy: such a sheet shares no cell with its water before it is lost. */
+    @Test void iceAtTheBottomOfItsCellShowsTheWaterBelow() {
+        int level = 65;
+        try (var frozen = new PredictionVoxySource(); var open = new PredictionVoxySource()) {
+            frozen.put(sea(16, 4, true, level));
+            open.put(sea(16, 4, false, level));
+            for (int lod = 2; lod <= 4; lod++) {
+                long pos = VoxyPredictionBridge.position(lod, 0, level - 1 >> lod + 5, 0);
+                assertArrayEquals(open.section(pos, MAPPER), frozen.section(pos, ICED_WATER_MAPPER), "lod " + lod);
+            }
+        }
+    }
+
+    /** A Voxy without a block for both reduces a frozen sea of real chunks to ice at two blocks and to water from four blocks on. */
     @Test void coarseCellsShowTheWaterUnderTheIce() {
         for (int spacing : new int[]{1, 4, 16}) try (var frozen = new PredictionVoxySource(); var open = new PredictionVoxySource()) {
             frozen.put(sea(64 / spacing, spacing, true));

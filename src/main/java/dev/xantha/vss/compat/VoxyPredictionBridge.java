@@ -18,6 +18,8 @@ public final class VoxyPredictionBridge {
         long map(BlockState state, String biome);
         /** Only the live engine owns the block and biome IDs used by its mip API. */
         default Object nativeMapper() { return null; }
+        /** Voxy's block id for a cell that holds ice and the water under it, or 0 if this Voxy has none. */
+        default int icedWaterBlock() { return 0; }
         default boolean hasSkyLight() { return true; }
         /** A closed renderer must not regain ownership of a source's mapped cache. */
         default boolean isOpen() { return true; }
@@ -1345,6 +1347,11 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
                 Map.entry("traversalCapacity", ctx == null || ctx.capacity == null ? Map.of() : ctx.capacity.snapshot()));
     }
 
+    private static Method icedWaterMethod(Class<?> mapper) {
+        try { return mapper.getMethod("getIcedWaterId"); }
+        catch (NoSuchMethodException olderVoxy) { return null; }
+    }
+
     private static final class Context implements Mapper, RealColumn {
         final VoxyMeshAudit audit = new VoxyMeshAudit();
         final VoxyNodeWarnings nodeWarnings = new VoxyNodeWarnings();
@@ -1372,6 +1379,9 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
         final VoxyRenderAccess.Sections voxels;
         final Method children, create, acquire, release, setChildren, acquireReal, worldEvent, blockId, biomeId;
         final Method refAcquire, refRelease;
+        /** Null for a Voxy without such cells. */
+        final Method icedWaterId;
+        private volatile int icedWaterBlock;
         final VoxyRenderAccess.Distance setDistance;
         final Object config;
         final java.lang.reflect.Field configDistance;
@@ -1405,6 +1415,7 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
             mapper = engine.getClass().getMethod("getMapper").invoke(engine);
             blockId = mapper.getClass().getMethod("getIdForBlockState", BlockState.class);
             biomeId = mapper.getClass().getMethod("getIdForBiome", net.minecraft.core.Holder.class);
+            icedWaterId = icedWaterMethod(mapper.getClass());
             refAcquire = engine.getClass().getMethod("acquireRef"); refRelease = engine.getClass().getMethod("releaseRef");
             setDistance = VoxyRenderAccess.Distance.bind(Class.forName("me.cortex.voxy.client.core.VoxyRenderSystem"));
             Class<?> configType = Class.forName("me.cortex.voxy.client.config.VoxyConfig");
@@ -1437,6 +1448,12 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
         }
         public boolean isOpen() { return !closed && source != null; }
         @Override public Object nativeMapper() { return mapper; }
+        /** Voxy adds the id to the world's list when it is first asked for, so a world without frozen water never gets one. */
+        @Override public int icedWaterBlock() {
+            int block = icedWaterBlock;
+            if (block == 0 && icedWaterId != null) icedWaterBlock = block = number(icedWaterId);
+            return block;
+        }
         public boolean hasSkyLight() { return skyLight != 0; }
         public long map(BlockState state, String biome) {
             if (state == null || state.isAir()) return (long) skyLight << 56;
@@ -1544,8 +1561,8 @@ Map.entry("emptyWithdrawals", emptyWithdrawals.sum()),
             synchronized (cachedSections) { retired = new ArrayList<>(cachedSections.values()); cachedSections.clear(); }
             retired.forEach(this::releaseCached);
         }
-        private int number(Method method, Object value) {
-            try { return ((Number) method.invoke(mapper, value)).intValue(); }
+        private int number(Method method, Object... values) {
+            try { return ((Number) method.invoke(mapper, values)).intValue(); }
             catch (ReflectiveOperationException failure) { throw new IllegalStateException("Voxy mapper call", failure); }
         }
         void flushUpdates() {

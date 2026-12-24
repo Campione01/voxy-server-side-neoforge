@@ -1586,14 +1586,18 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         return Math.min(Math.floorDiv(waterCap(runs, index) - 1, step), -Math.floorDiv(-run.bottom(), step));
     }
 
-    // Voxy's own reduction keeps a sheet of ice for one level only. From this cell size on a real frozen sea is drawn
-    // as the water under it, where a predicted sheet would grow into ice as thick as the cell.
+    // Voxy's own reduction loses a sheet of ice that is still alone in its cell at this size, and shows the water below it.
+    // One that shares a smaller cell with its water stays ice with water in it at every size.
     private static final int OPEN_ICE_STEP_BLOCKS = 4;
-    /** Whether a cell of this size shows the water under this run instead of the run, a sheet of ice on that water. */
-    static boolean iceShowsWater(List<Run> runs, int index, int step) {
-        if (step < OPEN_ICE_STEP_BLOCKS || index == 0 || !runs.get(index).state().is(Blocks.ICE)) return false;
+    private static final int AS_IT_IS = 0, OPEN_WATER = -1;
+    /** What a cell of this size shows of this run: a block of Voxy's for ice with water in the same cell, or one of the above. */
+    static int iceOnWater(List<Run> runs, int index, int step, VoxyPredictionBridge.Mapper mapper) {
+        if (step == 1 || index == 0 || !runs.get(index).state().is(Blocks.ICE)) return AS_IT_IS;
         Run under = runs.get(index - 1);
-        return water(under) && under.top() >= runs.get(index).bottom();
+        int bottom = runs.get(index).bottom();
+        if (!water(under) || under.top() < bottom) return AS_IT_IS;
+        int iced = Math.floorMod(bottom, Math.min(step, OPEN_ICE_STEP_BLOCKS)) == 0 ? 0 : mapper.icedWaterBlock();
+        return iced != 0 ? iced : step < OPEN_ICE_STEP_BLOCKS ? AS_IT_IS : OPEN_WATER;
     }
 
     private static long underwaterSky(long value, int depth) {
@@ -1646,12 +1650,14 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 var runs=column.runs();
                 for(int i=runs.size()-1;i>=0;i--) {
                     var run=runs.get(i);
-                    if (iceShowsWater(runs, i, step)) run = new Run(run.bottom(), run.top(), runs.get(i - 1).state());
+                    int iced = iceOnWater(runs, i, step, materials);
+                    if (iced == OPEN_WATER) run = new Run(run.bottom(), run.top(), runs.get(i - 1).state());
                     int bottom = Math.floorDiv(run.bottom() + bottomBias, step);
                     int top = -Math.floorDiv(sampleOffset - run.top(), step);
                     if (sampleOffset == 0 && step > 1 && water(run)) bottom = waterBottom(runs, i, step, bottom);
                     if (coverage.covers(bottom,top)) continue;
                     long value=dev.xantha.vss.compat.VoxyFluidSurface.body(materials.map(run.state(),column.biome()),run.state(),step);
+                    if (iced > 0) value = dev.xantha.vss.compat.VoxyFluidSurface.iced(value, iced);
                     long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
                     int cap=waterCap(runs,i);
                     if (water(run) && (value & SKY_MASK)!=0) {
@@ -2314,7 +2320,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 for (int r = 0; r < column.runs().size(); r++) {
                     Run run = column.runs().get(r);
                     int material = r;
-                    if (iceShowsWater(column.runs(), r, step)) run = new Run(run.bottom(), run.top(), column.runs().get(material = r - 1).state());
+                    int iced = iceOnWater(column.runs(), r, step, scratch.materials);
+                    if (iced == OPEN_WATER) run = new Run(run.bottom(), run.top(), column.runs().get(material = r - 1).state());
                     int first = Math.floorDiv(run.bottom() + (r == 0 ? 0 : shift) + bottomBias, step);
                     if (sampleOffset == 0 && step > 1 && water(run)) first = waterBottom(column.runs(), r, step, first);
                     // Keep the whole column's top even when this face or section clips it.
@@ -2327,6 +2334,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     // Columns outside this section or face need no material mapping.
                     if (materialOffset < 0) materialOffset=scratch.mapColumn(column);
                     long value = dev.xantha.vss.compat.VoxyFluidSurface.body(scratch.mappedRuns[materialOffset+material],run.state(),step);
+                    if (iced > 0) value = dev.xantha.vss.compat.VoxyFluidSurface.iced(value, iced);
                     int surfaceY=endY-1;
                     long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
                     int cap=lighting==null ? waterCap(column.runs(),r) : run.top();
@@ -2576,7 +2584,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 state = run.state();
                 biome = column.biome();
             }
-            if (state.isAir() || !state.getFluidState().isEmpty()) continue;
+            int iced = useProbe || !state.is(Blocks.ICE) ? AS_IT_IS : iceOnWater(column.runs(), column.runs().indexOf(run), step, cachedMapper);
+            if (state.isAir() || !state.getFluidState().isEmpty() || iced == OPEN_WATER) continue;
             if (nativeCap && useProbe) {
                 var hit = scratch.canopy.get(index);
                 boolean own = hit != null && (state == hit.state && hit.nativeState
@@ -2588,6 +2597,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 scratch.nativeTargets.set(index);
             }
             long cell = cachedMapper.map(state, biome);
+            if (iced > 0) cell = dev.xantha.vss.compat.VoxyFluidSurface.iced(cell, iced);
             if (lighting == null && (result[index] & SKY_MASK) < (cell & SKY_MASK))
                 cell = (cell & ~SKY_MASK) | (result[index] & SKY_MASK);
             result[index] = cell;
