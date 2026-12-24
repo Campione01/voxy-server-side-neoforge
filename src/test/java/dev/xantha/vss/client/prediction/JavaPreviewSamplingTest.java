@@ -235,7 +235,10 @@ class JavaPreviewSamplingTest {
             assertEquals(sheds,column.snowSlides(),"the snow of a preview goes with its soil");
         }
         answer[0] = null;
-        assertFalse(snowed.samplePreview(1,z).snowSlides());
+        var lying = snowed.samplePreview(1,z);
+        assertFalse(lying.snowSlides());
+        answer[0] = new PredictionBareGround.Bared(Blocks.GRASS_BLOCK.defaultBlockState(),true);
+        assertEquals(lying.withSnowSlides(true),snowed.samplePreview(1,z),"snow can go where the ground stays");
 
         asked.clear();
         assertTrue(plain.samplePreview(-1,z).hasFluid());

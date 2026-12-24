@@ -46,7 +46,9 @@ class RtfSnowLayersTest {
     private static final String ADDON = "com/localcompat/vssrtfcompat/";
     static final String HOOK = """
             {"required": true, "package": "com.localcompat.vssrtfcompat.mixin", "compatibilityLevel": "JAVA_21",
-             "client": ["FinishedCellsMixin", "phased.SnowDepthMixin"], "injectors": {"defaultRequire": 1}}""";
+             "client": ["FinishedCellsMixin", "phased.SnowDepthMixin", "CheapPreviewSamplerMixin", "ExactPreviewCellMixin",
+                        "DecorationGeneratorAccess", "phased.BareGroundMixin"],
+             "injectors": {"defaultRequire": 1}}""";
 
     static boolean hooked() { return present("mixin/phased/SnowDepthMixin"); }
 
@@ -67,9 +69,9 @@ class RtfSnowLayersTest {
         private static final int AXIS = 64, GRID = AXIS + 2, SEA = RtfDecoratorsTest.Scene.SEA;
         private static final VoxyPredictionBridge.Mapper MAPPER = (state, biome) -> (long) Block.getId(state) << 27;
 
-        static void layers() throws Exception { compare(world(true, false), 0, 120); }
+        static void layers() throws Exception { compare(world(true, false), world(true, false), 0, 120); }
 
-        static void naturalSnow() throws Exception { compare(world(true, true), 16, 40); }
+        static void naturalSnow() throws Exception { compare(world(true, true), world(true, true), 16, 40); }
 
         static void off() throws Exception {
             var world = world(false, false);
@@ -95,8 +97,12 @@ class RtfSnowLayersTest {
             return world;
         }
 
-        /** The first chunk of a coarse walk with trees, enough deep snow and enough slopes that lost theirs, away from the edge of its tile. */
-        private static void compare(World world, int leastBared, int leastDeep) throws Exception {
+        /**
+         * The first chunk of a coarse walk with trees, enough deep snow and enough slopes that lost theirs, away from the edge of its tile.
+         *
+         * @param distant the same world, in which no terrain tile is ever computed
+         */
+        private static void compare(World world, World distant, int leastBared, int leastDeep) throws Exception {
             var raise = Class.forName(RTF + "world.worldgen.feature.SnowLayers").getMethod("raise", WorldGenLevel.class, ChunkAccess.class);
             var walked = new TreeMap<String, String>();
             for (int i = 0; i < 160; i++) {
@@ -123,7 +129,7 @@ class RtfSnowLayersTest {
                 walked.put(at.toString(), deep + " deep, " + bared + " bared, " + bare + " bare");
                 if (deep < leastDeep || bared < leastBared || bare - bared < 4) continue;
                 assertEquals(real, predicted(world, at), "chunk " + at + ": " + walked.get(at.toString()));
-                for (int step = 1; step <= 8; step *= 2) slides(world, at, step, frozen, real);
+                for (int step = 1; step <= 8; step *= 2) slides(world, distant, at, step, frozen, real);
                 System.out.println("RTF snow " + at + ": " + walked.get(at.toString()) + ", layers " + spread(real));
                 return;
             }
@@ -131,12 +137,10 @@ class RtfSnowLayersTest {
         }
 
         /** Every sample of the chunk on a grid of this step knows whether RTF took its snow. A preview may err; how often is printed. */
-        private static void slides(World world, ChunkPos at, int step, Map<Integer, Shown> frozen, Map<Integer, Shown> real) {
+        private static void slides(World world, World distant, ChunkPos at, int step, Map<Integer, Shown> frozen, Map<Integer, Shown> real) throws Exception {
             int baseX = at.getMinBlockX(), baseZ = at.getMinBlockZ(), grid = 16 / step + 2;
             var finished = samples(new PredictionSurfaceTerrainSampler(world.sampler()), baseX, baseZ, grid, step);
-            var previews = finished.clone();
-            for (int i = 0; i < previews.length; i++) previews[i] = PredictionSurfaceRefinement.basic(previews[i]).withoutSnowDepth();
-            world.sampler().finishSnow(previews, grid, baseX, baseZ, step);
+            var previews = previews(distant.sampler(), baseX, baseZ, grid, step);
             int asked = 0, slid = 0, previewed = 0, alike = 0;
             for (int z = 0; z < 16; z += step) for (int x = 0; x < 16; x += step) {
                 if (frozen.get(z * 16 + x).layers == 0) continue;
@@ -181,6 +185,23 @@ class RtfSnowLayersTest {
             terrain.resolveBiomeIndices(samples, grid, baseX, baseZ, step);
             terrain.finishWater(samples, grid, baseX, baseZ, step);
             terrain.finishSnow(samples, grid, baseX, baseZ, step);
+            return samples;
+        }
+
+        /** The first grid of a place, sampled as the add-on lets the tile manager do it. */
+        private static ClientColumnSample[] previews(ClientTerrainSampler sampler, int baseX, int baseZ, int grid, int step) throws Exception {
+            var scope = Class.forName("com.localcompat.vssrtfcompat.CheapPreview");
+            var heights = Class.forName("com.localcompat.vssrtfcompat.PreviewGrid");
+            var samples = new ClientColumnSample[grid * grid];
+            scope.getMethod("enter").invoke(null);
+            heights.getMethod("open", int.class, int.class, int.class, int.class, ClientColumnSample[].class).invoke(null, baseX, baseZ, step, grid, samples);
+            try (var request = sampler.terrainRequest()) {
+                assertTrue(sampler.sampleLodGridRequest(baseX - step, baseZ - step, step, grid, samples, true, () -> true));
+            } finally {
+                heights.getMethod("close").invoke(null);
+                scope.getMethod("exit").invoke(null);
+            }
+            sampler.finishSnow(samples, grid, baseX, baseZ, step);
             return samples;
         }
 

@@ -212,7 +212,7 @@ final class ClientSurfaceResolver {
                 var ground = new BlockPos(x, sample.surfaceY() - 1, z);
                 var rules = BuiltInRegistries.BLOCK.byId(top).defaultBlockState();
                 bared = bare.sampled(ground, rules, worker.biomeAt(ground), depth -> worker.below(sample, depth));
-                if (bared != null) {
+                if (bared != null && bared.top() != rules) {
                     top = BuiltInRegistries.BLOCK.getId(bared.top().getBlock());
                     // Gravel lies too thin to show at the side of a step.
                     if (!bared.top().is(Blocks.GRAVEL)) under = top;

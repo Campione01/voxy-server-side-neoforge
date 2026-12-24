@@ -17,9 +17,9 @@ public interface PredictionBareGround {
     }
 
     /**
-     * A column whose soil is gone.
+     * A column too steep for its soil, or for snow on rock that has none.
      *
-     * @param top its top block, never null
+     * @param top its top block, never null; the same object as the one of the surface rules where the ground stays as it is
      * @param shedsSnow whether snow that falls there does not stay
      */
     record Bared(BlockState top, boolean shedsSnow) { }
