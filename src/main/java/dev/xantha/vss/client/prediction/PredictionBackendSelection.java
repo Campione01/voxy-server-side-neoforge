@@ -48,9 +48,9 @@ final class PredictionBackendSelection {
                     && generator.get("vss_freeterraforged").getAsBoolean())
                 identity = "terrain-surface-context-r2:" + (identity == null ? "legacy" : identity);
             var execution = generator == null ? null : PredictionExecutionPlan.resolve(generator, registries);
-            // Older Java/TerraBlender paths could skip their declared surface stage.
+            // Older Java/TerraBlender paths could skip their declared surface stage. Records before r5 have no ice on cold seas.
             if (execution != null && (execution.javaSurface() || generator.has("vss_original_stages")))
-                identity = "staged-worldgen-r4:" + WorldgenJson.cacheSha256(generator) + ':' + WorldgenJson.sha256(registries);
+                identity = "staged-worldgen-r5:" + WorldgenJson.cacheSha256(generator) + ':' + WorldgenJson.sha256(registries);
             if (generator != null && generator.has("vss_freeterraforged_variant")
                     && generator.get("vss_freeterraforged_variant").getAsString()
                             .equals(dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.LEGACY.namespace))
