@@ -7,8 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.xantha.vss.common.PositionUtil;
 import dev.xantha.vss.networking.client.DeferredColumnQueue.Need;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -262,6 +265,51 @@ class DeferredColumnQueueTest {
         queue.park(near, false, Need.GENERATION, 1L);
 
         assertIterableEquals(List.of(near, far), queue.pass(1L).next(10, Need.GENERATION.bit));
+    }
+
+    @Test
+    void aColumnKeepsItsPlaceInTheRingWhateverItIsPutBackFor() {
+        for (Need need : Need.values()) {
+            DeferredColumnQueue queue = new DeferredColumnQueue(64);
+            queue.recenter(0, 0);
+            List<Long> ring = new ArrayList<>(); // Every second column, because neighbours can go first.
+            for (int z = -32; z <= 32; z += 2) ring.add(position(32, z));
+            Collections.shuffle(ring, new Random(need.ordinal()));
+            for (long packed : ring) queue.defer(packed);
+
+            long now = 1L;
+            for (int looked = 5; looked <= 20; looked += 5) {
+                var next = queue.pass(now).next(looked, need.bit);
+                assertIterableEquals(ring.subList(0, looked), next, need.name());
+                for (long packed : next) {
+                    if (need == Need.FRESH) queue.requeue(packed, false);
+                    else if (need == Need.LATER) queue.parkUntil(packed, false, now + 1L);
+                    else queue.park(packed, false, need, now);
+                }
+                now += DeferredColumnQueue.REVIEW_NANOS;
+            }
+            assertIterableEquals(ring, queue.pass(now).next(64, need.bit), need.name());
+        }
+    }
+
+    @Test
+    void onlyItsRingLetsANeighbourOfTheLastStartGoFirst() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(10);
+        long older = position(8, -4), beside = position(8, 1), next = position(8, 2);
+        long nearer = position(7, -7), urgent = position(20, 0), probe = position(8, -1);
+        queue.recenter(0, 0);
+        for (long packed : List.of(older, next, beside, nearer)) queue.park(packed, false, Need.GENERATION, 0L);
+        queue.park(probe, false, Need.PROBE, 0L);
+        queue.defer(urgent, true);
+        queue.generationStarted(position(8, 0));
+
+        var pass = queue.pass(1L);
+        assertIterableEquals(List.of(urgent, nearer, beside, next, older, probe),
+                pass.next(10, Need.GENERATION.bit | Need.PROBE.bit));
+        queue.requeue(older, false);
+        queue.requeue(beside, false);
+        assertIterableEquals(List.of(older, beside), queue.pass(1L).next(10, Need.PROBE.bit),
+                "a scan that cannot start generation has no reason to change the order");
     }
 
     @Test

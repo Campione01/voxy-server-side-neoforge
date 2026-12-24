@@ -12,7 +12,11 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
 
@@ -281,6 +285,82 @@ class LodRequestManagerDeferredProgressTest {
         assertEquals(2, f.drain(window(2, 1), 96));
         assertArrayEquals(new long[] {middle, far}, java.util.Arrays.copyOf(f.positions, 2));
         assertEquals(0, f.queue.queuedEntries());
+    }
+
+    @Test
+    void oneSlotAtATimeGoesAlongTheRing() throws Exception {
+        Fixture f = new Fixture();
+        List<Long> ring = ring(32, 1);
+        assertEquals(256, ring.size());
+        List<Long> answers = new ArrayList<>(ring);
+        Collections.shuffle(answers, new Random(32));
+        // A probe miss needs a player to pass the frontier. This answer to a probe queues the column in the same way.
+        for (long packed : answers)
+            f.manager.onColumnUpToDate(f.tracker.track(packed, false, true, false, 1_000_000_000L, f.now));
+
+        List<Long> started = new ArrayList<>();
+        while (started.size() < 200) {
+            assertEquals(0, f.drain(window(0, 95), 96));
+            f.now += 400_000_000L;
+            assertEquals(1, f.drain(window(1, 95), 96));
+            assertTrue(f.allowGeneration[0]);
+            started.add(f.positions[0]);
+        }
+        assertEquals(200, new HashSet<>(started).size());
+        assertTrue(ring.containsAll(started));
+        int neighbours = 0;
+        for (int i = 1; i < 200; i++) if (distance(started.get(i - 1), started.get(i)) == 1) neighbours++;
+        assertTrue(neighbours >= 0.9 * 199, neighbours + " of 199 started beside the one before");
+    }
+
+    @Test
+    void columnsStartInTheOrderTheyWereQueuedHoweverManyAScanLooksAt() throws Exception {
+        Fixture f = new Fixture();
+        List<Long> queued = ring(32, 2); // Every second column, because neighbours can go first.
+        Collections.shuffle(queued, new Random(2));
+        for (long packed : queued) {
+            f.queue.defer(packed);
+            f.misses.add(packed);
+        }
+        List<Long> started = new ArrayList<>();
+        for (int scan = 0; started.size() < queued.size(); scan++) {
+            f.now += 400_000_000L; // From the tenth scan on, columns that have waited for 4 seconds are reviewed as well.
+            int[] reads = {0};
+            // Every other scan runs out of time in the middle of a batch, the others end after some columns.
+            var budget = scan % 2 == 0 ? new LodRequestManager.ScanBudget(4096, 1L, () -> reads[0]++)
+                    : new LodRequestManager.ScanBudget(1 + scan % 90, Long.MAX_VALUE, () -> 0L);
+            assertEquals(1, f.drain(window(1, 95), 96, budget));
+            assertTrue(f.allowGeneration[0]);
+            started.add(f.positions[0]);
+        }
+        assertEquals(queued, started);
+    }
+
+    @Test
+    void columnsThatAreNoLongerUrgentGoToTheFrontOfTheirRing() throws Exception {
+        Fixture f = new Fixture();
+        List<Long> ring = ring(8, 2);
+        for (int i = 0; i < 6; i++) f.misses.add(ring.get(i).longValue());
+        for (int i = 0; i < 4; i++) f.queue.defer(ring.get(i));
+        assertEquals(0, f.drain(window(0, 1), 96));
+        for (int i = 4; i < 6; i++) f.queue.defer(ring.get(i), true);
+        assertEquals(0, f.drain(window(0, 1), 96));
+        assertEquals(6, f.drain(window(6, 1), 96));
+        assertArrayEquals(new long[] {ring.get(4), ring.get(5), ring.get(0), ring.get(1), ring.get(2), ring.get(3)},
+                java.util.Arrays.copyOf(f.positions, 6));
+    }
+
+    private static List<Long> ring(int ring, int step) {
+        List<Long> columns = new ArrayList<>();
+        for (int i = ChebyshevRingOffsets.firstIndexForRing(ring); i < ChebyshevRingOffsets.firstIndexForRing(ring + 1); i += step) {
+            long offset = ChebyshevRingOffsets.offsetAt(i);
+            columns.add(PositionUtil.packPosition(ChebyshevRingOffsets.decodeX(offset), ChebyshevRingOffsets.decodeZ(offset)));
+        }
+        return columns;
+    }
+
+    private static int distance(long a, long b) {
+        return Math.abs(PositionUtil.unpackX(a) - PositionUtil.unpackX(b)) + Math.abs(PositionUtil.unpackZ(a) - PositionUtil.unpackZ(b));
     }
 
     @Test

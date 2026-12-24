@@ -1619,11 +1619,14 @@ public final class LodRequestManager {
                             generationCandidate,
                             cacheProbe,
                             now);
+                    if (generationCandidate) deferredColumns.generationStarted(packed);
                     requestWindow.record(dirtyRefresh, generationCandidate, cacheProbe, ring);
                 }
             }
         } finally {
-            for (var column : waiting) {
+            // Backwards, because each one that is no longer urgent goes to the front of its ring.
+            for (int i = waiting.size() - 1; i >= 0; i--) {
+                var column = waiting.get(i);
                 boolean urgent = dirtyColumns.contains(column.packed());
                 if (column.need() == Need.LATER)
                     deferredColumns.parkUntil(column.packed(), urgent, retryBackoff.retryAfterNanos(column.packed()));
