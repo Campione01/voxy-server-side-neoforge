@@ -520,7 +520,7 @@ final class PredictionVoxelCache {
         }
     }
 
-    private static PredictionVoxyBoxes readLayer(DataInputStream in, BlockState[] states, int span,
+    private static PredictionVoxyBoxes readLayer(PredictionRecordInput in, BlockState[] states, int span,
             int step, int remaining, int[] bounds) throws IOException {
         int size = count(in.readInt(), remaining);
         var boxes = new PredictionVoxyBoxes.Builder();
@@ -616,11 +616,12 @@ final class PredictionVoxelCache {
         }
     }
 
-    static Data read(DataInputStream in, PredictionTileKey key, int settings, byte[] identity, byte[] catalog,
+    /** The record must be the rest of the stream: the body is read ahead. */
+    static Data read(DataInputStream stream, PredictionTileKey key, int settings, byte[] identity, byte[] catalog,
                      PredictionDiskCache disk, int version) throws IOException {
-        int axis = count(in.readInt(), 64);
+        int axis = count(stream.readInt(), 64);
         if (axis == 0 || (axis & (axis-1)) != 0) throw new IOException("voxel axis invalid");
-        int header = in.readInt();
+        int header = stream.readInt();
         int planting = header & PLANTING_MASK;
         boolean legacyFlags = version == VERSION && (header & SPLIT_SAMPLE_FLAGS) == 0;
         int storedSettings = header & ~(PLANTING_MASK | SPLIT_SAMPLE_FLAGS);
@@ -629,12 +630,12 @@ final class PredictionVoxelCache {
             mismatch(disk, key, "settings");
             throw new IOException("voxel settings changed");
         }
-        byte[] storedIdentity = in.readNBytes(32);
+        byte[] storedIdentity = stream.readNBytes(32);
         if (!Arrays.equals(identity, storedIdentity)) {
             mismatch(disk, key, differences(storedIdentity, identity));
             throw new IOException("voxel world or tag identity changed");
         }
-        byte[] storedCatalog = in.readBoolean() ? in.readNBytes(32) : null;
+        byte[] storedCatalog = stream.readBoolean() ? stream.readNBytes(32) : null;
         boolean renumbered = !Arrays.equals(catalog, storedCatalog);
         if (renumbered) {
             if (!Arrays.equals(templateHalf(catalog), templateHalf(storedCatalog))) {
@@ -650,7 +651,7 @@ final class PredictionVoxelCache {
         try { digest = MessageDigest.getInstance("SHA-256"); }
         catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
         digest.update(ByteBuffer.allocate(41).putInt(axis).putInt(planting | SPLIT_SAMPLE_FLAGS).array());
-        in = new DataInputStream(new BufferedInputStream(new java.security.DigestInputStream(in, digest),32*1024));
+        var in = new PredictionRecordInput(stream, digest);
         int span = in.readInt(), expected = VssLodLayout.BASE_TILE_BLOCKS << key.lod();
         if (span != expected || span % axis != 0) throw new IOException("voxel layout changed");
         boolean complete = in.readBoolean(); int cities = in.readInt();
@@ -750,7 +751,7 @@ final class PredictionVoxelCache {
             } else levels = new PredictionFarProjection.Levels(eight, sixteen, range[0], range[1],
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
         }
-        if (in.read() != -1) throw new IOException("voxel record has trailing data");
+        if (!in.ended()) throw new IOException("voxel record has trailing data");
         if (renumbered) {
             // The plants that decided where snow lies are not kept.
             Arrays.asList(samples).replaceAll(PredictionSnowCover::terrainSample);
