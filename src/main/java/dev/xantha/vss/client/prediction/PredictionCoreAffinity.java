@@ -8,15 +8,27 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Applies CPU sets only on VSS-owned workers. Game and shared executors are never rebound. */
 public final class PredictionCoreAffinity {
     public enum Mode {
-        SYSTEM, RESERVE, PERFORMANCE, EFFICIENCY;
+        AUTO, SYSTEM, RESERVE, PERFORMANCE, EFFICIENCY;
         public String configName() { return name().toLowerCase(Locale.ROOT); }
+        /** Whether the configured number of reserved cores counts. */
+        public boolean usesReserve() { return this == RESERVE || this == PERFORMANCE; }
         public static Mode fromName(String name) {
             return valueOf(VSSClientConfig.normalizeCoreMode(name).toUpperCase(Locale.ROOT));
         }
     }
 
-    record Cpu(int id, int group, int logical, int core, int efficiency) {
+    /**
+     * One logical processor. The numbers of its core and its cache count within the processor group.
+     * @param cache number of its last level cache, or UNKNOWN_CACHE
+     * @param l3Bytes size of its level 3 cache, 0 if it has none or the size is unknown
+     */
+    record Cpu(int id, int group, int logical, int core, int efficiency, int cache, long l3Bytes) {
+        static final int UNKNOWN_CACHE = -1;
+        Cpu(int id, int group, int logical, int core, int efficiency) {
+            this(id, group, logical, core, efficiency, UNKNOWN_CACHE, 0L);
+        }
         long physical() { return ((long) group << 32) | Integer.toUnsignedLong(core); }
+        long lastLevelCache() { return ((long) group << 32) | Integer.toUnsignedLong(cache); }
     }
     record Selection(List<Cpu> cpus, boolean available, int reserved) {
         int[] ids() { return cpus.stream().mapToInt(Cpu::id).toArray(); }
@@ -27,6 +39,8 @@ public final class PredictionCoreAffinity {
         void select(int[] ids);
     }
     private record Policy(String name, Mode mode, int reserve, Selection selection) { }
+    // The split was measured with eight cores on each side. With fewer than this on one of them it stays off.
+    private static final int MIN_CORES_PER_SIDE = 6;
     private static final AtomicBoolean WARNED = new AtomicBoolean();
     private static volatile Policy cached;
 
@@ -48,6 +62,7 @@ public final class PredictionCoreAffinity {
         if (cpus.isEmpty() || mode == Mode.SYSTEM) return new Selection(cpus, false, 0);
         int highest = cpus.stream().mapToInt(Cpu::efficiency).max().orElse(0);
         boolean hybrid = cpus.stream().anyMatch(cpu -> cpu.efficiency() != highest);
+        if (mode == Mode.AUTO) return hybrid ? new Selection(cpus, false, 0) : besideLargestCache(cpus);
         if (mode == Mode.EFFICIENCY)
             return hybrid ? new Selection(cpus.stream().filter(cpu -> cpu.efficiency() < highest).toList(), true, 0)
                     : new Selection(cpus, false, 0);
@@ -60,6 +75,21 @@ public final class PredictionCoreAffinity {
         var excluded = new HashSet<>(fastCores.subList(0, reserved));
         return new Selection(cpus.stream().filter(cpu -> !excluded.contains(cpu.physical())
                 && (mode != Mode.PERFORMANCE || cpu.efficiency() == highest)).toList(), true, reserved);
+    }
+
+    /** Leaves everything on the largest level 3 cache to the game, of equal ones the cache of the first processor. */
+    private static Selection besideLargestCache(List<Cpu> cpus) {
+        long largest = cpus.stream().min(Comparator.comparingLong(Cpu::l3Bytes).reversed()
+                .thenComparingInt(Cpu::group).thenComparingInt(Cpu::logical)).orElseThrow().lastLevelCache();
+        var workers = cpus.stream().filter(cpu -> cpu.lastLevelCache() != largest).toList();
+        int left = physicalCores(workers), reserved = physicalCores(cpus) - left;
+        boolean known = cpus.stream().noneMatch(cpu -> cpu.cache() == Cpu.UNKNOWN_CACHE);
+        return known && Math.min(left, reserved) >= MIN_CORES_PER_SIDE
+                ? new Selection(workers, true, reserved) : new Selection(cpus, false, 0);
+    }
+
+    private static int physicalCores(List<Cpu> cpus) {
+        return (int) cpus.stream().mapToLong(Cpu::physical).distinct().count();
     }
 
     private static Policy policy() {

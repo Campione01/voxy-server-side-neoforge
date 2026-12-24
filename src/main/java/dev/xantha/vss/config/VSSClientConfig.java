@@ -12,6 +12,7 @@ public class VSSClientConfig extends JsonConfig {
     public static final int MIN_PREDICTION_DISTANCE_BLOCKS = 1_024;
     public static final int MAX_PREDICTION_DISTANCE_BLOCKS = MAX_LOD_DISTANCE_CHUNKS * 16;
     public static final int MAX_DESIRED_BANDWIDTH_KBPS = 100_000;
+    private static final String DEFAULT_CORE_MODE = "auto";
     private static final Map<String, String> CONFIG_HELP = createConfigHelp();
     public static VSSClientConfig CONFIG = load(VSSClientConfig.class, FILE_NAME);
 
@@ -30,7 +31,7 @@ public class VSSClientConfig extends JsonConfig {
     /** Explicit prediction workers for the custom preset, bounded by available logical processors. */
     public volatile int predictionWorkerThreads = 0;
     /** CPU-set policy for VSS prediction workers; never changes game-thread affinity. */
-    public volatile String predictionCoreMode = "system";
+    public volatile String predictionCoreMode = DEFAULT_CORE_MODE;
     /** Physical fastest-class cores excluded from reserve/performance worker sets, including SMT siblings. */
     public volatile int predictionReservedCores = 2;
     /** Generate deterministic far terrain predictions from the server worldgen profile. */
@@ -92,7 +93,7 @@ public class VSSClientConfig extends JsonConfig {
                 + MAX_DESIRED_BANDWIDTH_KBPS + "（最高 100 Mbps），0 表示不额外限速，仍受服务端上限控制。");
         help.put("offThreadSectionProcessing", "是否在后台线程处理收到的 LOD 区块以减少主线程卡顿；默认 true。");
         help.put("enableXaeroMapBridge", "是否将服务端真实远景写入 Xaero 世界地图；默认 true。预测转地图暂时停用。可用 /vssclient xaero disable 临时关闭真实数据写入。");
-        help.put("predictionCoreMode", "预测核心分配 system/reserve/performance/efficiency；默认 system。Windows 10/11 按系统核心性能等级识别；reserve 避开指定数量的最快物理核心，performance 使用其余大核，efficiency 仅使用小核。只影响 VSS 预测计算和缓存恢复线程；其他平台或无法识别时保持系统调度。");
+        help.put("predictionCoreMode", "预测核心分配 auto/system/reserve/performance/efficiency；默认 " + DEFAULT_CORE_MODE + "。CPU 有两组以上三级缓存、两边都至少 6 个物理核心时，auto 把缓存最大的一组留给游戏，其他情况与 system 相同。Windows 10/11 按系统核心性能等级识别；reserve 避开指定数量的最快物理核心，performance 使用其余大核，efficiency 仅使用小核。只影响 VSS 预测计算和缓存恢复线程；其他平台或无法识别时保持系统调度。");
         help.put("predictionReservedCores", "为游戏保留的物理大核数，包含对应的超线程；默认 2，0 不保留。用于 reserve/performance 模式，按可用物理核心数自动限制，至少保留一个可运行预测的核心。设置在工作线程下一项任务开始时生效。");
         help.put("predictionWorkerThreads", "自定义预测工作线程数；范围 1 到当前运行环境可用的最大逻辑线程数。仅 performanceTier=custom 时使用；0 使用中档默认数量。设置保存后生效。");
         help.put("performanceTier", "预测性能档位 low/medium/high/custom；默认 medium。low 使用四分之一逻辑线程（至少 2，不超过本机可用数量），medium 使用一半，high 使用逻辑线程数减 2。custom 使用 predictionWorkerThreads。保存后更新工作线程额度，与本地真实区块生成共享并发。画质参数独立。");
@@ -121,9 +122,10 @@ public class VSSClientConfig extends JsonConfig {
         return help;
     }
 
+    /** Nothing written means the default. An unknown name leaves the scheduling to the system. */
     public static String normalizeCoreMode(String name) {
-        String value = name == null ? "system" : name.toLowerCase(java.util.Locale.ROOT);
-        return switch (value) { case "reserve", "performance", "efficiency" -> value; default -> "system"; };
+        String value = name == null ? DEFAULT_CORE_MODE : name.toLowerCase(java.util.Locale.ROOT);
+        return switch (value) { case "auto", "reserve", "performance", "efficiency" -> value; default -> "system"; };
     }
 
     @Override
