@@ -1,0 +1,236 @@
+package dev.xantha.vss.client.prediction;
+
+import static dev.xantha.vss.client.prediction.PredictionTeleportSchedulingTest.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import dev.xantha.vss.client.prediction.PredictionFarDecoration.*;
+import dev.xantha.vss.client.prediction.PredictionTileManager.*;
+import dev.xantha.vss.config.VSSClientConfig;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Finished templates stay finished in the next session, unless their ground or the placement mode is another one. */
+class PredictionTemplateRecordTest {
+    private static final PredictionDecorationRange FULL = new PredictionDecorationRange(true, 8192, 8, 8);
+    private final VSSClientConfig saved = VSSClientConfig.CONFIG;
+    private final PredictionTileKey key = key(2, 0);
+    private PredictionTileManager manager;
+    @TempDir Path directory;
+
+    @BeforeAll static void bootstrap() { PredictionCanopyTest.bootstrap(); }
+
+    @AfterEach void restore() throws Exception {
+        try { close(); }
+        finally { VSSClientConfig.CONFIG = saved; }
+    }
+
+    private void close() throws Exception {
+        try { if (manager != null) manager.close(); }
+        finally {
+            manager = null;
+            PredictionCacheTestFiles.awaitBackgroundClose();
+        }
+    }
+
+    private static final class Plain extends ClientTerrainSampler {
+        Plain() { super(PredictionTeleportLoadingTest.PROFILE.seed(), PredictionTeleportLoadingTest.PROFILE); }
+        @Override public ClientColumnSample sampleForLod(int x, int z, int step) { return PredictionVoxelFixtures.sample(64); }
+        @Override public ClientColumnSample sampleSurface(int x, int z) { return sampleForLod(x, z, 1); }
+        @Override public ClientColumnSample samplePreview(int x, int z, int step) { return sampleForLod(x, z, step); }
+        @Override ClientColumnSample sampleDisplay(int x, int z) { return sampleForLod(x, z, 1); }
+        @Override List<String> cacheBiomes() { return List.of("minecraft:taiga"); }
+        @Override boolean supportsFarDecorations() { return true; }
+        @Override boolean stagedSurface() { return false; }
+        @Override boolean snowAt(int biome, BlockPos pos) { return pos.getY() >= 70; }
+    }
+
+    private static PredictionFarDecorations trees(ClientTerrainSampler sampler) throws Exception {
+        var catalog = new PredictionFarDecoration(sampler, true, 8);
+        var spans = new ArrayList<Span>();
+        spans.add(new Span(0, 0, 0, 6, Blocks.SPRUCE_LOG.defaultBlockState()));
+        for (int z = -2; z <= 2; z++) for (int x = -2; x <= 2; x++)
+            spans.add(new Span(x, z, 6, 8, Blocks.SPRUCE_LEAVES.defaultBlockState()));
+        var tree = new Template(spans, 8, true, Set.of());
+        catalog.biomeRules.put(0, List.of(new Rule(123, 6, List.of(new Choice(null, 6, List.of(tree))), true)));
+        var service = new PredictionFarDecorations(sampler);
+        set(service, "models", catalog);
+        return service;
+    }
+
+    /** @param preload radius of the near window in chunks; 0 leaves exact placement to the client (the mixed mode) */
+    private void open(int preload) throws Exception {
+        VSSClientConfig.CONFIG = new VSSClientConfig();
+        VSSClientConfig.CONFIG.predictionDecorations = true;
+        VSSClientConfig.CONFIG.predictionFarDecorations = true;
+        var sampler = new Plain();
+        manager = new PredictionTileManager(Level.OVERWORLD, sampler, new PredictionMemoryBudget(
+                1024L*PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1),
+                new PredictionDiskCache(directory, 77), PredictionCpuBudget.fixed(1));
+        set(manager, "farDecorations", trees(sampler));
+        set(manager, "unifiedVoxy", true);
+        set(manager, "nearPreload", preload == 0 ? PredictionNearPreload.OFF : new PredictionNearPreload(200, 200, preload));
+        set(manager, "decorationRange", FULL);
+        set(manager, "loadingDisplayProgress", new PredictionLoadingProgress(10, 9, 0, 0));
+        set(manager, "surfaceDesired", Set.of(key));
+        keys(manager, "desiredKeys").add(key);
+        keys(manager, "voxyDetailTargets").add(key);
+        assertEquals(preload > 0, invoke(manager, "templatesOnly"));
+    }
+
+    private static PredictionTile ground(PredictionTileKey key, int height) {
+        int span = 64 << key.lod(), step = span/64;
+        var samples = new ClientColumnSample[65*65];
+        Arrays.fill(samples, PredictionVoxelFixtures.sample(height));
+        var heights = new int[samples.length];
+        Arrays.fill(heights, height);
+        var column = new PredictionVoxySource.Column(List.of(new PredictionVoxySource.Run(-64, height-1,
+                Blocks.STONE.defaultBlockState()), new PredictionVoxySource.Run(height-1, height,
+                Blocks.GRASS_BLOCK.defaultBlockState())), "minecraft:taiga");
+        var columns = new PredictionVoxySource.Column[64*64];
+        Arrays.fill(columns, column);
+        return new PredictionTile(key, heights, heights, samples, PredictionVoxelData.forVoxy(new PredictionVoxySource.Tile(
+                key, key.tileX()*span, key.tileZ()*span, span, 64, step, columns, List.of(), 1024)),
+                new PredictionDepthBound(-64, height), 0, 1, 64, step);
+    }
+
+    private PredictionTile build(boolean surface, boolean cacheOnly) throws Exception {
+        long deadline = System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
+        var before = residents(manager).get(key);
+        while (System.nanoTime() < deadline) {
+            synchronized (manager) {
+                if (manager.pendingCount() == 0) {
+                    if (residents(manager).get(key) != before) break;
+                    invoke(manager, "enqueue", key, 0, 0, surface, cacheOnly);
+                }
+            }
+            Thread.sleep(2);
+        }
+        var tile = residents(manager).get(key);
+        assertNotSame(before, tile, "nothing was published");
+        assertEquals(0, manager.failedTileCount());
+        ((PredictionDiskCache) get(manager, "diskCache")).flush();
+        return tile;
+    }
+
+    private PredictionTile plant() throws Exception {
+        residents(manager).put(key, ground(key, 64));
+        var planted = build(true, false);
+        assertTrue(planted.data().templatesOnly && planted.data().voxyTile.surfaceComplete());
+        assertTrue(planted.data().voxyTile.templateFeatures() > 0);
+        return planted;
+    }
+
+    private PredictionTile rejoin(int preload) throws Exception {
+        close();
+        open(preload);
+        var disk = (PredictionDiskCache) get(manager, "diskCache");
+        disk.probeTerrain(List.of(PredictionDiskCache.Key.terrain(key.tileX(), key.tileZ(), key.lod())));
+        disk.flush();
+        // Without a client the completion would start the next pass before the restored tile can be looked at.
+        set(manager, "admissionBatch", true);
+        return build(false, true);
+    }
+
+    private boolean plantsWait() throws Exception {
+        synchronized (manager) { return (boolean) invoke(manager, "surfaceBuildReady", key); }
+    }
+
+    @Test void finishedTemplatesAreNotPlantedAgain() throws Exception {
+        open(16);
+        var planted = plant();
+        var restored = rejoin(16);
+        assertEquals(planted.data().voxyTile.features(), restored.data().voxyTile.features());
+        assertTrue(restored.data().voxyTile.surfaceComplete() && restored.data().templatesOnly);
+        assertTrue(keys(manager, "surfaceReady").contains(key));
+        assertFalse(plantsWait());
+    }
+
+    @Test void theMixedModeStillAddsItsExactPlants() throws Exception {
+        open(16);
+        plant();
+        var restored = rejoin(0);
+        assertTrue(restored.data().templatesOnly);
+        assertFalse(keys(manager, "surfaceReady").contains(key));
+        assertTrue(plantsWait());
+        set(manager, "admissionBatch", false);
+        var mixed = build(true, false);
+        assertFalse(mixed.data().templatesOnly, "only the exact pass publishes such a tile");
+        assertTrue(mixed.data().voxyTile.surfaceComplete());
+        assertTrue(keys(manager, "surfaceReady").contains(key));
+    }
+
+    @Test void plantsOfAnEarlierGroundArePlantedAgainInTheNextSession() throws Exception {
+        open(16);
+        plant();
+        // The ground changes below the finished plants. This session keeps them as they are.
+        var resident = residents(manager).get(key);
+        var lower = ground(key, 60);
+        synchronized (manager) {
+            var moved = new PredictionTile(key, lower.heights(), lower.groundHeights(), lower.samples(),
+                    lower.data(), resident.depthBound(), 0, 1, 64, 1);
+            moved.data().voxyTile = moved.data().voxyTile.retainFeatures(resident.data().voxyTile);
+            moved.data().templatesOnly = true;
+            residents(manager).put(key, moved);
+            keys(manager, "dirtyTiles").add(key);
+        }
+        var rebuilt = build(false, false);
+        assertTrue(rebuilt.data().voxyTile.surfaceComplete() && rebuilt.data().templatesOnly);
+        assertTrue(rebuilt.data().plantAgain);
+        assertNotEquals(PredictionVoxelFixtures.sample(60).surfaceY(), rebuilt.heights()[0], "the sampler's own ground");
+        var restored = rejoin(16);
+        assertArrayEquals(rebuilt.heights(), restored.heights());
+        assertEquals(rebuilt.data().voxyTile.features(), restored.data().voxyTile.features(), "they show until then");
+        assertFalse(restored.data().voxyTile.surfaceComplete());
+        assertTrue(plantsWait());
+        set(manager, "admissionBatch", false);
+        var again = build(true, false);
+        assertTrue(again.data().voxyTile.surfaceComplete() && !again.data().plantAgain);
+        assertTrue(rejoin(16).data().voxyTile.surfaceComplete());
+        assertFalse(plantsWait());
+    }
+
+    @Test void newGroundReplacesTheRecordOfTheFinishedTile() throws Exception {
+        byte[] id = new byte[32];
+        var diskKey = PredictionDiskCache.Key.voxels(key.tileX(), key.tileZ(), key.lod());
+        try (var disk = new PredictionDiskCache(directory, 77); var lease = disk.lease(diskKey)) {
+            for (int height : new int[]{64, 60}) {
+                var tile = finished(height, false);
+                tile.data().plantAgain = height == 60;
+                assertTrue(disk.writeVoxelsLater(lease, PredictionVoxelCache.persistable(tile, FULL), 3, id).get(10, TimeUnit.SECONDS));
+                var read = disk.readVoxels(lease, key, 3, id);
+                assertEquals(height, read.heights()[0]);
+                assertEquals(height == 64, read.voxels().surfaceComplete());
+            }
+        }
+    }
+
+    @Test void templatesBesideExactPlantsStayAPreview() {
+        var both = finished(64, true);
+        assertFalse(PredictionVoxelCache.persistable(both, FULL).data().voxyTile.surfaceComplete());
+        assertTrue(both.data().voxyTile.surfaceComplete(), "the resident tile is left alone");
+        // A finished mixed placement stays finished in the mode that made it.
+        both.data().templatesOnly = false;
+        assertSame(both, PredictionVoxelCache.persistable(both, FULL));
+        var restored = PredictionVoxelCache.Data.snapshot(both).restore(2, false);
+        assertTrue(restored.data().voxyTile.surfaceComplete());
+        assertFalse(restored.data().templatesOnly);
+    }
+
+    private PredictionTile finished(int height, boolean exact) {
+        var tile = ground(key, height);
+        var raw = tile.data().voxyTile;
+        var boxes = new ArrayList<>(List.of(new PredictionVoxySource.Box(4, height, 4, 8, height+20, 8,
+                Blocks.OAK_LEAVES.defaultBlockState())));
+        if (exact) boxes.add(new PredictionVoxySource.Box(20, height, 20, 21, height+1, 21, Blocks.POPPY.defaultBlockState()));
+        tile.data().voxyTile = new PredictionVoxySource.Tile(key, raw.baseX(), raw.baseZ(), raw.span(), raw.axis(), raw.step(),
+                raw.columns(), boxes, raw.terrainBytes(), true, 0, null, true, raw.step(), 1, null);
+        tile.data().templatesOnly = true;
+        return tile;
+    }
+}

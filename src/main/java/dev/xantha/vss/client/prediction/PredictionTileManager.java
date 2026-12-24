@@ -5001,6 +5001,9 @@ public final class PredictionTileManager implements AutoCloseable {
         mesh.hintedTerrain = data.hintedTerrain;
         mesh.provisional = data.provisional;
         mesh.templatesOnly = templatesOnly;
+        // A pass over finished templates of the same grid keeps them.
+        mesh.plantAgain = templatesOnly && data.plantAgain && data.voxyTile.surfaceComplete()
+                && !data.voxyTile.needsDecorationRefinement();
         mesh.plantsFollow = data.plantsFollow;
         mesh.terrainRevision = ground.terrainRevision();
         mesh.parentLod = data.parentLod;
@@ -5135,6 +5138,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 tile.data().snowPreview = display == canonical ? null : display;
                 tile.data().voxyTile = canonical;
                 if (sameTerrain) tile.data().terrainRevision = observed.terrainRevision();
+                // Built again without a change: the plants belong to this ground if either tile has them from it.
+                if (sameDisplay) tile.data().plantAgain &= observed.data().plantAgain;
                 if (sameTerrain && canonical == observed.data().voxyTile
                         && java.util.Arrays.equals(tile.data().surfaceRefinement,observed.data().surfaceRefinement)
                         && tile.depthBound().equals(observed.depthBound()))
@@ -8526,6 +8531,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 mesh.hintedTerrain = hintedTerrain || retainedPlants && resident.data().hintedTerrain;
                 mesh.provisional = provisional == null ? null : provisional.look();
                 mesh.templatesOnly = retainedPlants && resident.data().templatesOnly;
+                mesh.plantAgain = mesh.templatesOnly;
                 mesh.plantsFollow = resident != null && resident.cellAxis() == cellAxis
                         && (resident.data().plantsFollow || plantsComplete(resident));
                 if(sampler.stagedSurface() && PredictionSurfaceRefinement.pending(samples))mesh.surfaceRefinement=samples;

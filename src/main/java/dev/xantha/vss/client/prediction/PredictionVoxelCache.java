@@ -244,6 +244,15 @@ final class PredictionVoxelCache {
                 && tile.boxCount() <= MAX_FEATURES;
     }
 
+    /**
+     * Whether a finished tile has no plants but templates. A record does not say whether exact placement also ran and
+     * found nothing, so such a tile is never proof of a mixed placement.
+     */
+    static boolean onlyTemplates(PredictionVoxySource.Tile tile) {
+        return tile.approximateDecorations() && tile.surfaceComplete()
+                && tile.features().size() == tile.cityFeatures() + tile.templateFeatures();
+    }
+
     private static boolean persistablePreview(PredictionVoxySource.Tile tile) {
         return finePreview(tile) || layered(tile);
     }
@@ -258,9 +267,11 @@ final class PredictionVoxelCache {
         var voxels = data.voxyTile;
         if (persistablePreview(voxels) && window.contains(voxels.baseX(), voxels.baseZ(), voxels.span())
                 && !PredictionDecorationRange.partial(voxels) && reproducibleSlope(voxels, tile.samples())) {
-            if (!data.templatesOnly || !voxels.surfaceComplete()) return tile;
-            // Restoring a template-only result must not suppress the mixed placement pass.
-            return forStorage(tile, PredictionFarDecorations.asPreview(voxels));
+            if (!data.templatesOnly || !voxels.surfaceComplete() || onlyTemplates(voxels) && !data.plantAgain) return tile;
+            // Beside exact plants the record would read as a finished mixed placement.
+            var preview = forStorage(tile, PredictionFarDecorations.asPreview(voxels));
+            preview.data().plantAgain = true;
+            return preview;
         }
         if (!voxels.approximateDecorations() && (!(voxels.surfaceComplete() || voxels.hasVegetation())
                 || window.contains(voxels.baseX(), voxels.baseZ(), voxels.span()))) return tile;
@@ -350,11 +361,14 @@ final class PredictionVoxelCache {
             var meshSamples = result == voxels ? samples :
                     PredictionSnowCover.withWeather(samples, result, PredictionVegetation.Tile.EMPTY, previous);
             var payload = PredictionVoxelData.forVoxy(result);
-            if(result==voxels)payload.cacheContentIdentity=cacheIdentity;
-            else {
+            if(result==voxels) {
+                payload.cacheContentIdentity=cacheIdentity;
+                payload.templatesOnly = onlyTemplates(voxels);
+            } else {
                 // The saved grid is clean, but its retained plants may still depend on a hint.
                 payload.hintedTerrain = previous.data().hintedTerrain;
                 payload.templatesOnly = result.approximateDecorations() && previous.data().templatesOnly;
+                payload.plantAgain = payload.templatesOnly;
             }
             payload.surfaceRefinement = refinement;
             // Retained plants claim complete placement, but new grid points have no weather result.
@@ -397,7 +411,9 @@ final class PredictionVoxelCache {
         return quality(data.voxels(),data.refinement() == null ? data.samples() : data.refinement());
     }
     static int quality(PredictionTile tile) {
-        return quality(tile.data().voxyTile,tile.data().surfaceRefinement == null ? tile.samples() : tile.data().surfaceRefinement);
+        int quality = quality(tile.data().voxyTile,tile.data().surfaceRefinement == null ? tile.samples() : tile.data().surfaceRefinement);
+        // Ranked as the finished tile it was made from. Else its new ground could not replace the record of that tile.
+        return tile.data().plantAgain && quality % STAGES == 1 ? quality + 1 : quality;
     }
     private static int quality(PredictionVoxySource.Tile tile, ClientColumnSample[] progress) {
         int complete = 0;

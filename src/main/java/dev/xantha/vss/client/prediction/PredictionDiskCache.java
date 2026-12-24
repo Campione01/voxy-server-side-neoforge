@@ -131,7 +131,9 @@ final class PredictionDiskCache implements AutoCloseable {
         final CompletableFuture<Boolean> result;
         VoxelWrite(VoxelIdentity identity, byte[] content, PredictionTileManager.PredictionTile tile,
                    PredictionVoxySource.Tile raw, CompletableFuture<Boolean> result) {
-            this.arrivalMargin=PredictionTileManager.arrivalMargin(raw);
+            // Such a record never proves exact placement, so nothing beyond the reach of its templates can date it.
+            this.arrivalMargin=PredictionTileManager.arrivalMargin(PredictionVoxelCache.onlyTemplates(raw)
+                    ? PredictionFarDecorations.asPreview(raw) : raw);
             this.identity=identity; this.savedContent=content;
             this.tile=new java.lang.ref.WeakReference<>(tile);
             this.payload=new java.lang.ref.WeakReference<>(tile==null?null:tile.data()); this.result=result;

@@ -16,6 +16,8 @@ public final class PredictionVoxelData {
     PredictionProvisionalTerrain.Look provisional;
     // The resident terrain is fully covered by templates, but exact placement has not run.
     boolean templatesOnly;
+    // Finished templates from an earlier ground. Their record stays a preview, so that the next session plants them again.
+    boolean plantAgain;
     // Task-owned grid becomes immutable on publication; retains progress including the halo.
     ClientColumnSample[] surfaceRefinement;
     // Only frozen at publication. Work grids may still change before that point.
