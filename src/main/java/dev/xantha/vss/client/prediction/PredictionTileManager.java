@@ -5109,6 +5109,13 @@ public final class PredictionTileManager implements AutoCloseable {
     private final java.util.LinkedHashSet<PredictionTileKey> restoredSnow = new java.util.LinkedHashSet<>();
     /** The System.nanoTime() from which the climate over a tile of restoredSnow may be asked for again. A tile without one is due. */
     private final Map<PredictionTileKey, Long> snowRetryAfter = new java.util.HashMap<>();
+    /**
+     * The tiles of restoredSnow that show no snow at all yet. They first get the snow that their own columns decide, because
+     * the exact crown climate takes the terrain source minutes for a whole restored view.
+     */
+    private final PredictionSurfaceQueue<PredictionTileKey> columnSnow = new PredictionSurfaceQueue<>(this::snowPriority);
+    /** After this long the snow job starts no further tile, so that its worker and its memory come free. */
+    private static final long COLUMN_SNOW_SLICE_NANOS = 200_000_000L;
     private boolean snowScheduled;
     private long nextSnowOffer;
 
@@ -5121,8 +5128,17 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private void forgetSnow(PredictionTileKey key) {
         restoredSnow.remove(key);
+        columnSnow.remove(key);
         snowRetryAfter.remove(key);
     }
+
+    private PredictionSurfaceQueue.Priority snowPriority(PredictionTileKey key) {
+        return new PredictionSurfaceQueue.Priority(viewBand(key),
+                PredictionWorkOrder.distanceSquared(key,layout,cameraBlockX,cameraBlockZ));
+    }
+
+    /** The view of the last session comes back first, then its snow. */
+    private boolean snowAwaitsRestores() { return rejoin != null && !cachePending.isEmpty() && !columnSnow.isEmpty(); }
 
     private boolean snowDue(PredictionTileKey key, long now) {
         Long retryAt = snowRetryAfter.get(key);
@@ -5137,9 +5153,9 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private synchronized void offerRestoredSnow() {
         if (!generationReady || paused || closed || restoredSnow.isEmpty() || snowScheduled
-                || startupCacheActive() || preferFirstSeamPreview() || memoryBudget.exhausted()) return;
+                || startupCacheActive() || snowAwaitsRestores() || preferFirstSeamPreview() || memoryBudget.exhausted()) return;
         long now = System.nanoTime();
-        if (nextSnowOffer != 0 && now - nextSnowOffer < 0 || !anySnowDue(now)) return;
+        if (nextSnowOffer != 0 && now - nextSnowOffer < 0 || columnSnow.isEmpty() && !anySnowDue(now)) return;
         // A single low-priority worker shares normal CPU and memory admission.
         // Never enqueue work on the cache executor or retain a tile in a task.
         var ticket = cpuBudget.tryReserve(false);
@@ -5166,7 +5182,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (cpu == null || closed || paused) return;
                 try (var memory = memoryBudget.tryReserveBuild(PredictionMemoryBudget.BuildKind.SURFACE)) {
                     if (memory == null) return;
-                    runRestoredSnow();
+                    if (!runColumnSnow()) runRestoredSnow();
                     memory.completeBuild(0,0,false);
                 }
             } finally {
@@ -5286,6 +5302,80 @@ public final class PredictionTileManager implements AutoCloseable {
                 System.nanoTime(), meshIds.incrementAndGet(), ground.cellAxis(), ground.spacingBlocks(), ground.scopeOnly());
     }
 
+    /** Shows restored tiles the snow their own columns decide, best view first. False when it gave none of them any answer. */
+    private boolean runColumnSnow() {
+        boolean answered = false;
+        var later = new ArrayList<PredictionTileKey>();
+        long until = System.nanoTime() + COLUMN_SNOW_SLICE_NANOS;
+        try {
+            do {
+                PredictionTile tile = null;
+                long revision, epoch;
+                synchronized (this) {
+                    if (closed || paused || !generationReady || snowAwaitsRestores()
+                            || Thread.currentThread().isInterrupted()) break;
+                    while (tile == null && !columnSnow.isEmpty()) {
+                        var candidate = columnSnow.removeFirst();
+                        var resident = ready.get(candidate);
+                        if (resident == null) continue;
+                        if (dirtyTiles.contains(candidate) || cachePending.contains(candidate)
+                                || !effectivelyDesired(candidate)) later.add(candidate);
+                        else tile = resident;
+                    }
+                    if (tile == null) break;
+                    revision = meshRevision.get();
+                    epoch = captureEpochs.getOrDefault(tile.key(),0L);
+                }
+                if (coverFromColumns(tile,epoch,revision)) answered = true;
+                else later.add(tile.key());
+            } while (System.nanoTime() - until < 0);
+        } finally {
+            synchronized (this) {
+                for (var key : later) if (restoredSnow.contains(key)) columnSnow.add(key);
+            }
+        }
+        return answered;
+    }
+
+    /** False when the tile changed meanwhile, so that its columns have to be asked again. The exact climate follows in any case. */
+    private boolean coverFromColumns(PredictionTile tile, long epoch, long revision) {
+        var key = tile.key();
+        PredictionSeatTrace.retag(key,"restoredSnow");
+        try (var request = sampler.terrainRequest();
+             var scope = new PredictionSnowCover.Scope(new SnowCheck(tile, epoch, revision, true))) {
+            var raw = tile.data().voxyTile;
+            if (tile.data().displayTerrain()!=raw) return true;
+            var display = PredictionSnowCover.fromColumns(raw,tile.samples(),sampler);
+            synchronized (this) {
+                return showSnow(tile,raw,raw,display,epoch,revision,"column-weather");
+            }
+        } catch (java.util.concurrent.CancellationException later) {
+            return false;
+        } catch (RuntimeException failure) {
+            dev.xantha.vss.common.VSSLogger.error("VSS column weather failed: "+key,failure);
+            return true;
+        }
+    }
+
+    /**
+     * Shows a tile with other snow. The caller holds the monitor.
+     *
+     * @param shown what the tile showed when the snow was computed
+     * @return false without any change if the tile is no longer the one the snow was computed for
+     */
+    private boolean showSnow(PredictionTile tile, PredictionVoxySource.Tile raw, PredictionVoxySource.Tile shown,
+                             PredictionVoxySource.Tile display, long epoch, long revision, String reason) {
+        var key = tile.key();
+        if (ready.get(key)!=tile || !captureCurrent(key,epoch,revision) || dirtyTiles.contains(key)
+                || tile.data().voxyTile!=raw || tile.data().displayTerrain()!=shown) return false;
+        tile.data().snowPreview = display==raw ? null : display;
+        var resident = residentMemory.get(key);
+        if (resident!=null) resident.accountResident(tile.retainedHeapBytes());
+        if (display!=shown) queueDecorationUpdate(tile);
+        lifecycle("display",reason,key,shown,display);
+        return true;
+    }
+
     private void runRestoredSnow() {
         PredictionTile tile = null;
         long revision, epoch;
@@ -5318,16 +5408,12 @@ public final class PredictionTileManager implements AutoCloseable {
         if (!current.getAsBoolean() || !effectivelyDesired(key)) return;
         try (var request = sampler.terrainRequest(); var scope = new PredictionSnowCover.Scope(current)) {
             var raw = tile.data().voxyTile;
+            var shown = tile.data().displayTerrain();
             var display = PredictionSnowCover.preview(raw,tile.samples(),sampler);
+            // Equal snow keeps the tile that is on screen, which then needs no new meshes.
+            if (display!=raw) display = display.reuseContent(shown);
             synchronized (this) {
-                if (ready.get(key)!=tile || !captureCurrent(key,epoch,revision)
-                        || dirtyTiles.contains(key) || tile.data().voxyTile!=raw) return;
-                forgetSnow(key);
-                tile.data().snowPreview = display==raw ? null : display;
-                var resident = residentMemory.get(key);
-                if (resident!=null) resident.accountResident(tile.retainedHeapBytes());
-                if (display!=raw) queueDecorationUpdate(tile);
-                lifecycle("display","deferred-weather",key,raw,display);
+                if (showSnow(tile,raw,shown,display,epoch,revision,"deferred-weather")) forgetSnow(key);
             }
         } catch (PredictionWorkDeferred deferred) {
             synchronized (this) {
@@ -5425,6 +5511,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (!sameDisplay) {
                     if (snowLater) queueSnow(tile.key(),snowWaits);
                     else forgetSnow(tile.key());
+                    if (restoring) columnSnow.add(tile.key());
                 }
                 lifecycle(observed==null?"publish":"replace", restoring ? stored || surface ? "restore" : "restore-terrain"
                         : surface ? "placement" : invalidated ? "invalidated-terrain" : "refinement",
@@ -9957,7 +10044,7 @@ public final class PredictionTileManager implements AutoCloseable {
         horizonRepairs.clear(); coarseRepairs.clear(); repairing = null;
         finishLastView("close");
         resetPreviews();
-        restoredSnow.clear(); snowRetryAfter.clear();
+        restoredSnow.clear(); columnSnow.clear(); snowRetryAfter.clear();
         if (gridWait != null) gridWait.clear();
         regionOwners.clear();
         rearCursor = 0; nextRearOffer = 0;

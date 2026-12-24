@@ -130,10 +130,23 @@ final class PredictionSnowCover {
     }
 
     static Tile preview(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler) {
+        return snowOver(raw, samples, sampler, false);
+    }
+
+    /**
+     * The same snow from the biomes that the tile itself carries. A biome source may have to generate the terrain of a
+     * place before it can name its biome, which takes minutes for a view restored from disk. Only crowns whose column
+     * lies in another biome than they do can differ from {@link #preview}.
+     */
+    static Tile fromColumns(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler) {
+        return snowOver(raw, samples, sampler, true);
+    }
+
+    private static Tile snowOver(Tile raw, ClientColumnSample[] samples, ClientTerrainSampler sampler, boolean columnBiomes) {
         check();
         int axis = raw.axis(), stride = axis + 1;
         if (samples == null || samples.length != stride * stride) {
-            var display = crownSnow(raw, sampler, null);
+            var display = crownSnow(raw, sampler, null, columnBiomes);
             check();
             return PredictionSnowDiagnostics.display(raw, display, sampler, null);
         }
@@ -207,7 +220,7 @@ final class PredictionSnowCover {
         var display = columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
                 raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels());
-        display = crownSnow(display, sampler, samples);
+        display = crownSnow(display, sampler, samples, columnBiomes);
         check();
         return PredictionSnowDiagnostics.display(raw, display, sampler, samples);
     }
@@ -216,7 +229,11 @@ final class PredictionSnowCover {
     // composed. Emulate its snow pass on the display copy, never on cached
     // placement or on the verified ground-weather bits.
     static Tile crownSnow(Tile tile, ClientTerrainSampler sampler, ClientColumnSample[] samples) {
-        try (var biomes = PredictionCrownBiomes.open(sampler)) {
+        return crownSnow(tile, sampler, samples, false);
+    }
+
+    private static Tile crownSnow(Tile tile, ClientTerrainSampler sampler, ClientColumnSample[] samples, boolean columnBiomes) {
+        try (var biomes = columnBiomes ? PredictionCrownBiomes.ofColumns() : PredictionCrownBiomes.open(sampler)) {
             return crownSnow(tile, sampler, samples, biomes);
         }
     }

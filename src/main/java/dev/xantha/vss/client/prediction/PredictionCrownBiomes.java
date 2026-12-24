@@ -33,6 +33,9 @@ final class PredictionCrownBiomes {
         return new Pass(context, context.crownBiomes());
     }
 
+    /** Lookups that never ask the source: every crown has the biome of the ground column it stands over. */
+    static Pass ofColumns() { return new Pass(null, null); }
+
     private synchronized Answers region(long key) { return regions.get(key); }
 
     /** Number of a biome in this store, or -1 when there is no room for another one. */
