@@ -255,10 +255,12 @@ public final class ClientPredictionState {
      * client tick, which recipe viewers can hold up for half a minute. {@link #accept} takes the result over; a run that
      * failed leaves the packet to start from nothing, and one whose login ended is dropped. Client thread.
      *
-     * @param joined the player's position for the cache's read-ahead, asked once on the decoder thread; null while unknown
+     * @param saved where the player left this dimension (blocks), for the cache's read-ahead; null if the save does not say
+     * @param joined the server's answer where the player stands now, null if it does not know. A busy server answers late,
+     *     so nothing waits for it: it corrects the read-ahead when it comes
      */
-    public static void prepareAtLogin(WorldgenProfileS2CPayload payload,
-            java.util.function.Supplier<net.minecraft.core.BlockPos> joined) {
+    public static void prepareAtLogin(WorldgenProfileS2CPayload payload, net.minecraft.core.BlockPos saved,
+            java.util.concurrent.CompletionStage<net.minecraft.core.BlockPos> joined) {
         Minecraft minecraft = Minecraft.getInstance();
         ResourceKey<Level> key = VoxyPredictionBridge.isLevelActive(minecraft.level) ? minecraft.level.dimension() : null;
         // The save folder names a singleplayer cache; the session identity that arrives later has no part in it.
@@ -274,7 +276,8 @@ public final class ClientPredictionState {
         var inputs = connectionInputs;
         var run = new LoginRun(minecraft, payload, key);
         loginRun = run;
-        VSSLogger.info("VSS prediction prepares at login: dimension=" + key.location() + ", revision=" + payload.revision());
+        VSSLogger.info("VSS prediction prepares at login: dimension=" + key.location() + ", revision=" + payload.revision()
+                + ", savedPosition=" + (saved != null));
         PROFILE_DECODER.execute(() -> {
             ClientWorldgenProfileDecoder.Session decoder = null;
             try {
@@ -291,11 +294,8 @@ public final class ClientPredictionState {
                     ClientWorldgenProfileDecoder.warn(key, "registry-install", "profile superseded before installation", null);
                 });
                 decoder = null; // The held installation now owns the session.
-                dimensionDecode(prepared, key, run, run, () -> {
-                    var at = joined.get();
-                    return at == null ? new PredictionCacheSampler.Warmup(storage)
-                            : new PredictionCacheSampler.Warmup(storage, at.getX(), at.getZ());
-                }).run();
+                dimensionDecode(prepared, key, run, run,
+                        () -> new PredictionCacheSampler.Warmup(storage, saved, joined)).run();
             } catch (CancellationException cancelled) {
                 ClientWorldgenProfileDecoder.warn(key, "registry-prepare", "preparation cancelled", cancelled);
             } catch (Exception failure) {

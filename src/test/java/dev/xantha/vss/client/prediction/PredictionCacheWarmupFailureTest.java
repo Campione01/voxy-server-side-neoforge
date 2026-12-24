@@ -63,9 +63,11 @@ class PredictionCacheWarmupFailureTest {
         var storage = storage();
         var prepared = mock(PredictionDiskCache.class);
         when(storage.openExisting(any())).thenReturn(prepared);
-        try (var warmup = new PredictionCacheSampler.Warmup(storage)) { route(); }
+        var joined = new java.util.concurrent.CompletableFuture<net.minecraft.core.BlockPos>();
+        try (var warmup = new PredictionCacheSampler.Warmup(storage, null, joined)) { route(); }
         verify(storage).openExisting(any());
         verify(prepared, never()).prime(anyInt(), anyInt());
+        verify(prepared).primeAt(joined);
         verify(prepared).close();
     }
 

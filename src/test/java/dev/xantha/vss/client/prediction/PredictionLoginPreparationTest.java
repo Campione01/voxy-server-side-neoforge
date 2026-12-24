@@ -119,7 +119,7 @@ class PredictionLoginPreparationTest {
     }
 
     @Test void nothingShowsBeforeThePacketAndNothingIsDecodedTwiceAfterIt() throws Exception {
-        ClientPredictionState.prepareAtLogin(profile(1, 42), () -> null);
+        ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
         onDecoder(() -> null);
         assertEquals(1, decodes.get());
         assertTrue(clientTasks.isEmpty(), "a frozen client thread must not find a queue of installations");
@@ -152,7 +152,7 @@ class PredictionLoginPreparationTest {
             ready.accept(Level.OVERWORLD, generator());
         };
         try {
-            ClientPredictionState.prepareAtLogin(profile(1, 42), () -> null);
+            ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
             assertTrue(opened.await(10, TimeUnit.SECONDS));
             assertInvisible();
             ClientPredictionState.accept(profile(1, 42));
@@ -171,7 +171,7 @@ class PredictionLoginPreparationTest {
     private enum End { LOGOUT, LEVEL_UNLOAD, NEW_TAGS, OTHER_WORLD }
 
     @ParameterizedTest @EnumSource(End.class) void aFinishedRunThatIsNotConfirmedLeavesNothingOpen(End end) throws Exception {
-        ClientPredictionState.prepareAtLogin(profile(1, 42), () -> null);
+        ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
         onDecoder(() -> null);
         endRun(end);
         assertDropped(end, 1);
@@ -189,7 +189,7 @@ class PredictionLoginPreparationTest {
             fail("a dropped run must not go on to its generator");
         };
         try {
-            ClientPredictionState.prepareAtLogin(profile(1, 42), () -> null);
+            ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
             assertTrue(opened.await(10, TimeUnit.SECONDS));
             endRun(end);
             decode = whole;
@@ -233,7 +233,7 @@ class PredictionLoginPreparationTest {
             throw new IllegalStateException("not ready at login");
         };
         else unprepared = new IOException("not ready at login");
-        ClientPredictionState.prepareAtLogin(profile(1, 42), () -> null);
+        ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
         onDecoder(() -> null);
         assertInvisible();
         decode = whole;
@@ -255,6 +255,8 @@ class PredictionLoginPreparationTest {
         if (login == Login.LOADING_OFF) VSSClientConfig.CONFIG.enablePredictionLoading = false;
         // The integrated server has not answered yet: the run must not wait for it.
         when(server.submit(any(Supplier.class))).thenReturn(new CompletableFuture<BlockPos>());
+        // A world made from the command line has no saved player.
+        when(server.getWorldData()).thenReturn(mock(net.minecraft.world.level.storage.WorldData.class));
         var consumer = mock(VoxelColumnConsumer.class);
         VSSApi.registerColumnConsumer(consumer);
         try (var profiles = mockStatic(VSSServerNetworking.class)) {
@@ -290,7 +292,8 @@ class PredictionLoginPreparationTest {
             }
             ready.accept(Level.OVERWORLD, generator());
         };
-        ClientPredictionState.prepareAtLogin(profile(1, 42), () -> known ? new BlockPos(17456, 80, -18588) : null);
+        ClientPredictionState.prepareAtLogin(profile(1, 42), known ? new BlockPos(17456, 80, -18588) : null,
+                new CompletableFuture<>());
         onDecoder(() -> null);
         assertEquals(known ? List.of(true, 17456, -18588) : List.of(false, 0, 0), seen);
     }

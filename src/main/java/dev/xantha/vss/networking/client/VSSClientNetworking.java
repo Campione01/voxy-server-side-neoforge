@@ -594,7 +594,15 @@ public final class VSSClientNetworking {
             var player = server.getPlayerList().getPlayer(id);
             return player == null ? null : player.blockPosition();
         });
-        ClientPredictionState.prepareAtLogin(profile, () -> joined.getNow(null));
+        ClientPredictionState.prepareAtLogin(profile, savedPosition(server, dimension), joined);
+    }
+
+    /** Where the host left this dimension: what the server itself loads the player from. Read with the world, never changed. */
+    private static net.minecraft.core.BlockPos savedPosition(net.minecraft.server.MinecraftServer server, ResourceKey<Level> dimension) {
+        var player = server.getWorldData().getLoadedPlayerTag();
+        if (player == null || !player.getString("Dimension").equals(dimension.location().toString())) return null;
+        var at = player.getList("Pos", net.minecraft.nbt.Tag.TAG_DOUBLE);
+        return at.size() != 3 ? null : net.minecraft.core.BlockPos.containing(at.getDouble(0), at.getDouble(1), at.getDouble(2));
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)

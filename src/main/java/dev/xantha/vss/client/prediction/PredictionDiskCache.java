@@ -1052,7 +1052,14 @@ final class PredictionDiskCache implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLongArray absentByRing =
             new java.util.concurrent.atomic.AtomicLongArray(9);
 
-    void startupOrigin(double x, double z) { startupOrigin = new Origin(x, z); }
+    void startupOrigin(double x, double z) {
+        startupOrigin = new Origin(x, z);
+        synchronized (shared) {
+            // From here on the camera decides what is read first.
+            cameraSeen = true;
+            priming = false;
+        }
+    }
 
     private void absent(Key key) {
         missAbsent.increment();
@@ -1087,7 +1094,8 @@ final class PredictionDiskCache implements AutoCloseable {
     private final Map<Key, PredictionRegionStorage.Record> readAhead = new HashMap<>();
     private final Set<Key> visibleWide = new LinkedHashSet<>();
     private boolean visibleQueued;
-    private boolean priming;
+    private boolean priming, cameraSeen;
+    private Origin primed;
     private Key heldWide;
     private final Set<Key> firstCovers = new LinkedHashSet<>();
 
@@ -1198,8 +1206,11 @@ final class PredictionDiskCache implements AutoCloseable {
 
     int previousViewCount() { return previousView.keys().size(); }
 
+    /** Two positions this close see the same view for the purpose of reading ahead. */
+    private static final double SAME_VIEW_BLOCKS = 128;
+
     List<Key> previousView(double x, double z) {
-        return Math.hypot(x - previousView.x(), z - previousView.z()) <= 128
+        return Math.hypot(x - previousView.x(), z - previousView.z()) <= SAME_VIEW_BLOCKS
                 ? previousView.keys() : List.of();
     }
 
@@ -1230,6 +1241,22 @@ final class PredictionDiskCache implements AutoCloseable {
         }
     }
 
+    /** Corrects the read-ahead once the server knows where the player stands. Neither side waits; null says it does not know. */
+    void primeAt(CompletionStage<BlockPos> joined) {
+        joined.whenCompleteAsync((at, failure) -> {
+            if (failure != null) {
+                VSSLogger.debug("VSS early cache: the server did not tell the player's position: " + failure);
+                return;
+            }
+            try { if (at != null) prime(at.getX(), at.getZ()); }
+            catch (RuntimeException unexpected) { error(unexpected); }
+        }, PROBES);
+    }
+
+    /**
+     * Reads the records around a position (blocks) before there is a camera. A second position far from the first starts
+     * over there; after the first camera there is nothing left to correct.
+     */
     void prime(int x, int z) {
         List<Key> nearby = new ArrayList<>(previousView(x, z));
         int horizon = Math.clamp(VSSClientConfig.CONFIG.predictionDistanceBlocks,
@@ -1242,10 +1269,20 @@ final class PredictionDiskCache implements AutoCloseable {
             if (span >= horizon) break;
         }
         synchronized (shared) {
-            if (closed || shared.owner != this || priming || !readAhead.isEmpty()) return;
+            if (closed || shared.owner != this || cameraSeen
+                    || primed != null && Math.hypot(x - primed.x(), z - primed.z()) <= SAME_VIEW_BLOCKS) return;
+            boolean elsewhere = primed != null;
+            var from = new Origin(x, z);
+            primed = from;
             priming = true;
+            readAhead.clear();
+            heldWide = null;
             probeTerrain(nearby);
-            probesFinished.thenRunAsync(() -> prefetch(readAheadOrder(nearby, x, z), false), PROBES);
+            probesFinished.thenRunAsync(() -> {
+                // What was read for the wrong place is gone, so it does not count against this one.
+                if (elsewhere) fetchedBytes = 0;
+                prefetch(readAheadOrder(nearby, x, z), from);
+            }, PROBES);
         }
     }
 
@@ -1260,11 +1297,12 @@ final class PredictionDiskCache implements AutoCloseable {
     private void prefetchVisible() {
         List<Key> holes;
         synchronized (shared) { holes = List.copyOf(visibleWide); }
-        prefetch(holes, true);
+        prefetch(holes, null);
     }
 
-    private boolean activeReadAhead(Key tile, boolean visible) {
-        return !closed && shared.owner == this && (visible ? visibleWide.contains(tile) : priming);
+    /** @param from the position a login pass reads around, null for the pass over the first visible holes */
+    private boolean activeReadAhead(Key tile, Origin from) {
+        return !closed && shared.owner == this && (from == null ? visibleWide.contains(tile) : priming && primed == from);
     }
 
     private static Key voxelKey(Key tile) { return Key.voxels(tile.x, tile.z, tile.detail); }
@@ -1280,7 +1318,8 @@ final class PredictionDiskCache implements AutoCloseable {
                 < ((long) previous.compressedBytes() << (2 * tile.detail));
     }
 
-    private void prefetch(List<Key> candidates, boolean visible) {
+    private void prefetch(List<Key> candidates, Origin from) {
+        boolean visible = from == null;
         int nearAttempts = 0, nearCount = 0, nearBytes = 0, wideAttempts = 0;
         int threshold = visible ? READ_AHEAD_IO_THRESHOLD : READ_AHEAD_IO_THRESHOLD / 2;
         for (Key tile : candidates) {
@@ -1292,7 +1331,7 @@ final class PredictionDiskCache implements AutoCloseable {
             Key key = voxelKey(tile);
             TerrainHint hint;
             synchronized (shared) {
-                if (!activeReadAhead(tile, visible)) return;
+                if (!activeReadAhead(tile, from)) return;
                 hint = terrainHints.get(tile);
                 if (hint == null || hint.voxelQuality() != TerrainHint.UNCHECKED
                         || readAhead.containsKey(key) || shared.active.containsKey(key)) continue;
@@ -1309,7 +1348,7 @@ final class PredictionDiskCache implements AutoCloseable {
                 var observed = new TerrainHint(hint.axis(), hint.voxelQuality(),
                         prefixStage(key, hint.axis(), record.bytes()), size);
                 synchronized (shared) {
-                    if (!activeReadAhead(tile, visible)) return;
+                    if (!activeReadAhead(tile, from)) return;
                     if (!token.valid() || terrainHints.get(tile) != hint) continue;
                     rememberTerrain(tile, observed);
                     if (visible) readyProbeRevision++;
