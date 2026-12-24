@@ -27,7 +27,7 @@ final class PredictionSnowLayers {
     private static final byte EMPTY = 0, PLANT = 1, SNOW = 2;
 
     /**
-     * Asks the generator for the open snow of each predicted column that can have any. The first sample stands one step, in blocks,
+     * Asks the generator for the open snow of each finished column that can have any. The first sample stands one step, in blocks,
      * before baseX and baseZ; the array changes in place. No tile keeps that first row and column, so they are not asked for.
      */
     static void sample(ClientTerrainSampler sampler, ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
@@ -40,20 +40,19 @@ final class PredictionSnowLayers {
                 samples[i] = sample.withoutSnowDepth();
                 continue;
             }
-            // A stand-in where this sampler has no terrain yet. Whoever made it has asked its own generator.
-            if (sample.terrainHint()) {
+            // A preview learned it with its top block, and a stand-in for terrain that is not there yet from the generator it came from.
+            if (sample.terrainHint() || !finished(sample)) {
                 samples[i] = sample.withSnowSlides(sample.snowSlides());
                 continue;
             }
-            boolean finished = finished(sample);
-            if (finished && sample.snowDepthKnown()) {
+            if (sample.snowDepthKnown()) {
                 if (step > 1) samples[i] = sample.withSnowSlides(sample.snowSlides());
                 continue;
             }
             int x = baseX + (i % grid - 1) * step, y = sample.surfaceY(), z = baseZ + (i / grid - 1) * step;
             if (x < baseX || z < baseZ || !cold(sampler, sample, pos.set(x, y, z))) samples[i] = sample.withoutSnowDepth();
-            else if (finished && step == 1) samples[i] = sample.withSnowDepth(source.openLayers(x, y, z));
-            else samples[i] = sample.withSnowSlides((finished || !PredictionGentleGround.at(samples, grid, step, i)) && source.slidesOff(x, y, z, finished));
+            else if (step == 1) samples[i] = sample.withSnowDepth(source.openLayers(x, y, z));
+            else samples[i] = sample.withSnowSlides(source.slidesOff(x, y, z));
         }
     }
 

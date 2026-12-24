@@ -207,14 +207,15 @@ final class ClientSurfaceResolver {
             int under = worker.material(sample, 1);
             int deep = worker.material(sample, 6);
             var bare = preview ? bareGround.get() : null;
+            PredictionBareGround.Bared bared = null;
             if (bare != null && sample.hasSurface() && !sample.hasFluid()) {
                 var ground = new BlockPos(x, sample.surfaceY() - 1, z);
                 var rules = BuiltInRegistries.BLOCK.byId(top).defaultBlockState();
-                var finished = bare.sampled(ground, rules, worker.biomeAt(ground), depth -> worker.below(sample, depth));
-                if (finished != rules) {
-                    top = BuiltInRegistries.BLOCK.getId(finished.getBlock());
+                bared = bare.sampled(ground, rules, worker.biomeAt(ground), depth -> worker.below(sample, depth));
+                if (bared != null) {
+                    top = BuiltInRegistries.BLOCK.getId(bared.top().getBlock());
                     // Gravel lies too thin to show at the side of a step.
-                    if (!finished.is(Blocks.GRAVEL)) under = top;
+                    if (!bared.top().is(Blocks.GRAVEL)) under = top;
                 }
             }
             Biome biome = worker.biomeAt(new BlockPos(x, sample.hasFluid() ? sample.fluidY() : sample.surfaceY(), z)).value();
@@ -228,6 +229,7 @@ final class ClientSurfaceResolver {
                     // SurfaceRules produce the ground block. SnowAndFreezeFeature
                     // adds the covering layer later; expose it before decoration.
                     flags |= ClientColumnSample.FLAG_SNOW;
+                    if (bared != null && bared.shedsSnow()) flags |= ClientColumnSample.FLAG_SNOW_SLIDES;
                 }
             }
             return new ClientColumnSample(sample.surfaceY(), sample.fluidY(), sample.biomeIndex(),

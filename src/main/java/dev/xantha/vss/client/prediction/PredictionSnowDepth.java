@@ -23,12 +23,10 @@ public interface PredictionSnowDepth {
     int openLayers(int blockX, int surfaceY, int blockZ);
 
     /**
-     * Whether {@link #openLayers} would answer {@link #SLIDES_OFF}, for grids that show no depth. The same coordinates.
-     *
-     * @param finished whether the column has its finished ground. It may then wait like openLayers. For a preview it judges by the
-     *                 terrain heights alone, starts no terrain, and answers false where they are unknown.
+     * Whether {@link #openLayers} would answer {@link #SLIDES_OFF}, for grids that show no depth. The same coordinates, and it may
+     * wait like openLayers. Nobody asks it about previews: {@link PredictionBareGround} has answered for them.
      */
-    boolean slidesOff(int blockX, int surfaceY, int blockZ, boolean finished);
+    boolean slidesOff(int blockX, int surfaceY, int blockZ);
 
     /** The distance in blocks up to which ground without snow makes the snow around it thinner; 0 where it never does. */
     int reachBlocks();

@@ -190,16 +190,16 @@ class JavaPreviewSamplingTest {
         ClientTerrainSampler.TerrainFunction ground = (x,atZ) -> x < 0 ? bed : land;
         var plain = new ClientTerrainSampler(source,ground);
         var asked = new ArrayList<net.minecraft.core.BlockPos>();
-        var answer = new net.minecraft.world.level.block.state.BlockState[1];
+        var answer = new PredictionBareGround.Bared[1];
         var bare = new PredictionBareGround() {
-            @Override public net.minecraft.world.level.block.state.BlockState sampled(net.minecraft.core.BlockPos top,
+            @Override public Bared sampled(net.minecraft.core.BlockPos top,
                     net.minecraft.world.level.block.state.BlockState rules, net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome, Soil soil) {
                 asked.add(top);
                 assertSame(Blocks.GRASS_BLOCK.defaultBlockState(),rules);
                 assertNotNull(biome);
                 assertSame(Blocks.DIRT.defaultBlockState(),soil.below(2));
                 assertSame(Blocks.GRANITE.defaultBlockState(),soil.below(3));
-                return answer[0] == null ? rules : answer[0];
+                return answer[0];
             }
             @Override public net.minecraft.world.level.block.state.BlockState between(net.minecraft.core.BlockPos top,
                     net.minecraft.world.level.block.state.BlockState rules, net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome, ClientTerrainSampler.GroundHeights heights) {
@@ -213,14 +213,29 @@ class JavaPreviewSamplingTest {
         var expected = plain.samplePreview(1,z);
         assertEquals(expected,steep.samplePreview(1,z));
         assertEquals(List.of(new net.minecraft.core.BlockPos(1,land - 1,z)),asked);
-        answer[0] = Blocks.GRANITE.defaultBlockState();
+        answer[0] = new PredictionBareGround.Bared(Blocks.GRANITE.defaultBlockState(),true);
         int granite = BuiltInRegistries.BLOCK.getId(Blocks.GRANITE), dirt = BuiltInRegistries.BLOCK.getId(Blocks.DIRT);
         var rock = steep.samplePreview(1,z);
         assertEquals(List.of(granite,granite,granite,land),List.of(rock.topBlockIndex(),rock.underBlockIndex(),rock.deepBlockIndex(),rock.surfaceY()));
-        answer[0] = Blocks.GRAVEL.defaultBlockState();
+        assertFalse(rock.snowSlides(),"no snow falls on plains");
+        answer[0] = new PredictionBareGround.Bared(Blocks.GRAVEL.defaultBlockState(),false);
         var scree = steep.samplePreview(1,z);
         assertEquals(List.of(BuiltInRegistries.BLOCK.getId(Blocks.GRAVEL),dirt,granite),
                 List.of(scree.topBlockIndex(),scree.underBlockIndex(),scree.deepBlockIndex()));
+
+        var cold = doc.deepCopy();
+        cold.add("biome_source",JsonParser.parseString("{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:snowy_plains\"}"));
+        var snowed = new ClientTerrainSampler(sampler(cold,42),ground) {
+            @Override PredictionBareGround bareGround() { return bare; }
+        };
+        for (boolean sheds : new boolean[]{true,false}) {
+            answer[0] = new PredictionBareGround.Bared(Blocks.GRANITE.defaultBlockState(),sheds);
+            var column = snowed.samplePreview(1,z);
+            assertTrue(column.snow());
+            assertEquals(sheds,column.snowSlides(),"the snow of a preview goes with its soil");
+        }
+        answer[0] = null;
+        assertFalse(snowed.samplePreview(1,z).snowSlides());
 
         asked.clear();
         assertTrue(plain.samplePreview(-1,z).hasFluid());

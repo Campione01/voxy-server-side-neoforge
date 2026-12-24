@@ -17,14 +17,21 @@ public interface PredictionBareGround {
     }
 
     /**
-     * The top block of a sampled column in the finished ground. May wait for the terrain of that place, as the read of the column's
-     * height did.
+     * A column whose soil is gone.
+     *
+     * @param top its top block, never null
+     * @param shedsSnow whether snow that falls there does not stay
+     */
+    record Bared(BlockState top, boolean shedsSnow) { }
+
+    /**
+     * The finished ground of a sampled column. May wait for the terrain of that place, as the read of the column's height did.
      *
      * @param top the place of the top block, dry and with a surface
      * @param rules what the surface rules put there
-     * @return never null; the same object as rules where the ground stays as it is
+     * @return null where the ground stays as it is, and so does its snow
      */
-    BlockState sampled(BlockPos top, BlockState rules, Holder<Biome> biome, Soil soil);
+    Bared sampled(BlockPos top, BlockState rules, Holder<Biome> biome, Soil soil);
 
     /**
      * The same for a root between the samples, from the heights around it alone. Never starts terrain and never waits.
