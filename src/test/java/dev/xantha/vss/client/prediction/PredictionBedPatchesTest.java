@@ -3,6 +3,7 @@ package dev.xantha.vss.client.prediction;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.mojang.serialization.MapCodec;
+import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.util.List;
@@ -131,7 +132,7 @@ class PredictionBedPatchesTest {
         try (var context = world()) {
             var level = game(context);
             var patches = new PredictionBedPatches(context, true);
-            for (boolean withVolume : new boolean[]{true, false}) for (int step : new int[]{1, 4, 16}) {
+            for (boolean withVolume : new boolean[]{true, false}) for (int step : new int[]{1, 4, 8}) {
                 var samples = grid(context, step, withVolume);
                 patches.apply(samples, 128 / step + 2, -64, -64, step);
                 int changed = 0;
@@ -153,7 +154,7 @@ class PredictionBedPatchesTest {
     }
 
     /** The way in from a tile, with shapes that stand for the real ones. */
-    @Test void cellsOfEverySizeShowTheSamePatches() {
+    @Test void smallCellsOfEverySizeShowTheSamePatches() {
         try (var context = world()) {
             var fine = grid(context, 1, true);
             context.finishWater(fine, 130, -64, -64, 1);
@@ -170,7 +171,7 @@ class PredictionBedPatchesTest {
             }
             assertEquals(realSand, sand, realSand * 0.15, "columns of sand");
             assertEquals(realClay, clay, realClay * 0.3, "columns of clay");
-            for (int step : new int[]{2, 8, 32}) {
+            for (int step : new int[]{2, 4, 8}) {
                 var coarse = grid(context, step, false);
                 int grid = 128 / step + 2;
                 context.finishWater(coarse, grid, -64, -64, step);
@@ -181,6 +182,57 @@ class PredictionBedPatchesTest {
             var again = fine.clone();
             context.finishWater(again, 130, -64, -64, 1);
             assertArrayEquals(fine, again);
+        }
+    }
+
+    @Test void cellsWiderThanPatchesKeepTheGround() {
+        try (var context = world()) {
+            for (int step : new int[]{16, 32}) for (boolean withVolume : new boolean[]{true, false}) {
+                var samples = grid(context, step, withVolume);
+                var before = samples.clone();
+                context.finishWater(samples, 128 / step + 2, -64, -64, step);
+                for (int i = 0; i < samples.length; i++) assertSame(before[i], samples[i]);
+            }
+            // Reduced from cells that have patches.
+            for (boolean withVolume : new boolean[]{true, false}) {
+                var fine = grid(context, 8, withVolume);
+                var ground = fine[0];
+                context.finishWater(fine, 18, -64, -64, 8);
+                int patched = 0;
+                for (var sample : fine) {
+                    assertSame(sample, context.reducedWater(sample, 8));
+                    assertEquals(ground, context.reducedWater(sample, 16));
+                    if (sample.topBlockIndex() == ground.topBlockIndex()) continue;
+                    patched++;
+                    var captured = sample.withFlags(sample.flags() | ClientColumnSample.FLAG_CAPTURED);
+                    assertSame(captured, context.reducedWater(captured, 16));
+                }
+                assertTrue(patched > 0);
+            }
+            // A bed of sand on stone is no patch: the disks replace dirt.
+            var sandy = new ClientColumnSample(BED, SEA, biome(context, WET), id(Blocks.SAND), 0, 0, 0, 0, 1, 0, 0, id(Blocks.SAND), id(Blocks.STONE),
+                    ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN);
+            assertSame(sandy, context.reducedWater(sandy, 16));
+        }
+    }
+
+    @Test void wideTilesMadeFromFinerOnesHaveNoPatches() {
+        try (var context = world()) {
+            var parent = new PredictionTileKey(Level.OVERWORLD, 0, 0, 1);
+            var children = PredictionParentLodTest.children(parent);
+            var fine = grid(context, 8, true);
+            context.finishWater(fine, 18, -64, -64, 8);
+            for (var child : children.values()) for (int z = 0; z < 9; z++)
+                System.arraycopy(fine, (child.key().tileZ() * 8 + z + 1) * 18 + child.key().tileX() * 8 + 1,
+                        child.samples(), z * 9, 9);
+            var input = PredictionParentLod.capture(parent, 8, PredictionParentLodTest.LAYOUT, children, java.util.Set.of(), java.util.Map.of());
+            int dirt = id(Blocks.DIRT);
+            assertTrue(Stream.of(PredictionParentLod.reduce(input).samples()).anyMatch(sample -> sample.topBlockIndex() != dirt));
+            for (var sample : PredictionParentLod.reduce(input, context).samples()) {
+                assertEquals(dirt, sample.topBlockIndex());
+                assertEquals(dirt, sample.volume().blockAt(BED - 1));
+                assertEquals(SEA, sample.fluidY());
+            }
         }
     }
 

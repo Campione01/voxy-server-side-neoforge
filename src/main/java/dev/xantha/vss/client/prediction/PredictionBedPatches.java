@@ -30,22 +30,26 @@ import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.placement.PlacementContext;
 
 /**
- * The patches of sand, clay and gravel that disk features lay into the bed of predicted water. Every size of cell shows the same
- * patches, because each stands where the game's own random numbers put it and is drawn from the samples within it. Where a mod
- * has changed the shape of the disks, a few shapes made with the real feature stand for all, so a patch has its true kind and
- * place but not its true outline. Client only; any prediction worker may call it.
+ * The patches of sand, clay and gravel that disk features lay into the bed of predicted water. Cells of every size that shows
+ * them show the same ones, because each stands where the game's own random numbers put it and is drawn from the samples within
+ * it. Where a mod has changed the shape of the disks, a few shapes made with the real feature stand for all, so a patch has its
+ * true kind and place but not its true outline. Client only; any prediction worker may call it.
  */
 final class PredictionBedPatches {
     private static final int SHAPES = 16;
     private static final int MAX_REACH_BLOCKS = 24;
     /** Only this many blocks below the top of a bed are followed. */
     private static final int DEPTH_BLOCKS = 8;
+    /** Larger cells are wider than most patches, which would show as squares of a cell each. */
+    static final int COARSEST_STEP_BLOCKS = 8;
     private static final long SHAPE_SALT = 0x4245445041544348L;
     private final ClientTerrainSampler context;
     /** In the order in which the game places them. */
     private final List<Patch> patches = new ArrayList<>();
     private final Map<Biome, Set<Patch>> byBiome = new ConcurrentHashMap<>();
     private final Set<Patch> failed = ConcurrentHashMap.newKeySet();
+    /** Per patch, the kinds of block asked about so far and whether it replaces them. */
+    private final Map<Patch, Map<Integer, Boolean>> grounds = new ConcurrentHashMap<>();
 
     /** For each column, which of the blocks below the origin the shape changes: the lowest bit for the first one. Above it is alike. */
     private record Shape(int reach, byte[] masks) {
@@ -166,9 +170,74 @@ final class PredictionBedPatches {
         return new Shape(radius, masks);
     }
 
+    /**
+     * The sample for a cell of this size that is reduced from smaller ones. Where the cell is too large for patches, one in its
+     * bed gives way to the ground under it. Without such ground the bed stays: its own surface is of that kind.
+     */
+    ClientColumnSample reduced(ClientColumnSample s, int step) {
+        if (step <= COARSEST_STEP_BLOCKS || patches.isEmpty() || !bed(s)) return s;
+        var biome = context.cacheBiomeHolder(s.biomeIndex());
+        if (biome == null) return s;
+        var here = byBiome.computeIfAbsent(biome.value(), ignored -> of(biome));
+        Patch top = null;
+        for (var patch : here) if (patch.block == s.topBlockIndex()) top = patch;
+        if (top == null) return s;
+        for (int depth = 1; depth < DEPTH_BLOCKS; depth++) {
+            int ground = blockUnder(s, depth);
+            if (ground == ClientColumnSample.NO_BLOCK) return s;
+            if (here.stream().anyMatch(patch -> patch.block == ground)) continue;
+            if (!laidOn(top, ground)) return s;
+            var blocks = new int[DEPTH_BLOCKS];
+            for (int i = 0; i < DEPTH_BLOCKS; i++) {
+                int block = blockUnder(s, i);
+                blocks[i] = here.stream().anyMatch(patch -> patch.block == block) ? ground : ClientColumnSample.NO_BLOCK;
+            }
+            return withBed(s, blocks);
+        }
+        return s;
+    }
+
+    /** Whether the disk replaces blocks of this kind. */
+    private boolean laidOn(Patch patch, int block) {
+        return grounds.computeIfAbsent(patch, ignored -> new ConcurrentHashMap<>()).computeIfAbsent(block, id -> {
+            try {
+                return patch.disk.target().test(new Bed(context, BuiltInRegistries.BLOCK.byId(id).defaultBlockState(), 0), BlockPos.ZERO.below());
+            } catch (RuntimeException | LinkageError failure) {
+                if (failed.add(patch)) warn(patch.feature, failure);
+                return false;
+            }
+        });
+    }
+
+    /** The blocks from the top of the bed downwards take the place of its own, but for NO_BLOCK. */
+    private static ClientColumnSample withBed(ClientColumnSample s, int[] blocks) {
+        int top = s.topBlockIndex(), under = s.underBlockIndex(), deep = s.deepBlockIndex();
+        var volume = s.volume();
+        if (volume != null && !PredictionExteriorColumns.profiled(s)) {
+            var upwards = new int[DEPTH_BLOCKS];
+            for (int i = 0; i < DEPTH_BLOCKS; i++) upwards[i] = blocks[DEPTH_BLOCKS - 1 - i];
+            volume = volume.withBlocks(s.surfaceY() - DEPTH_BLOCKS, upwards);
+            top = volume.blockAt(s.surfaceY() - 1);
+            under = volume.blockAt(s.surfaceY() - 2);
+            deep = volume.blockAt(s.surfaceY() - 7);
+        } else if (blocks[0] != ClientColumnSample.NO_BLOCK) {
+            // The rest stays, or the ground could not be told again.
+            top = blocks[0];
+        }
+        return new ClientColumnSample(s.surfaceY(), s.fluidY(), s.biomeIndex(), top, s.structureIndex(), s.treeKind(), s.treeDensity(),
+                s.treeHeight(), s.fluid(), s.flags(), s.groundFeatureKind(), under, deep, s.surfaceBottom(), s.lowerTop(), s.lowerBottom(),
+                s.spanFloor(), volume);
+    }
+
+    /** NO_BLOCK for a hollow. */
+    private static int blockUnder(ClientColumnSample s, int depth) {
+        if (s.volume() != null && !PredictionExteriorColumns.profiled(s)) return s.volume().blockAt(s.surfaceY() - 1 - depth);
+        return depth == 0 ? s.topBlockIndex() : depth < 4 ? s.underBlockIndex() : s.deepBlockIndex();
+    }
+
     /** Lays the patches into a grid whose first sample stands one step before baseX and baseZ. Repeating it changes nothing. */
     void apply(ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
-        if (patches.isEmpty()) return;
+        if (step > COARSEST_STEP_BLOCKS || patches.isEmpty()) return;
         var present = new HashSet<Patch>();
         int lastBiome = Integer.MIN_VALUE;
         for (var sample : samples) {
@@ -275,26 +344,7 @@ final class PredictionBedPatches {
             // Neighbours of one kind keep sharing one object, as they came.
             var shared = new HashMap<ClientColumnSample, ClientColumnSample>();
             for (int i = 0; i < samples.length; i++) if (laid[i] != null)
-                samples[i] = shared.computeIfAbsent(finished(samples[i], laid[i]), sample -> sample);
-        }
-
-        private ClientColumnSample finished(ClientColumnSample s, int[] blocks) {
-            int top = s.topBlockIndex(), under = s.underBlockIndex(), deep = s.deepBlockIndex();
-            var volume = s.volume();
-            if (volume != null && !PredictionExteriorColumns.profiled(s)) {
-                var upwards = new int[DEPTH_BLOCKS];
-                for (int i = 0; i < DEPTH_BLOCKS; i++) upwards[i] = blocks[DEPTH_BLOCKS - 1 - i];
-                volume = volume.withBlocks(s.surfaceY() - DEPTH_BLOCKS, upwards);
-                top = volume.blockAt(s.surfaceY() - 1);
-                under = volume.blockAt(s.surfaceY() - 2);
-                deep = volume.blockAt(s.surfaceY() - 7);
-            } else {
-                if (blocks[0] != ClientColumnSample.NO_BLOCK) top = blocks[0];
-                if (blocks[1] != ClientColumnSample.NO_BLOCK) under = blocks[1];
-            }
-            return new ClientColumnSample(s.surfaceY(), s.fluidY(), s.biomeIndex(), top, s.structureIndex(), s.treeKind(), s.treeDensity(),
-                    s.treeHeight(), s.fluid(), s.flags(), s.groundFeatureKind(), under, deep, s.surfaceBottom(), s.lowerTop(), s.lowerBottom(),
-                    s.spanFloor(), volume);
+                samples[i] = shared.computeIfAbsent(withBed(samples[i], laid[i]), sample -> sample);
         }
 
         private int nearest(int x, int z) {

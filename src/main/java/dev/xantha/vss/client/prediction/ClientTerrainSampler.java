@@ -847,14 +847,28 @@ public class ClientTerrainSampler implements AutoCloseable {
         boolean wet = false;
         for (var sample : samples) if (PredictionSeaIce.predictedWater(sample)) { wet = true; break; }
         if (!wet) return;
+        prepareWater();
+        bedPatches.apply(samples, grid, baseX, baseZ, step);
+        seaIce.apply(samples, grid, baseX, baseZ, step);
+    }
+
+    /** What a sample of a finished grid becomes in a cell of this size, in blocks. Finished grids of larger cells lack some details. */
+    final ClientColumnSample reducedWater(ClientColumnSample sample, int step) {
+        var context = decorationContext();
+        if (context != this) return context.reducedWater(sample, step);
+        if (step <= PredictionBedPatches.COARSEST_STEP_BLOCKS || !PredictionSeaIce.predictedWater(sample)
+                || generatorContext() == null || biomeSourceContext() == null) return sample;
+        prepareWater();
+        return bedPatches.reduced(sample, step);
+    }
+
+    private void prepareWater() {
         if (seaIce == null) synchronized (this) {
             if (seaIce == null) {
                 bedPatches = new PredictionBedPatches(this, PredictionPlacementExecutor.unmodified(net.minecraft.world.level.levelgen.feature.DiskFeature.class));
                 seaIce = new PredictionSeaIce(this);
             }
         }
-        bedPatches.apply(samples, grid, baseX, baseZ, step);
-        seaIce.apply(samples, grid, baseX, baseZ, step);
     }
 
     int surfaceColorForLod(int x, int y, int z, boolean preview) {
