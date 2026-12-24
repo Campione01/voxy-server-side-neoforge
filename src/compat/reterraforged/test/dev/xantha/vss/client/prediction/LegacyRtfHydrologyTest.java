@@ -189,10 +189,23 @@ class LegacyRtfHydrologyTest {
                                     .newInstance(null, null, level.location().toString(), SEED, preset, noises));
                 } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
             };
-            own("initializeContext", ResourceKey.class, RegistryAccess.class, BiomeSource.class, BiFunction.class)
-                    .invoke(state, level, registries, null, overlay);
+            initialize(state, level, overlay);
             states.add(state);
             return state;
+        }
+
+        /** Since 0.0.11 RTF also asks for the biome source that the level's generator was built with. Neither source is needed here. */
+        private void initialize(Object state, ResourceKey<Level> level, BiFunction<Object, Object, Object> overlay) throws Exception {
+            Method initializer;
+            Object[] arguments;
+            try {
+                initializer = own("initializeContext", ResourceKey.class, RegistryAccess.class, BiomeSource.class, BiomeSource.class, BiFunction.class);
+                arguments = new Object[]{level, registries, null, null, overlay};
+            } catch (NoSuchMethodException older) {
+                initializer = own("initializeContext", ResourceKey.class, RegistryAccess.class, BiomeSource.class, BiFunction.class);
+                arguments = new Object[]{level, registries, null, overlay};
+            }
+            initializer.invoke(state, arguments);
         }
 
         /** A method of RTF's RandomState mixin. */

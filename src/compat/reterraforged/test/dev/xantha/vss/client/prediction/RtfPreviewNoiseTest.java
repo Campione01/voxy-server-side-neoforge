@@ -70,7 +70,9 @@ class RtfPreviewNoiseTest {
         var own = new ArrayList<>(List.of("MixinRandomState", "MixinNoiseChunk"));
         // Hooks of 0.0.9 in the game's features.
         for (String hook : List.of("MixinConfiguredFeature", "MixinWaterPlantFeature")) if (released(RTF_MIXINS + hook)) own.add(hook);
-        mixins = new VoxyMixinHarness(System.getProperty("vss.reTerraForgedJar"), """
+        boolean surface = erodesSurface();
+        if (surface) own.add("MixinSurfaceSystem");
+        mixins =new VoxyMixinHarness(System.getProperty("vss.reTerraForgedJar"), """
                 {"required": true, "package": "raccoonman.reterraforged.mixin", "compatibilityLevel": "JAVA_17",
                  "mixins": %s, "injectors": {"defaultRequire": 1}}""".formatted(new Gson().toJson(own)));
         mixins.addConfiguration("vss.compat.test.mixins.json", shippedFeatureMixins());
@@ -79,6 +81,7 @@ class RtfPreviewNoiseTest {
         mixins.initialize();
         Class.forName("com.llamalad7.mixinextras.MixinExtrasBootstrap").getMethod("init").invoke(null);
         var targets = new ArrayList<>(List.of(LEVELGEN + "RandomState", LEVELGEN + "NoiseChunk"));
+        if (surface) targets.add(LEVELGEN + "SurfaceSystem");
         for (String feature : List.of("template.TemplateFeature", "placement.poisson.FastPoissonModifier", "ErodeFeature",
                 "chance.BiomeEdgeChanceModifier", "chance.ElevationChanceModifier"))
             targets.add("raccoonman.reterraforged.world.worldgen.feature." + feature);
@@ -93,6 +96,9 @@ class RtfPreviewNoiseTest {
             return jar.getEntry(type.replace('.', '/') + ".class") != null;
         }
     }
+
+    /** Since RTF 0.0.11 the surface stage of new worlds erodes the ground. Before, a feature did, in every world. */
+    static boolean erodesSurface() throws IOException { return released("raccoonman.reterraforged.world.worldgen.feature.SurfaceErosion"); }
 
     /** The shipped configuration with only the mixins that adapt RTF's features. */
     private static String shippedFeatureMixins() throws IOException {
