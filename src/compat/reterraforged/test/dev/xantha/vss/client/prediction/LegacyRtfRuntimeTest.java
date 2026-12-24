@@ -278,10 +278,13 @@ class LegacyRtfRuntimeTest {
         return NoiseRouter.class.getConstructor(types).newInstance(values);
     }
 
+    /** The loaders whose RTF has registered its noise types, which it allows once. */
+    private static final java.util.Set<ClassLoader> REGISTERED = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     static RegistryAccess snapshot(ClassLoader loader, Object preset) throws Exception {
         String prefix = "raccoonman.reterraforged.";
-        for (String type : List.of("module.Noises", "domain.Domains", "function.CurveFunctions"))
+        if (REGISTERED.add(loader)) for (String type : List.of("module.Noises", "domain.Domains", "function.CurveFunctions"))
             loader.loadClass(prefix + "world.worldgen.noise." + type).getMethod("bootstrap").invoke(null);
         var registryUtil = loader.loadClass(prefix + "platform.neoforge.RegistryUtilImpl");
         var registersField = registryUtil.getDeclaredField("REGISTERS");

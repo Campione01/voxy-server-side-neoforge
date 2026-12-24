@@ -177,7 +177,7 @@ class RtfSnowLayersTest {
             return result;
         }
 
-        private static PredictionTileKey key(ChunkPos at) { return new PredictionTileKey(Level.OVERWORLD, 0, at.x >> 2, at.z >> 2); }
+        private static PredictionTileKey key(ChunkPos at) { return new PredictionTileKey(Level.OVERWORLD, at.x >> 2, at.z >> 2, 0); }
 
         private static ClientColumnSample[] samples(ClientTerrainSampler terrain, int baseX, int baseZ, int grid, int step) {
             var samples = new ClientColumnSample[grid * grid];
