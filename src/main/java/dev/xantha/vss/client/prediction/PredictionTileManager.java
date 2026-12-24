@@ -392,6 +392,13 @@ public final class PredictionTileManager implements AutoCloseable {
             // The mailbox transfers ownership. Only reconcile events newer than the snapshot.
             voxyDetailWork = prepared.terrainQueue();
             rendererTurns = prepared.rendererTurns();
+            if (firstPlantsWait()) {
+                var requested = prepared.input().rendererDemand();
+                var turns = new ArrayList<PredictionVoxyWorkPreparation.RendererTurn>();
+                for (var turn : rendererTurns) if (turn.key().lod() >= 4
+                        || requested.containsKey(PredictionVoxyWorkPreparation.detail(turn.key()))) turns.add(turn);
+                rendererTurns = turns;
+            }
             if (rendererTurnCursor >= rendererTurns.size()) rendererTurnCursor = 0;
             nearbyRendererWork = prepared.nearbyQueue();
             nearbyRendererGridWork = sampler.stagedSurface() ? prepared.gridQueue() : new ArrayDeque<>();
@@ -1094,14 +1101,40 @@ public final class PredictionTileManager implements AutoCloseable {
     private int ringBest;
     private boolean ringCovered;
     private long ringSinceNanos;
+    // The same for the level 3 tiles within STAND_IN_BLOCKS that lack terrain or first plants.
+    private int plantsBest;
+    private long plantsSinceNanos, plantsPass = -1;
+    private boolean plantsWait;
 
     private void forgetHeldGrids() {
         outerUpgrades.clear();
         nearUpgrades.clear();
         heldCoverage=null;
         ringBest=0;
+        plantsBest=0;
         firstRingPass=-1;
         standInPass=-1;
+        plantsPass=-1;
+    }
+
+    /**
+     * Whether waiting alone earns a turn from level 4 up only, because the wide tiles near the player still lack their
+     * first plants. Timed like the ring, so a tile that never gets any does not keep the finer levels from their turns.
+     */
+    private boolean firstPlantsWait() {
+        if (plantsPass!=waits.turn()) {
+            plantsPass=waits.turn();
+            int gaps=0;
+            for (var key:nearestParents(PredictionFarPolicy.STAND_IN_BLOCKS))
+                if (inFirstView(key) && (firstRingGap(key) || awaitsPlants(key))) gaps++;
+            if (gaps==0) plantsBest=0;
+            else if (plantsBest==0 || gaps<plantsBest) {
+                plantsBest=gaps;
+                plantsSinceNanos=System.nanoTime();
+            }
+            plantsWait=gaps!=0 && System.nanoTime()-plantsSinceNanos<COVERAGE_STALL_NANOS;
+        }
+        return plantsWait;
     }
 
     /** Whether the next terrain job of this resident samples its final grid. From level 3 up that can take minutes. */

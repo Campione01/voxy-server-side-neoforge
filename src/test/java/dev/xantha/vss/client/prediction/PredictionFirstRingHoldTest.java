@@ -742,6 +742,89 @@ class PredictionFirstRingHoldTest {
         invoke(manager,"publishVoxyWork");
     }
 
+    /** Only the plants of this tile are missing. Its own full grid would be an aged turn too, or go before a distant one. */
+    private PredictionTileKey unplanted(PredictionTileKey key) throws Exception {
+        int step=manager.layout().tileBlocks(key.lod())/64;
+        residents(manager).put(key,new PredictionTile(key,new int[0],new int[0],new ClientColumnSample[0],
+                PredictionVoxelFixtures.flat(key,64,step,64),new PredictionDepthBound(64,64),System.nanoTime(),1,64,step));
+        return want(key);
+    }
+
+    /** Renews the queues when all renderer targets have waited for a while, and returns the tile whose aged turn it is. */
+    @SuppressWarnings("unchecked")
+    private PredictionTileKey agedTurn() throws Exception {
+        nextPass();
+        var pipeline=new PredictionPlanningPipeline(Runnable::run,(dimension,now)->null);
+        set(manager,"planning",pipeline);
+        var targets=Set.copyOf(keys(manager,"voxyDetailTargets"));
+        var since=(Map<PredictionTileKey,Long>)get(manager,"parentSince");
+        for (var key:targets) since.put(key,System.nanoTime()-TimeUnit.SECONDS.toNanos(3));
+        assertTrue(pipeline.details.request(new PredictionVoxyWorkPreparation.Input(manager.layout(),null,
+                (PredictionWorkView)get(manager,"workView"),8,80,8,1000,-64,384,768,
+                ((AtomicLong)get(manager,"meshRevision")).get(),(long)get(manager,"navigationGeneration"),targets,Set.of(),Set.of(),Set.of(),
+                new RenderSnapshot(Level.OVERWORLD,manager.layout(),Map.copyOf(residents(manager)),Map.of()),Map.of(),1024,true,
+                (Map<PredictionVoxySource.Detail,Long>)get(manager,"rendererDemand"),Map.copyOf(since),Set.of(),
+                (PredictionDecorationRange)get(manager,"decorationRange"),Set.of(),Set.of())));
+        invoke(manager,"publishVoxyWork");
+        if (!invoke(manager,"serviceAgedRendererWork",0,0,Long.MAX_VALUE).toString().equals("QUEUED")) return null;
+        assertEquals(1,pool.getQueue().size());
+        var key=(PredictionTileKey)get(pool.getQueue().peek(),"key");
+        drop(key);
+        return key;
+    }
+
+    @Test void onlyCoarseLevelsAgeWhileWideTilesLackTheirFirstPlants() throws Exception {
+        open();
+        var small=bare(at(0,6,2)); // 1528 blocks away, like the wide tile
+        var wide=want(at(-1,3,3));
+        assertNull(agedTurn(),"the wide tile has no terrain");
+        unplanted(wide);
+        assertNull(agedTurn(),"it has no plants");
+        var coarse=bare(at(0,3,4));
+        assertEquals(coarse,agedTurn());
+        keys(manager,"voxyDetailTargets").remove(coarse);
+        set(manager,"rendererDemand",Map.of(PredictionVoxyWorkPreparation.detail(small),System.nanoTime()-TimeUnit.SECONDS.toNanos(3)));
+        assertEquals(small,agedTurn(),"the renderer asks for it");
+    }
+
+    @Test void smallTilesAgeAgainOnceTheWideOnesHaveTheirPlants() throws Exception {
+        open();
+        var small=bare(at(0,6,2));
+        var near=bare(at(0,2,3));
+        var wide=bare(at(-1,3,3));
+        assertNull(agedTurn());
+        planted(near,64);
+        assertNull(agedTurn(),"the first ring is not enough");
+        planted(wide,64);
+        assertEquals(small,agedTurn());
+    }
+
+    @Test void aWideTileWithoutProgressDoesNotKeepSmallTilesFromAging() throws Exception {
+        open();
+        var small=bare(at(0,6,2));
+        var wide=unplanted(at(-1,3,3));
+        unplanted(at(1,3,3));
+        assertNull(agedTurn());
+        set(manager,"plantsSinceNanos",System.nanoTime()-PredictionTileManager.COVERAGE_STALL_NANOS+MARGIN_NANOS);
+        assertNull(agedTurn());
+        set(manager,"plantsSinceNanos",System.nanoTime()-PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals(small,agedTurn());
+        assertEquals(small,agedTurn(),"the same gaps do not start it again");
+        planted(wide,64);
+        assertNull(agedTurn(),"one gap less");
+    }
+
+    @Test void aTeleportStartsTheWaitForPlantsAgain() throws Exception {
+        open();
+        var small=bare(at(0,6,2));
+        unplanted(at(-1,3,3));
+        assertNull(agedTurn());
+        set(manager,"plantsSinceNanos",System.nanoTime()-PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals(small,agedTurn());
+        invoke(manager,"abandonOldViewWork");
+        assertNull(agedTurn());
+    }
+
     // Five full grids and a wide preview run, which is every seat but the one that is kept while near work waits.
     private PredictionTileKey fillAllButTheNearSeat() throws Exception {
         open(Level.OVERWORLD,PredictionCpuBudget.fixed(8),8);
