@@ -24,6 +24,8 @@ final class PredictionVoxelCache {
     static final int SPLIT_SAMPLE_FLAGS = 1 << 29;
     // Only stage 1/2 records embed preview planting decisions. Revision 1 used bit 27 alone.
     private static final int PLANTING_MASK = 3 << 27;
+    // Finished templates are not planted again. A change to where they stand or what they look like must take another
+    // value here, or saved tiles keep the old plants. Only 2 << 27 is unused, and it also drops the saved terrain.
     private static final int PLANTING_VERSION = 3 << 27;
     static final int FEATURE_PAGE_SIZE = 4096, MAX_FEATURES = 2_097_152;
     private static final int MAX_STATES = 262_144, MAX_RUNS = 1_048_576;
