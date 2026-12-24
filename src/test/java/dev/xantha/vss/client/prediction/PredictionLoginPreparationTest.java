@@ -198,6 +198,28 @@ class PredictionLoginPreparationTest {
         } finally { resume.countDown(); }
     }
 
+    /** Minecraft.disconnect empties the client's task queue, and only then announces the logout. */
+    @ParameterizedTest @ValueSource(strings = {"login run", "registries", "dimension"})
+    void installationsDroppedByTheDisconnectAreClosed(String waiting) throws Exception {
+        if (waiting.equals("login run")) ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
+        onDecoder(() -> null);
+        ClientPredictionState.accept(profile(1, 42));
+        onDecoder(() -> null);
+        if (waiting.equals("dimension")) {
+            runClientTasks();
+            onDecoder(() -> null);
+        }
+        assertFalse(clientTasks.isEmpty());
+        clientTasks.clear();
+        VSSClientNetworking.onClientLogout(null);
+        settle();
+        verify(sessions.get(0)).close();
+        assertEquals(waiting.equals("registries") ? 0 : 1, closedSamplers.get());
+        assertInvisible();
+        assertTrue(((Set<?>) state("clientTasks")).isEmpty());
+        assertEquals(1, prepares.get());
+    }
+
     private void endRun(End end) {
         switch (end) {
             case LOGOUT -> ClientPredictionState.clear();

@@ -67,7 +67,28 @@ public final class ClientPredictionState {
             this.receivedNanos = receivedNanos;
         }
 
-        @Override public void execute(Runnable task) { minecraft.execute(task); }
+        @Override public void execute(Runnable task) { onClient(minecraft, task); }
+    }
+
+    /** Handed to the client thread and not run yet. */
+    private static final Set<Runnable> clientTasks = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /**
+     * Runs the task on the client thread, once. Leaving a world clears Minecraft's task queue before it announces the
+     * logout; what a task carries (decoder, sampler, open cache) would stay open, so a reset runs the tasks left here.
+     */
+    private static void onClient(Minecraft minecraft, Runnable task) {
+        clientTasks.add(task);
+        minecraft.execute(() -> { if (clientTasks.remove(task)) task.run(); });
+    }
+
+    /** Client thread, once no queued task is current any more: each one only closes what it carries. */
+    private static void closeClientTasks() {
+        for (Runnable task : clientTasks.toArray(Runnable[]::new)) {
+            if (!clientTasks.remove(task)) continue;
+            try { task.run(); }
+            catch (RuntimeException failure) { VSSLogger.error("VSS prediction could not close an outdated installation", failure); }
+        }
     }
 
     /**
@@ -222,7 +243,7 @@ public final class ClientPredictionState {
                 decoder = ClientWorldgenProfileDecoder.prepare(payload, clientRegistries,
                         () -> generation == DECODE_GENERATION.get(), inputs);
                 var preparedDecoder = decoder;
-                minecraft.execute(() -> {
+                onClient(minecraft, () -> {
                     if (generation != DECODE_GENERATION.get()) {
                         PROFILE_DECODER.execute(preparedDecoder::close);
                         ClientWorldgenProfileDecoder.warn(preferred, "registry-install", "profile superseded before installation", null);
@@ -1176,6 +1197,7 @@ public final class ClientPredictionState {
         revision = 0L;
         profileReady = false;
         if (oldLogin != null) oldLogin.release();
+        closeClientTasks();
     }
 
     private static void clearLevelTracking() {
