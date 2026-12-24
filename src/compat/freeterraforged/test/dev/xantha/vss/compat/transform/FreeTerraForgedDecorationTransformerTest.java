@@ -97,4 +97,16 @@ class FreeTerraForgedDecorationTransformerTest {
         node.methods.add(method);
         assertEquals(0, FreeTerraForgedDecorationTransformer.instrument(node));
     }
+
+    @Test void onlyAHookThatAsksForTheServerWorldIsReportedWhenItsLookupIsUnknown() {
+        var asks = new MethodNode(1, "hook", "(Lnet/minecraft/world/level/WorldGenLevel;)V", null, null);
+        asks.instructions.add(new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "net/minecraft/world/level/WorldGenLevel",
+                "getLevel", "()Lnet/minecraft/server/level/ServerLevel;", true));
+        var other = new MethodNode(1, "hook", "(Lnet/minecraft/world/level/WorldGenLevel;)V", null, null);
+        other.instructions.add(new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "net/minecraft/world/level/WorldGenLevel",
+                "getSeed", "()J", true));
+        assertEquals(0, FreeTerraForgedDecorationTransformer.instrumentHooks(java.util.List.of(asks, other)));
+        assertTrue(FreeTerraForgedDecorationTransformer.askServerWorld(java.util.List.of(other, asks)));
+        assertFalse(FreeTerraForgedDecorationTransformer.askServerWorld(java.util.List.of(other)));
+    }
 }

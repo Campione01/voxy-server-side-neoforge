@@ -65,6 +65,14 @@ public final class FreeTerraForgedDecorationTransformer {
         return changed;
     }
 
+    /** Whether a hook itself asks its level for the server world, which a prediction level does not have. */
+    public static boolean askServerWorld(List<MethodNode> hooks) {
+        for (var hook : hooks) for (var instruction : hook.instructions)
+            if (instruction instanceof MethodInsnNode call && call.name.equals(Names.NAMED.getLevel)
+                    && call.desc.equals("()L" + Names.NAMED.server + ";")) return true;
+        return false;
+    }
+
     private static int states(MethodNode method, Names names, String bridge) {
         int changed = 0;
         for (var instruction : method.instructions.toArray()) {

@@ -33,6 +33,8 @@ public final class ReTerraForgedFeatureHooks {
         int changed = FreeTerraForgedDecorationTransformer.instrumentHooks(merged);
         var log = MixinService.getService().getLogger("VSS");
         if (changed > 0) log.info("[vss] ReTerraForged's river test in " + target + " now answers prediction levels too");
+        else if (!merged.isEmpty() && !FreeTerraForgedDecorationTransformer.askServerWorld(merged))
+            log.info("[vss] ReTerraForged's river test in " + target + " does not ask for the server world itself; left as it is");
         else log.error("[vss] hook unavailable: reterraforged-features -> " + target + ".place (" + (merged.isEmpty()
                 ? "nothing was merged from " + mixin(target) : "its random state lookup changed")
                 + "); predicted features of this kind may be missing");
