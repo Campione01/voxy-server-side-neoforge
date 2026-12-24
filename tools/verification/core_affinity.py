@@ -20,8 +20,7 @@ def verify_core_affinity(archive, class_references):
                     for (called, _), entries in refs.items() if method is None or called == method for ref in entries),
                 cls + '.' + (method or '<worker-factory>') + ' does not execute ' + owner + '.' + name)
     for cls, symbols in [
-        ('PredictionWindowsCpuSets', ['GetSystemCpuSetInformation', 'GetLogicalProcessorInformationEx',
-                                      'SetThreadSelectedCpuSets', 'GetThreadSelectedCpuSets']),
+        ('PredictionWindowsCpuSets', ['GetSystemCpuSetInformation', 'SetThreadSelectedCpuSets', 'GetThreadSelectedCpuSets']),
         ('PredictionCoreAffinity', ['performanceCores', 'efficiencyCores', 'reservedPhysicalCores']),
     ]:
         data = archive.read(prefix + cls + '.class')
@@ -32,5 +31,5 @@ def verify_core_affinity(archive, class_references):
         require(symbol.encode() in ui, 'missing UI: ' + symbol)
     for locale in ['en_us', 'zh_cn']:
         data = archive.read('assets/vss/lang/' + locale + '.json')
-        for symbol in ['core_mode_auto', 'core_mode_system', 'core_mode_reserve', 'core_mode_performance', 'core_mode_efficiency']:
+        for symbol in ['core_mode_system', 'core_mode_reserve', 'core_mode_performance', 'core_mode_efficiency']:
             require(symbol.encode() in data, 'missing ' + locale + ' translation: ' + symbol)

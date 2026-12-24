@@ -1,6 +1,5 @@
 package dev.xantha.vss.client;
 
-import dev.xantha.vss.client.prediction.PredictionCoreAffinity;
 import dev.xantha.vss.client.prediction.PredictionPerformanceProfile;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -20,7 +19,7 @@ public final class VSSPredictionThreadOptions {
         var mode = ref == null ? null : ref.get();
         if (mode == null) return true;
         int value = ((Number) ACCESS.get(mode.getClass()).get(mode)).intValue();
-        return PredictionCoreAffinity.Mode.values()[value].usesReserve();
+        return value == 1 || value == 2;
     }
     private static final String TIER = "vss:performance_tier";
     private static final String THREADS = "vss:prediction_worker_threads";
