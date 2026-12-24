@@ -67,20 +67,38 @@ class PredictionSurfaceIceTest {
         } finally { context.close(); }
     }
 
+    /** The step's biome filter asks the biome at the chunk's lowest corner. A crimson forest does not list the step. */
+    @Test void aChunkOverABiomeWithoutTheFreezeStepStaysOpen() throws Exception {
+        var context = spy(PredictionNetherDecorationTest.sampler(Biomes.SNOWY_PLAINS, false));
+        doAnswer(call -> PredictionNetherDecorationTest.biomes.getHolderOrThrow(call.<Integer>getArgument(1) < 4
+                && call.<Integer>getArgument(0) >= 2 ? Biomes.CRIMSON_FOREST : Biomes.SNOWY_PLAINS))
+                .when(context).noiseBiome(anyInt(), anyInt(), anyInt());
+        try (var stage = stage(context)) {
+            for (int x : new int[]{0, 15, 16, 31}) {
+                assertEquals(x < 16, stage.sample(x, 0).ice(), "whole chunk at " + x);
+                assertEquals(x < 16, single(stage, x, 0).ice(), "single column at " + x);
+            }
+        } finally { context.close(); }
+    }
+
+    /** The sample of one column in a result as the prediction add-on makes it. */
+    private static ClientColumnSample single(PredictionSurfaceStage stage, int x, int z) throws Exception {
+        var columns = new PredictionColumnVolume[256];
+        columns[(z & 15) * 16 + (x & 15)] = stage.column(x, z);
+        var type = Class.forName(PredictionSurfaceStage.class.getName() + "$Result");
+        var create = type.getDeclaredConstructor(PredictionColumnVolume[].class, int[].class, long.class);
+        var sample = PredictionSurfaceStage.class.getDeclaredMethod("sample", type, int.class, int.class, ClientColumnSample.class);
+        create.setAccessible(true);
+        sample.setAccessible(true);
+        return (ClientColumnSample) sample.invoke(stage, create.newInstance(columns, null, 0L), x, z, null);
+    }
+
     /** The prediction add-on builds a result of single columns with this constructor and has VSS sample it. */
     @Test void aResultOfSingleColumnsFreezesAlike() throws Exception {
         var context = coast();
         try (var stage = stage(context)) {
-            var columns = new PredictionColumnVolume[256];
-            for (int slot = 0; slot < 256; slot++) columns[slot] = stage.column(slot & 15, slot >> 4);
-            var type = Class.forName(PredictionSurfaceStage.class.getName() + "$Result");
-            var create = type.getDeclaredConstructor(PredictionColumnVolume[].class, int[].class, long.class);
-            var sample = PredictionSurfaceStage.class.getDeclaredMethod("sample", type, int.class, int.class, ClientColumnSample.class);
-            create.setAccessible(true);
-            sample.setAccessible(true);
-            var result = create.newInstance(columns, null, 0L);
             for (int slot = 0; slot < 256; slot++)
-                assertEquals(stage.sample(slot & 15, slot >> 4), sample.invoke(stage, result, slot & 15, slot >> 4, null));
+                assertEquals(stage.sample(slot & 15, slot >> 4), single(stage, slot & 15, slot >> 4));
         } finally { context.close(); }
     }
 

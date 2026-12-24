@@ -91,7 +91,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
         this.freeTerraForged = FreeTerraForgedSurfaceStage.create(context.generatorContext());
         heights=LevelHeightAccessor.create(context.profile().minY(),context.profile().height());
         biomeSeed = BiomeManager.obfuscateSeed(context.profile().seed());
-        blockBiomes = new BiomeManager(context::noiseBiome, biomeSeed);
+        blockBiomes = new BiomeManager(this::columnBiome, biomeSeed);
         minQuartY = context.profile().minY() >> 2;
         maxQuartY = (context.profile().minY() + context.profile().height() - 1) >> 2;
         biomePages = new PredictionBiomePages(minQuartY, maxQuartY, BIOME_BYTES);
@@ -201,7 +201,8 @@ final class PredictionSurfaceStage implements AutoCloseable {
         int slot = (z & 15) * 16 + (x & 15);
         var volume = result.columns[slot];
         int index = result.biomes == null ? UNRESOLVED_BIOME : result.biomes[slot];
-        boolean ice = result.ice == null ? freezes(blockBiomes, volume, x, z) : result.ice.get(slot);
+        boolean ice = result.ice != null ? result.ice.get(slot)
+                : freezes(blockBiomes, volume, x, z) && hasFreezeStep(x >> 4, z >> 4);
         // Share only identical post-hook geometry, ice and resolved biome. Fallback is coordinate-dependent.
         if (index != UNRESOLVED_BIOME && last != null && last.volume() == volume && last.biomeIndex() == index
                 && last.ice() == ice) {
@@ -236,6 +237,21 @@ final class PredictionSurfaceStage implements AutoCloseable {
         if (top < 0 || volume.block(top) != WATER_ID) return false;
         var water = new BlockPos(x, volume.top(top) - 1, z);
         return biomes.getBiome(water.above()).value().coldEnoughToSnow(water) && !context.decidesIce(x, z);
+    }
+    /**
+     * Whether the game runs the freeze step in a chunk at all. The step's biome filter asks the biome at the chunk's lowest
+     * corner, a cave biome: over one that does not list the step the whole chunk keeps open water, however cold its surface.
+     */
+    private boolean hasFreezeStep(int chunkX, int chunkZ) {
+        var corner = blockBiomes.getBiome(new BlockPos(chunkX << 4, heights.getMinBuildHeight(), chunkZ << 4));
+        var steps = context.generatorContext().getBiomeGenerationSettings(corner).features();
+        for (int i = steps.size() - 1; i >= 0; i--) for (var feature : steps.get(i))
+            if (feature.value().feature().value().feature() == net.minecraft.world.level.levelgen.feature.Feature.FREEZE_TOP_LAYER) return true;
+        return false;
+    }
+    /** Below and above the world a chunk answers with its lowest and highest biomes. */
+    private Holder<Biome> columnBiome(int x, int y, int z) {
+        return context.noiseBiome(x, Math.clamp(y, minQuartY, maxQuartY), z);
     }
     /** Hold the current chunk's result across columns, even if another worker evicts its entry. */
     void refineChunk(int baseX,int baseZ,int step,int grid,ClientColumnSample[] samples,
@@ -407,6 +423,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
             }
             if (freezes(zoomed, column, bx, bz)) ice.set(slot);
         }
+        if (!ice.isEmpty() && !hasFreezeStep(baseX >> 4, baseZ >> 4)) ice.clear();
         sharedVolumes.add(result.length - unique.size());
         return new Result(result,biomes,ice,bytes);
     }
