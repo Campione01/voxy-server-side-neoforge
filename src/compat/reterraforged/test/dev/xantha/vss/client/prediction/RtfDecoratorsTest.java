@@ -98,12 +98,20 @@ class RtfDecoratorsTest {
         record World(NoiseBasedChunkGenerator generator, RandomState state, RegistryAccess access, Object context,
                              ClientTerrainSampler sampler, MinecraftServer server) { }
 
-        static void birchForest() throws Exception { compare(open(Biomes.BIRCH_FOREST), "birch forest"); }
+        static void birchForest() throws Exception { compare(Biomes.BIRCH_FOREST, "birch forest"); }
 
-        static void grove() throws Exception { compare(open(Biomes.GROVE), "grove"); }
+        static void grove() throws Exception { compare(Biomes.GROVE, "grove"); }
 
-        /** The first chunk of a coarse walk whose real decoration has both erosion and trees, against its prediction. */
-        private static void compare(World world, String name) throws Exception {
+        /** The first chunk of a coarse walk whose real ground has both erosion and trees, against its prediction. */
+        private static void compare(ResourceKey<Biome> biome, String name) throws Exception {
+            boolean inSurface = RtfPreviewNoiseTest.erodesSurface();
+            var world = open(biome);
+            // The same land in a world of the older rules shows what the surface stage left before it eroded.
+            var older = inSurface ? open(biome) : world;
+            if (inSurface) {
+                var preset = world.context.getClass().getField("preset");
+                preset.set(world.context, preset.get(world.context).getClass().getMethod("forNewWorld").invoke(preset.get(world.context)));
+            }
             var walked = new TreeMap<String, String>();
             for (int i = 0; i < 160; i++) {
                 var at = new ChunkPos(i % 16 * 23 - 170, i / 16 * 29 + 5);
@@ -115,12 +123,14 @@ class RtfDecoratorsTest {
                 }
                 if (low <= SEA || high - low < 9) continue;
                 var region = Region.generate(world, at);
-                var surface = columns(region.center(), Map.of());
+                var surface = columns(inSurface ? Region.generate(older, at).center() : region.center(), Map.of());
                 world.generator.applyBiomeDecoration(region, region.center(), region.structures);
                 var ground = columns(region.center(), region.written);
                 var trees = trees(region.written);
                 int eroded = 0;
-                for (int column = 0; column < 256; column++) if (!surface.get(column).equals(ground.get(column))) eroded++;
+                // The older world has no trees, whose places count as air in the ground.
+                var before = inSurface ? without(surface, at, region.written) : surface;
+                for (int column = 0; column < 256; column++) if (!before.get(column).equals(ground.get(column))) eroded++;
                 walked.put(at.toString(), eroded + " eroded columns, " + trees.size() + " tree blocks");
                 if (eroded < LEAST_ERODED_COLUMNS || trees.size() < LEAST_TREE_BLOCKS) continue;
 
@@ -129,15 +139,27 @@ class RtfDecoratorsTest {
                 var vegetation = new PredictionVegetation(terrain);
                 assertEquals(trees, trees(vegetation.chunk(at.x, at.z)), () -> name + ": the trees of chunk " + at + "; " + vegetation.diagnostics());
                 assertEquals(ground, predicted(terrain, at, region.written), name + ": decoration leaves the sampled ground alone");
-                someColumns(world, region, surface, ground);
+                if (inSurface) someColumns(world, region, before, before, false);
+                else someColumns(world, region, surface, ground, true);
                 System.out.println("RTF " + name + " " + at + ": " + walked.get(at.toString()) + ", " + kinds(trees));
                 return;
             }
             fail(name + ": no chunk with both, but " + walked);
         }
 
-        /** A chunk of the surface stage may hold only some columns: they erode alike, and no other column is asked for its biome. */
-        private static void someColumns(World world, Region region, List<List<BlockState>> surface, List<List<BlockState>> ground) {
+        private static List<List<BlockState>> without(List<List<BlockState>> columns, ChunkPos at, Map<BlockPos, BlockState> placed) {
+            var result = new ArrayList<List<BlockState>>();
+            columns.forEach(column -> result.add(new ArrayList<>(column)));
+            for (var pos : placed.keySet()) if (new ChunkPos(pos).equals(at))
+                result.get((pos.getZ() & 15) << 4 | pos.getX() & 15).set(pos.getY() - MIN_Y, Blocks.AIR.defaultBlockState());
+            return result;
+        }
+
+        /**
+         * A chunk of the surface stage may hold only some columns: they erode alike, and no other column is asked for its biome. Where
+         * RTF's own surface stage has eroded, nothing erodes again.
+         */
+        private static void someColumns(World world, Region region, List<List<BlockState>> surface, List<List<BlockState>> ground, boolean erodes) {
             var at = region.center().getPos();
             var chunk = chunk(world, at);
             var pos = new BlockPos.MutableBlockPos();
@@ -151,7 +173,7 @@ class RtfDecoratorsTest {
             world.sampler.finishGround(chunk, new BiomeManager((x, y, z) -> { asked[0]++; return biome; }, BiomeManager.obfuscateSeed(SEED)));
             var result = columns(chunk, region.written);
             for (int column = 0; column < 256; column++) assertEquals(column % 7 == 0 ? ground.get(column) : air(), result.get(column), "column " + column);
-            assertEquals(filled, asked[0]);
+            assertEquals(erodes ? filled : 0, asked[0]);
         }
 
         /** Templates of distant trees are captured at an origin that is no place of the world, where RTF has no chance to ask for. */
