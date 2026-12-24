@@ -175,6 +175,86 @@ class JavaPreviewSamplingTest {
         assertTrue(preview.ice());
     }
 
+    /** The surface stage has its bare ground from the generator itself, so only previews and roots between samples have to ask. */
+    @Test void previewsAndPlantingTakeTheBareGroundOfTheGenerator() throws Exception {
+        var doc = LithostitchedNativeTest.document();
+        doc.getAsJsonObject("settings").add("surface_rule",JsonParser.parseString("""
+                {"type":"minecraft:sequence","sequence":[
+                  {"type":"minecraft:condition","then_run":{"type":"minecraft:block","result_state":{"Name":"minecraft:grass_block"}},
+                    "if_true":{"type":"minecraft:stone_depth","offset":0,"surface_type":"floor","add_surface_depth":false,"secondary_depth_range":0}},
+                  {"type":"minecraft:condition","then_run":{"type":"minecraft:block","result_state":{"Name":"minecraft:dirt"}},
+                    "if_true":{"type":"minecraft:stone_depth","offset":2,"surface_type":"floor","add_surface_depth":false,"secondary_depth_range":0}},
+                  {"type":"minecraft:block","result_state":{"Name":"minecraft:granite"}}]}"""));
+        var source = sampler(doc,42);
+        int land = 100, bed = 40, z = 5;
+        ClientTerrainSampler.TerrainFunction ground = (x,atZ) -> x < 0 ? bed : land;
+        var plain = new ClientTerrainSampler(source,ground);
+        var asked = new ArrayList<net.minecraft.core.BlockPos>();
+        var answer = new PredictionBareGround.Bared[1];
+        var bare = new PredictionBareGround() {
+            @Override public Bared sampled(net.minecraft.core.BlockPos top,
+                    net.minecraft.world.level.block.state.BlockState rules, net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome, Soil soil) {
+                asked.add(top);
+                assertSame(Blocks.GRASS_BLOCK.defaultBlockState(),rules);
+                assertNotNull(biome);
+                assertSame(Blocks.DIRT.defaultBlockState(),soil.below(2));
+                assertSame(Blocks.GRANITE.defaultBlockState(),soil.below(3));
+                return answer[0];
+            }
+            @Override public net.minecraft.world.level.block.state.BlockState between(net.minecraft.core.BlockPos top,
+                    net.minecraft.world.level.block.state.BlockState rules, net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome, ClientTerrainSampler.GroundHeights heights) {
+                return heights.at(top.getX() + 1,top.getZ()) > top.getY() + 1 ? Blocks.STONE.defaultBlockState() : rules;
+            }
+        };
+        var steep = new ClientTerrainSampler(source,ground) {
+            @Override PredictionBareGround bareGround() { return bare; }
+        };
+
+        var expected = plain.samplePreview(1,z);
+        assertEquals(expected,steep.samplePreview(1,z));
+        assertEquals(List.of(new net.minecraft.core.BlockPos(1,land - 1,z)),asked);
+        answer[0] = new PredictionBareGround.Bared(Blocks.GRANITE.defaultBlockState(),true);
+        int granite = BuiltInRegistries.BLOCK.getId(Blocks.GRANITE), dirt = BuiltInRegistries.BLOCK.getId(Blocks.DIRT);
+        var rock = steep.samplePreview(1,z);
+        assertEquals(List.of(granite,granite,granite,land),List.of(rock.topBlockIndex(),rock.underBlockIndex(),rock.deepBlockIndex(),rock.surfaceY()));
+        assertFalse(rock.snowSlides(),"no snow falls on plains");
+        answer[0] = new PredictionBareGround.Bared(Blocks.GRAVEL.defaultBlockState(),false);
+        var scree = steep.samplePreview(1,z);
+        assertEquals(List.of(BuiltInRegistries.BLOCK.getId(Blocks.GRAVEL),dirt,granite),
+                List.of(scree.topBlockIndex(),scree.underBlockIndex(),scree.deepBlockIndex()));
+
+        var cold = doc.deepCopy();
+        cold.add("biome_source",JsonParser.parseString("{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:snowy_plains\"}"));
+        var snowed = new ClientTerrainSampler(sampler(cold,42),ground) {
+            @Override PredictionBareGround bareGround() { return bare; }
+        };
+        for (boolean sheds : new boolean[]{true,false}) {
+            answer[0] = new PredictionBareGround.Bared(Blocks.GRANITE.defaultBlockState(),sheds);
+            var column = snowed.samplePreview(1,z);
+            assertTrue(column.snow());
+            assertEquals(sheds,column.snowSlides(),"the snow of a preview goes with its soil");
+        }
+        answer[0] = null;
+        var lying = snowed.samplePreview(1,z);
+        assertFalse(lying.snowSlides());
+        answer[0] = new PredictionBareGround.Bared(Blocks.GRASS_BLOCK.defaultBlockState(),true);
+        assertEquals(lying.withSnowSlides(true),snowed.samplePreview(1,z),"snow can go where the ground stays");
+
+        asked.clear();
+        assertTrue(plain.samplePreview(-1,z).hasFluid());
+        assertEquals(plain.samplePreview(-1,z),steep.samplePreview(-1,z));
+        assertEquals(plain.sampleSurface(1,z),steep.sampleSurface(1,z));
+        assertEquals(List.of(),asked,"neither the bed of a sea nor an exact column asks");
+
+        var grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        var root = new net.minecraft.core.BlockPos(1,land - 1,z);
+        assertFalse(plain.finishesSoil());
+        assertSame(grass,plain.finishedSoil(root,grass,null,(x,atZ) -> land + x));
+        assertTrue(steep.finishesSoil());
+        assertSame(grass,steep.finishedSoil(root,grass,null,(x,atZ) -> land));
+        assertSame(Blocks.STONE.defaultBlockState(),steep.finishedSoil(root,grass,null,(x,atZ) -> land + x));
+    }
+
     @Test void compareColdJavaSamplingStages() throws Exception {
         var doc=LithostitchedNativeTest.document();
         var source=sampler(doc,42);

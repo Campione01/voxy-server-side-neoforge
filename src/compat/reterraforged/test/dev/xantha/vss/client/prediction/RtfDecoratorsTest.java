@@ -66,6 +66,7 @@ import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -315,7 +316,9 @@ class RtfDecoratorsTest {
             for (var entry : vanilla.registryOrThrow(Registries.BIOME).entrySet()) {
                 var biome = entry.getValue();
                 if (entry.getKey().equals(key)) {
-                    var features = new BiomeGenerationSettings.PlainBuilder().addFeature(GenerationStep.Decoration.RAW_GENERATION, feature(placed, "erode"));
+                    var features = new BiomeGenerationSettings.PlainBuilder();
+                    // Since RTF 0.0.11 the surface stage erodes the ground, and there is no such feature.
+                    placed.getHolder(name("erode")).ifPresent(erode -> features.addFeature(GenerationStep.Decoration.RAW_GENERATION, erode));
                     vegetation.of(biome, name -> feature(placed, name)).forEach(plant -> features.addFeature(GenerationStep.Decoration.VEGETAL_DECORATION, plant));
                     biome = withFeatures(biome, features.build());
                 }
@@ -328,7 +331,11 @@ class RtfDecoratorsTest {
         }
 
         private static Holder<PlacedFeature> feature(Registry<PlacedFeature> placed, String name) {
-            return placed.getHolderOrThrow(ResourceKey.create(Registries.PLACED_FEATURE, ResourceLocation.fromNamespaceAndPath("reterraforged", name)));
+            return placed.getHolderOrThrow(name(name));
+        }
+
+        private static ResourceKey<PlacedFeature> name(String name) {
+            return ResourceKey.create(Registries.PLACED_FEATURE, ResourceLocation.fromNamespaceAndPath("reterraforged", name));
         }
 
         private static Biome withFeatures(Biome biome, BiomeGenerationSettings features) {
@@ -387,6 +394,9 @@ class RtfDecoratorsTest {
                 when(server.getChunkSource()).thenReturn(source);
                 when(server.getServer()).thenReturn(world.server);
                 when(server.registryAccess()).thenReturn(world.access);
+                // Chunks are lit after their features, and water freezes only where no block light falls.
+                var unlit = new LevelLightEngine(source, false, false);
+                when(server.getLightEngine()).thenReturn(unlit);
                 when(source.randomState()).thenReturn(world.state);
                 return server;
             }

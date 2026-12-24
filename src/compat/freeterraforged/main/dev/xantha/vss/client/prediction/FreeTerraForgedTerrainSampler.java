@@ -131,6 +131,17 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         return cells == null || FreeTerraForgedDensity.coarse() ? null : cells.cellAt(blockX, blockZ);
     }
 
+    /**
+     * The generator's own cell of a block column as its finished terrain has it, with slope and sediment, also while a preview is
+     * sampled. For compatibility mods that answer questions about finished ground. May wait for the terrain of that place or put
+     * the caller off. Any prediction worker may call this.
+     *
+     * @return only valid until this thread's next question about a cell, and not to be changed; null where the generator has no cells
+     */
+    Object finishedCell(int blockX, int blockZ) {
+        return cells == null ? null : FreeTerraForgedDensity.coarse(false, () -> cells.cellAt(blockX, blockZ));
+    }
+
     /** The biomes the biome stage stores. RTF reads them around the chunk whose water it places, to decide its ice. */
     private final class StoredBiomes extends BiomeSource {
         @Override protected MapCodec<? extends BiomeSource> codec() { return MapCodec.unit(this); }
@@ -321,12 +332,12 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
 
     @Override boolean finishesSoil() {
         var decorator = erosion();
-        return decorator != null && decorator.changesSoil();
+        return decorator == null ? super.finishesSoil() : decorator.changesSoil();
     }
 
     @Override BlockState finishedSoil(BlockPos top, BlockState soil, Holder<Biome> biome, GroundHeights heights) {
         var decorator = erosion();
-        return decorator == null ? soil : decorator.soil(top, soil, biome, heights);
+        return decorator == null ? super.finishedSoil(top, soil, biome, heights) : decorator.soil(top, soil, biome, heights);
     }
 
     @Override ClientColumnSample resolveSurface(ClientColumnSample sample, int x, int z, TerrainFunction terrain) {

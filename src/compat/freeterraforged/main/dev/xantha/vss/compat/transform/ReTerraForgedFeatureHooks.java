@@ -32,7 +32,12 @@ public final class ReTerraForgedFeatureHooks {
     public static void adapt(String target, List<MethodNode> merged) {
         int changed = FreeTerraForgedDecorationTransformer.instrumentHooks(merged);
         var log = MixinService.getService().getLogger("VSS");
-        if (changed > 0) log.info("[vss] ReTerraForged's river test in " + target + " now answers prediction levels too");
+        if (changed > 0 && FreeTerraForgedDecorationTransformer.passOverPredictions(merged))
+            log.warn("[vss] hook unavailable: reterraforged-features -> " + target + ".place (it passes over prediction levels before it"
+                    + " asks for the river); predicted features of this kind can stand in rivers and lakes");
+        else if (changed > 0) log.info("[vss] ReTerraForged's river test in " + target + " now answers prediction levels too");
+        else if (!merged.isEmpty() && !FreeTerraForgedDecorationTransformer.askServerWorld(merged))
+            log.info("[vss] ReTerraForged's river test in " + target + " does not ask for the server world itself; left as it is");
         else log.error("[vss] hook unavailable: reterraforged-features -> " + target + ".place (" + (merged.isEmpty()
                 ? "nothing was merged from " + mixin(target) : "its random state lookup changed")
                 + "); predicted features of this kind may be missing");

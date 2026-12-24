@@ -131,7 +131,7 @@ final class PredictionAdaptiveDisplayGrid {
             return false;
         }
         return a.fluid() == b.fluid()
-                && a.flags() == b.flags()
+                && ((a.flags() ^ b.flags()) & ~ClientColumnSample.SNOW_DEPTH_MASK) == 0
                 && a.biomeIndex() == b.biomeIndex()
                 && a.topBlockIndex() == b.topBlockIndex()
                 && a.structureIndex() == b.structureIndex()

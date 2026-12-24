@@ -184,7 +184,8 @@ final class PredictionParentLod {
         var s = sampler == null ? selected : sampler.reducedWater(selected, step);
         return new ClientColumnSample(s.surfaceY(), s.fluidY(), s.biomeIndex(), s.topBlockIndex(), s.structureIndex(),
                 s.treeKind(), s.treeDensity(), s.treeHeight(), s.fluid(),
-                (s.flags() & ~ClientColumnSample.FLAG_CAPTURED) | ClientColumnSample.FLAG_PARENT_LOD,
+                // Snow stays off a slope on every grid, but only the finest one shows how deep it lies elsewhere.
+                (s.withSnowSlides(s.snowSlides()).flags() & ~ClientColumnSample.FLAG_CAPTURED) | ClientColumnSample.FLAG_PARENT_LOD,
                 s.groundFeatureKind(), s.underBlockIndex(), s.deepBlockIndex(), s.surfaceBottom(),
                 s.lowerTop(), s.lowerBottom(), s.spanFloor(), s.volume());
     }

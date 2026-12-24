@@ -265,6 +265,10 @@ final class PredictionProvisionalTerrain {
             int margin = VssLodLayout.SAMPLE_MARGIN * step;
             source.resolveBiomeIndices(drawn, size, x + margin, z + margin, step);
             source.finishWater(drawn, size, x + margin, z + margin, step);
+            // As a preview, so that it reads no finished terrain, and only for the columns that will be used.
+            for (int i = 0; i < drawn.length; i++)
+                drawn[i] = samples[i] != null ? null : drawn[i].withFlags(drawn[i].flags() | ClientColumnSample.FLAG_APPROXIMATE);
+            source.finishSnow(drawn, size, x + margin, z + margin, step);
             // Every column needs a biome of this sampler's palette, or it is asked about the biome there and puts the tile off.
             var palette = sampler.cacheBiomes();
             var names = source.cacheBiomes();
