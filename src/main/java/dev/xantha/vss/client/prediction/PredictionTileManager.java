@@ -77,11 +77,19 @@ public final class PredictionTileManager implements AutoCloseable {
             if (previousMode) {
                 for (var tile : ready.values())
                     if (tile.data().templatesOnly) surfaceReady.remove(tile.key());
-            }
+            } else acceptFinishedTemplates();
         }
         invalidateLoadingWork(false);
         voxyDemandRefill = true;
         refillGeneration = true;
+    }
+
+    /** Templates restored before this mode began are finished in it. Another pass would only copy them. */
+    private void acceptFinishedTemplates() {
+        if (!templatesOnly()) return;
+        for (var tile : ready.values())
+            if (tile.data().templatesOnly && !dirtyTiles.contains(tile.key())
+                    && !partialSurfaceRanges.containsKey(tile.key()) && plantsComplete(tile)) surfaceReady.add(tile.key());
     }
 
     private boolean previewOnly(PredictionTileKey key) {
@@ -5670,6 +5678,7 @@ public final class PredictionTileManager implements AutoCloseable {
         planning.invalidate();
         cacheMissUntil.clear();
         surfaceCacheAttempts.clear();
+        acceptFinishedTemplates();
         selectionTicks = 0;
         scheduleAgain = true;
         queueCaptureDrain();

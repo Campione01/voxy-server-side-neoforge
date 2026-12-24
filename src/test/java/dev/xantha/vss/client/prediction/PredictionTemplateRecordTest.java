@@ -208,6 +208,25 @@ class PredictionTemplateRecordTest {
         assertNotEquals(half.data().voxyTile.features(), planted.data().voxyTile.features());
     }
 
+    /** The cache shows before the generator is there, and only a generator with templates turns their mode on. */
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void templatesRestoredBeforeTheirModeAreFinishedInIt(boolean generator) throws Exception {
+        open(16);
+        plant();
+        rejoin(0);
+        assertFalse(keys(manager, "surfaceReady").contains(key));
+        if (generator) {
+            set(manager, "nearPreload", new PredictionNearPreload(200, 200, 16));
+            set(manager, "generationReady", false);
+            assertTrue(manager.enableGeneration(new Plain(), null));
+        } else manager.setNearPreload(200, 200, 16);
+        assertEquals(true, invoke(manager, "templatesOnly"));
+        assertTrue(keys(manager, "surfaceReady").contains(key));
+        assertFalse(plantsWait());
+        manager.setNearPreload(0, 0, 0);
+        assertTrue(plantsWait(), "the mixed mode still adds its exact plants");
+    }
+
     @Test void theMixedModeStillAddsItsExactPlants() throws Exception {
         open(16);
         plant();
