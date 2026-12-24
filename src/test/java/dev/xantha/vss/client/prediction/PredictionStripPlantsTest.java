@@ -8,6 +8,7 @@ import dev.xantha.vss.client.prediction.PredictionFarDecoration.*;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTile;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import dev.xantha.vss.config.VSSClientConfig;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -184,6 +185,33 @@ class PredictionStripPlantsTest {
         var twice = settle();
         assertEquals(2, publications());
         assertEquals(content(twice), content(once));
+    }
+
+    @Test void theGroundIsPublishedWhenItsTemplatesFail() throws Exception {
+        open(0, true);
+        var failures = new LongAdder();
+        ((PredictionFarDecoration) get(get(manager, "farDecorations"), "models")).biomeRules.put(0, new AbstractList<>() {
+            @Override public Rule get(int index) {
+                failures.increment();
+                throw new PredictionBiomeCache.LookupFailure(0, 64, 0, new IllegalStateException("no such biome"));
+            }
+            @Override public int size() { return 1; }
+        });
+        arrive(8); arrive(9);
+        quiet();
+        long deadline = System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
+        while (failures.sum() == 0 && System.nanoTime() < deadline) {
+            invoke(manager, "enqueue", key, 0, 0, false, false);
+            Thread.sleep(2);
+        }
+        while (manager.pendingCount() != 0 && System.nanoTime() < deadline) Thread.sleep(2);
+        // Each further failure is one of the surface lane, which tries the plants alone.
+        assertEquals(1, failures.sum() - manager.failedTileCount(), "the first failure came with the ground");
+        assertFalse(keys(manager, "dirtyTiles").contains(key));
+        assertEquals(1, publications());
+        var tile = residents(manager).get(key);
+        assertTrue(tile.samples()[0].captured() && !tile.samples()[64].captured());
+        assertFalse(tile.data().voxyTile.surfaceComplete(), "its plants are still to come");
     }
 
     @Test void anEditShowsItsGroundBeforeThePlants() throws Exception {

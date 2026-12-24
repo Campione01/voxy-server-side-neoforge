@@ -3434,6 +3434,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final PredictionCaptureRefresh captureRefresh = new PredictionCaptureRefresh();
     private final java.util.concurrent.atomic.LongAdder captureRefreshDeferrals = new java.util.concurrent.atomic.LongAdder();
     private final AtomicBoolean firstTileLogged = new AtomicBoolean();
+    private final AtomicBoolean templateFailureLogged = new AtomicBoolean();
     private volatile VssLodLayout layout;
     private volatile boolean closed;
     private volatile boolean paused;
@@ -4920,7 +4921,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 && !PredictionDecorationRange.partial(voxels) && !PredictionSurfaceRefinement.pending(ground);
     }
 
-    /** The ground with its templates, or the ground alone while they are still loading. The surface lane follows then. */
+    /** The ground with its templates, or the ground alone while they are loading or if they fail. The surface lane follows then. */
     private PredictionTile withTemplates(PredictionTile ground, dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,
                                          java.util.function.BooleanSupplier current) {
         long started = System.nanoTime();
@@ -4929,6 +4930,14 @@ public final class PredictionTileManager implements AutoCloseable {
                     editedCells::contains, current);
             return withPlants(ground, voxels, PredictionVegetation.Tile.EMPTY, true, ground);
         } catch (PredictionWorkDeferred loading) {
+            return ground;
+        } catch (RuntimeException failure) {
+            if (failure instanceof java.util.concurrent.CancellationException || closed || paused
+                    || Thread.currentThread().isInterrupted()) throw failure;
+            // The surface lane tries these plants again and reports every failure of its own.
+            if (templateFailureLogged.compareAndSet(false, true))
+                dev.xantha.vss.common.VSSLogger.error("VSS templates failed, publishing their ground without them: "
+                        + ground.key(), failure);
             return ground;
         } finally {
             decorationNanos.add(System.nanoTime() - started);
