@@ -246,6 +246,25 @@ class PredictionLoginPreparationTest {
         assertEquals(false, state("dimensionInitializing"));
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aDimensionWithoutAGeneratorIsNotDecodedTwice(boolean cache) throws Exception {
+        decode = (active, cached, ready) -> {
+            if (cache) cached.accept(Level.OVERWORLD, PredictionCacheStartupTest.cacheSampler(overworld));
+        };
+        ClientPredictionState.prepareAtLogin(profile(1, 42), null, new CompletableFuture<>());
+        onDecoder(() -> null);
+        ClientPredictionState.accept(profile(1, 42));
+        runClientTasks();
+        var shown = managers().get(Level.OVERWORLD);
+        assertEquals(cache, shown != null);
+        settle();
+        assertEquals(1, decodes.get());
+        assertEquals(1, prepares.get());
+        assertSame(shown, managers().get(Level.OVERWORLD), "the cache stays on screen");
+        assertNull(state("loginRun"));
+        assertEquals(false, state("dimensionInitializing"));
+    }
+
     private enum Login { REMOTE, OPEN_TO_LAN_GUEST, NO_FINISHED_PROFILE, LOADING_OFF, HOST }
 
     @ParameterizedTest @EnumSource(Login.class) void onlyAHostWithAFinishedProfilePreparesAtLogin(Login login) throws Exception {

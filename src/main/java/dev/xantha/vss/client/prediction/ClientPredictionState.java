@@ -58,7 +58,8 @@ public final class ClientPredictionState {
         final Minecraft minecraft;
         final PredictionFailureState failures;
         volatile long receivedNanos;
-        volatile boolean generatorReady;
+        /** A generator was delivered, or there is none for this dimension. Decoding the same profile again changes neither. */
+        volatile boolean decoded;
 
         Delivery(Minecraft minecraft, PredictionFailureState failures, long receivedNanos) {
             this.minecraft = minecraft;
@@ -328,11 +329,11 @@ public final class ClientPredictionState {
         return true;
     }
 
-    /** Last task of a login run. Without a generator the confirmed profile starts again, as if there had been no run. */
+    /** Last task of a login run. One that failed or was cancelled starts again from the confirmed profile. */
     private static void finishLogin(LoginRun run) {
         if (loginRun != run) return;
         loginRun = null;
-        if (run.generatorReady) return;
+        if (run.decoded) return;
         ClientWorldgenProfileDecoder.warn(run.dimension, "login-prepare", "starting again from the server's profile", null);
         var confirmed = acceptedProfile;
         reset(false);
@@ -411,7 +412,7 @@ public final class ClientPredictionState {
                                             + ", residentTiles=" + early.readyCount()
                                             + ", receivedToReadyMs=" + (System.nanoTime() - client.receivedNanos) / 1_000_000L);
                                 });
-                                client.generatorReady = true;
+                                client.decoded = true;
                                 timing.finish();
                                 return;
                             }
@@ -455,7 +456,7 @@ public final class ClientPredictionState {
                                 if (VSSClientConfig.CONFIG.debugLogging) VSSLogger.debug("VSS prediction init installQueueMs="
                                         + (System.nanoTime() - queued) / 1_000_000L + ", dimension=" + dimension.location());
                             });
-                            client.generatorReady = true;
+                            client.decoded = true;
                             timing.finish();
                         }, prepared.storage() == null ? null : (dimension, sampler) -> {
                             PredictionDiskCache cache = sampler instanceof PredictionCacheSampler draft ? draft.takePrepared() : null;
@@ -481,6 +482,7 @@ public final class ClientPredictionState {
                             });
                         });
                     }
+                    client.decoded = true;
                 });
             } catch (CancellationException cancelled) {
                 ClientWorldgenProfileDecoder.warn(key, "dimension-decode", active.getAsBoolean()
