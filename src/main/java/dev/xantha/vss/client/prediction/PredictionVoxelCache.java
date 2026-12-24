@@ -263,11 +263,22 @@ final class PredictionVoxelCache {
     }
 
     static PredictionTile persistable(PredictionTile tile, PredictionDecorationRange window) {
+        return persistable(tile, window, false);
+    }
+
+    /**
+     * What a record of this tile holds.
+     *
+     * @param plantsSkipped some chunks were planted around, for blocks the next session may not have: finished templates
+     *     are then saved as a preview, which that session shows and plants again
+     */
+    static PredictionTile persistable(PredictionTile tile, PredictionDecorationRange window, boolean plantsSkipped) {
         var data = tile.data();
         var voxels = data.voxyTile;
         if (persistablePreview(voxels) && window.contains(voxels.baseX(), voxels.baseZ(), voxels.span())
                 && !PredictionDecorationRange.partial(voxels) && reproducibleSlope(voxels, tile.samples())) {
-            if (!data.templatesOnly || !voxels.surfaceComplete() || onlyTemplates(voxels) && !data.plantAgain) return tile;
+            if (!data.templatesOnly || !voxels.surfaceComplete()
+                    || onlyTemplates(voxels) && !data.plantAgain && !plantsSkipped) return tile;
             // Beside exact plants the record would read as a finished mixed placement.
             var preview = forStorage(tile, PredictionFarDecorations.asPreview(voxels));
             preview.data().plantAgain = true;

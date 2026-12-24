@@ -14,6 +14,8 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Finished templates stay finished in the next session, unless their ground or the placement mode is another one. */
 class PredictionTemplateRecordTest {
@@ -148,6 +150,43 @@ class PredictionTemplateRecordTest {
         assertEquals(planted.data().voxyTile.features(), restored.data().voxyTile.features());
         assertTrue(restored.data().voxyTile.surfaceComplete() && restored.data().templatesOnly);
         assertTrue(keys(manager, "surfaceReady").contains(key));
+        assertFalse(plantsWait());
+    }
+
+    /** The plants of an edited chunk are left out for its real blocks. Voxy may turn out to have none, now or next time. */
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void theGapOfAnEditedChunkIsPlantedInTheNextSession(boolean revokedBeforeTheSave) throws Exception {
+        int span = 64 << key.lod(), chunkX = key.tileX()*span >> 4, chunkZ = key.tileZ()*span >> 4;
+        open(16);
+        var whole = plant().data().voxyTile;
+        manager.invalidate(chunkX, chunkZ);
+        keys(manager, "dirtyTiles").clear();
+        var gap = plant();
+        assertTrue(gap.data().voxyTile.templateFeatures() < whole.templateFeatures());
+        if (revokedBeforeTheSave) {
+            manager.revokeAuthoritative(chunkX, chunkZ);
+            var disk = (PredictionDiskCache) get(manager, "diskCache");
+            disk.invalidateChunks(it.unimi.dsi.fastutil.longs.LongSets.singleton(((long) chunkX << 32) | (chunkZ & 0xffffffffL)));
+            disk.flush();
+            invoke(manager, "persistVoxels", gap, ((java.util.concurrent.atomic.AtomicLong) get(manager, "meshRevision")).get(),
+                    Objects.requireNonNullElse(((Map<?, ?>) get(manager, "captureEpochs")).get(key), 0L),
+                    get(manager, "surfaceSettings"), invoke(manager, "voxelContentIdentity"));
+            disk.flush();
+        }
+        var restored = rejoin(16);
+        assertEquals(gap.data().voxyTile.features(), restored.data().voxyTile.features(), "it shows until then");
+        assertTrue(plantsWait());
+        set(manager, "admissionBatch", false);
+        assertEquals(whole.features(), build(true, false).data().voxyTile.features());
+        assertTrue(rejoin(16).data().voxyTile.surfaceComplete());
+        assertFalse(plantsWait());
+    }
+
+    @Test void anEditElsewhereLeavesTheTileFinished() throws Exception {
+        open(16);
+        manager.invalidate(1000, 1000);
+        plant();
+        assertTrue(rejoin(16).data().voxyTile.surfaceComplete());
         assertFalse(plantsWait());
     }
 

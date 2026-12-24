@@ -3413,7 +3413,12 @@ public final class PredictionTileManager implements AutoCloseable {
         return last != null && now - last <= graceNanos;
     }
     private final Set<Long> authoritativeCells = ConcurrentHashMap.newKeySet();
+    /** Chunks whose real blocks replace the prediction. Tiles are planted without them. */
     private final Set<Long> editedCells = PredictionInputSnapshots.concurrentSet();
+    /** Chunks Voxy turned out to have no data for. Tiles planted before that still lack their plants. */
+    private final Set<Long> formerlyEditedCells = ConcurrentHashMap.newKeySet();
+    /** Plants of a chunk reach this far into its neighbours. */
+    private static final int PLACEMENT_HALO_BLOCKS = 64;
     private final VssLodSampleCache sampleCache = new VssLodSampleCache();
     private final PredictionSampleStore sampleStore;
     private final PredictionDiskCache diskCache;
@@ -5524,6 +5529,17 @@ public final class PredictionTileManager implements AutoCloseable {
                 && tile != null && tile.revision() == tileRevision && !dirtyTiles.contains(key)) storedTiles.add(key);
     }
 
+    /** Whether the plants of some chunk may be missing from this tile, because its real blocks were expected to show. */
+    private boolean plantedAroundEdits(PredictionTile tile) {
+        return touchesTile(editedCells, tile) || touchesTile(formerlyEditedCells, tile);
+    }
+
+    private static boolean touchesTile(Set<Long> chunks, PredictionTile tile) {
+        for (long chunk : chunks)
+            if (arrivalTouches(tile.key().tileX(), tile.key().tileZ(), tile.spanBlocks(), PLACEMENT_HALO_BLOCKS, chunk)) return true;
+        return false;
+    }
+
     private void persistVoxels(PredictionTile tile, long revision, long captureEpoch,
                                             int settings, byte[] identity) {
         if (diskCache == null || tile.data().hintedTerrain) return;
@@ -5543,7 +5559,7 @@ public final class PredictionTileManager implements AutoCloseable {
             lease=diskCache.lease(PredictionDiskCache.Key.voxels(tile.key().tileX(),tile.key().tileZ(),tile.key().lod()));
         }
         try (lease) {
-            var saved = PredictionVoxelCache.persistable(tile, window);
+            var saved = PredictionVoxelCache.persistable(tile, window, plantedAroundEdits(tile));
             if (VSSClientConfig.CONFIG.farDiagnostics) {
                 voxelWriteStages[PredictionVoxelCache.stage(saved.data().voxyTile)].increment();
                 voxelWriteTiles.merge(tile.key(), 1, Integer::sum);
@@ -5902,7 +5918,11 @@ public final class PredictionTileManager implements AutoCloseable {
         // can linearize its no-op removal without allocating a boxed key.
         if (!editedCells.isEmpty()) {
             key = packed;
-            if (editedCells.remove(key)) invalidatePreviewMask(key);
+            if (editedCells.contains(key)) {
+                // Recorded first: a tile being saved meanwhile has to find the chunk in one of the two sets.
+                formerlyEditedCells.add(key);
+                if (editedCells.remove(key)) invalidatePreviewMask(key);
+            }
         }
         if (authoritativeCells.isEmpty()) return false;
         return authoritativeCells.remove(key == null ? Long.valueOf(packed) : key);
@@ -6487,7 +6507,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (pending.contains(key) || captureHandoff.blocked(key) || resident.data().voxyTile == null) continue;
             // A covered resident can skip dirtying even when its inputs changed.
             // Restore only records outside every changed column's sampling and placement halo.
-            int margin = Math.max(worldEdit && !arrival ? 64 : 0, arrivalMargin(resident));
+            int margin = Math.max(worldEdit && !arrival ? PLACEMENT_HALO_BLOCKS : 0, arrivalMargin(resident));
             boolean independent = true;
             for (long column : columns) {
                 if (arrivalTouches(key.tileX(), key.tileZ(), resident.spanBlocks(), margin, column)) {
@@ -6525,7 +6545,7 @@ public final class PredictionTileManager implements AutoCloseable {
         int levels = columns instanceof FirstTerrainArrival
                 ? Math.min(layout.levelCount(), captureLevels()) : layout.levelCount();
         for (int lod = 0; lod < levels; lod++) {
-            int margin = Math.max(worldEdit ? 64 : 0, layout.tileBlocks(lod) / sampler.initialTerrainCellAxis(lod) * VssLodLayout.SAMPLE_MARGIN);
+            int margin = Math.max(worldEdit ? PLACEMENT_HALO_BLOCKS : 0, layout.tileBlocks(lod) / sampler.initialTerrainCellAxis(lod) * VssLodLayout.SAMPLE_MARGIN);
             int span = layout.tileBlocks(lod);
             for (long column : columns) {
                 int chunkX = (int) (column >> 32), chunkZ = (int) column;
@@ -9552,6 +9572,7 @@ public final class PredictionTileManager implements AutoCloseable {
         mediumCoverageLevelBias = 0;
         authoritativeCells.clear();
         editedCells.clear();
+        formerlyEditedCells.clear();
         captureEpochs.clear();
         captureRefresh.clear();
         dirtyTiles.clear();
