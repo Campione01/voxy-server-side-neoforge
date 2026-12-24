@@ -22,6 +22,8 @@ public final class PredictionVoxelData {
     Boolean surfacePending;
     // Restored exact plants on grid points without a weather result. Placement runs again; never saved.
     boolean weatherPending;
+    // The plants were complete until real terrain dated them. The next ones only follow it and are no first ones.
+    boolean plantsFollow;
     private PredictionVoxelData(PredictionVoxySource.Tile tile) { voxyTile = java.util.Objects.requireNonNull(tile); }
     static PredictionVoxelData forVoxy(PredictionVoxySource.Tile tile) { return new PredictionVoxelData(tile); }
     public int cellAxis() { return voxyTile.axis(); }

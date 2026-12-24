@@ -9,14 +9,37 @@ import it.unimi.dsi.fastutil.longs.LongList;
 import java.util.ArrayList;
 import java.util.Iterator;
 
+/**
+ * Columns to request, the urgent ones first, then the closest, then the oldest. Looking at a column never changes its
+ * place. Only the neighbours of the column that started generation last go before the others of their ring.
+ * The request manager's lock guards it.
+ */
 final class DeferredColumnQueue implements Iterable<Long> {
+    /**
+     * What a column needs before it can be sent. FRESH has not been looked at yet, WINDOW is outside of what the
+     * server reads now, LATER only waits for its time.
+     */
+    enum Need {
+        FRESH, GENERATION, PROBE, SYNC, READ, DIRTY, WINDOW, LATER;
+        final int bit = 1 << ordinal();
+    }
+    private static final int NEEDS = Need.values().length;
+    // Whatever changes the need of a column offers it again. In case something forgets to, every pass takes a few
+    // columns in turn that have waited this long. That is minutes for a full queue, but no work worth noting.
+    static final long REVIEW_NANOS = 4_000_000_000L;
+    static final int REVIEWS_PER_PASS = 16;
+    private static final long NOWHERE = Long.MIN_VALUE;
+    private static final int[][] SIDES = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
     private final Long2ObjectOpenHashMap<Entry> columns = new Long2ObjectOpenHashMap<>();
     private final ArrayList<Entry> active = new ArrayList<>();
     private final Rings urgent = new Rings(), normal = new Rings();
     private final int maxColumns;
     private int centerCx = Integer.MIN_VALUE, centerCz = Integer.MIN_VALUE;
-    private boolean moved;
+    private boolean moved, reconsider;
     private int queued;
+    private int reviewed;
+    private long generated = NOWHERE;
 
     DeferredColumnQueue(int maxColumns) {
         this.maxColumns = Math.max(1, maxColumns);
@@ -35,8 +58,9 @@ final class DeferredColumnQueue implements Iterable<Long> {
         normal.clear();
         urgent.clear();
         queued = 0;
-        moved = false;
+        moved = reconsider = false;
         centerCx = centerCz = Integer.MIN_VALUE;
+        generated = NOWHERE;
     }
 
     boolean remove(long packed) {
@@ -62,10 +86,39 @@ final class DeferredColumnQueue implements Iterable<Long> {
     }
 
     void defer(long packed) { defer(packed, false); }
-    void defer(long packed, boolean priority) { offer(packed, priority, false); }
-    void requeue(long packed, boolean priority) { offer(packed, priority, true); }
+    void defer(long packed, boolean priority) { offer(packed, priority); }
+    void requeue(long packed, boolean priority) { offer(packed, priority); }
 
-    private void offer(long packed, boolean priority, boolean retry) {
+    /** The columns beside this one need mostly the same chunks around them, so they are the cheapest to generate next. */
+    void generationStarted(long packed) { generated = packed; }
+
+    /** Puts a column back that was looked at and cannot be sent until there is room for its need. */
+    void park(long packed, boolean priority, Need need, long now) {
+        putBack(packed, priority, need, now + REVIEW_NANOS);
+    }
+
+    /** Puts a column back that can be sent from this time on. */
+    void parkUntil(long packed, boolean priority, long time) {
+        putBack(packed, priority, Need.LATER, time);
+    }
+
+    private void putBack(long packed, boolean priority, Need need, long wake) {
+        refreshRings();
+        Entry entry = columns.get(packed);
+        if (entry != null && entry.urgent && !priority) {
+            // It was looked at before all others of its ring, so there it goes to the front.
+            unlink(entry);
+            entry.urgent = false;
+            enqueue(entry, true);
+            queued++;
+        } else offer(packed, priority);
+        entry = columns.get(packed);
+        if (entry != null) change(entry, need, wake); // A full queue can refuse it.
+    }
+
+    private void offer(long packed, boolean priority) {
+        // It failed, or has changed since. Two neighbours that keep failing would pass a single slot to each other.
+        if (packed == generated) generated = NOWHERE;
         Entry entry = columns.get(packed);
         if (entry == null) {
             if (active.size() >= maxColumns && !makeRoom(packed, priority)) return;
@@ -75,14 +128,35 @@ final class DeferredColumnQueue implements Iterable<Long> {
         } else {
             if (moved) {
                 entry.urgent |= priority;
+                entry.need = Need.FRESH;
                 return;
             }
-            if (!retry && entry.bucket != null && (!priority || entry.urgent)) return;
+            if (!priority || entry.urgent) {
+                change(entry, Need.FRESH, 0L);
+                return;
+            }
             unlink(entry);
+            entry.need = Need.FRESH;
         }
         entry.urgent |= priority;
-        if (!moved) enqueue(entry);
+        if (!moved) enqueue(entry, false);
         queued++;
+    }
+
+    /** Changes what a column needs where it stands. One that was taken out is back then. */
+    private void change(Entry entry, Need need, long wake) {
+        if (!entry.out) take(entry);
+        entry.need = need;
+        entry.wake = wake;
+        entry.out = false;
+        entry.bucket.add(entry);
+        queued++;
+    }
+
+    private void take(Entry entry) {
+        entry.bucket.remove(entry);
+        entry.out = true;
+        queued--;
     }
 
     private boolean makeRoom(long packed, boolean priority) {
@@ -94,17 +168,101 @@ final class DeferredColumnQueue implements Iterable<Long> {
         return remove(far.tail.packed);
     }
 
-    LongList pollClosestCandidates(int maxAttempts) {
-        int count = Math.min(queued, Math.max(0, maxAttempts));
-        LongArrayList candidates = new LongArrayList(count);
-        if (count == 0) return candidates;
-        refreshRings();
-        while (count-- > 0) {
-            Entry entry = (urgent.empty() ? normal : urgent).first().head;
-            unlink(entry);
-            candidates.add(entry.packed);
+    /** Takes out the next columns, whatever they need. */
+    LongList pollClosestCandidates(int maxAttempts) { return new Pass(0L).next(maxAttempts, -1); }
+
+    Pass pass(long now) { return new Pass(now); }
+
+    /** One walk over the queue at one time. Nothing may be offered or put back before it ends. */
+    final class Pass {
+        private final long now;
+        private Rings rings = urgent;
+        private int ring = Integer.MIN_VALUE;
+        private int parked;
+
+        private Pass(long now) {
+            this.now = now;
+            refreshRings();
+            for (int i = Math.min(REVIEWS_PER_PASS, active.size()); i > 0; i--) {
+                if (++reviewed >= active.size()) reviewed = 0;
+                Entry entry = active.get(reviewed);
+                if (!entry.out && entry.need != Need.FRESH && entry.need != Need.LATER && now - entry.wake >= 0L)
+                    change(entry, Need.FRESH, 0L);
+            }
         }
-        return candidates;
+
+        /** The columns passed over so far, because there was no room for what they need. */
+        int parked() { return parked; }
+
+        /**
+         * Takes out the next columns that are fresh, that need something there is room for, or whose time has come.
+         * They keep their places until they are put back or removed.
+         * @param room bits of the needs that can be met now; a pass never sees more room than it had before
+         */
+        LongList next(int maxAttempts, int room) {
+            int count = Math.min(queued, Math.max(0, maxAttempts));
+            LongArrayList candidates = new LongArrayList(count);
+            if (count == 0) return candidates;
+            while (candidates.size() < count) {
+                if (!collect(candidates, count, room | Need.FRESH.bit)) {
+                    if (rings == normal) break;
+                    rings = normal;
+                    ring = Integer.MIN_VALUE;
+                }
+            }
+            return candidates;
+        }
+
+        /** Returns false after the last ring. */
+        private boolean collect(LongArrayList candidates, int count, int room) {
+            // A column that needs generation is never urgent.
+            boolean generation = rings == normal && (room & Need.GENERATION.bit) != 0;
+            for (Bucket bucket : rings.ordered.tailMap(ring).values()) {
+                ring = bucket.ring;
+                if (!bucket.offers(room, now)) {
+                    parked += bucket.size;
+                    ring++;
+                    continue;
+                }
+                if (generation) follow(generated, bucket, candidates, count);
+                long wake = Long.MAX_VALUE; // From now to the first of the LATER columns that stay.
+                Entry entry = bucket.head;
+                for (; entry != null && candidates.size() < count; entry = entry.next) {
+                    if (entry.out) continue;
+                    if (entry.offered(room, now)) {
+                        take(entry);
+                        candidates.add(entry.packed);
+                        if (generation && entry.mayGenerate()) follow(entry.packed, bucket, candidates, count);
+                    } else if (entry.need == Need.LATER) wake = Math.min(wake, entry.wake - now);
+                }
+                if (entry != null) return true;
+                bucket.wake = now + wake;
+                parked += bucket.size;
+                ring++;
+                if (candidates.size() == count) return true;
+            }
+            return false;
+        }
+
+        /** Takes a neighbour of this column in the ring that may wait for generation, then a neighbour of that one, and so on. */
+        private void follow(long packed, Bucket bucket, LongArrayList candidates, int count) {
+            while (candidates.size() < count) {
+                Entry entry = beside(packed, bucket);
+                if (entry == null) return;
+                take(entry);
+                candidates.add(packed = entry.packed);
+            }
+        }
+    }
+
+    private Entry beside(long packed, Bucket bucket) {
+        if (packed == NOWHERE) return null;
+        for (int[] side : SIDES) {
+            Entry entry = columns.get(PositionUtil.packPosition(
+                    PositionUtil.unpackX(packed) + side[0], PositionUtil.unpackZ(packed) + side[1]));
+            if (entry != null && entry.bucket == bucket && !entry.out && entry.mayGenerate()) return entry;
+        }
+        return null;
     }
 
     void compact() {
@@ -112,12 +270,22 @@ final class DeferredColumnQueue implements Iterable<Long> {
         queued = active.size();
     }
 
+    /** For a change that can give any column another need: the next poll offers all of them again. */
+    void reconsider() {
+        reconsider = true;
+        compact();
+    }
+
     private void refreshRings() {
         if (!moved) return;
         normal.clear();
         urgent.clear();
-        for (int i = 0; i < active.size(); i++) enqueue(active.get(i));
-        moved = false;
+        for (int i = 0; i < active.size(); i++) {
+            Entry entry = active.get(i);
+            if (reconsider) entry.need = Need.FRESH;
+            enqueue(entry, false);
+        }
+        moved = reconsider = false;
     }
 
     private int ringFor(long packed) {
@@ -125,14 +293,17 @@ final class DeferredColumnQueue implements Iterable<Long> {
         return PositionUtil.chebyshevDistance(PositionUtil.unpackX(packed), PositionUtil.unpackZ(packed), centerCx, centerCz);
     }
 
-    private void enqueue(Entry entry) {
+    private void enqueue(Entry entry, boolean first) {
         Bucket bucket = (entry.urgent ? urgent : normal).bucket(ringFor(entry.packed));
         entry.bucket = bucket;
-        entry.previous = bucket.tail;
-        entry.next = null;
-        if (bucket.tail == null) bucket.head = entry;
-        else bucket.tail.next = entry;
-        bucket.tail = entry;
+        entry.previous = first ? null : bucket.tail;
+        entry.next = first ? bucket.head : null;
+        if (entry.previous == null) bucket.head = entry;
+        else entry.previous.next = entry;
+        if (entry.next == null) bucket.tail = entry;
+        else entry.next.previous = entry;
+        entry.out = false;
+        bucket.add(entry);
     }
 
     private void unlink(Entry entry) {
@@ -140,9 +311,8 @@ final class DeferredColumnQueue implements Iterable<Long> {
             queued--;
             return;
         }
+        if (!entry.out) take(entry);
         Bucket bucket = entry.bucket;
-        if (bucket == null) return;
-        queued--;
         if (entry.previous == null) bucket.head = entry.next;
         else entry.previous.next = entry.next;
         if (entry.next == null) bucket.tail = entry.previous;
@@ -158,15 +328,43 @@ final class DeferredColumnQueue implements Iterable<Long> {
         final long packed;
         int slot;
         boolean urgent;
+        boolean out; // Taken by a pass, but still in its place.
         Bucket bucket;
         Entry previous, next;
+        Need need = Need.FRESH;
+        long wake; // For LATER the time to send it, for the other needs the time from which it is reviewed.
         Entry(long packed, int slot) { this.packed = packed; this.slot = slot; }
+
+        boolean offered(int room, long now) {
+            return (need.bit & room) != 0 || need == Need.LATER && now - wake >= 0L;
+        }
+
+        boolean mayGenerate() { return need == Need.GENERATION || need == Need.FRESH; }
     }
 
     private static final class Bucket {
         final int ring;
         Entry head, tail;
+        int size;
+        private long wake; // Not after the time of any LATER entry.
+        private final int[] needs = new int[NEEDS];
+        private int present;
         Bucket(int ring) { this.ring = ring; }
+
+        void add(Entry entry) {
+            if (entry.need == Need.LATER && ((present & Need.LATER.bit) == 0 || entry.wake - wake < 0L)) wake = entry.wake;
+            size++;
+            if (needs[entry.need.ordinal()]++ == 0) present |= entry.need.bit;
+        }
+
+        void remove(Entry entry) {
+            size--;
+            if (--needs[entry.need.ordinal()] == 0) present &= ~entry.need.bit;
+        }
+
+        boolean offers(int room, long now) {
+            return (present & room) != 0 || (present & Need.LATER.bit) != 0 && now - wake >= 0L;
+        }
     }
 
     private static final class Rings {
@@ -183,7 +381,6 @@ final class DeferredColumnQueue implements Iterable<Long> {
             return bucket;
         }
         boolean empty() { return ordered.isEmpty(); }
-        Bucket first() { return index.get(ordered.firstIntKey()); }
         Bucket last() { return index.get(ordered.lastIntKey()); }
         void remove(int ring) { index.remove(ring); ordered.remove(ring); }
         void clear() { index.clear(); ordered.clear(); }

@@ -110,6 +110,15 @@ class PredictionDefaultsMigrationTest {
         }
     }
 
+    @Test void coreSelectionIsAutomaticUnlessTheFileNamesAMode() throws Exception {
+        for (String written : new String[] {"{}", "{\"predictionCoreMode\":null}"}) {
+            assertEquals("auto", load(written).predictionCoreMode);
+            assertEquals("auto", saved().get("predictionCoreMode").getAsString());
+        }
+        assertEquals("system", load("{\"predictionCoreMode\":\"system\"}").predictionCoreMode);
+        assertEquals("system", saved().get("predictionCoreMode").getAsString());
+    }
+
     @Test void currentSavedChoicesAreRespected() throws Exception {
         var config = load("{\"configVersion\":\"" + VSSClientConfig.CURRENT_CONFIG_VERSION
                 + "\",\"predictionFarDecorations\":false,\"predictionDistanceBlocks\":3072}");

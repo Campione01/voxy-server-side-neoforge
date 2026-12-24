@@ -6,7 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertIterableEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.xantha.vss.common.PositionUtil;
+import dev.xantha.vss.networking.client.DeferredColumnQueue.Need;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class DeferredColumnQueueTest {
@@ -182,6 +188,163 @@ class DeferredColumnQueueTest {
         queue.recenter(-10, 0);
         assertEquals(4, queue.pollClosestCandidates(8).size());
         assertEquals(0, queue.queuedEntries());
+    }
+
+    @Test
+    void waitingColumnsAreOnlyOfferedWhenThereIsRoomForTheirNeed() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(10);
+        long far = position(8, 0);
+        long near = position(1, 0);
+        long probe = position(4, 0);
+        queue.recenter(0, 0);
+        queue.park(far, false, Need.GENERATION, 0L);
+        queue.park(near, false, Need.GENERATION, 0L);
+        queue.park(probe, false, Need.PROBE, 0L);
+
+        assertIterableEquals(List.of(), queue.pass(1L).next(10, 0));
+        assertEquals(3, queue.queuedEntries());
+        assertIterableEquals(List.of(probe), queue.pass(1L).next(10, Need.PROBE.bit));
+        assertIterableEquals(List.of(near), queue.pass(1L).next(1, Need.GENERATION.bit));
+        assertIterableEquals(List.of(far), queue.pass(1L).next(10, Need.GENERATION.bit));
+    }
+
+    @Test
+    void aPassGoesOnBehindTheColumnsItPassed() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(64);
+        queue.recenter(0, 0);
+        for (int ring = 1; ring <= 40; ring++) queue.park(position(ring, 0), false, Need.GENERATION, 0L);
+        for (int ring = 50; ring <= 52; ring++) queue.defer(position(ring, 0));
+
+        var pass = queue.pass(1L);
+        assertIterableEquals(List.of(position(50, 0)), pass.next(1, 0));
+        assertIterableEquals(List.of(position(51, 0), position(52, 0)), pass.next(32, 0));
+        assertIterableEquals(List.of(), pass.next(32, 0));
+        assertEquals(40, pass.parked());
+    }
+
+    @Test
+    void aColumnThatWaitsForItsTimeIsOfferedFromThenOn() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(10);
+        long late = position(4, 0);
+        long early = position(4, 1);
+        queue.recenter(0, 0);
+        queue.parkUntil(late, false, 900L);
+        queue.parkUntil(early, false, 500L);
+        queue.park(position(4, 2), false, Need.GENERATION, 0L);
+
+        assertIterableEquals(List.of(), queue.pass(499L).next(10, 0));
+        assertIterableEquals(List.of(early), queue.pass(500L).next(10, 0));
+        assertIterableEquals(List.of(), queue.pass(899L).next(10, 0));
+        assertIterableEquals(List.of(late), queue.pass(900L).next(10, 0));
+    }
+
+    @Test
+    void aWaitingColumnIsLookedAtWhenItIsOfferedAgain() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(10);
+        long normal = position(1, 0);
+        long urgent = position(8, 0);
+        queue.recenter(0, 0);
+        queue.park(normal, false, Need.GENERATION, 0L);
+        queue.parkUntil(urgent, true, 1_000L);
+        assertIterableEquals(List.of(), queue.pass(1L).next(10, 0));
+
+        queue.defer(normal);
+        queue.defer(urgent, true);
+        assertIterableEquals(List.of(urgent, normal), queue.pass(1L).next(10, 0));
+    }
+
+    @Test
+    void aColumnThatIsNoLongerUrgentWaitsBehindNearerOnes() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(10);
+        long near = position(1, 0);
+        long far = position(8, 0);
+        queue.recenter(0, 0);
+        queue.defer(far, true);
+        assertIterableEquals(List.of(far), queue.pass(1L).next(10, 0));
+        queue.park(far, false, Need.GENERATION, 1L);
+        queue.park(near, false, Need.GENERATION, 1L);
+
+        assertIterableEquals(List.of(near, far), queue.pass(1L).next(10, Need.GENERATION.bit));
+    }
+
+    @Test
+    void aColumnKeepsItsPlaceInTheRingWhateverItIsPutBackFor() {
+        for (Need need : Need.values()) {
+            DeferredColumnQueue queue = new DeferredColumnQueue(64);
+            queue.recenter(0, 0);
+            List<Long> ring = new ArrayList<>(); // Every second column, because neighbours can go first.
+            for (int z = -32; z <= 32; z += 2) ring.add(position(32, z));
+            Collections.shuffle(ring, new Random(need.ordinal()));
+            for (long packed : ring) queue.defer(packed);
+
+            long now = 1L;
+            for (int looked = 5; looked <= 20; looked += 5) {
+                var next = queue.pass(now).next(looked, need.bit);
+                assertIterableEquals(ring.subList(0, looked), next, need.name());
+                for (long packed : next) {
+                    if (need == Need.FRESH) queue.requeue(packed, false);
+                    else if (need == Need.LATER) queue.parkUntil(packed, false, now + 1L);
+                    else queue.park(packed, false, need, now);
+                }
+                now += DeferredColumnQueue.REVIEW_NANOS;
+            }
+            assertIterableEquals(ring, queue.pass(now).next(64, need.bit), need.name());
+        }
+    }
+
+    @Test
+    void onlyItsRingLetsANeighbourOfTheLastStartGoFirst() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(10);
+        long older = position(8, -4), beside = position(8, 1), next = position(8, 2);
+        long nearer = position(7, -7), urgent = position(20, 0), probe = position(8, -1);
+        queue.recenter(0, 0);
+        for (long packed : List.of(older, next, beside, nearer)) queue.park(packed, false, Need.GENERATION, 0L);
+        queue.park(probe, false, Need.PROBE, 0L);
+        queue.defer(urgent, true);
+        queue.generationStarted(position(8, 0));
+
+        var pass = queue.pass(1L);
+        assertIterableEquals(List.of(urgent, nearer, beside, next, older, probe),
+                pass.next(10, Need.GENERATION.bit | Need.PROBE.bit));
+        queue.requeue(older, false);
+        queue.requeue(beside, false);
+        assertIterableEquals(List.of(older, beside), queue.pass(1L).next(10, Need.PROBE.bit),
+                "a scan that cannot start generation has no reason to change the order");
+    }
+
+    @Test
+    void aMoveKeepsWhatColumnsWaitForAndReconsiderDropsIt() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(10);
+        long west = position(-8, 0);
+        long east = position(8, 0);
+        queue.recenter(0, 0);
+        queue.park(west, false, Need.GENERATION, 0L);
+        queue.park(east, false, Need.GENERATION, 0L);
+
+        queue.recenter(10, 0);
+        assertIterableEquals(List.of(), queue.pass(1L).next(10, 0));
+        assertIterableEquals(List.of(east), queue.pass(1L).next(1, Need.GENERATION.bit));
+        queue.remove(east);
+        queue.reconsider();
+        assertIterableEquals(List.of(west), queue.pass(1L).next(10, 0));
+    }
+
+    @Test
+    void columnsNobodyOffersAgainAreReviewedInTurn() {
+        DeferredColumnQueue queue = new DeferredColumnQueue(64);
+        queue.recenter(0, 0);
+        for (int ring = 1; ring <= 40; ring++) queue.park(position(ring, 0), false, Need.GENERATION, 0L);
+        assertIterableEquals(List.of(), queue.pass(DeferredColumnQueue.REVIEW_NANOS - 1L).next(64, 0));
+
+        long now = DeferredColumnQueue.REVIEW_NANOS;
+        Set<Long> looked = new HashSet<>();
+        for (int i = 0; i < 3; i++) {
+            var next = queue.pass(now).next(64, 0);
+            assertTrue(next.size() <= DeferredColumnQueue.REVIEWS_PER_PASS);
+            looked.addAll(next);
+            for (long packed : next) queue.park(packed, false, Need.GENERATION, now);
+        }
+        assertEquals(40, looked.size());
     }
 
     private static long position(int cx, int cz) {

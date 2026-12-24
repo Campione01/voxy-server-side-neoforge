@@ -327,6 +327,53 @@ class PredictionCaptureHandoffTest {
         }
     }
 
+    /** A finish of templates alone, as the near preload mode publishes it. With exact plants it is a mixed one. */
+    private static PredictionTileManager.PredictionTile finishedTemplates(PredictionTileManager.PredictionTileKey key,
+                                                                          boolean exact) {
+        var tile = purePreview(key);
+        var raw = tile.data().voxyTile;
+        tile.data().voxyTile = new PredictionVoxySource.Tile(key,raw.baseX(),raw.baseZ(),raw.span(),raw.axis(),raw.step(),
+                raw.columns(),raw.features(),raw.terrainBytes(),true,raw.cityFeatures(),null,true,raw.decorationStep(),
+                raw.templateFeatures(),raw.levels());
+        tile.data().templatesOnly = !exact;
+        return tile;
+    }
+
+    @Test void realTerrainOutsideTheGridOfAFinishWithTemplatesAloneChangesNothing() throws Exception {
+        try (var manager=manager(source(),null)) {
+            var templates=key(0,0,0);
+            var mixed=key(1,0,0);
+            for (var tile:List.of(finishedTemplates(templates,false),finishedTemplates(mixed,true))) installPreview(manager,tile);
+            Set<PredictionTileManager.PredictionTileKey> dirty=field(manager,"dirtyTiles");
+            Set<PredictionTileManager.PredictionTileKey> plants=field(manager,"surfaceReady");
+            Map<PredictionTileManager.PredictionTileKey,Long> epochs=field(manager,"captureEpochs");
+            plants.addAll(Set.of(templates,mixed));
+            // One chunk away from both, within the halo of 64 blocks.
+            assertTrue(manager.captureExactColumn(3,5,data(1))); awaitIdle(manager);
+            assertFalse(dirty.contains(templates),"templates stand on the tile's own grid");
+            assertTrue(plants.contains(templates));
+            assertEquals(0L,epochs.getOrDefault(templates,0L));
+            assertTrue(dirty.contains(mixed),"exact plants read the ground around the tile");
+            // The next one touches the row of samples around the grid.
+            assertTrue(manager.captureExactColumn(3,4,data(2))); awaitIdle(manager);
+            assertTrue(dirty.contains(templates));
+            dirty.clear();
+            manager.invalidate(3,5);
+            assertTrue(dirty.contains(templates),"an edit masks plants across the halo");
+        }
+    }
+
+    @Test void terrainThatNoTileReadsDoesNotRestartThePlanning() throws Exception {
+        try (var manager=manager(source(),null)) {
+            installPreview(manager,finishedTemplates(key(0,0,0),false));
+            long before=((Number)field(manager,"loadingStateVersion")).longValue();
+            assertTrue(manager.captureExactColumn(3,5,data(1))); awaitIdle(manager);
+            assertEquals(before,((Number)field(manager,"loadingStateVersion")).longValue());
+            assertTrue(manager.captureExactColumn(3,4,data(2))); awaitIdle(manager);
+            assertNotEquals(before,((Number)field(manager,"loadingStateVersion")).longValue());
+        }
+    }
+
     // Enter the same locked handoff as drainCaptures after its synchronous
     // terrain IO. Holding COMMITS before that IO would block the capture itself.
     private static void firstArrival(PredictionTileManager manager, int x, int z) throws Exception {
