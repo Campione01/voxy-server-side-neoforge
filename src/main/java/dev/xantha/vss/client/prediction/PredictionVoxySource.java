@@ -2336,8 +2336,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     if (layers != PredictionSnowLayers.AS_DRAWN && top == endY) {
                         // Only the uppermost block of a run can change: the layer itself, or the ground right below it.
                         BlockState shown = PredictionSnowLayers.shown(run.state(), run.top() - 1, column, layers);
-                        if (shown.isAir()) top--;
-                        else if (shown != run.state()) {
+                        if (shown != run.state()) {
                             int index = outputIndex(width,face,x,--top,z);
                             Arrays.fill(result,index,index+(endX-x),scratch.materials.map(shown,column.biome()));
                             if (lighting != null) Arrays.fill(lighting.opacity,index,index+(endX-x),lighting.opacity(shown));
@@ -2507,7 +2506,6 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         continue;
                     }
                     BlockState shown=snowy ? PredictionSnowLayers.shown(state,owners[columnIndex],bx+x,by+y,bz+z) : state;
-                    if(shown.isAir() && !state.isAir())continue;
                     long cell=shown!=state ? cachedMapper.map(shown,biome) : y==surfaceY ? surface : value;
                     // Placement replaces the material, not the water column's light.
                     if(lighting==null && (result[index]&SKY_MASK)<(cell&SKY_MASK))

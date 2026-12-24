@@ -155,5 +155,10 @@ public record ClientColumnSample(
         return withFlags(flags & ~SNOW_DEPTH_MASK | FLAG_SNOW_DEPTH_KNOWN | depth);
     }
 
+    /** Only whether the snow slides off, for a grid that shows no depth and for a preview. The finest grid still asks for the rest. */
+    ClientColumnSample withSnowSlides(boolean slides) {
+        return withFlags(flags & ~SNOW_DEPTH_MASK | (slides ? FLAG_SNOW_SLIDES : 0));
+    }
+
     ClientColumnSample withoutSnowDepth() { return withFlags(flags & ~SNOW_DEPTH_MASK); }
 }

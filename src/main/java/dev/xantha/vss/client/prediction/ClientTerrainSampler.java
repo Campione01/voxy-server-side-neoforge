@@ -863,7 +863,10 @@ public class ClientTerrainSampler implements AutoCloseable {
         seaIce.apply(samples, grid, baseX, baseZ, step);
     }
 
-    /** As finishWater, for the depth of the snow. Only the finest grid has any: a coarser voxel would stretch the layers with it. */
+    /**
+     * As finishWater, for what the generator does to natural snow. Every grid learns where it slides off. Only the finest one learns
+     * how deep it lies: a coarser voxel would stretch the layers with it.
+     */
     final void finishSnow(ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
         PredictionSnowLayers.sample(this, samples, grid, baseX, baseZ, step);
     }

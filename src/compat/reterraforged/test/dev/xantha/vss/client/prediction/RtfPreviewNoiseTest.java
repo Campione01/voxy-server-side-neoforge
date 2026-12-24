@@ -83,7 +83,7 @@ class RtfPreviewNoiseTest {
                 "chance.BiomeEdgeChanceModifier", "chance.ElevationChanceModifier"))
             targets.add("raccoonman.reterraforged.world.worldgen.feature." + feature);
         for (String feature : HOOKED_FEATURES) targets.add(LEVELGEN + "feature." + feature);
-        if (snowDepth) targets.add("dev.xantha.vss.client.prediction.ClientTerrainSampler");
+        if (snowDepth) targets.addAll(List.of("dev.xantha.vss.client.prediction.ClientTerrainSampler", "dev.xantha.vss.client.prediction.FreeTerraForgedTerrainSampler"));
         for (String target : targets) MIXED.put(target, mixins.apply(target));
     }
 

@@ -165,8 +165,10 @@ final class PredictionSnowCover {
             var sample = samples[z * stride + x];
             if (sample == null || sample.captured() || sample.cityGround() || sample.hasFluid()
                     || !sample.hasSurface() || (sample.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0) continue;
-            boolean checked = verified(sample);
-            boolean wet = checked && verifiedSnow(sample);
+            // The generator takes snow off its slopes after the freeze step, whatever that step or the climate says of the point.
+            boolean slides = sample.snowSlides();
+            boolean checked = slides || verified(sample);
+            boolean wet = !slides && checked && verifiedSnow(sample);
             if (checked && !wet && !sample.snow()) continue;
             int cell = z * axis + x;
             var column = raw.columns()[cell];
@@ -220,7 +222,8 @@ final class PredictionSnowCover {
         var display = columns == null ? raw : new Tile(raw.key(), raw.baseX(), raw.baseZ(), raw.span(), axis, raw.step(),
                 columns, raw.features(), raw.terrainBytes() + extra, raw.surfaceComplete(), raw.cityFeatures(),
                 raw.featureIndex(), raw.approximateDecorations(), raw.decorationStep(), raw.templateFeatures(), raw.levels());
-        display = PredictionSnowLayers.lay(crownSnow(display, sampler, samples, columnBiomes), samples, sampler);
+        display = PredictionSnowLayers.withoutSlidSnow(crownSnow(display, sampler, samples, columnBiomes), samples);
+        display = PredictionSnowLayers.lay(display, samples, sampler);
         check();
         return PredictionSnowDiagnostics.display(raw, display, sampler, samples);
     }

@@ -2,6 +2,8 @@ package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.client.prediction.PredictionVoxySource.Column;
 import dev.xantha.vss.client.prediction.PredictionVoxySource.Tile;
+import java.util.Arrays;
+import java.util.BitSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.BlockTags;
@@ -12,57 +14,144 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 
 /**
- * Natural snow of several layers on the finest grid, where a sample is one block column. The samples keep the depth of open
- * snow. How it runs out towards ground without snow depends on the plants, so only the display projection knows it.
+ * Natural snow as its generator leaves it: gone from slopes on every grid, and in several layers on the finest one, where a sample
+ * is one block column. The samples keep the depth of open snow. How it runs out towards ground without snow depends on the plants,
+ * so only the display projection knows it.
  */
 final class PredictionSnowLayers {
-    /** A display tile's mark for a column that shows its snow as every other tile does: in one layer, or none at all. */
+    /** A display tile's mark for a column that shows its snow as every other tile does: in one layer, or none at all. Any other value is a number of layers, 2 to 8. */
     static final byte AS_DRAWN = 0;
-    /** And for a column whose snow is taken away. Any other value is a number of layers, 2 to 8. */
-    static final byte GONE = -1;
     private static final int CHUNK = 16;
 
     // What stands in the block above the ground.
     private static final byte EMPTY = 0, PLANT = 1, SNOW = 2;
 
     /**
-     * Asks the generator once for the open snow of each predicted column that can have any. The first sample stands one step, in
-     * blocks, before baseX and baseZ; the array changes in place. No tile keeps that first row and column, so they are not asked for.
+     * Asks the generator for the open snow of each predicted column that can have any. The first sample stands one step, in blocks,
+     * before baseX and baseZ; the array changes in place. No tile keeps that first row and column, so they are not asked for.
      */
     static void sample(ClientTerrainSampler sampler, ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
-        var source = step == 1 ? sampler.decorationContext().snowDepth() : null;
+        var source = sampler.decorationContext().snowDepth();
+        var pos = new BlockPos.MutableBlockPos();
         for (int i = 0; i < samples.length; i++) {
             var sample = samples[i];
             if (sample == null || step == 1 && sample.captured()) continue;
-            // A sample can come from another grid, or stand for terrain that is not read yet.
-            if (source == null || !exactLand(sample)) samples[i] = sample.withoutSnowDepth();
-        }
-        if (source == null) return;
-        var pos = new BlockPos.MutableBlockPos();
-        int lastX = baseX + grid - 2, lastZ = baseZ + grid - 2;
-        for (int chunkZ = baseZ >> 4; chunkZ <= lastZ >> 4; chunkZ++) for (int chunkX = baseX >> 4; chunkX <= lastX >> 4; chunkX++) {
-            PredictionSnowDepth.Chunk chunk = null;
-            for (int z = Math.max(baseZ, chunkZ << 4); z <= Math.min(lastZ, (chunkZ << 4) + 15); z++) {
-                for (int x = Math.max(baseX, chunkX << 4); x <= Math.min(lastX, (chunkX << 4) + 15); x++) {
-                    int i = (z - baseZ + 1) * grid + x - baseX + 1;
-                    var sample = samples[i];
-                    if (sample == null || sample.captured() || sample.snowDepthKnown() || !exactLand(sample)
-                            || !cold(sampler, sample, pos.set(x, sample.surfaceY(), z))) continue;
-                    if (chunk == null) chunk = source.chunk(chunkX, chunkZ);
-                    samples[i] = sample.withSnowDepth(chunk.openLayers(x, sample.surfaceY(), z));
-                }
+            if (source == null || !land(sample)) {
+                samples[i] = sample.withoutSnowDepth();
+                continue;
             }
+            // A stand-in where this sampler has no terrain yet. Whoever made it has asked its own generator.
+            if (sample.terrainHint()) {
+                samples[i] = sample.withSnowSlides(sample.snowSlides());
+                continue;
+            }
+            boolean finished = finished(sample);
+            if (finished && sample.snowDepthKnown()) {
+                if (step > 1) samples[i] = sample.withSnowSlides(sample.snowSlides());
+                continue;
+            }
+            int x = baseX + (i % grid - 1) * step, y = sample.surfaceY(), z = baseZ + (i / grid - 1) * step;
+            if (x < baseX || z < baseZ || !cold(sampler, sample, pos.set(x, y, z))) samples[i] = sample.withoutSnowDepth();
+            else if (finished && step == 1) samples[i] = sample.withSnowDepth(source.openLayers(x, y, z));
+            else samples[i] = sample.withSnowSlides(source.slidesOff(x, y, z, finished));
         }
     }
 
-    private static boolean exactLand(ClientColumnSample sample) {
-        return sample.hasSurface() && !sample.hasFluid() && !sample.cityGround() && !sample.approximate() && !sample.surfacePending()
-                && !sample.terrainHint() && (sample.flags() & (ClientColumnSample.FLAG_DISPLAY | ClientColumnSample.FLAG_PARENT_LOD
-                | ClientColumnSample.FLAG_CAPTURE_MIP)) == 0;
+    private static boolean land(ClientColumnSample sample) {
+        return sample.hasSurface() && !sample.hasFluid() && !sample.cityGround() && !sample.captured()
+                && (sample.flags() & (ClientColumnSample.FLAG_PARENT_LOD | ClientColumnSample.FLAG_CAPTURE_MIP)) == 0;
+    }
+
+    private static boolean finished(ClientColumnSample sample) {
+        return !sample.approximate() && !sample.surfacePending() && (sample.flags() & ClientColumnSample.FLAG_DISPLAY) == 0;
     }
 
     private static boolean cold(ClientTerrainSampler sampler, ClientColumnSample sample, BlockPos ground) {
         return sample.snow() || sampler.snowAt(sample.biomeIndex(), ground);
+    }
+
+    /**
+     * Takes the snow that decoration has placed off the ground of every cell whose sample lost its own. Snow on crowns stays.
+     *
+     * @return the same tile where no such snow lies
+     */
+    static Tile withoutSlidSnow(Tile tile, ClientColumnSample[] samples) {
+        int axis = tile.axis(), stride = axis + 1, step = tile.step();
+        if (samples == null || samples.length != stride * stride) return tile;
+        var slid = new BitSet();
+        for (int cell = 0; cell < axis * axis; cell++) {
+            var sample = samples[cell / axis * stride + cell % axis];
+            if (sample != null && sample.snowSlides()) slid.set(cell);
+        }
+        if (slid.isEmpty()) return tile;
+        var boxes = tile.boxes();
+        PredictionVoxyBoxes.Builder result = null;
+        int[] crowns = null;
+        int copied = 0;
+        for (int i = tile.cityFeatures() + tile.templateFeatures(); i < boxes.size(); i++) {
+            if ((i & 255) == 0) PredictionSnowCover.check();
+            var state = boxes.state(i);
+            boolean snow = state.is(Blocks.SNOW);
+            if (!snow && !state.getOptionalValue(BlockStateProperties.SNOWY).orElse(false)) continue;
+            int x0 = boxes.coordinate(i, 0), y0 = boxes.coordinate(i, 1), z0 = boxes.coordinate(i, 2);
+            int x1 = boxes.coordinate(i, 3), y1 = boxes.coordinate(i, 4), z1 = boxes.coordinate(i, 5);
+            if (y1 != y0 + 1) continue;
+            int snowY = snow ? y0 : y1;
+            if (crowns == null) crowns = crowns(tile);
+            boolean split = false;
+            for (int z = z0; z < z1; z++) for (int x = x0; x < x1; ) {
+                boolean gone = slides(tile, samples, slid, crowns, x, snowY, z);
+                int end = x + 1;
+                while (end < x1 && slides(tile, samples, slid, crowns, end, snowY, z) == gone) end++;
+                if (gone && !split) {
+                    // The rows before this one, and what lies left of it, stay as they were.
+                    if (result == null) result = new PredictionVoxyBoxes.Builder();
+                    result.addRange(boxes, copied, i);
+                    copied = i + 1;
+                    if (z > z0) result.add(x0, y0, z0, x1, y1, z, state);
+                    if (x > x0) result.add(x0, y0, z, x, y1, z + 1, state);
+                    split = true;
+                }
+                if (split && !(gone && snow))
+                    result.add(x, y0, z, end, y1, z + 1, gone ? state.setValue(BlockStateProperties.SNOWY, false) : state);
+                x = end;
+            }
+        }
+        if (result == null) return tile;
+        result.addRange(boxes, copied, boxes.size());
+        return new Tile(tile.key(), tile.baseX(), tile.baseZ(), tile.span(), axis, step, tile.columns(), result.build(), tile.terrainBytes(),
+                tile.surfaceComplete(), tile.cityFeatures(), null, tile.approximateDecorations(), tile.decorationStep(),
+                tile.templateFeatures(), tile.levels());
+    }
+
+    private static int cell(Tile tile, int x, int z) {
+        return x < 0 || z < 0 || x >= tile.span() || z >= tile.span() ? tile.axis() * tile.axis() : z / tile.step() * tile.axis() + x / tile.step();
+    }
+
+    private static boolean slides(Tile tile, ClientColumnSample[] samples, BitSet slid, int[] crowns, int x, int snowY, int z) {
+        int cell = cell(tile, x, z);
+        if (!slid.get(cell)) return false;
+        var sample = samples[cell / tile.axis() * (tile.axis() + 1) + cell % tile.axis()];
+        // Only at the sample itself is the height of the ground known.
+        if (x % tile.step() == 0 && z % tile.step() == 0 && finished(sample)) return snowY == sample.surfaceY();
+        return snowY != crowns[z * tile.span() + x];
+    }
+
+    /** The top of the highest leaves or log of each block column, the least integer where there is none. */
+    private static int[] crowns(Tile tile) {
+        int span = tile.span();
+        var tops = new int[span * span];
+        Arrays.fill(tops, Integer.MIN_VALUE);
+        var boxes = tile.boxes();
+        for (int i = 0; i < boxes.size(); i++) {
+            if ((i & 255) == 0) PredictionSnowCover.check();
+            var state = boxes.state(i);
+            if (!(state.getBlock() instanceof LeavesBlock) && !state.is(BlockTags.LEAVES) && !state.is(BlockTags.LOGS)) continue;
+            int top = boxes.coordinate(i, 4), endX = Math.min(span, boxes.coordinate(i, 3)), endZ = Math.min(span, boxes.coordinate(i, 5));
+            for (int z = Math.max(0, boxes.coordinate(i, 2)); z < endZ; z++) for (int x = Math.max(0, boxes.coordinate(i, 0)); x < endX; x++)
+                tops[z * span + x] = Math.max(tops[z * span + x], top);
+        }
+        return tops;
     }
 
     /**
@@ -74,7 +163,7 @@ final class PredictionSnowLayers {
         int axis = tile.axis(), stride = axis + 1;
         if (tile.step() != 1 || samples == null || samples.length != stride * stride) return tile;
         boolean uneven = false;
-        for (var sample : samples) if (sample != null && (sample.snowLayers() > 1 || sample.snowSlides())) { uneven = true; break; }
+        for (var sample : samples) if (sample != null && sample.snowLayers() > 1) { uneven = true; break; }
         var source = uneven ? sampler.decorationContext().snowDepth() : null;
         if (source == null) return tile;
         var raised = new boolean[axis * axis];
@@ -90,11 +179,8 @@ final class PredictionSnowLayers {
                 int cell = z * axis + x;
                 var sample = samples[z * stride + x];
                 if (above[cell] != SNOW || sample == null) continue;
-                int laid;
-                if (sample.captured()) laid = sample.snowLayers();
-                else if (sample.snowSlides()) laid = GONE;
-                else {
-                    laid = sample.snowLayers();
+                int laid = sample.snowLayers();
+                if (!sample.captured()) {
                     // Snow that lies higher than the terrain is not the generator's to raise.
                     if (raised[cell]) laid = 1;
                     if (laid > 1 && reach > 0) laid = Math.min(laid, most[nearestBare(tile, samples, sampler, above, raised, beyond, reach, x, z)]);
@@ -177,7 +263,7 @@ final class PredictionSnowLayers {
 
     private static boolean bare(ClientColumnSample sample, byte above, boolean raised) {
         return sample != null && (raised || above == EMPTY || !sample.hasSurface() || sample.hasFluid()
-                || !sample.captured() && (sample.snowOnOtherGround() || above == SNOW && sample.snowSlides()));
+                || !sample.captured() && sample.snowOnOtherGround());
     }
 
     private static boolean neverCovered(Tile tile, ClientColumnSample[] samples, ClientTerrainSampler sampler, byte[] known, int x, int z) {
@@ -212,19 +298,15 @@ final class PredictionSnowLayers {
 
     /**
      * What the finest mesh shows for a block at height y of a column with this value of {@link Tile#snowLayers}: the generator
-     * kills grass under more than one layer, and leaves grass without snow on it green. Air where the snow is gone.
+     * kills grass under more than one layer.
      */
     static BlockState shown(BlockState state, int y, Column column, byte layers) {
         if (!changes(state)) return state;
         var exposed = column.exposed();
         if (exposed == null) return state;
         int snowY = exposed.state().is(Blocks.SNOW) ? exposed.bottom() : exposed.top();
-        if (state.is(Blocks.SNOW)) {
-            if (y != snowY) return state;
-            return layers == GONE ? Blocks.AIR.defaultBlockState() : state.setValue(BlockStateProperties.LAYERS, (int) layers);
-        }
+        if (state.is(Blocks.SNOW)) return y == snowY ? state.setValue(BlockStateProperties.LAYERS, (int) layers) : state;
         if (y != snowY - 1) return state;
-        if (layers == GONE) return state.setValue(BlockStateProperties.SNOWY, false);
         return state.getBlock() instanceof SpreadingSnowyDirtBlock ? Blocks.DIRT.defaultBlockState() : state;
     }
 

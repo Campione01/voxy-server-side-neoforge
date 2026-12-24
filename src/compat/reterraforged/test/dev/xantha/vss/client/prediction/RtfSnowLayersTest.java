@@ -46,7 +46,7 @@ class RtfSnowLayersTest {
     private static final String ADDON = "com/localcompat/vssrtfcompat/";
     static final String HOOK = """
             {"required": true, "package": "com.localcompat.vssrtfcompat.mixin", "compatibilityLevel": "JAVA_21",
-             "client": ["phased.SnowDepthMixin"], "injectors": {"defaultRequire": 1}}""";
+             "client": ["FinishedCellsMixin", "phased.SnowDepthMixin"], "injectors": {"defaultRequire": 1}}""";
 
     static boolean hooked() { return present("mixin/phased/SnowDepthMixin"); }
 
@@ -75,7 +75,7 @@ class RtfSnowLayersTest {
             var world = world(false, false);
             assertNull(world.sampler().snowDepth());
             var at = new ChunkPos(-4 * 170 + 1, 4 * 5 + 2);
-            var samples = samples(new PredictionSurfaceTerrainSampler(world.sampler()), at);
+            var samples = samples(new PredictionSurfaceTerrainSampler(world.sampler()), (at.x >> 2) * AXIS, (at.z >> 2) * AXIS, GRID, 1);
             for (var sample : samples) assertEquals(sample.withoutSnowDepth(), sample);
         }
 
@@ -123,10 +123,32 @@ class RtfSnowLayersTest {
                 walked.put(at.toString(), deep + " deep, " + bared + " bared, " + bare + " bare");
                 if (deep < leastDeep || bared < leastBared || bare - bared < 4) continue;
                 assertEquals(real, predicted(world, at), "chunk " + at + ": " + walked.get(at.toString()));
+                for (int step = 1; step <= 8; step *= 2) slides(world, at, step, frozen, real);
                 System.out.println("RTF snow " + at + ": " + walked.get(at.toString()) + ", layers " + spread(real));
                 return;
             }
             fail("no such chunk, but " + walked);
+        }
+
+        /** Every sample of the chunk on a grid of this step knows whether RTF took its snow. A preview may err; how often is printed. */
+        private static void slides(World world, ChunkPos at, int step, Map<Integer, Shown> frozen, Map<Integer, Shown> real) {
+            int baseX = at.getMinBlockX(), baseZ = at.getMinBlockZ(), grid = 16 / step + 2;
+            var finished = samples(new PredictionSurfaceTerrainSampler(world.sampler()), baseX, baseZ, grid, step);
+            var previews = finished.clone();
+            for (int i = 0; i < previews.length; i++) previews[i] = PredictionSurfaceRefinement.basic(previews[i]).withoutSnowDepth();
+            world.sampler().finishSnow(previews, grid, baseX, baseZ, step);
+            int asked = 0, slid = 0, previewed = 0, alike = 0;
+            for (int z = 0; z < 16; z += step) for (int x = 0; x < 16; x += step) {
+                if (frozen.get(z * 16 + x).layers == 0) continue;
+                boolean gone = real.get(z * 16 + x).layers == 0;
+                int i = (z / step + 1) * grid + x / step + 1;
+                assertEquals(gone, finished[i].snowSlides(), "step " + step + " column " + x + ", " + z);
+                asked++;
+                if (gone) slid++;
+                if (previews[i].snowSlides()) previewed++;
+                if (previews[i].snowSlides() == gone) alike++;
+            }
+            System.out.println("RTF slides, step " + step + ": " + slid + " of " + asked + ", previews " + previewed + ", alike " + alike);
         }
 
         private interface Blocks3 { BlockState at(int x, int y, int z); }
@@ -153,20 +175,19 @@ class RtfSnowLayersTest {
 
         private static PredictionTileKey key(ChunkPos at) { return new PredictionTileKey(Level.OVERWORLD, 0, at.x >> 2, at.z >> 2); }
 
-        private static ClientColumnSample[] samples(ClientTerrainSampler terrain, ChunkPos at) {
-            int baseX = (at.x >> 2) * AXIS, baseZ = (at.z >> 2) * AXIS;
-            var samples = new ClientColumnSample[GRID * GRID];
-            for (int i = 0; i < samples.length; i++) samples[i] = terrain.sample(baseX + i % GRID - 1, baseZ + i / GRID - 1);
-            terrain.resolveBiomeIndices(samples, GRID, baseX, baseZ, 1);
-            terrain.finishWater(samples, GRID, baseX, baseZ, 1);
-            terrain.finishSnow(samples, GRID, baseX, baseZ, 1);
+        private static ClientColumnSample[] samples(ClientTerrainSampler terrain, int baseX, int baseZ, int grid, int step) {
+            var samples = new ClientColumnSample[grid * grid];
+            for (int i = 0; i < samples.length; i++) samples[i] = terrain.sample(baseX + (i % grid - 1) * step, baseZ + (i / grid - 1) * step);
+            terrain.resolveBiomeIndices(samples, grid, baseX, baseZ, step);
+            terrain.finishWater(samples, grid, baseX, baseZ, step);
+            terrain.finishSnow(samples, grid, baseX, baseZ, step);
             return samples;
         }
 
         /** The compared chunk of the tile that holds it. As in the region, no other chunk of the tile has been decorated. */
         private static Map<Integer, Shown> predicted(World world, ChunkPos at) {
             var terrain = new PredictionSurfaceTerrainSampler(world.sampler());
-            var samples = samples(terrain, at);
+            var samples = samples(terrain, (at.x >> 2) * AXIS, (at.z >> 2) * AXIS, GRID, 1);
             var key = key(at);
             var raw = PredictionVoxySource.build(key, samples, GRID, 1, terrain, PredictionVegetation.Tile.EMPTY, null, true);
             var placed = new PredictionVegetation(terrain).chunk(at.x, at.z);
