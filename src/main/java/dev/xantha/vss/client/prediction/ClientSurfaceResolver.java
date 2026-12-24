@@ -46,6 +46,8 @@ final class ClientSurfaceResolver {
     private final ThreadLocal<java.util.LinkedHashMap<Long, Worker>> previewWorkers =
             ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
     private final ThreadLocal<Worker.PreviewNoise> previewNoise = new ThreadLocal<>();
+    /** What resolvePreview was given, for the column it is on. No parameter of resolve, whose descriptor compatibility mods hook. */
+    private final ThreadLocal<PredictionBareGround> bareGround = new ThreadLocal<>();
     private final PredictionSurfaceProgram rules = PredictionSurfaceProgram.whole();
     /** Empty sections every worker chunk starts with. Read by all workers, written by none. */
     private volatile LevelChunkSection[] emptySections;
@@ -124,7 +126,7 @@ final class ClientSurfaceResolver {
 
     ClientColumnSample resolve(ClientColumnSample sample, int x, int z,
                                 ClientTerrainSampler.TerrainFunction terrain) {
-        return resolve(sample, x, z, terrain, false, null);
+        return resolve(sample, x, z, terrain, false);
     }
 
     ClientColumnSample resolvePreview(ClientColumnSample sample, int x, int z,
@@ -135,7 +137,15 @@ final class ClientSurfaceResolver {
     /** bare: the generator's steep ground, which its surface step makes after the rules; null where the rules say all. */
     ClientColumnSample resolvePreview(ClientColumnSample sample, int x, int z,
                                       ClientTerrainSampler.TerrainFunction terrain, PredictionBareGround bare) {
-        return resolve(sample, x, z, terrain, true, bare);
+        var outer = bareGround.get();
+        if (outer == bare) return resolve(sample, x, z, terrain, true);
+        bareGround.set(bare);
+        try {
+            return resolve(sample, x, z, terrain, true);
+        } finally {
+            if (outer == null) bareGround.remove();
+            else bareGround.set(outer);
+        }
     }
 
     /** Evaluate every solid run, including cave floors and ceilings, against the synced rules. */
@@ -186,7 +196,7 @@ final class ClientSurfaceResolver {
     }
 
     private ClientColumnSample resolve(ClientColumnSample sample, int x, int z,
-                                ClientTerrainSampler.TerrainFunction terrain, boolean preview, PredictionBareGround bare) {
+                                ClientTerrainSampler.TerrainFunction terrain, boolean preview) {
         Worker.PreviewNoise noise = preview ? previewNoise.get() : null;
         Worker previous = noise == null ? null : noise.active;
         try {
@@ -196,6 +206,7 @@ final class ClientSurfaceResolver {
             int top = worker.material(sample, 0);
             int under = worker.material(sample, 1);
             int deep = worker.material(sample, 6);
+            var bare = preview ? bareGround.get() : null;
             if (bare != null && sample.hasSurface() && !sample.hasFluid()) {
                 var ground = new BlockPos(x, sample.surfaceY() - 1, z);
                 var rules = BuiltInRegistries.BLOCK.byId(top).defaultBlockState();
