@@ -34,14 +34,21 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
         private static final ThreadLocal<Warmup> CURRENT = new ThreadLocal<>();
         private final PredictionCacheStorage storage;
         private final int x, z;
+        private final boolean located;
         private final Warmup previous;
         private java.util.concurrent.CompletableFuture<PredictionCacheSampler> task;
         private boolean terraBlender;
 
-        Warmup(PredictionCacheStorage storage, int x, int z) {
+        /** Before the player's position is known: opens the cache and leaves all reading to the first camera. */
+        Warmup(PredictionCacheStorage storage) { this(storage, 0, 0, false); }
+
+        Warmup(PredictionCacheStorage storage, int x, int z) { this(storage, x, z, true); }
+
+        private Warmup(PredictionCacheStorage storage, int x, int z, boolean located) {
             this.storage = storage;
             this.x = x;
             this.z = z;
+            this.located = located;
             previous = CURRENT.get();
             CURRENT.set(this);
         }
@@ -67,7 +74,7 @@ final class PredictionCacheSampler extends ClientTerrainSampler {
                     draft.bindDimensionType(generator);
                     PredictionBackendSelection.bind(draft, generator, registries);
                     draft.prepared = current.storage.openExisting(draft);
-                    if (draft.prepared != null) draft.prepared.prime(current.x, current.z);
+                    if (draft.prepared != null && current.located) draft.prepared.prime(current.x, current.z);
                     return draft;
                 } catch (Throwable failure) {
                     // Any failure, including an Error, releases the opened cache; a failing cleanup never hides it.

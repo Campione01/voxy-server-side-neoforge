@@ -81,6 +81,27 @@ class WorldgenProfileWarmupTest {
         }
     }
 
+    @Test void theHostsClientReadsOnlyAFinishedProfileOfItsOwnServerAndNeverWaitsForABuild() throws Exception {
+        try (var cache = mockStatic(WorldgenProfileCache.class)) {
+            cache.when(() -> WorldgenProfileCache.build(server, 1L, Level.OVERWORLD)).thenReturn(profile);
+            assertNull(sessions.finishedWorldgenProfile(server, Level.OVERWORLD));
+            sessions.warmWorldgenProfile(server);
+            // A build for another dimension holds the class lock for seconds.
+            synchronized (WorldgenProfileHolder.class) {
+                assertSame(profile, java.util.concurrent.CompletableFuture.supplyAsync(
+                        () -> sessions.finishedWorldgenProfile(server, Level.OVERWORLD)).get(10, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            assertNull(sessions.finishedWorldgenProfile(server, Level.NETHER));
+            assertNull(sessions.finishedWorldgenProfile(mock(MinecraftServer.class), Level.OVERWORLD));
+            VSSServerConfig.CONFIG.enablePredictionSync = false;
+            assertNull(sessions.finishedWorldgenProfile(server, Level.OVERWORLD));
+            VSSServerConfig.CONFIG.enablePredictionSync = true;
+            sessions.clearWorldgenProfiles();
+            assertNull(sessions.finishedWorldgenProfile(server, Level.OVERWORLD));
+            cache.verify(() -> WorldgenProfileCache.build(any(), anyLong(), any()), times(1));
+        }
+    }
+
     @Test void failedWarmupRetriesOnlyOnceForTheWholeBatchAndSkipsReplacedSessions() {
         try (var cache = mockStatic(WorldgenProfileCache.class); var network = mockStatic(VSSNetworking.class)) {
             cache.when(() -> WorldgenProfileCache.build(server, 1L, Level.OVERWORLD))

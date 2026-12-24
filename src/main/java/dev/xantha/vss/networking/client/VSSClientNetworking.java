@@ -572,6 +572,29 @@ public final class VSSClientNetworking {
         }
         waitingForHandshake = true;
         handshakeRetryTicks = 0;
+        preparePredictionAtLogin(event.getConnection());
+    }
+
+    /** A host's client can read what the handshake will bring, long before its first tick sends that handshake. */
+    private static void preparePredictionAtLogin(net.minecraft.network.Connection connection) {
+        Minecraft mc = Minecraft.getInstance();
+        var server = mc.getSingleplayerServer();
+        if (server == null || connection == null || !connection.isMemoryConnection()
+                || !shouldAttemptHandshake(waitingForHandshake, requestManager != null, VSSClientConfig.CONFIG.receiveServerLods,
+                        isClientWorldReady(), VSSApi.hasVoxelConsumers())) return;
+        var dimension = mc.level.dimension();
+        var profile = dev.xantha.vss.networking.server.VSSServerNetworking.finishedWorldgenProfile(server, dimension);
+        if (profile == null) {
+            VSSLogger.debug("VSS prediction waits for the handshake: no finished worldgen profile for " + dimension.location());
+            return;
+        }
+        // The client is only told its position after the recipes.
+        var id = mc.player.getUUID();
+        var joined = server.submit(() -> {
+            var player = server.getPlayerList().getPlayer(id);
+            return player == null ? null : player.blockPosition();
+        });
+        ClientPredictionState.prepareAtLogin(profile, () -> joined.getNow(null));
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)

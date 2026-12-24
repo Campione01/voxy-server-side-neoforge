@@ -59,6 +59,16 @@ class PredictionCacheWarmupFailureTest {
         } finally { full.close(); }
     }
 
+    @Test void withoutAPositionTheCacheIsOpenedAndNothingIsReadAhead() throws Exception {
+        var storage = storage();
+        var prepared = mock(PredictionDiskCache.class);
+        when(storage.openExisting(any())).thenReturn(prepared);
+        try (var warmup = new PredictionCacheSampler.Warmup(storage)) { route(); }
+        verify(storage).openExisting(any());
+        verify(prepared, never()).prime(anyInt(), anyInt());
+        verify(prepared).close();
+    }
+
     @Test void anUnexpectedErrorAfterOpeningStillClosesThePreparedCacheAndIsNotSwallowed() throws Exception {
         var storage = storage();
         var prepared = mock(PredictionDiskCache.class);
