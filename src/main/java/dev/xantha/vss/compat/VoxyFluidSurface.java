@@ -25,8 +25,6 @@ public final class VoxyFluidSurface {
     public static long iced(long ice, int block) {
         return ice & ~(0xfffffL << 27) | (long) block << 27 | 16L;
     }
-    /** Whether two voxels of Voxy's hold the same block, in whatever light and biome. */
-    public static boolean sameBlock(long a, long b) { return ((a ^ b) & (0xfffffL << 27)) == 0; }
     /** Maintained native fluid/biome-palette pipelines own their quad payload bits. */
     public static boolean legacyMesher(Class<?> factory) {
         for(var method:factory.getDeclaredMethods())

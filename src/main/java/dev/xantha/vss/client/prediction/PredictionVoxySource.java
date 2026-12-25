@@ -436,12 +436,9 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     }
     private static final ThreadLocal<ColumnScratch> COLUMN_SCRATCH=ThreadLocal.withInitial(ColumnScratch::new);
     private static Column probeColumn(Tile tile, int localX, int localZ) {
-        return tile.columns()[probeIndex(tile, localX, localZ)];
-    }
-    private static int probeIndex(Tile tile, int localX, int localZ) {
         int x = Math.clamp(Math.floorDiv(localX, tile.step()), 0, tile.axis() - 1);
         int z = Math.clamp(Math.floorDiv(localZ, tile.step()), 0, tile.axis() - 1);
-        return z * tile.axis() + x;
+        return tile.columns()[z * tile.axis() + x];
     }
 
     // The highest placed block and the snow layer at a display column's probe within one voxel.
@@ -460,6 +457,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         int[] capTop=new int[1024],probes=new int[1024],probeTop=new int[1024],probeVoxel=new int[1024];
         BlockState[] probeState=new BlockState[1024];
         String[] probeBiome=new String[1024];
+        final int[] snowNodes=new int[(SNOW_POINTS+1)*(SNOW_POINTS+1)];
+        final double[] snowHeights=new double[SNOW_POINTS*SNOW_POINTS];
         final BitSet authored=new BitSet(), nativeTargets=new BitSet();
         final ArrayList<Tile> featureTiles=new ArrayList<>(),templateTiles=new ArrayList<>();
         final PredictionVoxyMaterials materials=new PredictionVoxyMaterials();
@@ -1608,17 +1607,118 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         return groundBlocks + 1 >= step / 2;
     }
     /**
-     * Whether the ground rises or falls by more than 45 degrees to a neighbouring column of the tile. It depends on more than
-     * the column's runs, so only the cap, which is looked at cell by cell, may ask.
+     * The voxel that the highest of these columns ends below. Where a coarse cell has several columns, the ground of that one
+     * covers the snow on the lower ones, so only snow that reaches as high is drawn.
      */
-    private static boolean steep(Tile tile, int column) {
-        int axis = tile.axis(), x = column % axis, z = column / axis;
-        return x > 0 && steep(tile, column, column - 1) || x + 1 < axis && steep(tile, column, column + 1)
-                || z > 0 && steep(tile, column, column - axis) || z + 1 < axis && steep(tile, column, column + axis);
+    private static int reach(Tile tile, int minX, int minZ, int maxX, int maxZ, int step, int sampleOffset) {
+        int reach = Integer.MIN_VALUE;
+        Column previous = null;
+        for (int z = minZ; z <= maxZ; z++) for (int x = minX; x <= maxX; x++) {
+            Column column = tile.columns()[z * tile.axis() + x];
+            if (column == previous) continue;
+            previous = column;
+            Run top = snowed(column.runs()) ? column.runs().getLast() : column.exposed();
+            if (top != null) reach = Math.max(reach, -Math.floorDiv(sampleOffset - top.top(), step));
+        }
+        return reach;
     }
-    private static boolean steep(Tile tile, int from, int to) {
-        Run a = tile.columns()[from].exposed(), b = tile.columns()[to].exposed();
-        return a != null && b != null && Math.abs(a.top() - b.top()) > tile.step();
+
+    private static boolean snowed(List<Run> runs) { return !runs.isEmpty() && runs.getLast().state().is(Blocks.SNOW); }
+    /** A snowed column without its layer and without the block of snow that may be the top of its ground. */
+    private static List<Run> withoutSnow(List<Run> runs) {
+        int last = runs.size() - 2;
+        if (last < 1 || !runs.get(last).state().is(Blocks.SNOW_BLOCK) || runs.get(last - 1).top() != runs.get(last).bottom()) return runs.subList(0, last + 1);
+        var cut = new ArrayList<>(runs.subList(0, last));
+        Run under = cut.getLast();
+        cut.set(last - 1, new Run(under.bottom(), runs.get(last).top(), under.state()));
+        return cut;
+    }
+    private static BlockState bareGround(Column column) {
+        if (!snowed(column.runs())) return column.exposed().state();
+        var runs = withoutSnow(column.runs());
+        return runs.isEmpty() ? null : runs.getLast().state();
+    }
+
+    // LAYER: the snow lies in or over the cell, which it does not fill. LAYER_OVER_FULL: enough of it lies below to whiten that cell.
+    // GROUND_UNDER_LAYER: the cell is full of ground, and most of its snow lies in the cell above.
+    private static final int LAYER = 0, LAYER_OVER_FULL = 1, FULL = 2, GROUND_UNDER_LAYER = 3;
+    // Real chunks are reduced section by section. Within one, any snow in a cell whitens it. Snow above the section only counts
+    // against the cell's own: the greater part of the area wins, and a smaller part whitens as many cells as it is worth.
+    private static final int REDUCED_SECTION_BLOCKS = 16;
+    // Heights are looked at in so many places along each side of a cell, and at most as many columns are read for them.
+    private static final int SNOW_POINTS = 4;
+    // Lower than any ground: a column without a block fills nothing.
+    private static final int NO_GROUND_Y = -4096;
+    /**
+     * What Voxy's vote leaves of the uppermost cell of snowed ground, at x and z within the tile and from floorY up. The cell stands
+     * for all of its area, so one column that reaches into it does not decide: the ground between the sampled columns does.
+     * It depends on more than one column's runs, so only the cap, which is looked at cell by cell, may ask.
+     */
+    private static int snowCap(Tile tile, int x, int z, int step, int floorY, int probe, VolumeScratch scratch) {
+        int spacing = Math.max(tile.step(), step / SNOW_POINTS), side = Math.max(1, step / spacing) + 1, stride = spacing / tile.step();
+        int firstX = Math.floorDiv(x, spacing), firstZ = Math.floorDiv(z, spacing), topY = floorY + step;
+        int[] nodes = scratch.snowNodes;
+        double[] heights = scratch.snowHeights;
+        int low = Integer.MAX_VALUE, high = Integer.MIN_VALUE;
+        for (int nz = 0; nz < side; nz++) for (int nx = 0; nx < side; nx++) {
+            int y = nodes[nz * side + nx] = snowY(tile, (firstX + nx) * stride, (firstZ + nz) * stride, stride);
+            low = Math.min(low, y);
+            high = Math.max(high, y);
+        }
+        // Gentle ground mostly lies in one half of the cell, and then every height gives the same answer.
+        if (low >= floorY && high < topY) {
+            if (fillsWithSnow(low - floorY, step)) return FULL;
+            if (!fillsWithSnow(high - floorY, step)) return LAYER;
+        }
+        double left = x - firstX * spacing, near = z - firstZ * spacing;
+        int below = 0, above = 0;
+        for (int i = 0; i < heights.length; i++) {
+            double height = heights[i] = between(nodes, side, (left + (i % SNOW_POINTS + .5) * step / SNOW_POINTS) / spacing,
+                    (near + (i / SNOW_POINTS + .5) * step / SNOW_POINTS) / spacing);
+            if (height < floorY) below++;
+            if (height >= topY) above++;
+        }
+        double sampled = between(nodes, side, (left + (probe & 0xffff) + .5) / spacing, (near + (probe >>> 16) + .5) / spacing);
+        if (!keeps(heights, floorY, step)) return snowShows(below, sampled < floorY, floorY) ? LAYER_OVER_FULL : LAYER;
+        return above == 0 || keeps(heights, topY, step) || snowShows(heights.length - above, sampled < topY, topY) ? FULL : GROUND_UNDER_LAYER;
+    }
+    /** Whether a cell shows the snow that lies in it, or the snow in the cell above it from ceilingY on. */
+    private static boolean snowShows(int points, boolean sampled, int ceilingY) {
+        return Math.floorMod(ceilingY, REDUCED_SECTION_BLOCKS) != 0 ? points > 0 : sampled || points * 2 > SNOW_POINTS * SNOW_POINTS;
+    }
+    /** Voxy's vote on a cell that ground of these heights reaches into, from the same vote on its eight parts. */
+    private static boolean keeps(double[] heights, int floorY, int step) {
+        int half = step / 2, lower = 0, upper = 0;
+        double filled = 0;
+        for (int part = 0; part < 4; part++) {
+            double low = 0, high = 0;
+            for (int i = 0; i < 4; i++) {
+                double height = heights[((part >> 1) * 2 + (i >> 1)) * SNOW_POINTS + (part & 1) * 2 + (i & 1)] + 1 - floorY;
+                low += Math.clamp(height, 0, half);
+                high += Math.clamp(height - half, 0, half);
+            }
+            // Voxy rounds down at every level, so a part that comes out at exactly a half is lost on the way.
+            if (low > step) lower++;
+            if (high > step) upper++;
+            filled += low + high;
+        }
+        return lower + upper > 4 || lower + upper == 4 && upper > 0 || filled * 2 >= step * heights.length;
+    }
+    private static double between(int[] nodes, int side, double x, double z) {
+        int left = (int) x, near = (int) z, at = near * side + left;
+        x -= left;
+        z -= near;
+        return (nodes[at] * (1 - x) + nodes[at + 1] * x) * (1 - z) + (nodes[at + side] * (1 - x) + nodes[at + side + 1] * x) * z;
+    }
+    /** The height at which snow lies on this column. Past the tile's last column the ground goes on as it came. */
+    private static int snowY(Tile tile, int x, int z, int stride) {
+        int last = tile.axis() - 1;
+        if (x > last) return 2 * snowY(tile, x - stride, z, stride) - snowY(tile, x - 2 * stride, z, stride);
+        if (z > last) return 2 * snowY(tile, x, z - stride, stride) - snowY(tile, x, z - 2 * stride, stride);
+        Column column = tile.columns()[z * tile.axis() + x];
+        if (snowed(column.runs())) return column.runs().getLast().bottom();
+        Run top = column.exposed();
+        return top == null ? NO_GROUND_Y : top.top();
     }
 
     // Voxy's own reduction loses a sheet of ice that is still alone in its cell at this size, and shows the water below it.
@@ -1686,7 +1786,13 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             // builder AND the coverage mask (including explicit air). It is a valid
             // starting point only when the highest-priority input is identical.
             Column first = columns[maxZ * axis + maxX];
-            boolean reuse = first == uniform;
+            boolean reuse = first == uniform, several = fullSnow(step) && (minX < maxX || minZ < maxZ);
+            int reach = Integer.MIN_VALUE;
+            // The builder has this column with its snow, which a higher column of this footprint would cover.
+            if (reuse && several && snowed(first.runs())) {
+                reach = reach(tile, minX, minZ, maxX, maxZ, step, sampleOffset);
+                reuse = -Math.floorDiv(sampleOffset - first.runs().getLast().top(), step) == reach;
+            }
             if (!reuse) {
                 builder.reset();
                 coverage.reset();
@@ -1700,6 +1806,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if (column != first) uniform = null;
                 previous = column;
                 var runs=runsAt(column.runs(), step);
+                if (several && snowed(runs)) {
+                    if (reach == Integer.MIN_VALUE) reach = reach(tile, minX, minZ, maxX, maxZ, step, sampleOffset);
+                    if (-Math.floorDiv(sampleOffset - runs.getLast().top(), step) < reach) runs = withoutSnow(runs);
+                }
                 for(int i=runs.size()-1;i>=0;i--) {
                     var run=runs.get(i);
                     int iced = iceOnWater(runs, i, step, materials);
@@ -2347,7 +2457,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 int sampleOffset = terrainSampleOffset(tile, step);
                 int bottomBias = sampleOffset == 0 ? 0 : step - 1 - sampleOffset;
                 int ownerRow=(z-z0)*(x1-x0)-x0;
-                int endX=x+1, capTop=Integer.MIN_VALUE;
+                int endX=x+1, capTop=Integer.MIN_VALUE, reach=Integer.MIN_VALUE;
+                boolean several=fullSnow(step) && (firstX<lastX || firstZ<lastZ);
                 for(int cz=firstZ;cz<=lastZ;cz++) for(int cx=firstX;cx<=lastX;cx++) {
                 Column column = tile.columns()[cz * tile.axis() + cx];
                 int shift = tile.previewOffset(column, bx + x * step, bz + z * step, step);
@@ -2372,6 +2483,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 }
                 int materialOffset=-1;
                 List<Run> spans = runsAt(column.runs(), step);
+                if (several && snowed(spans)) {
+                    if (reach == Integer.MIN_VALUE) reach = reach(tile, firstX, firstZ, lastX, lastZ, step, sampleOffset);
+                    if (-Math.floorDiv(sampleOffset - spans.getLast().top(), step) < reach) spans = withoutSnow(spans);
+                }
                 for (int r = 0; r < spans.size(); r++) {
                     Run run = spans.get(r);
                     int material = r;
@@ -2611,6 +2726,15 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             Tile ground = owners[i];
             if (ground == null || scratch.capTop[i] == Integer.MIN_VALUE) continue;
             int x = x0 + i % (x1 - x0), z = z0 + i / (x1 - x0), y = scratch.capTop[i] - 1 - baseY;
+            // The cell below a layer can be white even where the layer itself is in the next section.
+            if (y == y1 && fullSnow(step)) {
+                int wx = bx + x * step + (scratch.probes[i] & 0xffff), wz = bz + z * step + (scratch.probes[i] >>> 16);
+                var column = probeColumn(ground, wx - ground.baseX(), wz - ground.baseZ());
+                var run = column.exposed();
+                if (run != null && run.state().is(Blocks.SNOW) && scratch.probeTop[i] <= run.top()
+                        && snowCap(ground, bx + x * step - ground.baseX(), bz + z * step - ground.baseZ(), step, by + y * step, scratch.probes[i], scratch) == LAYER_OVER_FULL)
+                    whiten(outputIndex(width, face, x, y - 1, z), fullLayers(run.state()), column.biome(), result, lighting, scratch, air);
+            }
             if (y < y0 || y >= y1) continue;
             int index = outputIndex(width, face, x, y, z);
             // Liquid cells keep their surface encoding.
@@ -2656,13 +2780,19 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             }
             if (fullSnow(step) && state.is(Blocks.SNOW)) {
                 int snowBottom = (useProbe ? top : surfaceTop) - 1, groundTop = run.state().is(Blocks.SNOW) ? surfaceTop - 1 : surfaceTop;
-                int groundBlocks = snowBottom - (scratch.capTop[i] - 1) * step;
-                // Snow on a crown keeps its layer. Where this column ends below the cell, another one of the footprint fills it.
-                // On a steep slope the rest of the footprint fills a cell that this column only reaches into.
-                if (snowBottom == groundTop && (groundBlocks < 0 || fillsWithSnow(groundBlocks, step)
-                        || groundBlocks > 0 && steep(ground, probeIndex(ground, wx - ground.baseX(), wz - ground.baseZ()))
-                        || !useProbe && !dev.xantha.vss.compat.VoxyFluidSurface.sameBlock(result[index], cachedMapper.map(state, biome))))
-                    state = fullLayers(state);
+                // Snow on a crown keeps its layer.
+                int cap = snowBottom != groundTop ? LAYER : snowCap(ground, bx + x * step - ground.baseX(), bz + z * step - ground.baseZ(),
+                        step, (scratch.capTop[i] - 1) * step, probe, scratch);
+                if (cap == LAYER_OVER_FULL && y > y0) whiten(outputIndex(width, face, x, y - 1, z), fullLayers(state), biome, result, lighting, scratch, air);
+                // Ground without its layer would be bare, so the cell stays white where the layer cannot be laid.
+                BlockState under = cap != GROUND_UNDER_LAYER || y + 1 == y1 || result[outputIndex(width, face, x, y + 1, z)] != air ? null : bareGround(column);
+                if (under != null) {
+                    int over = outputIndex(width, face, x, y + 1, z);
+                    result[over] = cachedMapper.map(state, biome);
+                    if (lighting != null) lighting.opacity[over] = lighting.opacity(state);
+                    if (nativeMapper != null) scratch.nativeTargets.set(over);
+                    state = under;
+                } else if (cap >= FULL) state = fullLayers(state);
             }
             long cell = cachedMapper.map(state, biome);
             if (iced > 0) cell = dev.xantha.vss.compat.VoxyFluidSurface.iced(cell, iced);
@@ -2681,6 +2811,13 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         if(trace!=null)trace.finish(canopyLog,bx,by,bz,step,width,result,air,
                 owners,templateOwners,featureOwners,snapshot,scratch.probes);
         } finally {scratch.clear();}
+    }
+    private static void whiten(int index, BlockState snow, String biome, long[] result, PredictionVoxyLighting lighting, VolumeScratch scratch, long air) {
+        if (result[index] == air || (result[index] & 16) != 0 || scratch.authored.get(index)) return;
+        long cell = scratch.materials.map(snow, biome);
+        if (lighting == null && (result[index] & SKY_MASK) < (cell & SKY_MASK)) cell = (cell & ~SKY_MASK) | (result[index] & SKY_MASK);
+        result[index] = cell;
+        if (lighting != null) lighting.opacity[index] = lighting.opacity(snow);
     }
     public void close() {
         synchronized (this) { closed = true; tiles.clear(); tileBytes = 0;featureBytes=0;featureIndexBytes=0;featureCount=0; spatial.clear(); extents.clear(); details.clear(); meshDetails.clear(); viewPrefetch=List.of(); nextViewPrefetch=0; pendingViewPrefetch.clear(); arrivalWait.clear();
