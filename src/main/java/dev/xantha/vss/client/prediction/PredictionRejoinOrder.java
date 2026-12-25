@@ -84,13 +84,19 @@ final class PredictionRejoinOrder {
                 ancestor = parent(ancestor);
                 children.merge(ancestor,1,Integer::sum);
             }
-        // A parent waits for the saved siblings as well. Read behind every hint they
-        // would hold the coarse tiles around the camera until the farthest hint is back.
+        // A parent waits for the saved siblings as well. Read behind every hint they would hold the coarse
+        // tiles around the camera until the farthest hint is back, so they only follow the hints of their ring.
         var order = new ArrayList<>(open);
-        order.sort(Comparator.comparingDouble((PredictionTileKey key) -> PredictionWorkOrder.distanceSquared(key,layout,x,z))
-                .thenComparingInt(PredictionTileKey::lod)
-                .thenComparingInt(this::hintRank));
+        order.sort(Comparator.comparingInt((PredictionTileKey key) -> ring(key,layout,x,z))
+                .thenComparingInt(this::hintRank)
+                .thenComparingDouble(key -> PredictionWorkOrder.distanceSquared(key,layout,x,z))
+                .thenComparingInt(PredictionTileKey::lod));
         return order;
+    }
+
+    // One sector wide.
+    private static int ring(PredictionTileKey key, VssLodLayout layout, double x, double z) {
+        return (int)(Math.sqrt(PredictionWorkOrder.distanceSquared(key,layout,x,z)) / (VssLodLayout.BASE_TILE_BLOCKS << SECTOR_LOD));
     }
 
     private int hintRank(PredictionTileKey key) { return direct.contains(key) ? 0 : 1; }

@@ -177,6 +177,18 @@ class PredictionRejoinOrderTest {
         }
     }
 
+    @Test void whatWasOnScreenComesFirstWithinARing() throws Exception {
+        var shown = tile(10, 2, 0);
+        try (var m = new Rejoin(List.of(near, shown), Map.of(near, SAVED, next, SAVED, shown, SAVED))) {
+            var order = new ArrayList<PredictionTileKey>();
+            for (int i = 0; i < 3; i++) {
+                order.add(m.admitted());
+                m.arrived(order.getLast());
+            }
+            assertEquals(List.of(near, shown, next), order, "the sibling is nearer but was not on screen");
+        }
+    }
+
     @Test void aStalledChildHoldsItsParentOnlyForAWhile() {
         var order = new PredictionRejoinOrder(1, 5, 0);
         var parent = tile(0, 0, 2);

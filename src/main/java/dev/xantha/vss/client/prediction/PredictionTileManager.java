@@ -7982,7 +7982,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     || tile.data().voxyTile == null || !tile.data().voxyTile.hasVegetation()
                     || classifyView(key) != PredictionWorkView.VISIBLE) continue;
             double distance = PredictionWorkOrder.distanceSquared(key, layout, cameraBlockX, cameraBlockZ);
-            if (distance > reach[key.lod()]) continue;
+            if (distance > reach[key.lod()] && !effectivelyDesired(key)) continue;
             (horizonKey(key) ? wide : near).add(new LastCoverage(diskKey(key), distance));
         }
         var keys = new ArrayList<PredictionDiskCache.Key>();

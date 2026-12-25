@@ -66,12 +66,18 @@ class PredictionRejoinViewTest {
 
     /** The saved view after a session that ended at the origin with these tiles in memory. */
     private Set<PredictionDiskCache.Key> remembered(List<PredictionTile> resident, Set<PredictionTileKey> demand) throws Exception {
+        return remembered(resident, demand, Set.of());
+    }
+
+    private Set<PredictionDiskCache.Key> remembered(List<PredictionTile> resident, Set<PredictionTileKey> demand,
+                                                    Set<PredictionTileKey> justAskedFor) throws Exception {
         var sampler = new ClientTerrainSampler(42L,
                 new DimensionProfile(Level.OVERWORLD.location(), 42L, -64, 384, "noise", "overworld", 77));
         var disk = new PredictionDiskCache(directory, 77);
         try (var manager = manager(sampler, disk)) {
             for (var tile : resident) ((Map<PredictionTileKey,PredictionTile>)get(manager,"ready")).put(tile.key(), tile);
             ((Set<PredictionTileKey>)get(manager,"desiredKeys")).addAll(demand);
+            for (var key : justAskedFor) ((Map<PredictionTileKey,Long>)get(manager,"desiredGrace")).put(key, System.nanoTime());
         }
         PredictionCacheTestFiles.awaitBackgroundClose();
         try (var next = new PredictionDiskCache(directory, 77)) { return Set.copyOf(next.previousView(0, 0)); }
@@ -86,6 +92,20 @@ class PredictionRejoinViewTest {
                 "only the fine tile of the earlier place goes; nothing is known about the level without demand");
         assertEquals(4, remembered(List.of(near, beside, elsewhere, wide), Set.of()).size(),
                 "without any demand every visible tile counts, as before");
+        assertEquals(4, remembered(List.of(near, beside, elsewhere, wide), Set.of(near.key(), edge), Set.of(elsewhere.key())).size(),
+                "in flight the demand trails the camera, so what was asked for a moment ago still counts");
+    }
+
+    @Test void aFullSavedViewLosesItsFarthestTiles() throws Exception {
+        var resident = new ArrayList<PredictionTile>();
+        for (int z = 0; z < 50; z++) for (int x = 0; x < 50; x++)
+            resident.add(PredictionVoxelCacheTest.tile(new PredictionTileKey(Level.OVERWORLD, x, z, 0), 8, false));
+        var kept = remembered(resident, Set.of());
+        assertEquals(2048, kept.size());
+        double farthestKept = kept.stream().mapToDouble(k -> Math.hypot(k.x(), k.z())).max().orElseThrow();
+        double nearestLost = resident.stream().filter(t -> !kept.contains(PredictionDiskCache.Key.terrain(t.key().tileX(), t.key().tileZ(), 0)))
+                .mapToDouble(t -> Math.hypot(t.key().tileX(), t.key().tileZ())).min().orElseThrow();
+        assertTrue(farthestKept <= nearestLost, farthestKept + " kept, " + nearestLost + " lost");
     }
 
     @Test void lastViewRestoresBeforeNativeDemandEvenAfterStartupTimeout() throws Exception {
