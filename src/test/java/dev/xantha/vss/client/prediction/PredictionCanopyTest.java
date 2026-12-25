@@ -110,6 +110,11 @@ class PredictionCanopyTest {
         assertEquals(0, material(data, 0, 7));
     }
 
+    /** Snow on top of a cell full of ground: from 8 blocks on it whitens all of the cell. */
+    private static BlockState snowedGround(BlockState ground, int step) {
+        return step >= 8 && ground.is(Blocks.SNOW) ? ground.setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, 8) : ground;
+    }
+
     @Test void grassAtSnowHeightKeepsItsFineShare() {
         var grass = Blocks.SHORT_GRASS.defaultBlockState();
         var snow = Blocks.SNOW.defaultBlockState();
@@ -120,7 +125,7 @@ class PredictionCanopyTest {
             var data = volume(32, step, boxes, false, snow);
             for (int z = 0; z < 32/step; z++) for (int x = 0; x < 32/step; x++) {
                 int dx = PredictionFarDecoration.probe(x, z, step) & 65535;
-                var expected = ((x*step + dx) & 1) == 0 ? grass : snow;
+                var expected = ((x*step + dx) & 1) == 0 ? grass : snowedGround(snow, step);
                 assertEquals(MAPPER.map(expected, ""), material(data, z*32+x, 15/step), "step " + step);
             }
         }
@@ -140,7 +145,7 @@ class PredictionCanopyTest {
             for (var ground : List.of(Blocks.DIRT.defaultBlockState(), Blocks.SNOW.defaultBlockState())) {
                 for (boolean template : new boolean[]{false, true}) {
                     var data = volume(32, step, template ? boxes : raw(spans), template, ground);
-                    assertEquals(MAPPER.map(ground, ""), material(data, 0, 16 / step - 1));
+                    assertEquals(MAPPER.map(snowedGround(ground, step), ""), material(data, 0, 16 / step - 1));
                     assertEquals(MAPPER.map(log, ""), material(data, 1, 16 / step));
                 }
             }
