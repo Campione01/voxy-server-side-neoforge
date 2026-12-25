@@ -436,9 +436,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     }
     private static final ThreadLocal<ColumnScratch> COLUMN_SCRATCH=ThreadLocal.withInitial(ColumnScratch::new);
     private static Column probeColumn(Tile tile, int localX, int localZ) {
+        return tile.columns()[probeIndex(tile, localX, localZ)];
+    }
+    private static int probeIndex(Tile tile, int localX, int localZ) {
         int x = Math.clamp(Math.floorDiv(localX, tile.step()), 0, tile.axis() - 1);
         int z = Math.clamp(Math.floorDiv(localZ, tile.step()), 0, tile.axis() - 1);
-        return tile.columns()[z * tile.axis() + x];
+        return z * tile.axis() + x;
     }
 
     // The highest placed block and the snow layer at a display column's probe within one voxel.
@@ -1586,6 +1589,38 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         return Math.min(Math.floorDiv(waterCap(runs, index) - 1, step), -Math.floorDiv(-run.bottom(), step));
     }
 
+    // From this cell size on, the reduction of real chunks (the top-surface pass over Voxy's mips) turns the ground cell that
+    // holds the snow into a full block of layers, so its sides are white as well. Below it, both lay a thin layer.
+    private static final int FULL_SNOW_STEP_BLOCKS = 8;
+    // Real chunks have no larger cells.
+    private static final int LAST_FULL_SNOW_STEP_BLOCKS = 16;
+
+    private static boolean fullSnow(int step) { return step >= FULL_SNOW_STEP_BLOCKS && step <= LAST_FULL_SNOW_STEP_BLOCKS; }
+    /** What a cell of this size shows of a run that begins at this height: snow on the ground can make all of it white. */
+    private static BlockState groundSnow(BlockState state, int bottom, int step) {
+        return fullSnow(step) && state.is(Blocks.SNOW) && fillsWithSnow(Math.floorMod(bottom, step), step) ? fullLayers(state) : state;
+    }
+    private static BlockState fullLayers(BlockState snow) {
+        return snow.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.LAYERS, 8);
+    }
+    /** Voxy's vote keeps a cell that the ground and the snow on it fill to a half. Of any other it leaves nothing but the layer. */
+    private static boolean fillsWithSnow(int groundBlocks, int step) {
+        return groundBlocks + 1 >= step / 2;
+    }
+    /**
+     * Whether the ground rises or falls by more than 45 degrees to a neighbouring column of the tile. It depends on more than
+     * the column's runs, so only the cap, which is looked at cell by cell, may ask.
+     */
+    private static boolean steep(Tile tile, int column) {
+        int axis = tile.axis(), x = column % axis, z = column / axis;
+        return x > 0 && steep(tile, column, column - 1) || x + 1 < axis && steep(tile, column, column + 1)
+                || z > 0 && steep(tile, column, column - axis) || z + 1 < axis && steep(tile, column, column + axis);
+    }
+    private static boolean steep(Tile tile, int from, int to) {
+        Run a = tile.columns()[from].exposed(), b = tile.columns()[to].exposed();
+        return a != null && b != null && Math.abs(a.top() - b.top()) > tile.step();
+    }
+
     // Voxy's own reduction loses a sheet of ice that is still alone in its cell at this size, and shows the water below it.
     // One that shares a smaller cell with its water stays ice with water in it at every size.
     private static final int OPEN_ICE_STEP_BLOCKS = 4;
@@ -1674,7 +1709,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     int top = -Math.floorDiv(sampleOffset - run.top(), step);
                     if (sampleOffset == 0 && step > 1 && water(run)) bottom = waterBottom(runs, i, step, bottom);
                     if (coverage.covers(bottom,top)) continue;
-                    long value=dev.xantha.vss.compat.VoxyFluidSurface.body(materials.map(run.state(),column.biome()),run.state(),step);
+                    long value=dev.xantha.vss.compat.VoxyFluidSurface.body(
+                            materials.map(groundSnow(run.state(),run.bottom(),step),column.biome()),run.state(),step);
                     if (iced > 0) value = dev.xantha.vss.compat.VoxyFluidSurface.iced(value, iced);
                     long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
                     int cap=waterCap(runs,i);
@@ -2353,14 +2389,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     if (bottom >= top) continue;
                     // Columns outside this section or face need no material mapping.
                     if (materialOffset < 0) materialOffset=scratch.mapColumn(column);
-                    long value = dev.xantha.vss.compat.VoxyFluidSurface.body(scratch.mappedRuns[materialOffset+material],run.state(),step);
+                    BlockState drawn = groundSnow(run.state(), run.bottom() + shift, step);
+                    long value = dev.xantha.vss.compat.VoxyFluidSurface.body(drawn == run.state() ? scratch.mappedRuns[materialOffset+material]
+                            : scratch.materials.map(drawn, column.biome()),run.state(),step);
                     if (iced > 0) value = dev.xantha.vss.compat.VoxyFluidSurface.iced(value, iced);
                     int surfaceY=endY-1;
                     long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
                     int cap=lighting==null ? waterCap(spans,r) : run.top();
                     boolean wet=lighting==null && water(run) && (value & SKY_MASK)!=0;
                     if(!wet && cap>run.top()) surface=underwaterSky(surface,cap-run.top());
-                    byte opacity = lighting == null ? 0 : lighting.opacity(run.state());
+                    byte opacity = lighting == null ? 0 : lighting.opacity(drawn);
                     if (layers != PredictionSnowLayers.AS_DRAWN && top == endY) {
                         // Only the uppermost block of a run can change: the layer itself, or the ground right below it.
                         BlockState shown = PredictionSnowLayers.shown(run.state(), run.top() - 1, column, layers);
@@ -2615,6 +2653,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if (!own || !state.is(Blocks.SNOW)) scratch.nativeTargets.clear(index);
             } else if (nativeMapper!=null && templateOwners[i]!=null && templateOwners[i].nativeCanopy() && woody(state)) {
                 scratch.nativeTargets.set(index);
+            }
+            if (fullSnow(step) && state.is(Blocks.SNOW)) {
+                int snowBottom = (useProbe ? top : surfaceTop) - 1, groundTop = run.state().is(Blocks.SNOW) ? surfaceTop - 1 : surfaceTop;
+                int groundBlocks = snowBottom - (scratch.capTop[i] - 1) * step;
+                // Snow on a crown keeps its layer. Where this column ends below the cell, another one of the footprint fills it.
+                // On a steep slope the rest of the footprint fills a cell that this column only reaches into.
+                if (snowBottom == groundTop && (groundBlocks < 0 || fillsWithSnow(groundBlocks, step)
+                        || groundBlocks > 0 && steep(ground, probeIndex(ground, wx - ground.baseX(), wz - ground.baseZ()))
+                        || !useProbe && !dev.xantha.vss.compat.VoxyFluidSurface.sameBlock(result[index], cachedMapper.map(state, biome))))
+                    state = fullLayers(state);
             }
             long cell = cachedMapper.map(state, biome);
             if (iced > 0) cell = dev.xantha.vss.compat.VoxyFluidSurface.iced(cell, iced);
