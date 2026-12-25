@@ -32,6 +32,7 @@ class PredictionInputDeferralTest {
         final List<Long> gridReads = Collections.synchronizedList(new ArrayList<>());
         /** Null where the input of a column is decided, else how long it has been outstanding. */
         volatile Waits waits = (x, z) -> null;
+        final List<PredictionProvisionalTerrainTest.News> news = Collections.synchronizedList(new ArrayList<>());
         /** Null where the climate over the snow is decided, else how long it has been outstanding. */
         volatile Long snowWaits;
         final AtomicInteger snowReads = new AtomicInteger();
@@ -43,8 +44,21 @@ class PredictionInputDeferralTest {
         private ClientColumnSample column(int x, int z) {
             if (busy) throw new PredictionWorkDeferred();
             Long waited = waits.nanos(x, z);
-            if (waited != null) throw PredictionWorkDeferred.awaiting(waited);
+            if (waited != null) throw awaiting(waited);
             return PredictionVoxelFixtures.sample(64);
+        }
+
+        private PredictionWorkDeferred awaiting(long waited) {
+            var wait = new PredictionProvisionalTerrainTest.News();
+            news.add(wait);
+            return PredictionWorkDeferred.awaiting(waited, wait);
+        }
+
+        /** What a tile that is put off keeps, from all that its reads were given. */
+        PredictionProvisionalTerrainTest.News kept() {
+            var open = news.stream().filter(wait -> !wait.closed).toList();
+            assertEquals(1, open.size(), "one tile has one wait");
+            return open.getFirst();
         }
 
         @Override public ClientColumnSample sample(int x, int z) { return column(x, z); }
@@ -61,7 +75,7 @@ class PredictionInputDeferralTest {
         @Override boolean snowAt(int index, BlockPos pos) {
             snowReads.incrementAndGet();
             Long waited = snowWaits;
-            if (waited != null) throw PredictionWorkDeferred.awaiting(waited);
+            if (waited != null) throw awaiting(waited);
             return true;
         }
     }
@@ -169,6 +183,7 @@ class PredictionInputDeferralTest {
         var retries = (Map<PredictionTileKey, Long>) get(manager, "deferredUntil");
         long left = retries.get(key) - System.nanoTime();
         assertTrue(left > SECOND && left <= 3 * SECOND, "retry in " + left);
+        assertEquals(8 * SECOND, rivers.kept().forNanos, "the input is to be there for a worker that comes late");
 
         var finished = new HashSet<Long>();
         for (long point : rivers.gridReads) if (PositionUtil.unpackX(point) < middle) assertTrue(finished.add(point));
@@ -252,6 +267,7 @@ class PredictionInputDeferralTest {
         assertEquals(Set.of(key), get(manager, "restoredSnow"));
         long left = retries.get(key) - System.nanoTime();
         assertTrue(left > SECOND && left <= 3 * SECOND, "retry in " + left);
+        assertEquals(8 * SECOND, rivers.news.getLast().forNanos);
         int reads = rivers.snowReads.get();
         call("offerRestoredSnow");
         awaitWorker();

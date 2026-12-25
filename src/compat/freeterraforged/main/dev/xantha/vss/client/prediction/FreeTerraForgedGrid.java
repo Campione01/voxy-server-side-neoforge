@@ -35,8 +35,7 @@ final class FreeTerraForgedGrid {
                     try { target[i] = query.sample(bx, bz); }
                     catch (PredictionWorkDeferred waiting) {
                         // The rest of this region would wait for the same input, so finish the other regions instead.
-                        // The grid as a whole has waited only since the last of its inputs was asked for.
-                        if (deferred == null || waiting.waitedNanos < deferred.waitedNanos) deferred = waiting;
+                        deferred = waiting.and(deferred);
                         // A square can be decided in part. A coarse grid does without the rest of it for now.
                         if (step > REGION_STEP_BLOCKS && waiting.input) {
                             if (waitingSquares == null) waitingSquares = new LongOpenHashSet();

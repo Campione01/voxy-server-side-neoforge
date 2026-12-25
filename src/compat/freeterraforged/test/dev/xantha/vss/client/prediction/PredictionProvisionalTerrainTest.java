@@ -13,6 +13,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntPredicate;
+import java.util.function.Supplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
@@ -27,11 +28,33 @@ class PredictionProvisionalTerrainTest {
 
     private interface Waits { Long nanos(int x, int z); }
 
+    /** An add-on's wait that does what the test says and notes what it hears. */
+    static final class News implements PredictionInputWait {
+        volatile boolean arrived, closed;
+        volatile int band = Integer.MAX_VALUE;
+        volatile double playerX;
+        volatile long forNanos;
+
+        @Override public boolean arrived() { return arrived; }
+        @Override public void wanted(int band, double playerX, double playerZ, long forNanos) {
+            this.band = band;
+            this.playerX = playerX;
+            this.forNanos = forNanos;
+        }
+        @Override public PredictionInputWait and(PredictionInputWait other) {
+            other.close();
+            return this;
+        }
+        @Override public void close() { closed = true; }
+    }
+
     /** Staged like RTF's world: ground first, the surface chunk by chunk. */
     private static final class World extends ClientTerrainSampler {
         final List<Long> reads = Collections.synchronizedList(new ArrayList<>());
         /** Null where a column is decided, else how long its input has been outstanding. */
         volatile Waits waits = (x, z) -> null;
+        /** What tells when the input is there. An add-on that cannot tell gives null. */
+        volatile Supplier<PredictionInputWait> told = () -> null;
         volatile World withoutRivers;
         volatile int firstAxis = 8;
         /** Whether the grid with a cell for every block takes the finished columns of whole chunks. */
@@ -49,7 +72,7 @@ class PredictionProvisionalTerrainTest {
         private void read(int x, int z) {
             reads.add(PositionUtil.packPosition(x, z));
             Long waited = waits.nanos(x, z);
-            if (waited != null) throw waited == NOT_COMING ? PredictionWorkDeferred.unavailable() : PredictionWorkDeferred.awaiting(waited);
+            if (waited != null) throw waited == NOT_COMING ? PredictionWorkDeferred.unavailable() : PredictionWorkDeferred.awaiting(waited, told.get());
         }
 
         @Override int initialTerrainCellAxis(int lod) { return firstAxis; }
@@ -361,6 +384,67 @@ class PredictionProvisionalTerrainTest {
         assertColumns(build(second.key()), x -> true);
         assertTrue(look(first).due(System.nanoTime()), "one landmass is decided as a whole");
         assertColumns(build(first.key()), x -> true);
+    }
+
+    /** The tiles whose terrain the planner would have built so many seconds from now. */
+    private List<PredictionTileKey> planned(int seconds) throws Exception {
+        var input = (PredictionSchedulePreparation.Input) call("schedulingInput", System.nanoTime() + seconds * SECOND);
+        return PredictionSchedulePreparation.build(input).work().stream().map(PredictionSchedulePreparation.Request::key).toList();
+    }
+
+    @Test void aTileThatIsToldReadsAgainOnlyOnTheNews() throws Exception {
+        var key = wantFine();
+        set(manager, "scheduledPlan", List.of(key));
+        set(manager, "cameraBlockX", 100D);
+        world.told = News::new;
+        world.waits = (x, z) -> x >= 256 ? 10 * SECOND : null;
+        var mixed = build(key);
+        var news = (News) get(look(mixed), "wait");
+        assertEquals(List.of(), planned(100), "it would find out nothing");
+        assertEquals(PredictionWorkView.VISIBLE, news.band);
+        assertEquals(100D, news.playerX);
+        assertEquals(List.of(key), planned(121), "the news can get lost");
+
+        // Half of what is missing arrives. The tile stays as it is until it has the rest or no more news come.
+        news.arrived = true;
+        assertFalse(look(mixed).due((long) get(look(mixed), "readNanos") + SECOND / 2), "the pages of a large tile arrive one by one");
+        set(look(mixed), "readNanos", System.nanoTime() - SECOND);
+        assertEquals(List.of(key), planned(0));
+        world.waits = (x, z) -> x >= 384 ? 10 * SECOND : null;
+        assertSame(mixed, build(key));
+        assertTrue(news.closed);
+        var rest = (News) get(look(mixed), "wait");
+        assertEquals(List.of(), planned(9));
+        assertEquals(List.of(key), planned(11));
+
+        rest.arrived = true;
+        set(look(mixed), "readNanos", System.nanoTime() - SECOND);
+        world.waits = (x, z) -> null;
+        var right = build(key);
+        assertColumns(right, x -> true);
+        assertNull(look(right));
+        assertTrue(rest.closed);
+    }
+
+    @Test void aTileThatIsToldNeitherFollowsItsNeighbourNorYieldsToWaitingTiles() throws Exception {
+        world.waits = (x, z) -> 0L;
+        var first = build(want(0, 0, 4, 8));
+        var second = build(want(1, 0, 4, 8));
+        world.waits = (x, z) -> 60 * SECOND;
+        world.told = News::new;
+        age(first);
+        assertSame(first, build(first.key()));
+        var news = (News) get(look(first), "wait");
+
+        world.waits = (x, z) -> null;
+        age(second);
+        assertColumns(build(second.key()), x -> true);
+        long later = System.nanoTime() + SECOND;
+        set(get(manager, "provisionalTerrain"), "waitingNanos", later - 15 * SECOND);
+        assertFalse(look(first).due(later), "its own input is not there");
+        news.arrived = true;
+        set(get(manager, "provisionalTerrain"), "waitingNanos", later);
+        assertTrue(look(first).due(later), "what is there already takes nothing from the finer tiles");
     }
 
     /** The player looks along +z at covered terrain. Level 3 tiles are 512 blocks wide, level 4 tiles 1,024. */

@@ -25,6 +25,8 @@ final class PredictionProvisionalTerrain {
     private static final long PROGRESS_PAUSE_NANOS = 1_000_000_000L;
     /** The tiles of one landmass read at different times, and the first one that turns right wakes the others. */
     private static final long LONGEST_PAUSE_NANOS = 30_000_000_000L;
+    /** For a tile that is told when to read again, in case it is not told. */
+    private static final long UNTOLD_PAUSE_NANOS = 120_000_000_000L;
 
     /** When a grid that waits was last put off by input that may still come. */
     private volatile long waitingNanos = System.nanoTime() - QUIET_NANOS;
@@ -45,22 +47,44 @@ final class PredictionProvisionalTerrain {
         private volatile long nextNanos;
         /** Only read while no grid is waiting, so that the generator hears about those first. */
         private volatile boolean quietOnly;
+        /** Tells when the columns that the last read left out can be had, null if only reading again can tell. */
+        private volatile PredictionInputWait wait;
+        private volatile long readNanos = System.nanoTime();
 
-        private Look(int columns, boolean coarse, long sinceNanos, long nextNanos) {
+        private Look(int columns, boolean coarse, long sinceNanos, long nextNanos, PredictionInputWait wait) {
             this.columns = missing = columns;
             this.coarse = quietOnly = coarse;
             this.sinceNanos = sinceNanos;
             this.nextNanos = nextNanos;
+            this.wait = wait;
         }
 
         /** Whether the tile is to be read again. Any thread. */
         boolean due(long nowNanos) {
+            var wait = this.wait;
+            // Input that is there already takes nothing from the grids that wait.
+            if (wait != null && wait.arrived()) return nowNanos - readNanos >= PROGRESS_PAUSE_NANOS;
             return nowNanos - nextNanos >= 0 && (!quietOnly || nowNanos - waitingNanos >= QUIET_NANOS);
         }
 
+        /** The planner says from time to time that it would have the tile read if that were {@link #due}. Any thread. */
+        void wanted(boolean scoped, int band, double playerX, double playerZ) {
+            var wait = this.wait;
+            if (wait == null) return;
+            wait.wanted(scoped ? PredictionWorkDeferred.SCOPED_BAND : band, playerX, playerZ, QUIET_NANOS);
+            // Such a grid no longer shows by its reads that it waits.
+            if (!coarse && !wait.arrived()) waitingNanos = System.nanoTime();
+        }
+
         private synchronized void wake(long nowNanos) {
+            // The neighbours of the tile that turned right hear of their own input themselves.
+            if (wait != null) return;
             sinceNanos = nextNanos = nowNanos;
             quietOnly = false;
+        }
+
+        private synchronized void closeWait() {
+            if (wait != null) wait.close();
         }
 
         /** After a read that left so many columns missing: whether the others are worth a new tile, else when to read again. */
@@ -72,12 +96,25 @@ final class PredictionProvisionalTerrain {
             // keeps in memory, so it holds on to what it has.
             if (missing < columns && tried >= PredictionWorkDeferred.PATIENCE_NANOS && deferred.outOfPatience()
                     && (coarse || !progress)) return true;
-            long pause = progress ? PROGRESS_PAUSE_NANOS : Math.min(tried, deferred.waitedNanos);
-            nextNanos = nowNanos + Math.clamp(pause, PredictionWorkDeferred.MIN_INPUT_RETRY_NANOS,
-                    Math.max(LONGEST_PAUSE_NANOS, deferred.retryNanos));
+            if (deferred.wait == null) {
+                long pause = progress ? PROGRESS_PAUSE_NANOS : Math.min(tried, deferred.waitedNanos);
+                nextNanos = nowNanos + Math.clamp(pause, PredictionWorkDeferred.MIN_INPUT_RETRY_NANOS,
+                        Math.max(LONGEST_PAUSE_NANOS, deferred.retryNanos));
+            } else {
+                // Without more news, show soon what has come and is not on screen.
+                nextNanos = nowNanos + (missing < columns ? PredictionWorkDeferred.PATIENCE_NANOS : UNTOLD_PAUSE_NANOS);
+            }
             quietOnly = coarse && !progress && deferred.outOfPatience();
+            closeWait();
+            wait = deferred.wait;
+            readNanos = nowNanos;
             return false;
         }
+    }
+
+    /** When to read a tile again that has just been drawn without the input it was put off for. */
+    private static long pauseNanos(PredictionWorkDeferred deferred) {
+        return deferred.wait == null ? deferred.retryNanos : UNTOLD_PAUSE_NANOS;
     }
 
     /**
@@ -97,6 +134,7 @@ final class PredictionProvisionalTerrain {
         var before = previous == null ? null : previous.data().provisional;
         if (before == null) return;
         var after = tile.data().provisional;
+        if (after != before) before.closeWait();
         if (after != null && (tile.cellAxis() != previous.cellAxis() || after.columns >= before.columns)) return;
         if (after == null) replaced.increment();
         var key = tile.key();
@@ -131,6 +169,8 @@ final class PredictionProvisionalTerrain {
         private final boolean first, finer, dirty;
         private int columns;
         private long sinceNanos, nextNanos;
+        /** For the provisional columns, null without them or if nothing tells when the right ones can be had. */
+        private PredictionInputWait wait;
 
         /**
          * @param resident the tile that the build replaces, null without one
@@ -159,7 +199,7 @@ final class PredictionProvisionalTerrain {
         boolean stoodIn() { return columns != 0; }
 
         /** For the new tile's data, null if all of its terrain is the generator's. */
-        Look look() { return columns == 0 ? null : new Look(columns, coarse(), sinceNanos, nextNanos); }
+        Look look() { return columns == 0 ? null : new Look(columns, coarse(), sinceNanos, nextNanos, wait); }
 
         private boolean coarse() { return step > WAITING_STEP_BLOCKS; }
 
@@ -222,7 +262,8 @@ final class PredictionProvisionalTerrain {
             }
             if (!fill(x, z, size, samples, valid)) throw deferred;
             sinceNanos = now - Math.min(deferred.waitedNanos, LONGEST_PAUSE_NANOS);
-            nextNanos = now + deferred.retryNanos;
+            nextNanos = now + pauseNanos(deferred);
+            wait = deferred.wait;
         }
 
         /** {@link PredictionSurfaceRefinement#completeGrid}, which takes the finished columns of every chunk. */

@@ -1049,7 +1049,7 @@ final class PredictionFarDecoration {
                     // Planting that asks the generator for its biomes reads this chunk too, and would stop there. A tile that has its
                     // biomes in its samples starts at once: only a tree can still need the answer, and then puts the tile off itself.
                     boolean needed = !previewGround.residentOnly() && PredictionDecorationRange.placementPoint(x, z) && !isCaptured(x, z);
-                    if (needed && (deferred == null || waiting.waitedNanos < deferred.waitedNanos)) deferred = waiting;
+                    if (needed) deferred = waiting.and(deferred);
                 }
             }
         if (deferred != null) throw deferred;

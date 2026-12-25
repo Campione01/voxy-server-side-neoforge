@@ -5130,7 +5130,15 @@ public final class PredictionTileManager implements AutoCloseable {
     private void queueSnow(PredictionTileKey key, PredictionWorkDeferred deferred) {
         restoredSnow.add(key);
         if (deferred == null) snowRetryAfter.remove(key);
-        else snowRetryAfter.put(key, System.nanoTime() + deferred.retryNanos);
+        else {
+            snowRetryAfter.put(key, System.nanoTime() + deferred.retryNanos);
+            wantAgain(key, deferred);
+        }
+    }
+
+    /** For a tile that is offered again after the deferral's retry time. */
+    private void wantAgain(PredictionTileKey key, PredictionWorkDeferred deferred) {
+        deferred.wantedAgain(PredictionWorkOrder.scoped(key, layout, buildFocus), viewBand(key), cameraBlockX, cameraBlockZ);
     }
 
     private void forgetSnow(PredictionTileKey key) {
@@ -9290,8 +9298,10 @@ public final class PredictionTileManager implements AutoCloseable {
                         captureEpoch, revision, navigation);
                 // The owning chunk build will populate the shared cache. Give
                 // this worker back to other terrain instead of parking it.
-                if (!closed && !paused && revision == meshRevision.get() && effectivelyDesired(key))
+                if (!closed && !paused && revision == meshRevision.get() && effectivelyDesired(key)) {
                     deferredUntil.put(key, System.nanoTime() + deferred.retryNanos);
+                    wantAgain(key, deferred);
+                }
             } catch (java.util.concurrent.CancellationException cancelled) {
                 // Lifecycle cancellation is immediately retryable after resume.
                 // A backend declining a still-current tile needs backoff so it
