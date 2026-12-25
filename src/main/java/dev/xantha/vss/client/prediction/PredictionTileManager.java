@@ -8106,7 +8106,8 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // Most keys of the list are siblings without a record, or parents of tiles still on their way.
     // Passing one over is not a turn. Only the time of the pass limits how many are looked at.
-    // UNKNOWN: the headers are read in the order of the list, so nothing behind this key can be judged yet either.
+    // UNKNOWN: the header is not read yet. Hints get theirs before the siblings, so a key behind this one may be
+    // known already; the pass still ends here, or the farther key would be read first.
     private enum LastViewTurn { PASSED, UNKNOWN, REFUSED, ADMITTED }
 
     private LastViewTurn restoreLastView(int cx, int cz) {
