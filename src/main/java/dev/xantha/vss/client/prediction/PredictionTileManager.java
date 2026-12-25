@@ -3407,6 +3407,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private final ArrayDeque<PredictionTileKey> farCovers = new ArrayDeque<>();
     private PredictionTileKey coverAdmission;
     private final ArrayDeque<PredictionTileKey> rejoinCandidates = new ArrayDeque<>();
+    // Keys of the saved view whose header has not been looked at yet, in the order of the probes.
+    private final ArrayDeque<PredictionTileKey> rejoinHeaders = new ArrayDeque<>();
     private PredictionRejoinOrder rejoin;
     private int rejoinBurst;
     // The last pass over the saved view ended before it had looked at every key, or met one whose header is not read yet.
@@ -7954,8 +7956,23 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
+    // How far the current demand reaches at each level, in squared blocks. A level without demand is not limited:
+    // the renderer may not have answered for this view yet.
+    private double[] demandReach() {
+        var reach = new double[layout.levelCount()];
+        Arrays.fill(reach, -1);
+        for (var key : desiredKeys) if (key.lod() >= 0 && key.lod() < reach.length)
+            reach[key.lod()] = Math.max(reach[key.lod()],
+                    PredictionWorkOrder.distanceSquared(key, layout, cameraBlockX, cameraBlockZ));
+        for (int lod = 0; lod < reach.length; lod++) if (reach[lod] < 0) reach[lod] = Double.POSITIVE_INFINITY;
+        return reach;
+    }
+
     private void rememberLastView() {
         if (diskCache == null || ready.isEmpty()) return;
+        // Tiles of an earlier place stay resident. In front of the camera, but finer than anything asked for that
+        // far away, they would fill the list and be read before the parents of what was on screen.
+        var reach = demandReach();
         var near = new java.util.PriorityQueue<LastCoverage>();
         var wide = new java.util.PriorityQueue<LastCoverage>();
         for (var tile : ready.values()) {
@@ -7965,6 +7982,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     || tile.data().voxyTile == null || !tile.data().voxyTile.hasVegetation()
                     || classifyView(key) != PredictionWorkView.VISIBLE) continue;
             double distance = PredictionWorkOrder.distanceSquared(key, layout, cameraBlockX, cameraBlockZ);
+            if (distance > reach[key.lod()]) continue;
             (horizonKey(key) ? wide : near).add(new LastCoverage(diskKey(key), distance));
         }
         var keys = new ArrayList<PredictionDiskCache.Key>();
@@ -7995,9 +8013,11 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         var keys = rejoin.plan(hints,layout,x,z,radius);
         rejoinCandidates.addAll(keys);
+        var headers = rejoin.headerOrder(keys);
+        rejoinHeaders.addAll(headers);
         lastViewWaiting = true;
-        var probes = new ArrayList<PredictionDiskCache.Key>(keys.size());
-        for (var key : keys) probes.add(diskKey(key));
+        var probes = new ArrayList<PredictionDiskCache.Key>(headers.size());
+        for (var key : headers) probes.add(diskKey(key));
         var covers = new ArrayList<PredictionDiskCache.Key>();
         for (var key : rejoin.covers()) covers.add(diskKey(key));
         diskCache.probeView(probes, hints.size(), covers);
@@ -8009,13 +8029,34 @@ public final class PredictionTileManager implements AutoCloseable {
             dev.xantha.vss.common.VSSLogger.warn("VSS last-view: dimension="+dimension.location()+", "
                     +rejoin.summary(System.nanoTime(),reason));
         rejoinCandidates.clear();
+        rejoinHeaders.clear();
         lastViewWaiting = false;
         rejoin = null;
     }
 
+    // A key without a record has nothing to wait for. Its turn in the list may come seconds after its header was read,
+    // and its parents would wait that long.
+    private void dropMissingRecords() {
+        for (int checked = 0; checked < 512 && !rejoinHeaders.isEmpty(); checked++) {
+            var record = diskKey(rejoinHeaders.getFirst());
+            if (diskCache.terrainProbePending(record)) return;
+            var key = rejoinHeaders.removeFirst();
+            if (diskCache.cachedTerrainHint(record).voxelQuality() == 0) rejoin.absent(key);
+        }
+    }
+
     private synchronized void restoredViewTile(PredictionTile tile) {
         if (coarseHorizon(tile)) horizonRepairs.add(tile.key());
-        if (rejoin != null) rejoin.published(tile.key(),tile.data().voxyTile.hasVegetation());
+        if (rejoin != null) {
+            rejoin.published(tile.key(),tile.data().voxyTile.hasVegetation());
+            resumeParents();
+        }
+    }
+
+    // A parent takes its turn as soon as its detail is back, before the keys that are farther away.
+    private void resumeParents() {
+        for (var key = rejoin.nextFreed(); key != null; key = rejoin.nextFreed()) rejoinCandidates.addFirst(key);
+        rejoinCandidates.addAll(rejoin.stalled(System.nanoTime()));
     }
 
     private synchronized boolean lastViewKey(PredictionTileKey key) {
@@ -8093,10 +8134,13 @@ public final class PredictionTileManager implements AutoCloseable {
             rejoin.skip(key);
             return LastViewTurn.PASSED;
         }
+        if (waitsForFiner(key)) {
+            rejoin.park(key);
+            return LastViewTurn.PASSED;
+        }
         // Keep the claim until publication, not merely executor admission.
         // This also retries transient workspace or capture handoff refusals.
         rejoinCandidates.addLast(key);
-        if (waitsForFiner(key)) return LastViewTurn.PASSED;
         if (enqueue(key, cx, cz, false, true) == Admission.QUEUED) {
             desiredGrace.put(key, System.nanoTime());
             rejoin.admitted(key,0);
@@ -8122,6 +8166,10 @@ public final class PredictionTileManager implements AutoCloseable {
 
     private synchronized void restoreCached(int centerChunkX, int centerChunkZ) {
         if (!admissionBatch) cachePending.retainAll(pending);
+        if (rejoin != null) {
+            dropMissingRecords();
+            resumeParents();
+        }
         int inspected = 0;
         int maxInspected = 32;
         long until = System.nanoTime() + 250_000L;

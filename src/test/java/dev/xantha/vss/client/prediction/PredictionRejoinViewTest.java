@@ -22,8 +22,10 @@ class PredictionRejoinViewTest {
     @TempDir Path directory;
     private static final PredictionDecorationRange FULL = new PredictionDecorationRange(true, 8192, 0, 0);
 
-    private static PredictionTile fine(int lod) {
-        var key = new PredictionTileKey(Level.OVERWORLD, -1, 2, lod);
+    private static PredictionTile fine(int lod) { return fine(-1, 2, lod); }
+
+    private static PredictionTile fine(int x, int z, int lod) {
+        var key = new PredictionTileKey(Level.OVERWORLD, x, z, lod);
         var tile = PredictionVoxelCacheTest.tile(key, 64, false);
         var raw = tile.data().voxyTile;
         tile.data().voxyTile = new Tile(key, raw.baseX(), raw.baseZ(), raw.span(), raw.axis(), raw.step(),
@@ -60,6 +62,30 @@ class PredictionRejoinViewTest {
         set(manager, "decorationRange", FULL);
         set(manager, "unifiedVoxy", true);
         return manager;
+    }
+
+    /** The saved view after a session that ended at the origin with these tiles in memory. */
+    private Set<PredictionDiskCache.Key> remembered(List<PredictionTile> resident, Set<PredictionTileKey> demand) throws Exception {
+        var sampler = new ClientTerrainSampler(42L,
+                new DimensionProfile(Level.OVERWORLD.location(), 42L, -64, 384, "noise", "overworld", 77));
+        var disk = new PredictionDiskCache(directory, 77);
+        try (var manager = manager(sampler, disk)) {
+            for (var tile : resident) ((Map<PredictionTileKey,PredictionTile>)get(manager,"ready")).put(tile.key(), tile);
+            ((Set<PredictionTileKey>)get(manager,"desiredKeys")).addAll(demand);
+        }
+        PredictionCacheTestFiles.awaitBackgroundClose();
+        try (var next = new PredictionDiskCache(directory, 77)) { return Set.copyOf(next.previousView(0, 0)); }
+    }
+
+    @Test void theSavedViewLeavesOutTilesFinerThanAnythingAskedForThatFarAway() throws Exception {
+        var near = fine(-1, 2, 0); var beside = fine(3, 2, 0); var elsewhere = fine(60, 3, 0); var wide = fine(20, 3, 1);
+        var edge = new PredictionTileKey(Level.OVERWORLD, 5, 2, 0);
+        assertEquals(Set.of(PredictionDiskCache.Key.terrain(-1, 2, 0), PredictionDiskCache.Key.terrain(3, 2, 0),
+                        PredictionDiskCache.Key.terrain(20, 3, 1)),
+                remembered(List.of(near, beside, elsewhere, wide), Set.of(near.key(), edge)),
+                "only the fine tile of the earlier place goes; nothing is known about the level without demand");
+        assertEquals(4, remembered(List.of(near, beside, elsewhere, wide), Set.of()).size(),
+                "without any demand every visible tile counts, as before");
     }
 
     @Test void lastViewRestoresBeforeNativeDemandEvenAfterStartupTimeout() throws Exception {
@@ -151,6 +177,9 @@ class PredictionRejoinViewTest {
             PredictionCacheTestFiles.awaitBackgroundClose();
             var order = (PredictionRejoinOrder)get(second,"rejoin");
             assertTrue(order.waitingForChildren(parent));
+            // The header of the child is still on its way, so its read is pending as well.
+            ((Map<PredictionDiskCache.Key, Long>)get(next, "pendingProbes"))
+                    .put(PredictionDiskCache.Key.terrain(-1, 2, 0), System.nanoTime());
             var restore = PredictionTileManager.class.getDeclaredMethod("restoreCached", int.class, int.class);
             restore.setAccessible(true);
             restore.invoke(second, 0, 0);

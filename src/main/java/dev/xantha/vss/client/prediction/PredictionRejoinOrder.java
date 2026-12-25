@@ -84,10 +84,21 @@ final class PredictionRejoinOrder {
                 ancestor = parent(ancestor);
                 children.merge(ancestor,1,Integer::sum);
             }
+        // A parent waits for the saved siblings as well. Read behind every hint they
+        // would hold the coarse tiles around the camera until the farthest hint is back.
         var order = new ArrayList<>(open);
-        order.sort(Comparator.comparingInt((PredictionTileKey key) -> direct.contains(key) ? 0 : 1)
-                .thenComparingDouble(key -> PredictionWorkOrder.distanceSquared(key,layout,x,z))
-                .thenComparingInt(PredictionTileKey::lod));
+        order.sort(Comparator.comparingDouble((PredictionTileKey key) -> PredictionWorkOrder.distanceSquared(key,layout,x,z))
+                .thenComparingInt(PredictionTileKey::lod)
+                .thenComparingInt(this::hintRank));
+        return order;
+    }
+
+    private int hintRank(PredictionTileKey key) { return direct.contains(key) ? 0 : 1; }
+
+    /** The planned keys in the order their headers are read: the hints first, then the siblings that may have no record. */
+    List<PredictionTileKey> headerOrder(List<PredictionTileKey> planned) {
+        var order = new ArrayList<>(planned);
+        order.sort(Comparator.comparingInt(this::hintRank));
         return order;
     }
 
@@ -119,15 +130,37 @@ final class PredictionRejoinOrder {
     boolean prefersFine(long now) { return now-start < 30_000_000_000L; }
     boolean empty() { return open.isEmpty(); }
 
+    // Planned parents whose turn came before their detail was back. At the end of the list
+    // they would wait for everything behind them too, and their own parents with them.
+    private final Set<PredictionTileKey> parked = new LinkedHashSet<>();
+    private final ArrayDeque<PredictionTileKey> freed = new ArrayDeque<>();
+
+    /** Takes a planned key that waits for its detail out of the list until {@link #nextFreed} or {@link #stalled} returns it. */
+    void park(PredictionTileKey key) { parked.add(key); }
+
+    /** The next parked key whose detail is back, or null. */
+    PredictionTileKey nextFreed() { return freed.pollFirst(); }
+
+    /** The keys still parked once the preference for fine detail has ended, nearest first. Empty before that. */
+    List<PredictionTileKey> stalled(long now) {
+        if (parked.isEmpty() || prefersFine(now)) return List.of();
+        var keys = List.copyOf(parked);
+        parked.clear();
+        return keys;
+    }
+
     private boolean resolve(PredictionTileKey key) {
         if (!open.remove(key)) return false;
+        parked.remove(key);
         if (key.lod() == finestLod && direct.contains(key)) fineLeft--;
         covers.remove(key);
         for (var ancestor=key; ancestor.lod()+1<levels; ) {
             ancestor = parent(ancestor);
             int left = children.get(ancestor)-1;
-            if (left == 0) children.remove(ancestor);
-            else children.put(ancestor,left);
+            if (left == 0) {
+                children.remove(ancestor);
+                if (parked.remove(ancestor)) freed.addLast(ancestor);
+            } else children.put(ancestor,left);
         }
         return true;
     }
