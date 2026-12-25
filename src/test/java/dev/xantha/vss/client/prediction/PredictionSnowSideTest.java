@@ -169,6 +169,55 @@ class PredictionSnowSideTest {
         }
     }
 
+    /** The columns from a section border on change. The cells before it read them too, and must not keep what they showed. */
+    @Test void partialUpdatesLeaveNoOldSnowBesideThem() {
+        VoxyPredictionBridge.Mapper mapper = (state, biome) -> 15L << 56 | (long) Block.getId(state) + 1 << 27;
+        var wrong = new ArrayList<String>();
+        for (int step : new int[]{8, 16}) for (boolean alongX : new boolean[]{true, false}) {
+            int edge = 32 * step, lod = Integer.numberOfTrailingZeros(step), level = 96;
+            // Snow on the unchanged side, the changed side before and after, every other row on both sides, and the section that the
+            // cells beside the change are in: across the border sideways, below it, and above it.
+            int[][] cases = {
+                    {level + step / 4, level + step / 4, level + step * 5 / 8, level + step / 4, 0},
+                    {edge + step / 8, edge + step / 8, edge + step * 3 / 4, edge - step / 4, 0},
+                    {edge + step - 1, edge - 3 * step, edge - 1, edge + step - 1, 1}};
+            for (int c = 0; c < cases.length; c++) {
+                int[] at = cases[c];
+                var tiles = new Tile[2];
+                for (int i = 0; i < 2; i++) {
+                    int changed = at[1 + i];
+                    tiles[i] = tile(step, (x, z) -> {
+                        boolean past = (alongX ? x : z) >= edge, other = (alongX ? z : x) / step % 2 == 1;
+                        int snow = other && at[3] != at[0] ? at[3] : past ? changed : at[0];
+                        return new Column(List.of(new Run(0, snow, Blocks.DIRT.defaultBlockState()), new Run(snow, snow + 1, Blocks.SNOW.defaultBlockState())), "minecraft:taiga");
+                    }, List.of(), false);
+                }
+                String label = "step " + step + (alongX ? ", x" : ", z") + ", case " + c;
+                try (var source = new PredictionVoxySource(); var before = new PredictionVoxySource(); var fresh = new PredictionVoxySource()) {
+                    source.put(tiles[0]);
+                    before.put(tiles[0]);
+                    fresh.put(tiles[1]);
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (int y = 0; y < 2; y++) for (int z = 0; z < 2; z++) for (int x = 0; x < 2; x++) {
+                            long pos = VoxyPredictionBridge.position(lod, x, y, z);
+                            long[] now = source.section(pos, mapper);
+                            if (pass == 1 && !Arrays.equals(fresh.section(pos, mapper), now)) wrong.add(label + ", section " + x + " " + y + " " + z);
+                            for (int face = 0; face < 6; face++) {
+                                long[] side = source.face(pos, mapper, face);
+                                if (pass == 1 && !Arrays.equals(fresh.face(pos, mapper, face), side)) wrong.add(label + ", face " + face + " of " + x + " " + y + " " + z);
+                            }
+                        }
+                        if (pass == 0) source.put(tiles[1]);
+                    }
+                    assertEquals(1L, source.diagnostics().get("terrainRangeReductions"), label + " is not a partial update");
+                    long beside = VoxyPredictionBridge.position(lod, 0, at[4], 0);
+                    assertFalse(Arrays.equals(before.section(beside, mapper), fresh.section(beside, mapper)), label + " changes nothing beside it");
+                }
+            }
+        }
+        assertEquals(List.of(), wrong);
+    }
+
     /** A planted tile has its ground snow among the plants. Snow on a crown is not ground, and a crown hides what is under it. */
     @Test void plantsLeaveNoSnowOverThem() {
         var snow = Blocks.SNOW.defaultBlockState();

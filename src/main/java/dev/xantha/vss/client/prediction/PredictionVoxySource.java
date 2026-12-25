@@ -1231,8 +1231,32 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int x=i%tile.axis(),z=i/tile.axis();
             minX=Math.min(minX,x);minZ=Math.min(minZ,z);maxX=Math.max(maxX,x);maxZ=Math.max(maxZ,z);
         }
+        // A coarse snow cell also reads the column next to it, on the east and south or, at the tile's last column, on the west and north.
+        minX=Math.max(0,minX-1);minZ=Math.max(0,minZ-1);maxX=Math.min(tile.axis()-1,maxX+1);maxZ=Math.min(tile.axis()-1,maxZ+1);
         return new Footprint(tile.baseX()+minX*tile.step(),tile.baseZ()+minZ*tile.step(),
                 tile.baseX()+(maxX+1)*tile.step(),tile.baseZ()+(maxZ+1)*tile.step());
+    }
+    /**
+     * Adds the heights of the coarse snow cells that read a column of this area. They lie at the top of their own ground, which a
+     * lower or higher neighbour changes from afar, and can whiten the cell below them.
+     */
+    private static void includeSnowCells(PredictionTerrainChange change,Tile old,Tile tile,Footprint area) {
+        int cell=LAST_FULL_SNOW_STEP_BLOCKS,last=tile.axis()-1;
+        int minX=Math.max(0,Math.floorDiv(Math.floorDiv(area.minX(),cell)*cell-tile.baseX(),tile.step()));
+        int minZ=Math.max(0,Math.floorDiv(Math.floorDiv(area.minZ(),cell)*cell-tile.baseZ(),tile.step()));
+        int maxX=Math.min(last,Math.floorDiv(Math.ceilDiv(area.maxX(),cell)*cell-1-tile.baseX(),tile.step()));
+        int maxZ=Math.min(last,Math.floorDiv(Math.ceilDiv(area.maxZ(),cell)*cell-1-tile.baseZ(),tile.step()));
+        // Placed snow can lie on ground whose columns have none.
+        boolean snow=tile.boxCount()!=0;
+        int low=Integer.MAX_VALUE,high=Integer.MIN_VALUE;
+        for(Tile side:new Tile[]{old,tile})for(int z=minZ;z<=maxZ;z++)for(int x=minX;x<=maxX;x++) {
+            Column column=side.columns()[z*side.axis()+x];
+            Run top=column.exposed();
+            if(top==null)continue;
+            snow|=snowed(column.runs());
+            low=Math.min(low,top.top()-1);high=Math.max(high,top.top());
+        }
+        if(snow && low<high)change.include(low-cell,high);
     }
     private static boolean sameFeatureBiomes(Tile old,Tile tile) {
         if(tile.boxCount()==0)return true;
@@ -1270,6 +1294,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         if(!sameColumns && sameFeatures && sameSnow && tile.slope()==null && sameFeatureBiomes(observed,tile)) {
             terrainChange=new PredictionTerrainChange();
             for(int i=0;i<tile.columns().length;i++)terrainChange.compare(observed.columns()[i],tile.columns()[i]);
+            includeSnowCells(terrainChange,observed,tile,affected);
         }
         int[] featureChanges=null;
         // Stable vegetation ownership permits a local update. Completion, first
