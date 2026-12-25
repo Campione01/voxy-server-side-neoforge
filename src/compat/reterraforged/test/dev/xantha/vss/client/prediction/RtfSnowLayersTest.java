@@ -112,11 +112,12 @@ class RtfSnowLayersTest {
             return world;
         }
 
-        private static int steep(World world, ChunkPos at) {
-            int steep = 0;
+        /** The steep columns of a chunk, numbered like those of {@link #shown}. */
+        private static Set<Integer> steep(World world, ChunkPos at) {
+            var steep = new TreeSet<Integer>();
             for (int column = 0; column < 256; column++) {
                 int x = at.getBlockX(column & 15), z = at.getBlockZ(column >> 4), y = world.sampler().surfaceY(x, z);
-                if (Math.abs(world.sampler().surfaceY(x + 1, z) - y) >= STEEP_BLOCKS || Math.abs(world.sampler().surfaceY(x, z + 1) - y) >= STEEP_BLOCKS) steep++;
+                if (Math.abs(world.sampler().surfaceY(x + 1, z) - y) >= STEEP_BLOCKS || Math.abs(world.sampler().surfaceY(x, z + 1) - y) >= STEEP_BLOCKS) steep.add(column);
             }
             return steep;
         }
@@ -126,7 +127,7 @@ class RtfSnowLayersTest {
          *
          * @param distant the same world, in which no terrain tile is ever computed
          * @param leastBared how many columns have to lose their snow, or 0 where none may
-         * @param leastSteep how many columns have to stand on steep ground
+         * @param leastSteep how many columns have to stand on steep ground and to hold snow both before and after RTF raised it
          * @return the columns of that chunk as RTF's surface step leaves them, before trees turn some of their ground to dirt
          */
         private static Map<Integer, Shown> compare(World world, World distant, int leastBared, int leastSteep, int leastDeep) throws Exception {
@@ -140,32 +141,38 @@ class RtfSnowLayersTest {
                     low = Math.min(low, y);
                     high = Math.max(high, y);
                 }
-                if (low <= SEA + 1 || high - low < (leastBared + leastSteep > 0 ? 14 : 5) || leastSteep > 0 && steep(world, at) < leastSteep) continue;
+                if (low <= SEA + 1 || high - low < (leastBared + leastSteep > 0 ? 14 : 5)) continue;
+                var steep = steep(world, at);
+                if (steep.size() < leastSteep) continue;
                 var region = Region.generate(world, at);
                 var built = shown(at, (x, y, z) -> region.center().getBlockState(new BlockPos(x, y, z)), world);
                 world.generator().applyBiomeDecoration(region, region.center(), region.structures);
                 var frozen = shown(at, (x, y, z) -> region.center().getBlockState(new BlockPos(x, y, z)), world);
                 raise.invoke(null, region, region.center());
                 var real = shown(at, (x, y, z) -> region.center().getBlockState(new BlockPos(x, y, z)), world);
-                int deep = 0, bared = 0, bare = 0;
+                int deep = 0, bared = 0, bare = 0, steepKept = 0;
                 for (var entry : real.entrySet()) {
                     int layers = entry.getValue().layers;
+                    if (layers > 0 && frozen.get(entry.getKey()).layers > 0 && steep.contains(entry.getKey())) steepKept++;
                     if (layers > 1) deep++;
                     if (layers == 0) bare++;
                     if (layers == 0 && frozen.get(entry.getKey()).layers == 1) bared++;
                 }
-                walked.put(at.toString(), deep + " deep, " + bared + " bared, " + bare + " bare");
+                walked.put(at.toString(), deep + " deep, " + bared + " bared, " + bare + " bare, " + steep.size() + " steep, " + steepKept + " of them keep snow");
                 if (leastBared == 0) assertEquals(0, bared, "RTF takes no snow away in this world, chunk " + at);
-                if (deep < leastDeep || bared < leastBared || bare - bared < 4) continue;
+                if (deep < leastDeep || bared < leastBared || steepKept < leastSteep || bare - bared < 4) continue;
                 assertEquals(real, predicted(world, at), "chunk " + at + ": " + walked.get(at.toString()));
                 for (int step = 1; step <= 8; step *= 2) slides(world, distant, at, step, frozen, real);
-                System.out.println("RTF snow " + at + ": " + walked.get(at.toString()) + ", " + steep(world, at) + " steep, layers " + spread(real));
+                System.out.println("RTF snow " + at + ": " + walked.get(at.toString()) + ", layers " + spread(real));
                 return built;
             }
             return fail("no such chunk, but " + walked);
         }
 
-        /** Every sample of the chunk on a grid of this step knows whether RTF took its snow. A preview may err; how often is printed. */
+        /**
+         * Every sample of the chunk on a grid of this step knows whether RTF took its snow, and there has to be one with snow.
+         * A preview may err: its counts are printed for diagnosis and prove nothing.
+         */
         private static void slides(World world, World distant, ChunkPos at, int step, Map<Integer, Shown> frozen, Map<Integer, Shown> real) throws Exception {
             int baseX = at.getMinBlockX(), baseZ = at.getMinBlockZ(), grid = 16 / step + 2;
             var finished = samples(new PredictionSurfaceTerrainSampler(world.sampler()), baseX, baseZ, grid, step);
@@ -181,7 +188,9 @@ class RtfSnowLayersTest {
                 if (previews[i].snowSlides()) previewed++;
                 if (previews[i].snowSlides() == gone) alike++;
             }
-            System.out.println("RTF slides, step " + step + ": " + slid + " of " + asked + ", previews " + previewed + ", alike " + alike);
+            assertTrue(asked > 0, "step " + step + ": no sample of chunk " + at + " has snow to ask about");
+            System.out.println("RTF slides, step " + step + ": " + slid + " of " + asked + " checked; diagnostic only, not checked: previews "
+                    + previewed + ", alike " + alike);
         }
 
         private interface Blocks3 { BlockState at(int x, int y, int z); }
