@@ -6,13 +6,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.ArrayList;
 
 /** Once-only completion of VSS submissions, keyed by the actual native task. */
 public final class VoxyIngestTracker {
     private static final Object LOCK = new Object();
     private static final IdentityHashMap<Object, Ticket> TASKS = new IdentityHashMap<>();
-    private static final IdentityHashMap<Object, Long> PUBLICATIONS = new IdentityHashMap<>();
+    /** When Voxy restarts, it drops the waiting jobs without telling. A job older than this no longer counts as waiting. */
+    private static final long DROPPED_JOB_AGE_NANOS = 30_000_000_000L;
+    private static final IdentityHashMap<Object, Publication> PUBLICATIONS = new IdentityHashMap<>();
     private static final IdentityHashMap<Ticket, Boolean> ACTIVE_TICKETS = new IdentityHashMap<>();
     private static final IdentityHashMap<Object, Integer> SECTIONS = new IdentityHashMap<>();
     private static final ConcurrentHashMap<Long, Integer> COLUMNS = new ConcurrentHashMap<>();
@@ -27,6 +30,7 @@ public final class VoxyIngestTracker {
     private static final ConcurrentHashMap<Long, Long> EVICTED = new ConcurrentHashMap<>();
     /** True from a submission to the job its map put hands back: that one was replaced by newer data, later ones were evicted. */
     private static final ThreadLocal<Boolean> REPLACING = new ThreadLocal<>();
+    static volatile LongSupplier nanoClock = System::nanoTime;
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
     private static long authorityGeneration, evictionScope, evictions;
@@ -52,6 +56,7 @@ public final class VoxyIngestTracker {
     }
 
     private record RawScope(Ticket ticket) { }
+    private record Publication(long generation, long nanos) { }
 
     private static final class WorkerScope {
         final WorkerScope previous;
@@ -190,7 +195,9 @@ public final class VoxyIngestTracker {
      */
     public static long[] evictedColumnsOnceIdle() {
         synchronized (LOCK) {
-            return PUBLICATIONS.isEmpty() ? EVICTED.keySet().stream().mapToLong(Long::longValue).toArray() : new long[0];
+            long now = nanoClock.getAsLong();
+            for (Publication job : PUBLICATIONS.values()) if (now - job.nanos < DROPPED_JOB_AGE_NANOS) return new long[0];
+            return EVICTED.keySet().stream().mapToLong(Long::longValue).toArray();
         }
     }
 
@@ -258,7 +265,9 @@ public final class VoxyIngestTracker {
 
     /** Native local and VSS submissions share the same world-session lifetime. */
     public static void published(Object task) {
-        if (task != null) synchronized (LOCK) { PUBLICATIONS.put(task, authorityGeneration); }
+        if (task != null) synchronized (LOCK) {
+            PUBLICATIONS.put(task, new Publication(authorityGeneration, nanoClock.getAsLong()));
+        }
     }
 
     public static Object enterWorker() {
@@ -271,7 +280,9 @@ public final class VoxyIngestTracker {
         WorkerScope scope = WORKER.get();
         if (scope != null) {
             scope.task = task;
-            synchronized (LOCK) { scope.generation = PUBLICATIONS.getOrDefault(task, -1L); }
+            Publication job;
+            synchronized (LOCK) { job = PUBLICATIONS.get(task); }
+            scope.generation = job == null ? -1L : job.generation;
         }
     }
 

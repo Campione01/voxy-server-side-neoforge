@@ -70,6 +70,7 @@ class EvictedColumnRefreshTest {
     @AfterEach void leave() throws Exception {
         manager.disconnect();
         VoxyIngestTracker.resetWorld();
+        VoxyIngestTracker.nanoClock = System::nanoTime;
         network.close();
         field(Minecraft.class, "instance").set(null, previousMinecraft);
         forgetPresence();
@@ -394,6 +395,24 @@ class EvictedColumnRefreshTest {
         askedAfterEviction();
         manager.forceResync();
         askedNormallyOnce();
+    }
+
+    /** /voxy reload: the closed queue drops its jobs without telling, and a new one takes its place. */
+    @Test void jobsDroppedWhenVoxyRestartsDoNotStopTheRecovery() throws Throwable {
+        receive(0, STAMP);
+        evict(); // Leaves two sections of Voxy's own in the old queue.
+        voxy = VoxyIngestBytecodeTest.fixture();
+        ticks(20);
+        assertEquals(List.of(), requestsFor(0));
+
+        VoxyIngestTracker.nanoClock = () -> System.nanoTime() + 31_000_000_000L;
+        voxy.offerNative(new Object(), 100);
+        ticks(20);
+        assertEquals(List.of(), requestsFor(0), "the new queue has work");
+        drain();
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(nextRequest(), STAMP));
+        drain();
+        assertSettled(STAMP);
     }
 
     private void askedNormallyOnce() throws Throwable {
