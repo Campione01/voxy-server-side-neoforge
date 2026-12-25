@@ -218,6 +218,42 @@ class EvictedColumnRefreshTest {
         for (int x = 0; x < 3; x++) assertEquals(List.of(), requestsFor(x));
     }
 
+    @Test void whatADimensionLostIsAskedForAfterComingBackAndNothingElse() throws Throwable {
+        for (int x = 0; x < 3; x++) receive(x, STAMP); // Evicts 0 before the change.
+        voxy.process(); // Removes the entry that 0 left in the queue.
+        ticks(1);
+        enter(Level.NETHER);
+        ticks(1);
+        voxy.offerNative(new Object(), 50); // Evicts 1 after it. 2 gets done.
+        drain();
+        ticks(1);
+        forgetRequests();
+        enter(Level.OVERWORLD);
+        ticks(40);
+        assertEquals(List.of(), requestsFor(2));
+        for (int x = 0; x < 2; x++) {
+            assertEquals(1, requestsFor(x).size(), "column " + x);
+            Request ordinary = requestsFor(x).get(0);
+            assertTrue(ordinary.timestamp <= 0);
+            assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(ordinary, STAMP));
+        }
+
+        assertEquals(Set.of(), field(VoxyIngestTracker.class, "LOST_ELSEWHERE").get(null));
+
+        // The next one is evicted after the client is back.
+        enter(Level.NETHER);
+        ticks(1);
+        enter(Level.OVERWORLD);
+        ticks(1);
+        forgetRequests();
+        evict();
+        drain();
+        assertEquals(STAMP - 1, nextRequest().timestamp);
+        ticks(40);
+        assertEquals(1, requestsFor(0).size());
+        assertEquals(List.of(), requestsFor(2));
+    }
+
     @Test void leavingTheWorldKeepsNothingAndWithoutASessionNothingIsAsked() throws Throwable {
         for (int x = 0; x < 3; x++) receive(x, STAMP);
         drain();

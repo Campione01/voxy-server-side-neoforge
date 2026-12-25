@@ -5,9 +5,13 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.ArrayList;
+import java.util.Objects;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 
 /** Once-only completion of VSS submissions, keyed by the actual native task. */
 public final class VoxyIngestTracker {
@@ -28,12 +32,15 @@ public final class VoxyIngestTracker {
     private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
     /** Columns that lost an accepted section to Voxy's full queue and have not been delivered again, with the number of the last loss. */
     private static final ConcurrentHashMap<Long, Long> EVICTED = new ConcurrentHashMap<>();
+    /** The same for dimensions the client is not in, until {@link #takeColumnsLostElsewhere}. */
+    private static final Set<LostColumn> LOST_ELSEWHERE = ConcurrentHashMap.newKeySet();
     /** True from a submission to the job its map put hands back: that one was replaced by newer data, later ones were evicted. */
     private static final ThreadLocal<Boolean> REPLACING = new ThreadLocal<>();
     static volatile LongSupplier nanoClock = System::nanoTime;
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
-    private static long authorityGeneration, evictionScope, evictions;
+    private static long authorityGeneration, evictions;
+    private static Scope scope = new Scope();
 
     private VoxyIngestTracker() { }
 
@@ -41,7 +48,8 @@ public final class VoxyIngestTracker {
         private final Object section;
         private final Object engine;
         private final Consumer<Boolean> completion;
-        private final long column, generation, evictionScope;
+        private final long column, generation;
+        private final Scope scope;
         private Object task;
         private boolean bound, done;
 
@@ -51,9 +59,13 @@ public final class VoxyIngestTracker {
             this.column = column;
             this.completion = completion;
             this.generation = VoxyIngestTracker.generation;
-            this.evictionScope = VoxyIngestTracker.evictionScope;
+            this.scope = VoxyIngestTracker.scope;
         }
     }
+
+    /** One stay in a dimension, which is null until the first {@link #enterDimension} of a world. Guarded by LOCK. */
+    private static final class Scope { ResourceKey<Level> dimension; }
+    private record LostColumn(ResourceKey<Level> dimension, long column) { }
 
     private record RawScope(Ticket ticket) { }
     private record Publication(long generation, long nanos) { }
@@ -179,8 +191,10 @@ public final class VoxyIngestTracker {
         synchronized (LOCK) {
             ticket = TASKS.get(task);
             PUBLICATIONS.remove(task);
-            if (!replaced && ticket != null && !ticket.done && ticket.evictionScope == evictionScope)
-                EVICTED.put(ticket.column, ++evictions);
+            if (!replaced && ticket != null && !ticket.done) {
+                if (Objects.equals(ticket.scope.dimension, scope.dimension)) EVICTED.put(ticket.column, ++evictions);
+                else LOST_ELSEWHERE.add(new LostColumn(ticket.scope.dimension, ticket.column));
+            }
         }
         unsettled(ticket);
         complete(ticket, false);
@@ -218,9 +232,28 @@ public final class VoxyIngestTracker {
     /** Nobody wants the column any more, or it is asked for as a missing one. An unknown column does nothing. */
     public static void forgetEvictedColumn(long packed) { EVICTED.remove(packed); }
 
-    /** The client left the dimension. Sections submitted there may still be evicted, but are no longer noted. */
-    public static void forgetEvictedColumns() {
-        synchronized (LOCK) { evictionScope++; EVICTED.clear(); }
+    /**
+     * Tells which dimension the client is in. The columns that lost sections in another one leave the methods above for
+     * {@link #takeColumnsLostElsewhere}, also when an eviction there happens later. The same dimension again does nothing.
+     * Client side, never null.
+     */
+    public static void enterDimension(ResourceKey<Level> dimension) {
+        synchronized (LOCK) {
+            if (scope.dimension == null) scope.dimension = dimension;
+            if (scope.dimension.equals(dimension)) return;
+            for (long column : EVICTED.keySet()) LOST_ELSEWHERE.add(new LostColumn(scope.dimension, column));
+            EVICTED.clear();
+            scope = new Scope();
+            scope.dimension = dimension;
+        }
+    }
+
+    /**
+     * Hands over, once each, the packed positions of columns that lost sections in a dimension the client is not in. Client
+     * side, any thread; the taker is called without a lock.
+     */
+    public static void takeColumnsLostElsewhere(BiConsumer<ResourceKey<Level>, Long> taker) {
+        for (LostColumn lost : LOST_ELSEWHERE) if (LOST_ELSEWHERE.remove(lost)) taker.accept(lost.dimension, lost.column);
     }
 
     private static void unsettled(Ticket ticket) {
@@ -391,7 +424,7 @@ public final class VoxyIngestTracker {
             VoxyRealCoveragePersistence.reset();
         }
         reset();
-        forgetEvictedColumns();
+        synchronized (LOCK) { scope = new Scope(); EVICTED.clear(); LOST_ELSEWHERE.clear(); }
         for (UnfinishedColumn note : UNFINISHED) { UNSETTLED.add(note.column); UNFINISHED.remove(note); }
         long[] columns;
         synchronized (LOCK) {
