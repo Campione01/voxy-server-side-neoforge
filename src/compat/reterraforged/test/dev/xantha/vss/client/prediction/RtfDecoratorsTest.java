@@ -81,7 +81,7 @@ class RtfDecoratorsTest {
 
     @Test void birchForestAndErosionAreTheServers() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "birchForest", false); }
 
-    @Test void firForestAndErosionAreTheServers() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "grove", false); }
+    @Test void firForestAndErosionAreTheServers() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "windsweptForest", false); }
 
     @Test void distantTemplatesOfAChanceForestTakeNoTerrain() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "templates", false); }
 
@@ -93,14 +93,15 @@ class RtfDecoratorsTest {
 
         /** RTF's forest in place of the biome's own trees, as its biome modifiers put it there. */
         private static final Map<ResourceKey<Biome>, String> FORESTS = Map.of(Biomes.BIRCH_FOREST, "birch_trees",
-                Biomes.GROVE, "fir_trees", Biomes.WINDSWEPT_HILLS, "windswept_hills_fir_trees");
+                Biomes.WINDSWEPT_FOREST, "fir_trees",Biomes.WINDSWEPT_HILLS, "windswept_hills_fir_trees");
 
         record World(NoiseBasedChunkGenerator generator, RandomState state, RegistryAccess access, Object context,
                              ClientTerrainSampler sampler, MinecraftServer server) { }
 
         static void birchForest() throws Exception { compare(Biomes.BIRCH_FOREST, "birch forest"); }
 
-        static void grove() throws Exception { compare(Biomes.GROVE, "grove"); }
+        /** The grove has the same firs, but on RTF 0.0.11's own presets its snow is never eroded, and firs do not grow on that. */
+        static void windsweptForest() throws Exception { compare(Biomes.WINDSWEPT_FOREST, "windswept forest"); }
 
         /** The first chunk of a coarse walk whose real ground has both erosion and trees, against its prediction. */
         private static void compare(ResourceKey<Biome> biome, String name) throws Exception {
