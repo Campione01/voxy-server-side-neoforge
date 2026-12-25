@@ -2104,6 +2104,14 @@ public final class LodRequestManager {
      */
     private void refreshEvictedColumns() {
         if (!VoxyIngestTracker.hasEvictedColumns()) return;
+        if (!ModCompat.isVoxyIngestAvailable()) {
+            // Switched off, Voxy refuses every reply. The notes stay for when it is on again, real block changes stay dirty.
+            for (var columns = dirtyColumns.iterator(); columns.hasNext(); ) {
+                long packed = columns.nextLong();
+                if (!hasDirtyTimestamp(packed) && VoxyIngestTracker.lastEviction(packed) != 0L) columns.remove();
+            }
+            return;
+        }
         // Bounded, so the replies alone cannot fill that queue again.
         int room = DIRTY_REFRESH_CONCURRENCY_LIMIT - dirtyColumns.size();
         long now = System.nanoTime();

@@ -11,6 +11,8 @@ import dev.xantha.vss.networking.payloads.BatchChunkRequestC2SPayload;
 import dev.xantha.vss.networking.payloads.SessionConfigS2CPayload;
 import dev.xantha.vss.testutil.MinecraftTestBootstrap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -71,6 +73,7 @@ class EvictedColumnRefreshTest {
         manager.disconnect();
         VoxyIngestTracker.resetWorld();
         VoxyIngestTracker.nanoClock = System::nanoTime;
+        for (String handle : List.of("getVoxyConfig", "getEnabled")) field(VoxyCompat.class, handle).set(null, null);
         network.close();
         field(Minecraft.class, "instance").set(null, previousMinecraft);
         forgetPresence();
@@ -450,6 +453,41 @@ class EvictedColumnRefreshTest {
         assertSettled(STAMP);
         ticks(40);
         assertEquals(1, refreshes().size());
+    }
+
+    /** Column 0 is being asked for and 1 still waits in the queue when the player turns Voxy off. */
+    @Test void nothingIsAskedForWhileVoxyIsSwitchedOffAndEverythingOnceItIsOnAgain() throws Throwable {
+        boolean[] enabled = {true};
+        field(VoxyCompat.class, "getEnabled").set(null, MethodHandles.insertArguments(
+                MethodHandles.arrayElementGetter(boolean[].class), 1, 0).asType(MethodType.methodType(boolean.class, Object.class)));
+        field(VoxyCompat.class, "getVoxyConfig").set(null, MethodHandles.constant(Object.class, enabled));
+        ticks(1);
+        Request first = requestsFor(0).get(0), second = requestsFor(1).get(0);
+        forgetRequests();
+        answer(first, STAMP);
+        evict();
+        drain();
+        Request asked = nextRequest();
+        answer(second, STAMP);
+
+        enabled[0] = false;
+        voxy.shutdown();
+        voxy = VoxyIngestBytecodeTest.fixture();
+        assertEquals(LodRequestManager.ColumnProcessingResult.FAILED, deliver(asked.id, asked.position, STAMP, () -> false));
+        forgetRequests();
+        for (long start = System.nanoTime(); System.nanoTime() - start < 1_500_000_000L; Thread.sleep(5)) ticks(1);
+        assertEquals(List.of(), refreshes());
+
+        enabled[0] = true;
+        Request again = nextRequest();
+        assertEquals(STAMP - 1, again.timestamp);
+        assertEquals(2, refreshes().size());
+        for (int x = 0; x < 2; x++)
+            assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(requestsFor(x).get(0), STAMP));
+        drain();
+        assertSettled(STAMP);
+        ticks(40);
+        assertEquals(2, refreshes().size());
     }
 
     /** A queue can take a job just after it has dropped the others, and never tells what becomes of it. */
