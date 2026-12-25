@@ -59,7 +59,8 @@ final class PredictionTerrainChange {
         }
         return true;
     }
-    private void include(int lo, int hi) { bottom = Math.min(bottom, lo); top = Math.max(top, hi); }
+    /** Adds a range of block heights; hi is exclusive. */
+    void include(int lo, int hi) { bottom = Math.min(bottom, lo); top = Math.max(top, hi); }
     int bottom() { return bottom; }
     int top() { return top; }
 }
