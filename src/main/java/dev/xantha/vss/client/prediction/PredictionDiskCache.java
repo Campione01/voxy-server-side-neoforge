@@ -552,21 +552,45 @@ final class PredictionDiskCache implements AutoCloseable {
         }
         previousView = RejoinView.read(root, fingerprint);
         // Try again what an earlier session or process could not delete.
-        synchronized (shared) { deleteLater(); }
+        synchronized (shared) {
+            deleteLater();
+            if (!shared.deletionsKnown) readDeletionsLater(DELETION_READ_ATTEMPTS);
+        }
     }
 
-    /** Called under the shared monitor. */
+    private static final int DELETION_READ_ATTEMPTS = 30;
+    private static final long DELETION_READ_RETRY_SECONDS = 1;
+
+    /** Another program may hold the journal for a moment, just as a world opens. Without it no record can be used. */
+    private void readDeletionsLater(int attempts) {
+        COMPACTIONS.schedule(() -> {
+            synchronized (shared) { if (closed || shared.owner != this || shared.deletionsKnown) return; }
+            readDeletions();
+            synchronized (shared) {
+                if (closed || shared.owner != this) return;
+                if (shared.deletionsKnown) deleteLater();
+                else if (attempts > 1) readDeletionsLater(attempts - 1);
+            }
+        }, DELETION_READ_RETRY_SECONDS, TimeUnit.SECONDS);
+    }
+
     private void readDeletions() {
-        if (shared.deletionsKnown) return;
-        try {
-            for (Key key : shared.deletions.load()) {
+        synchronized (shared) { if (shared.deletionsKnown) return; }
+        List<Key> keys;
+        try { keys = shared.deletions.load(); }
+        catch (IOException failure) {
+            error(failure);
+            warnStorage("VSS prediction cache cannot tell which of its records are out of date; it stays unused until it can: " + failure);
+            return;
+        }
+        synchronized (shared) {
+            // Another thread may have read, and since then changed, the list.
+            if (shared.deletionsKnown) return;
+            for (Key key : keys) {
                 if (key.kind == SURFACE_COLUMN) shared.surfaceInvalidations.putIfAbsent(surfaceColumn(key), ++shared.revision);
                 else shared.invalidations.putIfAbsent(key, ++shared.revision);
             }
             shared.deletionsKnown = true;
-        } catch (IOException failure) {
-            error(failure);
-            warnStorage("VSS prediction cache cannot tell which of its records are out of date; it stays unused until it can: " + failure);
         }
     }
 
@@ -1818,8 +1842,8 @@ final class PredictionDiskCache implements AutoCloseable {
     private void drainInvalidations() {
         Map<Key, Long> pending;
         Map<Long, Long> surfaces;
+        readDeletions();
         synchronized (shared) {
-            readDeletions();
             pending = new HashMap<>(shared.invalidations);
             surfaces = new HashMap<>(shared.surfaceInvalidations);
         }

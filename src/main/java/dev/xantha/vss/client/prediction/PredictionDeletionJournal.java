@@ -1,5 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
+import dev.xantha.vss.common.VSSLogger;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -34,10 +35,14 @@ final class PredictionDeletionJournal implements AutoCloseable {
     synchronized List<PredictionDiskCache.Key> load() throws IOException {
         List<PredictionDiskCache.Key> newest = List.of();
         long latest = 0;
+        boolean written = false;
         try (var in = FileChannel.open(path, StandardOpenOption.READ)) {
             for (int half = 0; half < 2; half++) {
                 var header = read(in, (long) half * HALF_BYTES, HEADER_BYTES);
-                if (header == null || header.getInt() != MAGIC) continue;
+                // A half that was never stored to is all zero.
+                if (header == null || header.equals(ByteBuffer.allocate(HEADER_BYTES))) continue;
+                written = true;
+                if (header.getInt() != MAGIC) continue;
                 int count = header.getInt();
                 long stored = header.getLong();
                 int checksum = header.getInt();
@@ -51,6 +56,8 @@ final class PredictionDeletionJournal implements AutoCloseable {
                 newest = keys;
             }
         } catch (NoSuchFileException none) { return List.of(); }
+        if (written && latest == 0)
+            VSSLogger.warn("VSS prediction cache lost its list of out-of-date records, because the file is damaged; some old terrain may show: " + path);
         generation = latest;
         empty = newest.isEmpty();
         kept = !empty;

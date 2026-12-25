@@ -2,8 +2,11 @@ package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.sun.nio.file.ExtendedOpenOption;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -13,6 +16,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Records from before an edit stay unreadable when they could not be deleted, also for the next process. */
@@ -101,7 +106,6 @@ class PredictionCacheDeletionTest {
         Path journal = Files.createDirectory(root.resolve(PredictionDeletionJournal.FILE_NAME));
         Path log = Files.createDirectory(root.resolve(PredictionVoxelStorage.FILE_NAME + "-wal"));
         try (var cache = new PredictionDiskCache(root, 77)) {
-            assertEquals(0, axis(cache, 1), "without the journal no record is known to be good");
             edit(cache, 0);
         } finally { PredictionCacheTestFiles.awaitBackgroundClose(); }
         Files.delete(journal);
@@ -110,6 +114,49 @@ class PredictionCacheDeletionTest {
             assertEquals(0, axis(cache, 0));
             assertTrue(save(cache, 0, 16));
             assertEquals(16, axis(cache, 0));
+        }
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS) // Elsewhere no program can keep others from reading.
+    void aJournalThatIsHeldForAMomentDoesNotDisableTheCacheForTheSession() throws Exception {
+        Path log = Files.createDirectory(root.resolve(PredictionVoxelStorage.FILE_NAME + "-wal"));
+        try (var cache = new PredictionDiskCache(root, 77)) { edit(cache, 0); }
+        finally { PredictionCacheTestFiles.awaitBackgroundClose(); }
+        Files.delete(log);
+        Path next = nextProcess();
+        var held = FileChannel.open(next.resolve(PredictionDeletionJournal.FILE_NAME), StandardOpenOption.READ,
+                ExtendedOpenOption.NOSHARE_READ, ExtendedOpenOption.NOSHARE_WRITE);
+        try (held; var cache = new PredictionDiskCache(next, 77)) {
+            cache.flush();
+            assertEquals(0, axis(cache, 0));
+            assertEquals(0, axis(cache, 1), "without the list no record is known to be good");
+            held.close();
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (axis(cache, 1) == 0 && System.nanoTime() < until) Thread.sleep(50);
+            assertEquals(8, axis(cache, 1), "no new edit is needed for that");
+            assertEquals(0, axis(cache, 0), "the list counts once it can be read");
+        }
+    }
+
+    @Test void aDamagedJournalIsReportedAndAnUnusedOneIsNot() throws Exception {
+        Path file = root.resolve(PredictionDeletionJournal.FILE_NAME);
+        try (var logger = org.mockito.Mockito.mockStatic(dev.xantha.vss.common.VSSLogger.class)) {
+            for (int size : new int[]{0, 100, 2 * 1024 * 1024}) {
+                Files.write(file, new byte[size]);
+                try (var journal = new PredictionDeletionJournal(root)) { assertEquals(List.of(), journal.load()); }
+            }
+            logger.verifyNoInteractions();
+            Files.delete(file);
+            try (var journal = new PredictionDeletionJournal(root)) {
+                journal.load();
+                journal.store(List.of(PredictionDiskCache.Key.voxels(1, 2, 0)), true);
+                journal.store(List.of(PredictionDiskCache.Key.voxels(1, 2, 1)), true);
+            }
+            byte[] damaged = Files.readAllBytes(file);
+            for (int half : new int[]{0, damaged.length / 2}) damaged[half + 30] ^= 0x5a;
+            Files.write(file, damaged);
+            try (var journal = new PredictionDeletionJournal(root)) { assertEquals(List.of(), journal.load()); }
+            logger.verify(() -> dev.xantha.vss.common.VSSLogger.warn(org.mockito.ArgumentMatchers.contains("damaged")));
         }
     }
 
