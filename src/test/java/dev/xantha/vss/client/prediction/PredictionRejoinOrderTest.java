@@ -139,6 +139,67 @@ class PredictionRejoinOrderTest {
         }
     }
 
+    @Test void aParentDoesNotWaitForFartherTilesBeforeItsMissingRecordsAreKnown() throws Exception {
+        var far = tile(60, 3, 0);
+        try (var m = new Rejoin(List.of(near, far), Map.of(near, SAVED, far, SAVED))) {
+            assertEquals(near, m.admitted(), "the nearest tile still comes first");
+            var order = (PredictionRejoinOrder) get(m.manager, "rejoin");
+            assertTrue(order.waitingForChildren(tile(0, 0, 3)), "its saved detail is on its way");
+            m.arrived(near);
+            assertEquals(far, m.admitted());
+            assertFalse(order.waitingForChildren(tile(0, 0, 3)), "nothing below it is left to read");
+            assertTrue(order.waitingForChildren(tile(7, 0, 3)));
+        }
+    }
+
+    @Test void aParentFollowsItsOwnDetailAndNotTheWholeList() throws Exception {
+        var parent = tile(0, 0, 2);
+        var far = tile(60, 3, 0);
+        try (var m = new Rejoin(List.of(near, far, parent), Map.of(near, SAVED, far, SAVED, parent, SAVED))) {
+            var order = new ArrayList<PredictionTileKey>();
+            for (int i = 0; i < 3; i++) {
+                order.add(m.admitted());
+                m.arrived(order.getLast());
+            }
+            assertEquals(List.of(near, parent, far), order);
+        }
+    }
+
+    @Test void aSavedSiblingIsReadWithItsNeighboursAndNotBehindTheFarthestHint() throws Exception {
+        var far = tile(60, 3, 0);
+        try (var m = new Rejoin(List.of(near, far), Map.of(near, SAVED, next, SAVED, far, SAVED))) {
+            var order = new ArrayList<PredictionTileKey>();
+            for (int i = 0; i < 3; i++) {
+                order.add(m.admitted());
+                m.arrived(order.getLast());
+            }
+            assertEquals(List.of(near, next, far), order);
+        }
+    }
+
+    @Test void whatWasOnScreenComesFirstWithinARing() throws Exception {
+        var shown = tile(10, 2, 0);
+        try (var m = new Rejoin(List.of(near, shown), Map.of(near, SAVED, next, SAVED, shown, SAVED))) {
+            var order = new ArrayList<PredictionTileKey>();
+            for (int i = 0; i < 3; i++) {
+                order.add(m.admitted());
+                m.arrived(order.getLast());
+            }
+            assertEquals(List.of(near, shown, next), order, "the sibling is nearer but was not on screen");
+        }
+    }
+
+    @Test void aStalledChildHoldsItsParentOnlyForAWhile() {
+        var order = new PredictionRejoinOrder(1, 5, 0);
+        var parent = tile(0, 0, 2);
+        order.plan(List.of(near), VssLodLayout.of(8192, 6, true, false), 0, 0, 8192);
+        order.park(parent);
+        assertEquals(List.of(), order.stalled(1_000_000_000L));
+        assertEquals(List.of(parent), order.stalled(30_000_000_000L));
+        assertEquals(List.of(), order.stalled(30_000_000_000L));
+        assertNull(order.nextFreed(), "its detail is still missing");
+    }
+
     @Test void aHeaderThatIsNotReadYetKeepsItsPlaceAndTheOpeningOpen() throws Exception {
         try (var m = new Rejoin(List.of(near, next), Map.of(near, SAVED, next, SAVED))) {
             var probes = (Map<PredictionDiskCache.Key, Long>) get(m.disk, "pendingProbes");
