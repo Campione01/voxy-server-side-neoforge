@@ -433,8 +433,27 @@ class EvictedColumnRefreshTest {
         askedNormallyOnce();
     }
 
-    /** /voxy reload: the closed queue drops its jobs without telling, and a new one takes its place. */
-    @Test void jobsDroppedWhenVoxyRestartsDoNotStopTheRecovery() throws Throwable {
+    /** /voxy reload: the queue closes with jobs in it, and a new one takes its place. */
+    @Test void onlyTheColumnsStillWaitingWhenVoxyRestartsAreAskedForAgain() throws Throwable {
+        for (int x = 1; x >= 0; x--) receive(x, STAMP);
+        voxy.process(); // 1 gets done.
+        VoxyIngestTracker.nanoClock = () -> System.nanoTime() + 31_000_000_000L;
+        ticks(40);
+        assertEquals(List.of(), refreshes(), "a slow queue loses nothing");
+
+        voxy.shutdown();
+        voxy = VoxyIngestBytecodeTest.fixture();
+        Request again = nextRequest();
+        assertEquals(STAMP - 1, again.timestamp);
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(again, STAMP));
+        drain();
+        assertSettled(STAMP);
+        ticks(40);
+        assertEquals(1, refreshes().size());
+    }
+
+    /** A queue can take a job just after it has dropped the others, and never tells what becomes of it. */
+    @Test void jobsThatVoxyNeverReportsDoNotStopTheRecovery() throws Throwable {
         receive(0, STAMP);
         evict(); // Leaves two sections of Voxy's own in the old queue.
         voxy = VoxyIngestBytecodeTest.fixture();

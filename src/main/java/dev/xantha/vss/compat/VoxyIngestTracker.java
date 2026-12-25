@@ -17,7 +17,7 @@ import net.minecraft.world.level.Level;
 public final class VoxyIngestTracker {
     private static final Object LOCK = new Object();
     private static final IdentityHashMap<Object, Ticket> TASKS = new IdentityHashMap<>();
-    /** When Voxy restarts, it drops the waiting jobs without telling. A job older than this no longer counts as waiting. */
+    /** A job that slips into a closing queue is never done or reported. One older than this no longer counts as waiting. */
     private static final long DROPPED_JOB_AGE_NANOS = 30_000_000_000L;
     private static final IdentityHashMap<Object, Publication> PUBLICATIONS = new IdentityHashMap<>();
     private static final IdentityHashMap<Ticket, Boolean> ACTIVE_TICKETS = new IdentityHashMap<>();
@@ -30,7 +30,7 @@ public final class VoxyIngestTracker {
     /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
     private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
     private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
-    /** Columns that lost an accepted section to Voxy's full queue and have not been delivered again, with the number of the last loss. */
+    /** Columns that lost an accepted section in Voxy's full or closed queue and have not been delivered again, with the number of the last loss. */
     private static final ConcurrentHashMap<Long, Long> EVICTED = new ConcurrentHashMap<>();
     /** The same for dimensions the client is not in, until {@link #takeColumnsLostElsewhere}. */
     private static final Set<LostColumn> LOST_ELSEWHERE = ConcurrentHashMap.newKeySet();
@@ -183,7 +183,7 @@ public final class VoxyIngestTracker {
         if (scope != null) submitted(task, scope.ticket.section);
     }
 
-    /** Replaced/evicted tasks and actual worker tasks share the same exact-once settlement. */
+    /** Replaced/evicted tasks, those of a closed queue and actual worker tasks share the same exact-once settlement. */
     public static void discarded(Object task) {
         boolean replaced = REPLACING.get() == Boolean.TRUE;
         if (replaced) REPLACING.set(Boolean.FALSE);
