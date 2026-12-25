@@ -14,7 +14,9 @@ import dev.xantha.vss.compat.VoxyPredictionBridge;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -62,6 +64,9 @@ class RtfSnowLayersTest {
 
     @Test void distantSnowLeavesTheSlopesThatRtfBares() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "naturalSnow", false); }
 
+    /** The pack's own worlds: a new world whose surface erodes, in which snow stays on steep ground and that ground stays as it is. */
+    @Test void distantSnowStaysOnSteepSlopesWhereRtfLeavesIt() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "steepSnow", false); }
+
     @Test void aWorldWithoutTheOptionIsShownAsBefore() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "off", false); }
 
     static final class Scene {
@@ -69,12 +74,22 @@ class RtfSnowLayersTest {
         private static final int AXIS = 64, GRID = AXIS + 2, SEA = RtfDecoratorsTest.Scene.SEA;
         private static final VoxyPredictionBridge.Mapper MAPPER = (state, biome) -> (long) Block.getId(state) << 27;
 
-        static void layers() throws Exception { compare(world(true, false), world(true, false), 0, 120); }
+        /** A column is steep where the next one stands this many blocks higher or lower. */
+        private static final int STEEP_BLOCKS = 2;
 
-        static void naturalSnow() throws Exception { compare(world(true, true), world(true, true), 16, 40); }
+        static void layers() throws Exception { compare(world(true, false, false), world(true, false, false), 0, 0, 120); }
+
+        static void naturalSnow() throws Exception { compare(world(true, true, true), world(true, true, true), 16, 0, 40); }
+
+        static void steepSnow() throws Exception {
+            var built = compare(world(true, true, false), world(true, true, false), 0, 40, 40);
+            var grounds = new TreeSet<String>();
+            for (var shown : built.values()) grounds.add(shown.ground);
+            assertEquals(Set.of(Blocks.GRASS_BLOCK.defaultBlockState().toString()), grounds, "the ground is the one of the surface rules");
+        }
 
         static void off() throws Exception {
-            var world = world(false, false);
+            var world = world(false, false, false);
             assertNull(world.sampler().snowDepth());
             var at = new ChunkPos(-4 * 170 + 1, 4 * 5 + 2);
             var samples = samples(new PredictionSurfaceTerrainSampler(world.sampler()), (at.x >> 2) * AXIS, (at.z >> 2) * AXIS, GRID, 1);
@@ -82,12 +97,12 @@ class RtfSnowLayersTest {
         }
 
         /** Snowy land with RTF's firs. The pack's values: 8 layers, waves of 3, 40 blocks wide, up to 50 degrees. */
-        private static World world(boolean layers, boolean naturalSnow) throws Exception {
+        private static World world(boolean layers, boolean newWorld, boolean naturalSnow) throws Exception {
             var world = RtfDecoratorsTest.Scene.open(Biomes.SNOWY_PLAINS, (biome, rtf) -> Stream.of(rtf.apply("fir_trees"),
                     Holder.direct(new PlacedFeature(Holder.direct(new ConfiguredFeature<>(Feature.FREEZE_TOP_LAYER, NoneFeatureConfiguration.INSTANCE)), List.of()))));
             var presetOf = world.context().getClass().getField("preset");
             Object preset = presetOf.get(world.context());
-            if (naturalSnow) preset = preset.getClass().getMethod("forNewWorld").invoke(preset);
+            if (newWorld) preset = preset.getClass().getMethod("forNewWorld").invoke(preset);
             Object miscellaneous = preset.getClass().getMethod("miscellaneous").invoke(preset);
             miscellaneous.getClass().getField("naturalSnowDecorator").setBoolean(miscellaneous, naturalSnow);
             miscellaneous.getClass().getField("smoothLayerDecorator").setBoolean(miscellaneous, false);
@@ -97,12 +112,24 @@ class RtfSnowLayersTest {
             return world;
         }
 
+        private static int steep(World world, ChunkPos at) {
+            int steep = 0;
+            for (int column = 0; column < 256; column++) {
+                int x = at.getBlockX(column & 15), z = at.getBlockZ(column >> 4), y = world.sampler().surfaceY(x, z);
+                if (Math.abs(world.sampler().surfaceY(x + 1, z) - y) >= STEEP_BLOCKS || Math.abs(world.sampler().surfaceY(x, z + 1) - y) >= STEEP_BLOCKS) steep++;
+            }
+            return steep;
+        }
+
         /**
          * The first chunk of a coarse walk with trees, enough deep snow and enough slopes that lost theirs, away from the edge of its tile.
          *
          * @param distant the same world, in which no terrain tile is ever computed
+         * @param leastBared how many columns have to lose their snow, or 0 where none may
+         * @param leastSteep how many columns have to stand on steep ground
+         * @return the columns of that chunk as RTF's surface step leaves them, before trees turn some of their ground to dirt
          */
-        private static void compare(World world, World distant, int leastBared, int leastDeep) throws Exception {
+        private static Map<Integer, Shown> compare(World world, World distant, int leastBared, int leastSteep, int leastDeep) throws Exception {
             var raise = Class.forName(RTF + "world.worldgen.feature.SnowLayers").getMethod("raise", WorldGenLevel.class, ChunkAccess.class);
             var walked = new TreeMap<String, String>();
             for (int i = 0; i < 160; i++) {
@@ -113,8 +140,9 @@ class RtfSnowLayersTest {
                     low = Math.min(low, y);
                     high = Math.max(high, y);
                 }
-                if (low <= SEA + 1 || high - low < (leastBared > 0 ? 14 : 5)) continue;
+                if (low <= SEA + 1 || high - low < (leastBared + leastSteep > 0 ? 14 : 5) || leastSteep > 0 && steep(world, at) < leastSteep) continue;
                 var region = Region.generate(world, at);
+                var built = shown(at, (x, y, z) -> region.center().getBlockState(new BlockPos(x, y, z)), world);
                 world.generator().applyBiomeDecoration(region, region.center(), region.structures);
                 var frozen = shown(at, (x, y, z) -> region.center().getBlockState(new BlockPos(x, y, z)), world);
                 raise.invoke(null, region, region.center());
@@ -127,13 +155,14 @@ class RtfSnowLayersTest {
                     if (layers == 0 && frozen.get(entry.getKey()).layers == 1) bared++;
                 }
                 walked.put(at.toString(), deep + " deep, " + bared + " bared, " + bare + " bare");
+                if (leastBared == 0) assertEquals(0, bared, "RTF takes no snow away in this world, chunk " + at);
                 if (deep < leastDeep || bared < leastBared || bare - bared < 4) continue;
                 assertEquals(real, predicted(world, at), "chunk " + at + ": " + walked.get(at.toString()));
                 for (int step = 1; step <= 8; step *= 2) slides(world, distant, at, step, frozen, real);
-                System.out.println("RTF snow " + at + ": " + walked.get(at.toString()) + ", layers " + spread(real));
-                return;
+                System.out.println("RTF snow " + at + ": " + walked.get(at.toString()) + ", " + steep(world, at) + " steep, layers " + spread(real));
+                return built;
             }
-            fail("no such chunk, but " + walked);
+            return fail("no such chunk, but " + walked);
         }
 
         /** Every sample of the chunk on a grid of this step knows whether RTF took its snow. A preview may err; how often is printed. */
