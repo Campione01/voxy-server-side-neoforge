@@ -376,6 +376,10 @@ class PredictionProvisionalTerrainTest {
         assertNull(build(wantFine()));
         assertFalse(look(second).due(System.nanoTime()), "a finer tile is waiting for its own input");
         assertFalse(look(first).due(System.nanoTime()));
+        set(get(manager, "provisionalTerrain"), "waitingNanos", System.nanoTime() + 60 * SECOND);
+        long next = (long) get(look(second), "nextNanos");
+        assertFalse(look(second).due(next + 29 * SECOND), "finer tiles go first for half a minute");
+        assertTrue(look(second).due(next + 30 * SECOND), "a landmass that takes minutes holds up the horizon");
 
         world.waits = (x, z) -> null;
         set(get(manager, "provisionalTerrain"), "waitingNanos", System.nanoTime() - 15 * SECOND);
