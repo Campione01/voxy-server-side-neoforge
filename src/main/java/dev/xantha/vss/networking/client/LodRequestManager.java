@@ -687,13 +687,14 @@ public final class LodRequestManager {
         if (version <= 0 || version < dirtyColumnTimestamps.get(packed)) return false;
         long currentVersion = columnTimestamps.get(packed);
         if (currentVersion > version) return true;
-        if (currentVersion == version) return sameVersionReplay.getAsBoolean();
+        long eviction = VoxyIngestTracker.lastEviction(packed);
+        if (currentVersion == version && eviction == 0L) return sameVersionReplay.getAsBoolean();
         if (filteredSession) presenceReporter.removeKnownColumn(dimension, packed);
-        VoxyIngestTracker.forgetEvictedColumn(packed); // Sections of this delivery may be evicted in turn.
         if (!processor.getAsBoolean()) return false;
         cancelTracked(packed);
         suppressedResponses.remove(packed);
         acceptColumn(dimension, packed, version, sections);
+        VoxyIngestTracker.forgetEvictedColumn(packed, eviction);
         return true;
     }
 
@@ -724,12 +725,12 @@ public final class LodRequestManager {
             return ColumnProcessingResult.STALE;
         }
 
+        long eviction = VoxyIngestTracker.lastEviction(packed);
         boolean processed;
         try {
             // A scoped CLEAR/UPDATE can invalidate a previous full-column claim
             // in the same Voxy database, even if only part of ingestion succeeds.
             if (filteredSession) presenceReporter.removeKnownColumn(dimension, packed);
-            VoxyIngestTracker.forgetEvictedColumn(packed); // Sections of this delivery may be evicted in turn.
             processed = processor.getAsBoolean();
         } catch (RuntimeException e) {
             failTrackedRequest(requestId, packed);
@@ -749,6 +750,7 @@ public final class LodRequestManager {
             return ColumnProcessingResult.STALE;
         }
         acceptColumn(dimension, packed, columnTimestamp, replacementSectionYs);
+        VoxyIngestTracker.forgetEvictedColumn(packed, eviction);
         if (lastPlayerChunkX != Integer.MIN_VALUE && chebyshevDistance(packed, lastPlayerChunkX, lastPlayerChunkZ)
                 <= VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS) {
             nearApplied++;
@@ -1966,7 +1968,9 @@ public final class LodRequestManager {
     private boolean isColumnVersionAllowed(long packed, long columnTimestamp, boolean strictUpdate) {
         long requiredTimestamp = dirtyColumnTimestamps.get(packed);
         long currentTimestamp = columnTimestamps.get(packed);
-        return isColumnVersionAllowed(currentTimestamp, requiredTimestamp, columnTimestamp, strictUpdate);
+        // The version the client has fills in the sections that Voxy dropped of it.
+        boolean onlyNewer = strictUpdate && VoxyIngestTracker.lastEviction(packed) == 0L;
+        return isColumnVersionAllowed(currentTimestamp, requiredTimestamp, columnTimestamp, onlyNewer);
     }
 
     static boolean isColumnVersionAllowed(
@@ -2075,6 +2079,8 @@ public final class LodRequestManager {
             dev.xantha.vss.compat.StrictLodVisibility.invalidate();
         }
         columnTimestamps.remove(packed);
+        // Without a block change it was only dirty for the sections it lost, and now all of it is missing.
+        if (!hasDirtyTimestamp(packed)) dirtyColumns.remove(packed);
         if (lastDimension != null) {
             presenceReporter.removeKnownColumn(lastDimension, packed);
         }
@@ -2091,7 +2097,8 @@ public final class LodRequestManager {
 
     /**
      * Asks again for received columns that lost a section to Voxy's full ingest queue. They stay known, so the reply
-     * replaces the whole column like a block change does.
+     * replaces the whole column like a block change does. The tracker keeps the note until a delivery succeeds, so after
+     * a reply without the column it is asked for again when evictionBackoff allows.
      */
     private void refreshEvictedColumns() {
         if (!VoxyIngestTracker.hasEvictedColumns()) return;
@@ -2099,24 +2106,24 @@ public final class LodRequestManager {
         int room = DIRTY_REFRESH_CONCURRENCY_LIMIT - dirtyColumns.size();
         long now = System.nanoTime();
         for (long packed : VoxyIngestTracker.evictedColumnsOnceIdle()) {
-            // A new delivery is on its way and forgets the eviction when it arrives.
+            // Already asked for.
             if (requestTracker.contains(packed) || dirtyColumns.contains(packed)) continue;
-            long timestamp = columnTimestamps.get(packed);
             if (PositionUtil.isOutOfRange(packed, lastPlayerChunkX, lastPlayerChunkZ,
                     getEffectiveLodDistance() + VSSConstants.LOD_DISTANCE_BUFFER)) {
                 columnTimestamps.remove(packed);
-            } else if (timestamp > 0L) {
+            }
+            if (hasKnownColumn(packed)) {
                 if (room <= 0 || evictionBackoff.isCoolingDown(packed, now)) continue;
                 room--;
                 evictionBackoff.markBackoff(packed, false, false);
-                columnTimestamps.put(packed, timestamp - 1L); // The server only sends what is newer than ours.
                 dirtyColumns.add(packed);
                 deferColumn(packed, true);
                 requestScanPending = true;
+            } else {
+                VoxyIngestTracker.forgetEvictedColumn(packed);
             }
             // Without a presence entry the ordinary scan asks for a column that is out of range now or already missing.
             presenceReporter.removeKnownColumn(lastDimension, packed);
-            VoxyIngestTracker.forgetEvictedColumn(packed);
         }
     }
 
@@ -2237,10 +2244,10 @@ public final class LodRequestManager {
     long requestTimestampFor(long packed) {
         if (filteredSession) return 0L;
         long timestamp = columnTimestamps.get(packed);
-        if (!dirtyColumns.contains(packed) || timestamp > 0L) {
-            return timestamp;
-        }
+        if (!dirtyColumns.contains(packed)) return timestamp;
         long dirtyTimestamp = dirtyColumnTimestamps.get(packed);
+        // Without a change the column lost sections here, and the server only sends what is newer than the client's.
+        if (timestamp > 0L) return dirtyTimestamp > 0L ? timestamp : timestamp - 1L;
         return dirtyTimestamp > 1L ? dirtyTimestamp - 1L : 1L;
     }
 

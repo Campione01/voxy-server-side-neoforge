@@ -6,13 +6,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.ArrayList;
 
 /** Once-only completion of VSS submissions, keyed by the actual native task. */
 public final class VoxyIngestTracker {
     private static final Object LOCK = new Object();
     private static final IdentityHashMap<Object, Ticket> TASKS = new IdentityHashMap<>();
-    private static final IdentityHashMap<Object, Long> PUBLICATIONS = new IdentityHashMap<>();
+    /** When Voxy restarts, it drops the waiting jobs without telling. A job older than this no longer counts as waiting. */
+    private static final long DROPPED_JOB_AGE_NANOS = 30_000_000_000L;
+    private static final IdentityHashMap<Object, Publication> PUBLICATIONS = new IdentityHashMap<>();
     private static final IdentityHashMap<Ticket, Boolean> ACTIVE_TICKETS = new IdentityHashMap<>();
     private static final IdentityHashMap<Object, Integer> SECTIONS = new IdentityHashMap<>();
     private static final ConcurrentHashMap<Long, Integer> COLUMNS = new ConcurrentHashMap<>();
@@ -23,13 +26,14 @@ public final class VoxyIngestTracker {
     /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
     private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
     private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
-    /** Columns that lost an accepted section to Voxy's full queue and have not been asked for again. */
-    private static final Set<Long> EVICTED = ConcurrentHashMap.newKeySet();
+    /** Columns that lost an accepted section to Voxy's full queue and have not been delivered again, with the number of the last loss. */
+    private static final ConcurrentHashMap<Long, Long> EVICTED = new ConcurrentHashMap<>();
     /** True from a submission to the job its map put hands back: that one was replaced by newer data, later ones were evicted. */
     private static final ThreadLocal<Boolean> REPLACING = new ThreadLocal<>();
+    static volatile LongSupplier nanoClock = System::nanoTime;
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
-    private static long authorityGeneration, evictionScope;
+    private static long authorityGeneration, evictionScope, evictions;
 
     private VoxyIngestTracker() { }
 
@@ -52,6 +56,7 @@ public final class VoxyIngestTracker {
     }
 
     private record RawScope(Ticket ticket) { }
+    private record Publication(long generation, long nanos) { }
 
     private static final class WorkerScope {
         final WorkerScope previous;
@@ -174,13 +179,14 @@ public final class VoxyIngestTracker {
         synchronized (LOCK) {
             ticket = TASKS.get(task);
             PUBLICATIONS.remove(task);
-            if (!replaced && ticket != null && !ticket.done && ticket.evictionScope == evictionScope) EVICTED.add(ticket.column);
+            if (!replaced && ticket != null && !ticket.done && ticket.evictionScope == evictionScope)
+                EVICTED.put(ticket.column, ++evictions);
         }
         unsettled(ticket);
         complete(ticket, false);
     }
 
-    /** Whether any column waits to be asked for again. Takes no lock, so a client tick may ask every time. */
+    /** Whether any column still lacks evicted sections. Takes no lock, so a client tick may ask every time. */
     public static boolean hasEvictedColumns() { return !EVICTED.isEmpty(); }
 
     /**
@@ -189,11 +195,27 @@ public final class VoxyIngestTracker {
      */
     public static long[] evictedColumnsOnceIdle() {
         synchronized (LOCK) {
-            return PUBLICATIONS.isEmpty() ? EVICTED.stream().mapToLong(Long::longValue).toArray() : new long[0];
+            long now = nanoClock.getAsLong();
+            for (Publication job : PUBLICATIONS.values()) if (now - job.nanos < DROPPED_JOB_AGE_NANOS) return new long[0];
+            return EVICTED.keySet().stream().mapToLong(Long::longValue).toArray();
         }
     }
 
-    /** The column is about to be delivered again, or has been asked for. An unknown column does nothing. */
+    /**
+     * Names the last eviction of this column for {@link #forgetEvictedColumn(long, long)}, or zero if it lacks nothing. Any
+     * thread, no lock.
+     */
+    public static long lastEviction(long packed) { return EVICTED.getOrDefault(packed, 0L); }
+
+    /**
+     * The column has been delivered again.
+     *
+     * @param before {@link #lastEviction} from before that delivery reached Voxy. A later eviction took sections of the
+     *               delivery itself and stays noted.
+     */
+    public static void forgetEvictedColumn(long packed, long before) { EVICTED.remove(packed, before); }
+
+    /** Nobody wants the column any more, or it is asked for as a missing one. An unknown column does nothing. */
     public static void forgetEvictedColumn(long packed) { EVICTED.remove(packed); }
 
     /** The client left the dimension. Sections submitted there may still be evicted, but are no longer noted. */
@@ -243,7 +265,9 @@ public final class VoxyIngestTracker {
 
     /** Native local and VSS submissions share the same world-session lifetime. */
     public static void published(Object task) {
-        if (task != null) synchronized (LOCK) { PUBLICATIONS.put(task, authorityGeneration); }
+        if (task != null) synchronized (LOCK) {
+            PUBLICATIONS.put(task, new Publication(authorityGeneration, nanoClock.getAsLong()));
+        }
     }
 
     public static Object enterWorker() {
@@ -256,7 +280,9 @@ public final class VoxyIngestTracker {
         WorkerScope scope = WORKER.get();
         if (scope != null) {
             scope.task = task;
-            synchronized (LOCK) { scope.generation = PUBLICATIONS.getOrDefault(task, -1L); }
+            Publication job;
+            synchronized (LOCK) { job = PUBLICATIONS.get(task); }
+            scope.generation = job == null ? -1L : job.generation;
         }
     }
 

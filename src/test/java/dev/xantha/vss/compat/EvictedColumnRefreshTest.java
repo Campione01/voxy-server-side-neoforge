@@ -10,6 +10,7 @@ import dev.xantha.vss.networking.client.LodRequestManager;
 import dev.xantha.vss.networking.payloads.BatchChunkRequestC2SPayload;
 import dev.xantha.vss.networking.payloads.SessionConfigS2CPayload;
 import dev.xantha.vss.testutil.MinecraftTestBootstrap;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +18,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -33,6 +36,7 @@ class EvictedColumnRefreshTest {
     @TempDir Path game;
     private final Minecraft minecraft = mock(Minecraft.class);
     private final List<Request> sent = new ArrayList<>();
+    private int looked;
     private MockedStatic<VSSNetworking> network;
     private Object previousMinecraft;
     private VoxyIngestBytecodeTest.Probe voxy;
@@ -66,6 +70,7 @@ class EvictedColumnRefreshTest {
     @AfterEach void leave() throws Exception {
         manager.disconnect();
         VoxyIngestTracker.resetWorld();
+        VoxyIngestTracker.nanoClock = System::nanoTime;
         network.close();
         field(Minecraft.class, "instance").set(null, previousMinecraft);
         forgetPresence();
@@ -226,6 +231,267 @@ class EvictedColumnRefreshTest {
         for (int x = 0; x < 3; x++) assertEquals(List.of(), requestsFor(x));
     }
 
+    /** The server may be unable to read the column now, or too busy. None of these replies fills the hole. */
+    @Test void aColumnIsAskedForAgainAfterEveryReplyWithoutItAndNotOnceItIsWhole() throws Throwable {
+        Request again = askedAfterEviction();
+        List<IntConsumer> repliesWithoutTheColumn = List.of(manager::onColumnNotGenerated, manager::onRateLimited,
+                manager::onBackpressured, manager::onColumnUpToDate, manager::onColumnNotGenerated);
+        for (IntConsumer reply : repliesWithoutTheColumn) {
+            reply.accept(again.id);
+            again = nextRequest();
+            assertEquals(STAMP, version(), "the version that was received stays known");
+            assertTrue(again.timestamp > 0 && again.timestamp < STAMP);
+            assertFalse(again.generation || again.probe);
+        }
+
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(again, STAMP));
+        drain();
+        assertSettled(STAMP);
+        int asked = requestsFor(0).size();
+        ticks(40);
+        assertEquals(asked, requestsFor(0).size());
+    }
+
+    @Test void columnsTheServerCannotReadDoNotKeepTheOthersWaiting() throws Throwable {
+        for (int x = -40; x < 40; x++) {
+            receive(x, STAMP);
+            evict();
+            drain();
+        }
+        ticks(40);
+        var first = refreshes();
+        assertEquals(64, first.size());
+        for (Request request : first) manager.onColumnNotGenerated(request.id);
+        ticks(40);
+        assertEquals(80, refreshes().stream().map(Request::position).distinct().count());
+    }
+
+    @Test void aDeliveryThatFailsLeavesTheHoleNoted() throws Throwable {
+        receive(0, STAMP);
+        evict();
+        long column = PositionUtil.packPosition(0, 0);
+        assertEquals(LodRequestManager.ColumnProcessingResult.FAILED, deliver(-1, column, STAMP + 1, () -> false));
+        assertThrows(IllegalStateException.class,
+                () -> deliver(-1, column, STAMP + 1, () -> { throw new IllegalStateException("consumer"); }));
+        assertFalse(pregen(STAMP + 1, () -> false));
+        assertEquals(STAMP, version());
+        drain();
+        assertEquals(LodRequestManager.ColumnProcessingResult.FAILED,
+                deliver(nextRequest().id, column, STAMP, () -> false));
+        manager.onColumnNotGenerated(nextRequest().id);
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(nextRequest(), STAMP));
+        drain();
+        assertSettled(STAMP);
+    }
+
+    @Test void aReplacementThatLosesSectionsWhileItArrivesIsAskedForAgain() throws Throwable {
+        Request again = askedAfterEviction();
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, deliver(again.id, again.position, STAMP, () -> {
+            assertTrue(voxy.offer(new Object(), 0));
+            evict();
+            return true;
+        }));
+        drain();
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(nextRequest(), STAMP));
+        drain();
+        assertSettled(STAMP);
+    }
+
+    /** From local pregeneration, or a reply that comes after its request was given up. */
+    @Test void theVersionTheClientHasFillsTheHoleOnce() throws Throwable {
+        int[] ingested = {0};
+        Ingest ingest = () -> { ingested[0]++; return voxy.offer(new Object(), 0); };
+        long column = PositionUtil.packPosition(0, 0);
+        receive(0, STAMP);
+        evict();
+        drain(); // In the full queue it would be evicted itself.
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, deliver(-1, column, STAMP, ingest));
+        assertEquals(LodRequestManager.ColumnProcessingResult.STALE, deliver(-1, column, STAMP, ingest));
+        drain();
+        assertSettled(STAMP);
+
+        startAgain(64);
+        receive(0, STAMP);
+        evict();
+        drain();
+        assertTrue(pregen(STAMP, ingest));
+        assertTrue(pregen(STAMP, ingest));
+        drain();
+        assertSettled(STAMP);
+        assertEquals(2, ingested[0]);
+        ticks(40);
+        assertEquals(List.of(), requestsFor(0));
+    }
+
+    @Test void aBlockChangeInBetweenIsFetchedAndNeverReplacedByTheOlderVersion() throws Throwable {
+        manager.onColumnNotGenerated(askedAfterEviction().id);
+        long[] column = {PositionUtil.packPosition(0, 0)};
+        long changed = STAMP + 5;
+        assertEquals(0, manager.onDirtyColumns(column, new long[] {STAMP}).length, "the client has this version");
+        assertEquals(1, manager.onDirtyColumns(column, new long[] {changed}).length);
+        Request change = nextRequest();
+        assertEquals(STAMP, change.timestamp);
+        assertEquals(LodRequestManager.ColumnProcessingResult.STALE, answer(change, STAMP));
+        assertEquals(STAMP, version());
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(nextRequest(), changed));
+
+        evict();
+        assertTrue(VoxyIngestTracker.hasEvictedColumns());
+        Ingest older = () -> fail("an older version reached Voxy");
+        assertEquals(LodRequestManager.ColumnProcessingResult.STALE, deliver(-1, column[0], STAMP, older));
+        assertTrue(pregen(STAMP, older));
+        drain();
+        Request again = nextRequest();
+        assertEquals(changed - 1, again.timestamp);
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(again, changed));
+        drain();
+        assertSettled(changed);
+    }
+
+    @Test void walkingAwayForgetsTheColumnAndComingBackAsksForItNormally() throws Throwable {
+        manager.onColumnNotGenerated(askedAfterEviction().id);
+        assertTrue(VoxyIngestTracker.hasEvictedColumns());
+        walk(0, 120);
+        assertSettled(-1L);
+        Object backoff = field(LodRequestManager.class, "evictionBackoff").get(manager);
+        assertEquals(Map.of(), field(backoff.getClass(), "retryAttempts").get(backoff));
+
+        forgetRequests();
+        walk(120, 0);
+        Request ordinary = nextRequest();
+        assertTrue(ordinary.timestamp <= 0);
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(ordinary, STAMP));
+        drain();
+        assertSettled(STAMP);
+    }
+
+    /** Voxy lost every section, which the presence check finds while the column is being asked for. */
+    @Test void aColumnVoxyHasNothingOfIsAskedForAsMissingAndLeavesNoRecord() throws Throwable {
+        manager.onBackpressured(askedAfterEviction().id);
+        var reconcile = LodRequestManager.class.getDeclaredMethod("reconcileMissingColumn", long.class);
+        reconcile.setAccessible(true);
+        assertEquals(true, reconcile.invoke(manager, PositionUtil.packPosition(0, 0)));
+        assertTrue(nextRequest().timestamp <= 0);
+        walk(0, 120);
+        assertSettled(-1L);
+
+        forgetRequests();
+        walk(120, 0);
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(nextRequest(), STAMP));
+        drain();
+        assertSettled(STAMP);
+    }
+
+    @Test void aTeleportAndAResyncAskForTheColumnLikeAnyOther() throws Throwable {
+        manager.onColumnNotGenerated(askedAfterEviction().id);
+        moveTo(1_000);
+        ticks(1);
+        assertSettled(-1L);
+        moveTo(0);
+        askedNormallyOnce();
+
+        startAgain(64);
+        forgetRequests();
+        askedAfterEviction();
+        manager.forceResync();
+        askedNormallyOnce();
+    }
+
+    /** /voxy reload: the closed queue drops its jobs without telling, and a new one takes its place. */
+    @Test void jobsDroppedWhenVoxyRestartsDoNotStopTheRecovery() throws Throwable {
+        receive(0, STAMP);
+        evict(); // Leaves two sections of Voxy's own in the old queue.
+        voxy = VoxyIngestBytecodeTest.fixture();
+        ticks(20);
+        assertEquals(List.of(), requestsFor(0));
+
+        VoxyIngestTracker.nanoClock = () -> System.nanoTime() + 31_000_000_000L;
+        voxy.offerNative(new Object(), 100);
+        ticks(20);
+        assertEquals(List.of(), requestsFor(0), "the new queue has work");
+        drain();
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(nextRequest(), STAMP));
+        drain();
+        assertSettled(STAMP);
+    }
+
+    private void askedNormallyOnce() throws Throwable {
+        forgetRequests();
+        Request ordinary = nextRequest();
+        assertTrue(ordinary.timestamp <= 0);
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(ordinary, STAMP));
+        drain();
+        assertSettled(STAMP);
+        ticks(40);
+        assertEquals(1, requestsFor(0).size());
+    }
+
+    /** The first request for column 0 after Voxy dropped its section. */
+    private Request askedAfterEviction() throws Throwable {
+        receive(0, STAMP);
+        evict();
+        drain();
+        return nextRequest();
+    }
+
+    /** Ticks until column 0 is asked for once more. */
+    private Request nextRequest() throws Exception {
+        long start = System.nanoTime();
+        while (true) {
+            while (looked < sent.size()) {
+                Request request = sent.get(looked++);
+                if (request.position == PositionUtil.packPosition(0, 0)) return request;
+            }
+            assertTrue(System.nanoTime() - start < 10_000_000_000L, "never asked for");
+            ticks(1);
+            Thread.sleep(5);
+        }
+    }
+
+    private void forgetRequests() {
+        sent.clear();
+        looked = 0;
+    }
+
+    /** Column 0 has this version and nothing is left that would ask for it. */
+    private void assertSettled(long version) throws Exception {
+        assertEquals(version, version());
+        assertFalse(VoxyIngestTracker.hasEvictedColumns());
+        for (String records : List.of("dirtyColumns", "dirtyColumnTimestamps", "deferredColumns", "requestTracker"))
+            assertFalse(holdsColumn(records), records);
+    }
+
+    private long version() throws Exception {
+        return ((Long2LongOpenHashMap) field(LodRequestManager.class, "columnTimestamps").get(manager))
+                .get(PositionUtil.packPosition(0, 0));
+    }
+
+    private boolean holdsColumn(String records) throws Exception {
+        Object owner = field(LodRequestManager.class, records).get(manager);
+        var contains = owner.getClass().getDeclaredMethod(owner instanceof Long2LongOpenHashMap ? "containsKey" : "contains", long.class);
+        contains.setAccessible(true);
+        return (boolean) contains.invoke(owner, PositionUtil.packPosition(0, 0));
+    }
+
+    /** Column 0 from local pregeneration. */
+    private boolean pregen(long timestamp, Ingest ingest) throws Exception {
+        var process = LodRequestManager.class.getDeclaredMethod("processLocalPregenColumn", ResourceKey.class, int.class,
+                int.class, long.class, int[].class, BooleanSupplier.class);
+        process.setAccessible(true);
+        return (boolean) process.invoke(manager, minecraft.level.dimension(), 0, 0, timestamp, SECTIONS, unchecked(ingest));
+    }
+
+    private void moveTo(int x) { when(minecraft.player.getBlockX()).thenReturn(x * 16); }
+
+    /** In steps too short to count as a teleport. */
+    private void walk(int from, int to) {
+        for (int x = from; x != to; ) {
+            x += Integer.signum(to - from) * 20;
+            moveTo(x);
+            ticks(1);
+        }
+    }
+
     private void startAgain(int distance) throws Exception {
         manager.disconnect();
         VoxyIngestTracker.resetWorld();
@@ -259,10 +525,15 @@ class EvictedColumnRefreshTest {
 
     private LodRequestManager.ColumnProcessingResult deliver(int id, long position, long timestamp, Ingest ingest) {
         return manager.processColumnIfCurrent(id, minecraft.level.dimension(), PositionUtil.unpackX(position),
-                PositionUtil.unpackZ(position), timestamp, SECTIONS, () -> {
-                    try { return ingest.run(); }
-                    catch (Throwable failure) { throw new AssertionError(failure); }
-                });
+                PositionUtil.unpackZ(position), timestamp, SECTIONS, unchecked(ingest));
+    }
+
+    private static BooleanSupplier unchecked(Ingest ingest) {
+        return () -> {
+            try { return ingest.run(); }
+            catch (RuntimeException failure) { throw failure; }
+            catch (Throwable failure) { throw new AssertionError(failure); }
+        };
     }
 
     /** Two sections of Voxy's own push the only waiting one out. */
