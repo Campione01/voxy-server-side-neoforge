@@ -542,12 +542,14 @@ public final class LodRequestManager {
         boolean dimensionChanged = lastDimension != null && !lastDimension.equals(level.dimension());
         if (dimensionChanged) {
             resetRequestState();
-            VoxyIngestTracker.forgetEvictedColumns();
         }
         if (lastDimension == null || dimensionChanged) {
             cacheOnlyReload.enter(level.dimension().location().toString());
         }
         lastDimension = level.dimension();
+        VoxyIngestTracker.enterDimension(lastDimension);
+        // Without a presence entry the ordinary scan asks for them when the client comes back.
+        VoxyIngestTracker.takeColumnsLostElsewhere(presenceReporter::removeKnownColumn);
         int playerBlockX = player.getBlockX();
         int playerBlockZ = player.getBlockZ();
         int playerCx = playerBlockX >> 4;

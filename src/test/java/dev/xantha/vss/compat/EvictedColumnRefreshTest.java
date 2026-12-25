@@ -218,6 +218,42 @@ class EvictedColumnRefreshTest {
         for (int x = 0; x < 3; x++) assertEquals(List.of(), requestsFor(x));
     }
 
+    @Test void whatADimensionLostIsAskedForAfterComingBackAndNothingElse() throws Throwable {
+        for (int x = 0; x < 3; x++) receive(x, STAMP); // Evicts 0 before the change.
+        voxy.process(); // Removes the entry that 0 left in the queue.
+        ticks(1);
+        enter(Level.NETHER);
+        ticks(1);
+        voxy.offerNative(new Object(), 50); // Evicts 1 after it. 2 gets done.
+        drain();
+        ticks(1);
+        forgetRequests();
+        enter(Level.OVERWORLD);
+        ticks(40);
+        assertEquals(List.of(), requestsFor(2));
+        for (int x = 0; x < 2; x++) {
+            assertEquals(1, requestsFor(x).size(), "column " + x);
+            Request ordinary = requestsFor(x).get(0);
+            assertTrue(ordinary.timestamp <= 0);
+            assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(ordinary, STAMP));
+        }
+
+        assertEquals(Set.of(), field(VoxyIngestTracker.class, "LOST_ELSEWHERE").get(null));
+
+        // The next one is evicted after the client is back.
+        enter(Level.NETHER);
+        ticks(1);
+        enter(Level.OVERWORLD);
+        ticks(1);
+        forgetRequests();
+        evict();
+        drain();
+        assertEquals(STAMP - 1, nextRequest().timestamp);
+        ticks(40);
+        assertEquals(1, requestsFor(0).size());
+        assertEquals(List.of(), requestsFor(2));
+    }
+
     @Test void leavingTheWorldKeepsNothingAndWithoutASessionNothingIsAsked() throws Throwable {
         for (int x = 0; x < 3; x++) receive(x, STAMP);
         drain();
@@ -397,8 +433,27 @@ class EvictedColumnRefreshTest {
         askedNormallyOnce();
     }
 
-    /** /voxy reload: the closed queue drops its jobs without telling, and a new one takes its place. */
-    @Test void jobsDroppedWhenVoxyRestartsDoNotStopTheRecovery() throws Throwable {
+    /** /voxy reload: the queue closes with jobs in it, and a new one takes its place. */
+    @Test void onlyTheColumnsStillWaitingWhenVoxyRestartsAreAskedForAgain() throws Throwable {
+        for (int x = 1; x >= 0; x--) receive(x, STAMP);
+        voxy.process(); // 1 gets done.
+        VoxyIngestTracker.nanoClock = () -> System.nanoTime() + 31_000_000_000L;
+        ticks(40);
+        assertEquals(List.of(), refreshes(), "a slow queue loses nothing");
+
+        voxy.shutdown();
+        voxy = VoxyIngestBytecodeTest.fixture();
+        Request again = nextRequest();
+        assertEquals(STAMP - 1, again.timestamp);
+        assertEquals(LodRequestManager.ColumnProcessingResult.APPLIED, answer(again, STAMP));
+        drain();
+        assertSettled(STAMP);
+        ticks(40);
+        assertEquals(1, refreshes().size());
+    }
+
+    /** A queue can take a job just after it has dropped the others, and never tells what becomes of it. */
+    @Test void jobsThatVoxyNeverReportsDoNotStopTheRecovery() throws Throwable {
         receive(0, STAMP);
         evict(); // Leaves two sections of Voxy's own in the old queue.
         voxy = VoxyIngestBytecodeTest.fixture();
