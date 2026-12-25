@@ -21,6 +21,10 @@ public final class VoxyFluidSurface {
         return step > 1 && state.getBlock() instanceof LiquidBlock
                 ? value | 16L | Math.floorMod(-cap, step) : value;
     }
+    /** The same ice as Voxy's block for ice with the water under it in one cell. Such a cell counts as liquid here. */
+    public static long iced(long ice, int block) {
+        return ice & ~(0xfffffL << 27) | (long) block << 27 | 16L;
+    }
     /** Maintained native fluid/biome-palette pipelines own their quad payload bits. */
     public static boolean legacyMesher(Class<?> factory) {
         for(var method:factory.getDeclaredMethods())

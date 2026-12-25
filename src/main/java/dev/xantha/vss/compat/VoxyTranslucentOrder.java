@@ -9,8 +9,9 @@ import org.lwjgl.system.MemoryUtil;
 /**
  * Puts the see-through faces of a finished Voxy mesh in order of height, the lowest first. Voxy draws the faces of a section in
  * the order of its mesh and lets each write its depth, so the ice of a frozen sea, meshed before the liquids, hid the water
- * under it. Seen from above, as distant terrain is, what lies on top has to come last. Only the order changes.
- * Any mesh worker may call this for a mesh that it has not handed on yet.
+ * under it. Seen from above, as distant terrain is, what lies on top has to come last. Where one cell holds both, the faces are
+ * equally high and the liquid, meshed last, has to come first: equals change places. Only the order changes.
+ * Any mesh worker may call this, once, for a mesh that it has not handed on yet.
  */
 final class VoxyTranslucentOrder {
     private static final String FORMAT = "/assets/voxy/shaders/lod/quad_format.glsl";
@@ -78,17 +79,17 @@ final class VoxyTranslucentOrder {
         MemoryUtil.memLongBuffer(address, count).get(faces);
         var next = new int[2 * SECTION_CELLS + 1];
         boolean ordered = true;
-        int last = 0;
+        int last = -1;
         for (long face : faces) {
             int height = height(face);
             if (height < 0) return false;
             next[height + 1]++;
-            ordered &= height >= last;
+            ordered &= height > last;
             last = height;
         }
         if (ordered) return true;
         for (int h = 1; h < next.length; h++) next[h] += next[h - 1];
-        for (long face : faces) MemoryUtil.memPutLong(address + (long) next[height(face)]++ * Long.BYTES, face);
+        for (int f = count - 1; f >= 0; f--) MemoryUtil.memPutLong(address + (long) next[height(faces[f])]++ * Long.BYTES, faces[f]);
         return true;
     }
 
