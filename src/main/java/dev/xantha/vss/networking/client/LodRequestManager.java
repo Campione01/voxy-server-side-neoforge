@@ -6,6 +6,7 @@ import dev.xantha.vss.common.VSSConstants;
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.DiagnosticCounters;
 import dev.xantha.vss.compat.ModCompat;
+import dev.xantha.vss.compat.VoxyIngestTracker;
 import dev.xantha.vss.client.prediction.ClientPredictionState;
 import dev.xantha.vss.client.prediction.PredictionCpuBudget;
 import dev.xantha.vss.config.VSSClientConfig;
@@ -121,16 +122,17 @@ public final class LodRequestManager {
     private final Long2LongOpenHashMap dirtyColumnTimestamps = new Long2LongOpenHashMap();
     private final ClientRequestTracker requestTracker;
     private final DeferredColumnQueue deferredColumns = new DeferredColumnQueue(MAX_DEFERRED_COLUMNS);
-    private final RetryBackoff retryBackoff = new RetryBackoff(
-            System::nanoTime,
-            new RetryBackoffPolicy(
-                    DIRTY_REFRESH_BACKOFF_NANOS,
-                    RATE_LIMIT_BACKOFF_NANOS,
-                    GENERATION_BACKOFF_NANOS,
-                    BACKPRESSURE_BACKOFF_NANOS,
-                    DIRTY_REFRESH_BACKOFF_MAX_SHIFT,
-                    RATE_LIMIT_BACKOFF_MAX_SHIFT,
-                    GENERATION_BACKOFF_MAX_SHIFT));
+    private static final RetryBackoffPolicy RETRY_POLICY = new RetryBackoffPolicy(
+            DIRTY_REFRESH_BACKOFF_NANOS,
+            RATE_LIMIT_BACKOFF_NANOS,
+            GENERATION_BACKOFF_NANOS,
+            BACKPRESSURE_BACKOFF_NANOS,
+            DIRTY_REFRESH_BACKOFF_MAX_SHIFT,
+            RATE_LIMIT_BACKOFF_MAX_SHIFT,
+            GENERATION_BACKOFF_MAX_SHIFT);
+    private final RetryBackoff retryBackoff = new RetryBackoff(System::nanoTime, RETRY_POLICY);
+    /** Of its own, because a delivery clears the other one, and an evicted column was delivered. */
+    private final RetryBackoff evictionBackoff = new RetryBackoff(System::nanoTime, RETRY_POLICY);
     private final LongOpenHashSet diskMissedColumns = new LongOpenHashSet();
     /** Responses from requests cancelled during a prediction toggle are stale. */
     private final LongOpenHashSet suppressedResponses = new LongOpenHashSet();
@@ -540,6 +542,7 @@ public final class LodRequestManager {
         boolean dimensionChanged = lastDimension != null && !lastDimension.equals(level.dimension());
         if (dimensionChanged) {
             resetRequestState();
+            VoxyIngestTracker.forgetEvictedColumns();
         }
         if (lastDimension == null || dimensionChanged) {
             cacheOnlyReload.enter(level.dimension().location().toString());
@@ -608,6 +611,7 @@ public final class LodRequestManager {
             }
         }
         timeoutSweep();
+        refreshEvictedColumns();
         PredictionCpuBudget.SHARED.observeLocalGeneration(isIntegratedServer(), requestTracker.generationSize());
         dirtyRefreshBudget = Math.min(DIRTY_REFRESH_RATE_LIMIT, dirtyRefreshBudget + DIRTY_REFRESH_RATE_LIMIT / 20.0D);
 
@@ -685,6 +689,7 @@ public final class LodRequestManager {
         if (currentVersion > version) return true;
         if (currentVersion == version) return sameVersionReplay.getAsBoolean();
         if (filteredSession) presenceReporter.removeKnownColumn(dimension, packed);
+        VoxyIngestTracker.forgetEvictedColumn(packed); // Sections of this delivery may be evicted in turn.
         if (!processor.getAsBoolean()) return false;
         cancelTracked(packed);
         suppressedResponses.remove(packed);
@@ -724,6 +729,7 @@ public final class LodRequestManager {
             // A scoped CLEAR/UPDATE can invalidate a previous full-column claim
             // in the same Voxy database, even if only part of ingestion succeeds.
             if (filteredSession) presenceReporter.removeKnownColumn(dimension, packed);
+            VoxyIngestTracker.forgetEvictedColumn(packed); // Sections of this delivery may be evicted in turn.
             processed = processor.getAsBoolean();
         } catch (RuntimeException e) {
             failTrackedRequest(requestId, packed);
@@ -2083,6 +2089,37 @@ public final class LodRequestManager {
         return true;
     }
 
+    /**
+     * Asks again for received columns that lost a section to Voxy's full ingest queue. They stay known, so the reply
+     * replaces the whole column like a block change does.
+     */
+    private void refreshEvictedColumns() {
+        if (!VoxyIngestTracker.hasEvictedColumns()) return;
+        // Bounded, so the replies alone cannot fill that queue again.
+        int room = DIRTY_REFRESH_CONCURRENCY_LIMIT - dirtyColumns.size();
+        long now = System.nanoTime();
+        for (long packed : VoxyIngestTracker.evictedColumnsOnceIdle()) {
+            // A new delivery is on its way and forgets the eviction when it arrives.
+            if (requestTracker.contains(packed) || dirtyColumns.contains(packed)) continue;
+            long timestamp = columnTimestamps.get(packed);
+            if (PositionUtil.isOutOfRange(packed, lastPlayerChunkX, lastPlayerChunkZ,
+                    getEffectiveLodDistance() + VSSConstants.LOD_DISTANCE_BUFFER)) {
+                columnTimestamps.remove(packed);
+            } else if (timestamp > 0L) {
+                if (room <= 0 || evictionBackoff.isCoolingDown(packed, now)) continue;
+                room--;
+                evictionBackoff.markBackoff(packed, false, false);
+                columnTimestamps.put(packed, timestamp - 1L); // The server only sends what is newer than ours.
+                dirtyColumns.add(packed);
+                deferColumn(packed, true);
+                requestScanPending = true;
+            }
+            // Without a presence entry the ordinary scan asks for a column that is out of range now or already missing.
+            presenceReporter.removeKnownColumn(lastDimension, packed);
+            VoxyIngestTracker.forgetEvictedColumn(packed);
+        }
+    }
+
     // Direct outer reads bypass the probe queue. Do not let a slow disk accumulate another
     // full request batch every tick. Dirty updates, near probes and worldgen keep their own slots.
     private boolean outerReadsFull() {
@@ -2481,6 +2518,7 @@ public final class LodRequestManager {
             deferredColumns.remove(packed);
             diskMissedColumns.remove(packed);
             clearBackoff(packed);
+            evictionBackoff.clear(packed);
         }
 
         LongOpenHashSet staleRequests = new LongOpenHashSet();
@@ -2557,6 +2595,7 @@ public final class LodRequestManager {
         diskMissedColumns.clear();
         suppressedResponses.clear();
         retryBackoff.clearAll();
+        evictionBackoff.clearAll();
         lastPlayerChunkX = Integer.MIN_VALUE;
         lastPlayerChunkZ = Integer.MIN_VALUE;
         scanOffsetIndex = 0;
