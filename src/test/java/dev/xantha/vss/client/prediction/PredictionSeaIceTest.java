@@ -283,15 +283,17 @@ class PredictionSeaIceTest {
         }
     }
 
-    /** As in Voxy: such a sheet shares no cell with its water before it is lost. */
+    /** As in Voxy: such a sheet shares no cell with its water before it is lost, and the water keeps its height. */
     @Test void iceAtTheBottomOfItsCellShowsTheWaterBelow() {
-        int level = 65;
-        try (var frozen = new PredictionVoxySource(); var open = new PredictionVoxySource()) {
-            frozen.put(sea(16, 4, true, level));
-            open.put(sea(16, 4, false, level));
-            for (int lod = 2; lod <= 4; lod++) {
-                long pos = VoxyPredictionBridge.position(lod, 0, level - 1 >> lod + 5, 0);
-                assertArrayEquals(open.section(pos, MAPPER), frozen.section(pos, ICED_WATER_MAPPER), "lod " + lod);
+        for (int level : new int[]{65, 69}) for (int spacing : new int[]{1, 4, 16}) try (var frozen = new PredictionVoxySource(); var open = new PredictionVoxySource()) {
+            frozen.put(sea(64 / spacing, spacing, true, level));
+            open.put(sea(64 / spacing, spacing, false, level - 1));
+            for (int lod = 2; lod <= 4; lod++) for (int y = level - 2 >> lod + 5; y <= level - 1 >> lod + 5; y++) {
+                long pos = VoxyPredictionBridge.position(lod, 0, y, 0);
+                String where = "level " + level + " spacing " + spacing + " lod " + lod + " section " + y;
+                assertArrayEquals(open.section(pos, ICED_WATER_MAPPER), frozen.section(pos, ICED_WATER_MAPPER), where);
+                for (int face = 0; face < 6; face++)
+                    assertArrayEquals(open.face(pos, ICED_WATER_MAPPER, face), frozen.face(pos, ICED_WATER_MAPPER, face), where + " face " + face);
             }
         }
     }

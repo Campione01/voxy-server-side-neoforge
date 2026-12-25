@@ -1589,15 +1589,32 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     // Voxy's own reduction loses a sheet of ice that is still alone in its cell at this size, and shows the water below it.
     // One that shares a smaller cell with its water stays ice with water in it at every size.
     private static final int OPEN_ICE_STEP_BLOCKS = 4;
-    private static final int AS_IT_IS = 0, OPEN_WATER = -1;
+    // NOTHING: such a lost sheet lies on top of a cell full of water. Water in its place would stand one cell too high.
+    private static final int AS_IT_IS = 0, OPEN_WATER = -1, NOTHING = -2;
     /** What a cell of this size shows of this run: a block of Voxy's for ice with water in the same cell, or one of the above. */
     static int iceOnWater(List<Run> runs, int index, int step, VoxyPredictionBridge.Mapper mapper) {
         if (step == 1 || index == 0 || !runs.get(index).state().is(Blocks.ICE)) return AS_IT_IS;
         Run under = runs.get(index - 1);
         int bottom = runs.get(index).bottom();
         if (!water(under) || under.top() < bottom) return AS_IT_IS;
+        if (lostIce(under, bottom, step)) return NOTHING;
         int iced = Math.floorMod(bottom, Math.min(step, OPEN_ICE_STEP_BLOCKS)) == 0 ? 0 : mapper.icedWaterBlock();
         return iced != 0 ? iced : step < OPEN_ICE_STEP_BLOCKS ? AS_IT_IS : OPEN_WATER;
+    }
+    private static boolean lostIce(Run water, int bottom, int step) {
+        return step >= OPEN_ICE_STEP_BLOCKS && Math.floorMod(bottom, OPEN_ICE_STEP_BLOCKS) == 0 && water.bottom() < bottom;
+    }
+    /** The runs of a column for this cell size. A water run reaches up through its ice; under a lost sheet it ends below it. */
+    private static List<Run> runsAt(List<Run> runs, int step) {
+        if (step < OPEN_ICE_STEP_BLOCKS) return runs;
+        List<Run> cut = runs;
+        for (int i = 1; i < runs.size(); i++) {
+            Run ice = runs.get(i), under = runs.get(i - 1);
+            if (under.top() <= ice.bottom() || !ice.state().is(Blocks.ICE) || !water(under) || !lostIce(under, ice.bottom(), step)) continue;
+            if (cut == runs) cut = new ArrayList<>(runs);
+            cut.set(i - 1, new Run(under.bottom(), ice.bottom(), under.state()));
+        }
+        return cut;
     }
 
     private static long underwaterSky(long value, int depth) {
@@ -1647,10 +1664,11 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if (column == previous) continue;
                 if (column != first) uniform = null;
                 previous = column;
-                var runs=column.runs();
+                var runs=runsAt(column.runs(), step);
                 for(int i=runs.size()-1;i>=0;i--) {
                     var run=runs.get(i);
                     int iced = iceOnWater(runs, i, step, materials);
+                    if (iced == NOTHING) continue;
                     if (iced == OPEN_WATER) run = new Run(run.bottom(), run.top(), runs.get(i - 1).state());
                     int bottom = Math.floorDiv(run.bottom() + bottomBias, step);
                     int top = -Math.floorDiv(sampleOffset - run.top(), step);
@@ -2317,13 +2335,15 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     }
                 }
                 int materialOffset=-1;
-                for (int r = 0; r < column.runs().size(); r++) {
-                    Run run = column.runs().get(r);
+                List<Run> spans = runsAt(column.runs(), step);
+                for (int r = 0; r < spans.size(); r++) {
+                    Run run = spans.get(r);
                     int material = r;
-                    int iced = iceOnWater(column.runs(), r, step, scratch.materials);
-                    if (iced == OPEN_WATER) run = new Run(run.bottom(), run.top(), column.runs().get(material = r - 1).state());
+                    int iced = iceOnWater(spans, r, step, scratch.materials);
+                    if (iced == NOTHING) continue;
+                    if (iced == OPEN_WATER) run = new Run(run.bottom(), run.top(), spans.get(material = r - 1).state());
                     int first = Math.floorDiv(run.bottom() + (r == 0 ? 0 : shift) + bottomBias, step);
-                    if (sampleOffset == 0 && step > 1 && water(run)) first = waterBottom(column.runs(), r, step, first);
+                    if (sampleOffset == 0 && step > 1 && water(run)) first = waterBottom(spans, r, step, first);
                     // Keep the whole column's top even when this face or section clips it.
                     int whole = -Math.floorDiv(sampleOffset - run.top() - shift, step);
                     if (step > 1 && whole > first) capTop = Math.max(capTop, whole);
@@ -2337,7 +2357,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     if (iced > 0) value = dev.xantha.vss.compat.VoxyFluidSurface.iced(value, iced);
                     int surfaceY=endY-1;
                     long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
-                    int cap=lighting==null ? waterCap(column.runs(),r) : run.top();
+                    int cap=lighting==null ? waterCap(spans,r) : run.top();
                     boolean wet=lighting==null && water(run) && (value & SKY_MASK)!=0;
                     if(!wet && cap>run.top()) surface=underwaterSky(surface,cap-run.top());
                     byte opacity = lighting == null ? 0 : lighting.opacity(run.state());
@@ -2585,7 +2605,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 biome = column.biome();
             }
             int iced = useProbe || !state.is(Blocks.ICE) ? AS_IT_IS : iceOnWater(column.runs(), column.runs().indexOf(run), step, cachedMapper);
-            if (state.isAir() || !state.getFluidState().isEmpty() || iced == OPEN_WATER) continue;
+            if (state.isAir() || !state.getFluidState().isEmpty() || iced < 0) continue;
             if (nativeCap && useProbe) {
                 var hit = scratch.canopy.get(index);
                 boolean own = hit != null && (state == hit.state && hit.nativeState
