@@ -23,9 +23,13 @@ public final class VoxyIngestTracker {
     /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
     private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
     private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
+    /** Columns that lost an accepted section to Voxy's full queue and have not been asked for again. */
+    private static final Set<Long> EVICTED = ConcurrentHashMap.newKeySet();
+    /** True from a submission to the job its map put hands back: that one was replaced by newer data, later ones were evicted. */
+    private static final ThreadLocal<Boolean> REPLACING = new ThreadLocal<>();
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
-    private static long authorityGeneration;
+    private static long authorityGeneration, evictionScope;
 
     private VoxyIngestTracker() { }
 
@@ -33,7 +37,7 @@ public final class VoxyIngestTracker {
         private final Object section;
         private final Object engine;
         private final Consumer<Boolean> completion;
-        private final long column, generation;
+        private final long column, generation, evictionScope;
         private Object task;
         private boolean bound, done;
 
@@ -43,6 +47,7 @@ public final class VoxyIngestTracker {
             this.column = column;
             this.completion = completion;
             this.generation = VoxyIngestTracker.generation;
+            this.evictionScope = VoxyIngestTracker.evictionScope;
         }
     }
 
@@ -142,6 +147,7 @@ public final class VoxyIngestTracker {
     /** Injected before publication, so even an immediately running worker finds its ticket. */
     public static void submitted(Object task, Object section) {
         published(task);
+        REPLACING.set(Boolean.TRUE);
         RawScope scope = RAW.get();
         if (scope == null || scope.ticket.section != section) return;
         Ticket ticket = scope.ticket;
@@ -162,10 +168,37 @@ public final class VoxyIngestTracker {
 
     /** Replaced/evicted tasks and actual worker tasks share the same exact-once settlement. */
     public static void discarded(Object task) {
+        boolean replaced = REPLACING.get() == Boolean.TRUE;
+        if (replaced) REPLACING.set(Boolean.FALSE);
         Ticket ticket;
-        synchronized (LOCK) { ticket = TASKS.get(task); PUBLICATIONS.remove(task); }
+        synchronized (LOCK) {
+            ticket = TASKS.get(task);
+            PUBLICATIONS.remove(task);
+            if (!replaced && ticket != null && !ticket.done && ticket.evictionScope == evictionScope) EVICTED.add(ticket.column);
+        }
         unsettled(ticket);
         complete(ticket, false);
+    }
+
+    /** Whether any column waits to be asked for again. Takes no lock, so a client tick may ask every time. */
+    public static boolean hasEvictedColumns() { return !EVICTED.isEmpty(); }
+
+    /**
+     * The packed positions of the evicted columns, or none while Voxy still has ingest jobs, its own included: a column
+     * sent into a full queue would only be evicted again. Client side, any thread.
+     */
+    public static long[] evictedColumnsOnceIdle() {
+        synchronized (LOCK) {
+            return PUBLICATIONS.isEmpty() ? EVICTED.stream().mapToLong(Long::longValue).toArray() : new long[0];
+        }
+    }
+
+    /** The column is about to be delivered again, or has been asked for. An unknown column does nothing. */
+    public static void forgetEvictedColumn(long packed) { EVICTED.remove(packed); }
+
+    /** The client left the dimension. Sections submitted there may still be evicted, but are no longer noted. */
+    public static void forgetEvictedColumns() {
+        synchronized (LOCK) { evictionScope++; EVICTED.clear(); }
     }
 
     private static void unsettled(Ticket ticket) {
@@ -332,6 +365,7 @@ public final class VoxyIngestTracker {
             VoxyRealCoveragePersistence.reset();
         }
         reset();
+        forgetEvictedColumns();
         for (UnfinishedColumn note : UNFINISHED) { UNSETTLED.add(note.column); UNFINISHED.remove(note); }
         long[] columns;
         synchronized (LOCK) {
