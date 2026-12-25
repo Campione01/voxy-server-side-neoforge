@@ -23,13 +23,13 @@ public final class VoxyIngestTracker {
     /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
     private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
     private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
-    /** Columns that lost an accepted section to Voxy's full queue and have not been asked for again. */
-    private static final Set<Long> EVICTED = ConcurrentHashMap.newKeySet();
+    /** Columns that lost an accepted section to Voxy's full queue and have not been delivered again, with the number of the last loss. */
+    private static final ConcurrentHashMap<Long, Long> EVICTED = new ConcurrentHashMap<>();
     /** True from a submission to the job its map put hands back: that one was replaced by newer data, later ones were evicted. */
     private static final ThreadLocal<Boolean> REPLACING = new ThreadLocal<>();
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
-    private static long authorityGeneration, evictionScope;
+    private static long authorityGeneration, evictionScope, evictions;
 
     private VoxyIngestTracker() { }
 
@@ -174,13 +174,14 @@ public final class VoxyIngestTracker {
         synchronized (LOCK) {
             ticket = TASKS.get(task);
             PUBLICATIONS.remove(task);
-            if (!replaced && ticket != null && !ticket.done && ticket.evictionScope == evictionScope) EVICTED.add(ticket.column);
+            if (!replaced && ticket != null && !ticket.done && ticket.evictionScope == evictionScope)
+                EVICTED.put(ticket.column, ++evictions);
         }
         unsettled(ticket);
         complete(ticket, false);
     }
 
-    /** Whether any column waits to be asked for again. Takes no lock, so a client tick may ask every time. */
+    /** Whether any column still lacks evicted sections. Takes no lock, so a client tick may ask every time. */
     public static boolean hasEvictedColumns() { return !EVICTED.isEmpty(); }
 
     /**
@@ -189,11 +190,25 @@ public final class VoxyIngestTracker {
      */
     public static long[] evictedColumnsOnceIdle() {
         synchronized (LOCK) {
-            return PUBLICATIONS.isEmpty() ? EVICTED.stream().mapToLong(Long::longValue).toArray() : new long[0];
+            return PUBLICATIONS.isEmpty() ? EVICTED.keySet().stream().mapToLong(Long::longValue).toArray() : new long[0];
         }
     }
 
-    /** The column is about to be delivered again, or has been asked for. An unknown column does nothing. */
+    /**
+     * Names the last eviction of this column for {@link #forgetEvictedColumn(long, long)}, or zero if it lacks nothing. Any
+     * thread, no lock.
+     */
+    public static long lastEviction(long packed) { return EVICTED.getOrDefault(packed, 0L); }
+
+    /**
+     * The column has been delivered again.
+     *
+     * @param before {@link #lastEviction} from before that delivery reached Voxy. A later eviction took sections of the
+     *               delivery itself and stays noted.
+     */
+    public static void forgetEvictedColumn(long packed, long before) { EVICTED.remove(packed, before); }
+
+    /** Nobody wants the column any more, or it is asked for as a missing one. An unknown column does nothing. */
     public static void forgetEvictedColumn(long packed) { EVICTED.remove(packed); }
 
     /** The client left the dimension. Sections submitted there may still be evicted, but are no longer noted. */
