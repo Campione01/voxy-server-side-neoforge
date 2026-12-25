@@ -23,7 +23,10 @@ final class PredictionProvisionalTerrain {
     private static final long QUIET_NANOS = 15_000_000_000L;
     /** For a tile that got some of its columns: the generator hands over what was asked for piece by piece. */
     private static final long PROGRESS_PAUSE_NANOS = 1_000_000_000L;
-    /** The tiles of one landmass read at different times, and the first one that turns right wakes the others. */
+    /**
+     * The tiles of one landmass read at different times, and the first one that turns right wakes the others. Also how long a coarse
+     * tile lets the grids that wait go first once its own time has come.
+     */
     private static final long LONGEST_PAUSE_NANOS = 30_000_000_000L;
     /** For a tile that is told when to read again, in case it is not told. */
     private static final long UNTOLD_PAUSE_NANOS = 120_000_000_000L;
@@ -45,7 +48,7 @@ final class PredictionProvisionalTerrain {
         /** Since when the tile has been trying to get them, on and off. */
         private long sinceNanos;
         private volatile long nextNanos;
-        /** Only read while no grid is waiting, so that the generator hears about those first. */
+        /** Leaves the generator to the grids that wait, for up to {@link #LONGEST_PAUSE_NANOS}: some landmasses take minutes. */
         private volatile boolean quietOnly;
         /** Tells when the columns that the last read left out can be had, null if only reading again can tell. */
         private volatile PredictionInputWait wait;
@@ -64,7 +67,8 @@ final class PredictionProvisionalTerrain {
             var wait = this.wait;
             // Input that is there already takes nothing from the grids that wait.
             if (wait != null && wait.arrived()) return nowNanos - readNanos >= PROGRESS_PAUSE_NANOS;
-            return nowNanos - nextNanos >= 0 && (!quietOnly || nowNanos - waitingNanos >= QUIET_NANOS);
+            long late = nowNanos - nextNanos;
+            return late >= 0 && (!quietOnly || late >= LONGEST_PAUSE_NANOS || nowNanos - waitingNanos >= QUIET_NANOS);
         }
 
         /** The planner says from time to time that it would have the tile read if that were {@link #due}. Any thread. */
