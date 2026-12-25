@@ -129,6 +129,8 @@ final class PredictionSchedulePreparation {
             if (!i.desired().contains(key) || key.lod() < 0 || key.lod() >= i.layout().levelCount()) continue;
             var f=facts.computeIfAbsent(key,k->new Facts(i,k));double distance=f.distance();
             var hint = new Hint(f.priority(false), f.priority(true), distance); hints.put(key, hint);
+            var look = f.tile == null || i.previewOnly(key) ? null : f.tile.data().provisional;
+            if (look != null && !f.defer(false) && !f.visuallySatisfied()) look.wanted(f.scoped, f.band(), i.x(), i.z());
             if (i.pending().contains(key)) continue;
             boolean retry=f.retry();
             if (retry && !f.defer(false) && (f.dirty || f.axis < f.target() || f.tile != null && !i.previewOnly(key) && PredictionProvisionalTerrain.unfinished(f.tile, i.now())) && !f.visuallySatisfied())

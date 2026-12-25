@@ -13,20 +13,26 @@ public final class PredictionWorkDeferred extends RuntimeException {
      * seconds of being asked. A landmass that takes longer takes minutes, and nobody should look at a gap for that long.
      */
     static final long PATIENCE_NANOS = 10_000_000_000L;
+    private static final long LATE_NANOS = 5_000_000_000L;
+    /** For {@link PredictionInputWait#wanted}: a tile in the spyglass comes before the rest of the view. */
+    static final int SCOPED_BAND = PredictionWorkView.VISIBLE - 1;
 
     final long retryNanos;
     /** Terrain input is outstanding, as opposed to work that another prediction worker is about to finish. */
     final boolean input;
     /** How long that input has been outstanding, Long.MAX_VALUE if it is not coming. Negative for other work. */
     final long waitedNanos;
+    /** Tells when some of that input has arrived. Null if only reading again can tell. */
+    final PredictionInputWait wait;
 
-    PredictionWorkDeferred() { this(CONTENTION_RETRY_NANOS, false, -1); }
+    PredictionWorkDeferred() { this(CONTENTION_RETRY_NANOS, false, -1, null); }
 
-    private PredictionWorkDeferred(long retryNanos, boolean input, long waitedNanos) {
+    private PredictionWorkDeferred(long retryNanos, boolean input, long waitedNanos, PredictionInputWait wait) {
         super(null, null, false, false);
         this.retryNanos = retryNanos;
         this.input = input;
         this.waitedNanos = waitedNanos;
+        this.wait = wait;
     }
 
     /** Whether the input may still turn up while somebody waits for it. */
@@ -35,7 +41,26 @@ public final class PredictionWorkDeferred extends RuntimeException {
     boolean outOfPatience() { return waitedNanos >= PATIENCE_NANOS; }
 
     /** The same wait for a tile that knows by itself when to look again, so that its other work is not held up. */
-    PredictionWorkDeferred briefly() { return new PredictionWorkDeferred(CONTENTION_RETRY_NANOS, input, waitedNanos); }
+    PredictionWorkDeferred briefly() { return new PredictionWorkDeferred(CONTENTION_RETRY_NANOS, input, waitedNanos, wait); }
+
+    /**
+     * For a tile that is offered again after {@link #retryNanos}, whether it shows anything meanwhile or not. Its worker can be
+     * late, but not by so much that the input should be kept for it.
+     */
+    void wantedAgain(boolean scoped, int band, double playerX, double playerZ) {
+        if (wait != null) wait.wanted(scoped ? SCOPED_BAND : band, playerX, playerZ, retryNanos + LATE_NANOS);
+    }
+
+    /**
+     * One signal for two parts of a tile that were put off, this one if the other is null. The tile as a whole has waited only
+     * since the last of its inputs was asked for, but either of them gets it further.
+     */
+    PredictionWorkDeferred and(PredictionWorkDeferred other) {
+        if (other == null) return this;
+        var later = other.waitedNanos < waitedNanos ? other : this;
+        var both = wait == null ? other.wait : other.wait == null ? wait : wait.and(other.wait);
+        return later.wait == both ? later : new PredictionWorkDeferred(later.retryNanos, later.input, later.waitedNanos, both);
+    }
 
     /**
      * For a terrain mod's prediction add-on: throw the result from a terrain read on a client prediction worker when the read
@@ -47,12 +72,21 @@ public final class PredictionWorkDeferred extends RuntimeException {
      * @param waitedNanos nanoseconds since the input was first asked for, 0 on the first request
      * @return a new signal, never null
      */
-    public static PredictionWorkDeferred awaiting(long waitedNanos) {
+    public static PredictionWorkDeferred awaiting(long waitedNanos) { return awaiting(waitedNanos, null); }
+
+    /**
+     * Like {@link #awaiting(long)}, for an add-on that can tell when the input is there. A tile that is drawn without it is read
+     * again as soon as the wait says so, and otherwise only every few minutes in case the news was lost.
+     *
+     * @param wait for this read only, null if the add-on cannot tell after all
+     * @return a new signal, never null
+     */
+    public static PredictionWorkDeferred awaiting(long waitedNanos, PredictionInputWait wait) {
         long waited = Math.max(0, waitedNanos);
         long retry = Math.clamp(waited, MIN_INPUT_RETRY_NANOS, MAX_INPUT_RETRY_NANOS);
         // Be back when the patience ends rather than up to as long again after it.
         if (waited < PATIENCE_NANOS) retry = Math.clamp(PATIENCE_NANOS - waited, MIN_INPUT_RETRY_NANOS, retry);
-        return new PredictionWorkDeferred(retry, true, waited);
+        return new PredictionWorkDeferred(retry, true, waited, wait);
     }
 
     /**
@@ -62,6 +96,6 @@ public final class PredictionWorkDeferred extends RuntimeException {
      * @return a new signal, never null
      */
     public static PredictionWorkDeferred unavailable() {
-        return new PredictionWorkDeferred(UNAVAILABLE_RETRY_NANOS, true, Long.MAX_VALUE);
+        return new PredictionWorkDeferred(UNAVAILABLE_RETRY_NANOS, true, Long.MAX_VALUE, null);
     }
 }

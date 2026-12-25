@@ -507,6 +507,8 @@ final class PredictionVoxyWorkPreparation {
                 previews.uncovered.add(key);
             boolean previewOnly = input.preload().covers(key, input.layout());
             boolean pending = input.pending().contains(key);
+            var look = tile == null || !detail || previewOnly ? null : tile.data().provisional;
+            if (look != null) look.wanted(PredictionWorkOrder.scoped(key,input.layout(),input.focus()), input.band(key), input.x(), input.z());
             boolean allowed=!previewOnly && raw!=null && tile.data().provisional==null
                     && (input.range()==null || input.range().allows(raw.baseX(),raw.baseZ(),raw.span()));
             boolean small = key.lod() <= 2 && allowed && !dirty && !tile.scopeOnly()
