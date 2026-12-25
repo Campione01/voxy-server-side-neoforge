@@ -1591,8 +1591,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
 
     // From this cell size on, the reduction of real chunks (the top-surface pass over Voxy's mips) turns the ground cell that
     // holds the snow into a full block of layers, so its sides are white as well. Below it, both lay a thin layer.
-    // TEMPORARY: the property only serves to photograph the choice for 4. Replace it with the chosen constant before a release.
-    private static final int FULL_SNOW_STEP_BLOCKS = Math.max(4, Integer.getInteger("vss.prediction.fullSnowMinStep", 8));
+    private static final int FULL_SNOW_STEP_BLOCKS = 8;
     // Real chunks have no larger cells.
     private static final int LAST_FULL_SNOW_STEP_BLOCKS = 16;
 

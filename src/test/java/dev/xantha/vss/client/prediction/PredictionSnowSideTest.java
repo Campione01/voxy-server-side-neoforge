@@ -22,7 +22,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 /**
@@ -91,21 +90,7 @@ class PredictionSnowSideTest {
         }
     }
 
-    /** TEMPORARY, together with the property. */
-    @Test @EnabledIfSystemProperty(named = "vss.prediction.fullSnowMinStep", matches = "4")
-    void thePropertyWhitensCellsOfFourBlocks() {
-        for (int step : new int[]{2, 4}) for (int height = 40; height < 44; height++) {
-            int surface = height, at = height / step;
-            for (String[] column : predicted((x, z) -> surface, Blocks.COARSE_DIRT, step)) {
-                assertEquals(at, top(column));
-                assertEquals(step == 4 && height % step > 0 ? FULL : THIN, column[at], "step " + step + " at y=" + surface);
-                assertEquals(GROUND, column[at - 1]);
-            }
-        }
-    }
-
-    @Test @DisabledIfSystemProperty(named = "vss.prediction.fullSnowMinStep", matches = "4")
-    void finerCellsAndBareGroundKeepTheirBlocks() {
+    @Test void finerCellsAndBareGroundKeepTheirBlocks() {
         for (Block ground : grounds) for (int step : new int[]{1, 2, 4}) for (int height = 40; height < 44; height++) {
             int surface = height;
             for (String[] column : predicted((x, z) -> surface, ground, step)) {
