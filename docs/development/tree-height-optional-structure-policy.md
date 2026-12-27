@@ -10,7 +10,9 @@
 
 服务端仅在 `ModList.get().isLoaded("structurify")` 为真时读取 Structurify 的运行时配置，并给世界生成快照增加 `vss_structure_policy`。未安装时返回 null，不添加字段，客户端保留原有结构预测流程。
 
-安装后，若 `general` 对象里的布尔开关全部关闭，且 `structures` 和 `structure_namespaces` 都是空数组，客户端照常预测结构起点。单独调整 `structure_sets` 中的间距等参数不会关闭预测，服务端仍通过 `StructureSet.DIRECT_CODEC` 编码结构集。防重叠等实时检查尚未重演，因此打开任一开关、配置单个结构或命名空间规则，或上述必需字段缺失、类型不符时，暂停结构起点预测。
+安装后，服务端只调用一次 `save(config, true)`，用返回的配置改动判断是否支持预测并计算指纹。完整配置会列出结构、命名空间和模板池的默认项，这些默认项不代表玩家启用了额外规则。
+
+当 `general` 是空对象或其中的布尔开关全部关闭，`structures` 和 `structure_namespaces` 都是空数组，且 `structure_template_pools` 缺省或为空数组时，客户端照常预测结构起点。单独调整 `structure_sets` 中的间距等参数不会关闭预测，服务端仍通过 `StructureSet.DIRECT_CODEC` 编码结构集。防重叠等实时检查尚未重演，因此打开任一开关、配置单个结构、命名空间或模板池规则，或上述必需字段缺失、类型不符时，暂停结构起点预测。
 
 真实已生成结构依旧通过正常世界/区块传输显示。配置快照的 SHA-256 排除每次序列化都会变化的 `config_datetime` 字段。
 

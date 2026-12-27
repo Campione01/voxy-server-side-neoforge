@@ -39,7 +39,8 @@ final class StructurifyPredictionSnapshot {
             }
         }
         if (save == null) return policy("Structurify configuration serializer is unavailable", null);
-        Object result = save.invoke(null, config, false);
+        // Full serialization includes default entries even when no placement rule was changed.
+        Object result = save.invoke(null, config, true);
         JsonElement json = result instanceof JsonElement element ? element
                 : result instanceof String string ? JsonParser.parseString(string) : null;
         if (json == null || !json.isJsonObject())
@@ -53,7 +54,8 @@ final class StructurifyPredictionSnapshot {
     private static boolean supportsPrediction(JsonObject config) {
         JsonElement general = config.get("general");
         if (general == null || !general.isJsonObject()
-                || !emptyArray(config.get("structures")) || !emptyArray(config.get("structure_namespaces"))) return false;
+                || !emptyArray(config.get("structures")) || !emptyArray(config.get("structure_namespaces"))
+                || (config.has("structure_template_pools") && !emptyArray(config.get("structure_template_pools")))) return false;
         // Structure sets are already encoded by StructureSet.DIRECT_CODEC.
         for (var entry : general.getAsJsonObject().entrySet()) {
             if (!entry.getValue().isJsonPrimitive()) return false;

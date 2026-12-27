@@ -38,15 +38,10 @@ class StructurifyPredictionSnapshotTest {
     private static JsonObject spacingOnly() {
         return JsonParser.parseString("""
                 {
-                  "general": {
-                    "disable_all_structures": false,
-                    "prevent_structure_overlap": false,
-                    "overlap_padding": 1,
-                    "enable_global_spacing_and_separation_modifier": false,
-                    "global_spacing_and_separation_modifier": 1.0
-                  },
+                  "general": {},
                   "structures": [],
                   "structure_namespaces": [],
+                  "structure_template_pools": [],
                   "structure_sets": [{"id":"minecraft:villages","spacing":48,"separation":8}]
                 }
                 """).getAsJsonObject();
@@ -99,6 +94,14 @@ class StructurifyPredictionSnapshotTest {
         assertUnsupported(config);
     }
 
+    @Test void templatePoolOverridesDisablePredictionButAnOmittedListDoesNot() throws Exception {
+        var config = spacingOnly();
+        config.getAsJsonArray("structure_template_pools").add(new JsonObject());
+        assertUnsupported(config);
+        config.remove("structure_template_pools");
+        assertTrue(capture(config).get("prediction_supported").getAsBoolean());
+    }
+
     @Test void missingOrMalformedRulesDoNotEnablePrediction() throws Exception {
         for (String field : new String[]{"general", "structures", "structure_namespaces"}) {
             var config = spacingOnly();
@@ -117,6 +120,14 @@ class StructurifyPredictionSnapshotTest {
         public static JsonObject getConfig() { return config; }
     }
     public static final class FakeSerializer {
-        public static JsonObject save(JsonObject config, boolean ignored) { return config; }
+        public static JsonObject save(JsonObject config, boolean changesOnly) {
+            if (changesOnly) return config;
+            var full = config.deepCopy();
+            for (String field : new String[]{"structures", "structure_namespaces", "structure_template_pools"}) {
+                if (!full.has(field)) full.add(field, new com.google.gson.JsonArray());
+                full.getAsJsonArray(field).add(new JsonObject());
+            }
+            return full;
+        }
     }
 }
