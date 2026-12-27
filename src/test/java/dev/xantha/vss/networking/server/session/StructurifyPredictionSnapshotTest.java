@@ -3,6 +3,7 @@ package dev.xantha.vss.networking.server.session;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import net.neoforged.fml.ModList;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +33,83 @@ class StructurifyPredictionSnapshotTest {
         assertEquals(first.get("config_sha256"), StructurifyPredictionSnapshot.captureFrom(owner, serializer).get("config_sha256"));
         FakeOwner.config.addProperty("global_spacing_and_separation_modifier", 2.0);
         assertNotEquals(first.get("config_sha256"), StructurifyPredictionSnapshot.captureFrom(owner, serializer).get("config_sha256"));
+    }
+
+    private static JsonObject spacingOnly() {
+        return JsonParser.parseString("""
+                {
+                  "general": {
+                    "disable_all_structures": false,
+                    "prevent_structure_overlap": false,
+                    "overlap_padding": 1,
+                    "enable_global_spacing_and_separation_modifier": false,
+                    "global_spacing_and_separation_modifier": 1.0
+                  },
+                  "structures": [],
+                  "structure_namespaces": [],
+                  "structure_sets": [{"id":"minecraft:villages","spacing":48,"separation":8}]
+                }
+                """).getAsJsonObject();
+    }
+
+    private static JsonObject capture(JsonObject config) throws Exception {
+        var previous = FakeOwner.config;
+        try {
+            FakeOwner.config = config;
+            return StructurifyPredictionSnapshot.captureFrom(FakeOwner.class.getName(), FakeSerializer.class.getName());
+        } finally {
+            FakeOwner.config = previous;
+        }
+    }
+
+    private static void assertUnsupported(JsonObject config) throws Exception {
+        var policy = capture(config);
+        assertFalse(policy.get("prediction_supported").getAsBoolean());
+        assertEquals("Structurify runtime placement checks are not replayed", policy.get("reason").getAsString());
+    }
+
+    @Test void structureSetSpacingChangesOnlyTheFingerprint() throws Exception {
+        var config = spacingOnly();
+        var policy = capture(config);
+        assertTrue(policy.get("prediction_supported").getAsBoolean());
+        assertEquals("structurify", policy.get("provider").getAsString());
+        assertFalse(policy.has("reason"));
+        assertEquals(64, policy.get("config_sha256").getAsString().length());
+        config.getAsJsonArray("structure_sets").get(0).getAsJsonObject().addProperty("spacing", 64);
+        var changed = capture(config);
+        assertTrue(changed.get("prediction_supported").getAsBoolean());
+        assertNotEquals(policy.get("config_sha256"), changed.get("config_sha256"));
+    }
+
+    @Test void overlapChecksRequireRuntimeClaims() throws Exception {
+        var config = spacingOnly();
+        config.getAsJsonObject("general").addProperty("prevent_structure_overlap", true);
+        assertUnsupported(config);
+    }
+
+    @Test void individualStructureRulesDisablePrediction() throws Exception {
+        var config = spacingOnly();
+        config.getAsJsonArray("structures").add(new JsonObject());
+        assertUnsupported(config);
+    }
+
+    @Test void namespaceRulesDisablePrediction() throws Exception {
+        var config = spacingOnly();
+        config.getAsJsonArray("structure_namespaces").add(new JsonObject());
+        assertUnsupported(config);
+    }
+
+    @Test void missingOrMalformedRulesDoNotEnablePrediction() throws Exception {
+        for (String field : new String[]{"general", "structures", "structure_namespaces"}) {
+            var config = spacingOnly();
+            config.remove(field);
+            assertUnsupported(config);
+            config.addProperty(field, false);
+            assertUnsupported(config);
+        }
+        var config = spacingOnly();
+        config.getAsJsonObject("general").addProperty("prevent_structure_overlap", "false");
+        assertUnsupported(config);
     }
 
     public static final class FakeOwner {
