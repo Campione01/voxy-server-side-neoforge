@@ -251,7 +251,7 @@ class LodRequestManagerDeferredProgressTest {
             long p = PositionUtil.packPosition(x, z);
             f.queue.defer(p); f.misses.add(p);
         }
-        var budget = new LodRequestManager.ScanBudget(4096, Long.MAX_VALUE, () -> 0L);
+        var budget = new ScanBudget(4096, Long.MAX_VALUE, () -> 0L);
         assertEquals(1, f.drain(window(1, 0), 96, budget));
         assertEquals(1, 4096 - budget.remainingCandidates(), "do not detach the next 31 ready requests");
         assertEquals(4095, f.queue.queuedEntries());
@@ -327,8 +327,8 @@ class LodRequestManagerDeferredProgressTest {
             f.now += 400_000_000L; // From the tenth scan on, columns that have waited for 4 seconds are reviewed as well.
             int[] reads = {0};
             // Every other scan runs out of time in the middle of a batch, the others end after some columns.
-            var budget = scan % 2 == 0 ? new LodRequestManager.ScanBudget(4096, 1L, () -> reads[0]++)
-                    : new LodRequestManager.ScanBudget(1 + scan % 90, Long.MAX_VALUE, () -> 0L);
+            var budget = scan % 2 == 0 ? new ScanBudget(4096, 1L, () -> reads[0]++)
+                    : new ScanBudget(1 + scan % 90, Long.MAX_VALUE, () -> 0L);
             assertEquals(1, f.drain(window(1, 95), 96, budget));
             assertTrue(f.allowGeneration[0]);
             started.add(f.positions[0]);
@@ -871,11 +871,11 @@ class LodRequestManagerDeferredProgressTest {
 
         @SuppressWarnings({"unchecked", "rawtypes"})
         int drain(RequestWindow window, int limit) throws Exception {
-            Class<?> budgetClass = Class.forName(LodRequestManager.class.getName() + "$ScanBudget");
+            Class<?> budgetClass = ScanBudget.class;
             Constructor<?> constructor = budgetClass.getDeclaredConstructor(int.class, long.class);
             constructor.setAccessible(true);
             Object budget = constructor.newInstance(4096, System.nanoTime() + 60_000_000_000L);
-            return drain(window, limit, (LodRequestManager.ScanBudget) budget);
+            return drain(window, limit, (ScanBudget) budget);
         }
 
         int collect(RequestWindow window) throws Exception {
@@ -886,16 +886,16 @@ class LodRequestManagerDeferredProgressTest {
             Method collect = LodRequestManager.class.getDeclaredMethod("collectRequests",
                     int.class, int.class, int.class, int.class, int[].class, long[].class, long[].class,
                     boolean[].class, boolean[].class, int.class, RequestWindow.class,
-                    long.class, LodRequestManager.ScanBudget.class);
+                    long.class, ScanBudget.class);
             collect.setAccessible(true);
             return (int) collect.invoke(manager, 0, 0, 128, 0, new int[96], positions, new long[96],
                     allowGeneration, probes, maxCount, window, now,
-                    new LodRequestManager.ScanBudget(10000, Long.MAX_VALUE, () -> 0L));
+                    new ScanBudget(10000, Long.MAX_VALUE, () -> 0L));
         }
 
         @SuppressWarnings({"unchecked", "rawtypes"})
-        int drain(RequestWindow window, int limit, LodRequestManager.ScanBudget budget) throws Exception {
-            Class<?> budgetClass = LodRequestManager.ScanBudget.class;
+        int drain(RequestWindow window, int limit, ScanBudget budget) throws Exception {
+            Class<?> budgetClass = ScanBudget.class;
             Method drain = LodRequestManager.class.getDeclaredMethod("drainDeferredColumns",
                     int.class, int.class, int.class, int.class, int[].class, long[].class, long[].class,
                     boolean[].class, boolean[].class, int.class, int.class, RequestWindow.class,

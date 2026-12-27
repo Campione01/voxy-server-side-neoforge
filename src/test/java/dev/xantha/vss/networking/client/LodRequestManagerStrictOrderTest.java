@@ -483,9 +483,9 @@ class LodRequestManagerStrictOrderTest {
         }
         long probe = PositionUtil.packPosition(32,32);
         misses.remove(probe);
-        var budget=new LodRequestManager.ScanBudget(4096,Long.MAX_VALUE,()->0L);
+        var budget=new ScanBudget(4096,Long.MAX_VALUE,()->0L);
         Method m=LodRequestManager.class.getDeclaredMethod("collectRequests",int.class,int.class,int.class,int.class,
-                int[].class,long[].class,long[].class,boolean[].class,boolean[].class,int.class,RequestWindow.class,long.class,LodRequestManager.ScanBudget.class);
+                int[].class,long[].class,long[].class,boolean[].class,boolean[].class,int.class,RequestWindow.class,long.class,ScanBudget.class);
         m.setAccessible(true);
         assertEquals(1,m.invoke(manager,0,0,128,0,ids,positions,timestamps,generation,probes,96,
                 new RequestWindow(0,0,0,0,0,1,0),0L,budget));
@@ -498,10 +498,10 @@ class LodRequestManagerStrictOrderTest {
     private DeferredColumnQueue queue() throws Exception { return (DeferredColumnQueue)field(LodRequestManager.class,"deferredColumns").get(manager); }
     private int collect(RequestWindow window) throws Exception {
         Method m = LodRequestManager.class.getDeclaredMethod("collectRequests",int.class,int.class,int.class,int.class,
-                int[].class,long[].class,long[].class,boolean[].class,boolean[].class,int.class,RequestWindow.class,long.class,LodRequestManager.ScanBudget.class);
+                int[].class,long[].class,long[].class,boolean[].class,boolean[].class,int.class,RequestWindow.class,long.class,ScanBudget.class);
         m.setAccessible(true);
         return (int)m.invoke(manager,0,0,128,0,ids,positions,timestamps,generation,probes,96,
-                window,0L,new LodRequestManager.ScanBudget(4096,Long.MAX_VALUE,()->0L));
+                window,0L,new ScanBudget(4096,Long.MAX_VALUE,()->0L));
     }
     private static dev.xantha.vss.api.VoxelColumnData emptyColumn(long timestamp) {
         return new dev.xantha.vss.api.VoxelColumnData(
