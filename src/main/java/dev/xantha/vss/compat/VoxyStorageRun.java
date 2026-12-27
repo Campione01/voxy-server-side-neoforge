@@ -11,7 +11,7 @@ import java.util.function.LongConsumer;
  * The time during which Voxy has any world storage open. Voxy writes sections without RocksDB's log and flushes them only
  * while it closes a storage, so a killed game loses even sections whose write batch was committed. Nothing received during
  * a run may be trusted by a later game start before the run is closed. A run whose storages were all closed while columns
- * were unfinished goes on, with the next storage if there is one, until a world reset has reported those columns.
+ * were unfinished goes on, with the next storage if there is one, until the missing receipts have been retired.
  */
 public final class VoxyStorageRun {
     private static final Set<Object> OPEN = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -20,7 +20,7 @@ public final class VoxyStorageRun {
     private static volatile VoxyStorageRun current = NONE;
     private static volatile LongConsumer closeListener;
     private static boolean unobservedCloseReported;
-    private final long id;
+    private volatile long id;
     private volatile boolean closed;
     private boolean lostSave;
 
@@ -32,8 +32,13 @@ public final class VoxyStorageRun {
     /** Never null. Without an observable open storage this is a closed run with id zero. */
     public static VoxyStorageRun current() { return current; }
 
-    /** Unique across game starts; zero only when there was no observable open storage. */
+    /** Identifies snapshots eligible for confirmation. Zero only without an observable open storage. */
     public long id() { return id; }
+
+    /** A close after a receipt was removed must not confirm the older file still containing it. */
+    public void invalidateSnapshot() {
+        if (!closed) id = UUID.randomUUID().getMostSignificantBits();
+    }
 
     /** True once every storage of the run has written everything it held to disk, or when that cannot be observed. */
     public boolean closed() { return closed; }
@@ -76,7 +81,7 @@ public final class VoxyStorageRun {
     static void endIfSettled() {
         VoxyStorageRun finished;
         synchronized (OPEN) {
-            if (current == NONE || !OPEN.isEmpty() || current.lostSave || VoxyIngestTracker.hasUnsettledColumns()) return;
+            if (current == NONE || !OPEN.isEmpty() || current.lostSave || VoxyIngestTracker.hasUnstoredColumns()) return;
             finished = current;
             finished.closed = true;
             current = NONE;

@@ -890,7 +890,7 @@ public class ClientTerrainSampler implements AutoCloseable {
      * The first sample stands one step, in blocks, before baseX and baseZ; the array changes in place. Captured columns stay as
      * they are, and a repeated call changes nothing. Any prediction worker may call this; it may wait for terrain as noiseBiome does.
      */
-    final void finishWater(ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
+    void finishWater(ClientColumnSample[] samples, int grid, int baseX, int baseZ, int step) {
         var context = decorationContext();
         if (context != this) {
             context.finishWater(samples, grid, baseX, baseZ, step);
@@ -906,7 +906,8 @@ public class ClientTerrainSampler implements AutoCloseable {
     }
 
     /** What a sample of a finished grid becomes in a cell of this size, in blocks. Finished grids of larger cells lack some details. */
-    final ClientColumnSample reducedWater(ClientColumnSample sample, int step) {
+    ClientColumnSample reducedWater(ClientColumnSample sample, int step) {
+        if ((sample.flags() & ClientColumnSample.FLAG_BED_PATCH) == 0) return sample;
         var context = decorationContext();
         if (context != this) return context.reducedWater(sample, step);
         if (step <= PredictionBedPatches.COARSEST_STEP_BLOCKS || !PredictionSeaIce.predictedWater(sample)
@@ -954,8 +955,9 @@ public class ClientTerrainSampler implements AutoCloseable {
         boolean submerged = surface < seaLevel;
         int fluidKind = submerged ? (lavaOcean ? 2 : 1) : 0;
         int fluidY = submerged ? seaLevel : surface;
+        int biomeY = Math.max(surface, fluidY) - 1;
         Holder<Biome> biome = noiseBiome(
-                QuartPos.fromBlock(blockX), QuartPos.fromBlock(surface - 1),
+                QuartPos.fromBlock(blockX), QuartPos.fromBlock(biomeY),
                 QuartPos.fromBlock(blockZ));
         String biomePath = biome.unwrapKey().map(key -> key.location().getPath()).orElse("");
         boolean snow = (fluidKind == 1 && biome.value().coldEnoughToSnow(

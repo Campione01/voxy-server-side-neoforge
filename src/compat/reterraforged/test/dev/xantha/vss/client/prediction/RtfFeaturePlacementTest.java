@@ -1,11 +1,16 @@
 package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import dev.xantha.vss.testutil.TerrainPredictionFixtures;
+import java.lang.reflect.InvocationTargetException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -15,6 +20,8 @@ import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
@@ -29,6 +36,8 @@ import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.feature.FeaturePlaceContext;
+import net.minecraft.world.level.levelgen.feature.configurations.FeatureConfiguration;
 import net.minecraft.world.level.levelgen.feature.configurations.TreeConfiguration;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.material.Fluids;
@@ -46,20 +55,27 @@ import org.objectweb.asm.tree.MethodInsnNode;
  */
 @EnabledIfSystemProperty(named = "vss.reTerraForgedJar", matches = ".+")
 class RtfFeaturePlacementTest {
+    private static final String CHANCES = "raccoonman.reterraforged.world.worldgen.feature.chance.";
+
     @BeforeAll static void applyRtfsMixins() throws Exception { RtfPreviewNoiseTest.applyRtfsMixins(); }
 
-    @Test void onlyTheReleaseWithHooksHasItsFeaturesAdapted() throws Exception {
+    @Test void onlyReleasesWithHooksHaveTheGamesFeaturesAdapted() throws Exception {
+        boolean hooked = RtfPreviewNoiseTest.released(RtfPreviewNoiseTest.RTF_MIXINS + "MixinConfiguredFeature");
         for (String feature : RtfPreviewNoiseTest.HOOKED_FEATURES) {
             var node = new ClassNode();
             new ClassReader(RtfPreviewNoiseTest.MIXED.get(RtfPreviewNoiseTest.LEVELGEN + "feature." + feature)).accept(node, 0);
             var calls = new TreeSet<String>();
             for (var method : node.methods) for (var instruction : method.instructions)
                 if (instruction instanceof MethodInsnNode call && (call.name.equals("positionState") || call.name.equals("getLevel"))) calls.add(call.name);
-            assertEquals(RtfFluvialColumnsTest.realistic() ? Set.of("positionState") : Set.of(), calls, feature);
+            assertEquals(hooked ? Set.of("positionState") : Set.of(), calls, feature);
         }
     }
 
     @Test void aForestGrowsNearAndFar() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "forest", false); }
+
+    @Test void chanceForestsAskThePlaceTheyStandOnAsOnTheServer() throws Exception {
+        RtfPreviewNoiseTest.inGame(Scene.class, "chances", false);
+    }
 
     @Test void riversAndLakesRefuseWhatRtfRefuses() throws Exception {
         Assumptions.assumeTrue(RtfFluvialColumnsTest.realistic(), "this release has no REALISTIC hydrology");
@@ -71,8 +87,10 @@ class RtfFeaturePlacementTest {
         private static final int SEA = 63, MIN_Y = -64, HEIGHT = 384, GROUND = 85;
         private static final int X0 = RtfFluvialColumnsTest.Scene.X0, Z0 = RtfFluvialColumnsTest.Scene.Z0;
 
-        /** One chunk of a birch and oak forest on level grass over the state RTF bound, then the templates of every distant tree. */
-        static void forest() throws Exception {
+        private record World(NoiseBasedChunkGenerator generator, RandomState state, ClientTerrainSampler sampler) { }
+
+        /** A birch and oak forest on level grass over the state RTF's own mixin made. */
+        private static World open() throws Exception {
             TerrainPredictionFixtures.bootstrap();
             FarVanillaTags.bootstrap();
             var loader = Scene.class.getClassLoader();
@@ -89,17 +107,23 @@ class RtfFeaturePlacementTest {
             var generator = new NoiseBasedChunkGenerator(new FixedBiomeSource(vanilla.registryOrThrow(Registries.BIOME).getHolderOrThrow(Biomes.FOREST)),
                     Holder.direct(settings));
             var profile = new DimensionProfile(ResourceLocation.withDefaultNamespace("overworld"), MIN_Y, HEIGHT, "noise", "minecraft:overworld", SEED);
-            var sampler = new ClientTerrainSampler(SEED, profile, generator, state, LevelHeightAccessor.create(MIN_Y, HEIGHT), SEA, null, vanilla) {
+            return new World(generator, state, new ClientTerrainSampler(SEED, profile, generator, state, LevelHeightAccessor.create(MIN_Y, HEIGHT), SEA, null, vanilla) {
                 @Override public ClientColumnSample sampleSurface(int x, int z) { return PredictionVoxelFixtures.sample(GROUND); }
-            };
+            });
+        }
 
+        /** Exact placement of one chunk, a reused tree model, then the templates of every distant tree. */
+        static void forest() throws Exception {
+            var world = open();
+            var sampler = world.sampler;
+            var access = TerrainPredictionFixtures.access();
             var vegetation = new PredictionVegetation(sampler);
             assertTrue(vegetation.chunk(0, 0).entrySet().stream().anyMatch(e -> e.getKey().getY() == GROUND && e.getValue().is(BlockTags.LOGS)),
                     vegetation::diagnostics);
             assertEquals(0, vegetation.performanceSnapshot().get("unsupportedFeatures"), vegetation::diagnostics);
 
-            var models = new PredictionTreeModels(vanilla, generator);
-            var level = new PredictionDecorationLevel(sampler, sampler, vanilla, 0, 0);
+            var models = new PredictionTreeModels(access, world.generator);
+            var level = new PredictionDecorationLevel(sampler, sampler, access, 0, 0);
             models.place(new PlacedFeature(Holder.direct(feature("oak")), List.of()), level, RandomSource.create(1), new BlockPos(8, GROUND, 8));
             assertTrue(level.getBlockState(new BlockPos(8, GROUND, 8)).is(BlockTags.LOGS), models::diagnostics);
             assertTrue(models.diagnostics().contains("built=1,hits=0,fallback=0,placed=1"), models::diagnostics);
@@ -111,6 +135,45 @@ class RtfFeaturePlacementTest {
                 if (feature.config() instanceof TreeConfiguration) templates.put(features().getKey(feature).getPath(), shapes.size());
             });
             assertEquals(Map.of("birch_bees_0002", 3, "fancy_oak_bees_0002", 3, "oak_bees_0002", 3), templates);
+        }
+
+        /** The chance of a tree on a predicted level is the one its place has on the server. A stamp's origin is no place. */
+        static void chances() throws Exception {
+            var world = open();
+            var access = TerrainPredictionFixtures.access();
+            var chunks = mock(ServerChunkCache.class);
+            when(chunks.randomState()).thenReturn(world.state);
+            var server = mock(ServerLevel.class);
+            when(server.getChunkSource()).thenReturn(chunks);
+            var region = mock(WorldGenLevel.class);
+            when(region.getLevel()).thenReturn(server);
+            for (String type : List.of("ElevationChanceModifier", "BiomeEdgeChanceModifier")) {
+                var constructor = Class.forName(CHANCES + type).getDeclaredConstructor(float.class, float.class, boolean.class);
+                constructor.setAccessible(true);
+                Object modifier = constructor.newInstance(0.0F, 1.0F, false);
+                var values = new HashSet<Float>();
+                for (int i = 0; i < 32; i++) {
+                    var pos = new BlockPos(i * 613 - 9000, GROUND, i * -431 + 5000);
+                    float expected = chance(modifier, region, world.generator, pos);
+                    values.add(expected);
+                    assertEquals(expected, chance(modifier, new PredictionDecorationLevel(world.sampler, world.sampler, access, pos.getX() >> 4, pos.getZ() >> 4),
+                            world.generator, pos), type + " at " + pos);
+                }
+                assertTrue(values.size() > 2, type + " differs between places: " + values);
+                assertThrows(UnsupportedOperationException.class, () -> chance(modifier, new PredictionTemplateStampLevel(SEED, world.sampler,
+                        Blocks.GRASS_BLOCK.defaultBlockState(), false), world.generator, new BlockPos(0, 64, 0)), type);
+            }
+        }
+
+        private static float chance(Object modifier, WorldGenLevel level, NoiseBasedChunkGenerator generator, BlockPos pos) throws Exception {
+            Class<?> chance = Class.forName(CHANCES + "ChanceContext");
+            var ask = Class.forName(CHANCES + "ChanceModifier").getMethod("getChance", chance, FeaturePlaceContext.class);
+            try {
+                return (float) ask.invoke(modifier, chance.getMethod("make", int.class).invoke(null, 1),
+                        new FeaturePlaceContext<>(Optional.empty(), level, generator, RandomSource.create(1), pos, FeatureConfiguration.NONE));
+            } catch (InvocationTargetException failure) {
+                throw (Exception) failure.getCause();
+            }
         }
 
         private static Registry<ConfiguredFeature<?, ?>> features() {

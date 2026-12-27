@@ -39,6 +39,8 @@ public record ClientColumnSample(
     public static final int FLAG_SNOW = 1;
     public static final int FLAG_ICE = 1 << 1;
     public static final int FLAG_TREE_HERE = 1 << 2;
+    /** Surface material placed by the prediction disk pass, removable at coarse LODs. */
+    static final int FLAG_BED_PATCH = 1 << 13;
     public static final int FLAG_CAPTURED = 1 << 30;
     public static final int FLAG_NO_SURFACE = 1 << 29;
     /** No underground occupancy was sampled. Exterior rendering may close the heightfield;
@@ -60,6 +62,15 @@ public record ClientColumnSample(
     /** Leave these bits out when all flags of two columns are compared: they change neither the shape nor the ground. */
     static final int SNOW_DEPTH_MASK = 7 << SNOW_LAYERS_SHIFT | FLAG_SNOW_SLIDES | FLAG_SNOW_DEPTH_KNOWN | FLAG_SNOW_OTHER_GROUND;
     // Snow verification uses bits 15 and 17. Exterior profile spacing uses bits 21-22.
+    // Only valid for exterior rendering within this request, including its suspended slices.
+    private static final int FLAG_EXTERIOR_ONLY = 1 << 9;
+    boolean exteriorOnly() { return (flags & FLAG_EXTERIOR_ONLY) != 0; }
+    ClientColumnSample forExterior() {
+        return new ClientColumnSample(surfaceY, fluidY, biomeIndex, topBlockIndex, structureIndex,
+                treeKind, treeDensity, treeHeight, fluid, flags | FLAG_EXTERIOR_ONLY, groundFeatureKind,
+                underBlockIndex, deepBlockIndex, surfaceBottom, lowerTop, lowerBottom, spanFloor, volume);
+    }
+
     /** Renderable as preview, but must pass the current distance and step gate again on reuse. */
     static final int FLAG_SPARSE_PREVIEW = 1 << 10;
     boolean sparsePreview() { return (flags & FLAG_SPARSE_PREVIEW) != 0; }

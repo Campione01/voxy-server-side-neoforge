@@ -73,6 +73,21 @@ class ModifiedBiomeSnapshotTest {
         assertTrue(client.getOrThrow(Biomes.PLAINS).coldEnoughToSnow(net.minecraft.core.BlockPos.ZERO));
     }
 
+    /** Caches are keyed by this text, so a server without biome modifiers must keep sending the same one. */
+    @Test void biomesNoModifierChangedAreSentAsBefore() throws Exception {
+        var server = TerrainPredictionFixtures.loadServerAccess();
+        var biomes = server.registryOrThrow(Registries.BIOME);
+        var ops = server.createSerializationContext(JsonOps.INSTANCE);
+        // Read back like the snapshot, which is written with sorted keys.
+        var before = new com.google.gson.JsonObject();
+        for (var biome : biomes.holders().toList())
+            before.add(biome.getRegisteredName(), com.google.gson.JsonParser.parseString(
+                    Biome.DIRECT_CODEC.encodeStart(ops, biome.value()).getOrThrow().toString()));
+        for (var biome : biomes.holders().toList()) biome.value().modifiableBiomeInfo().applyBiomeModifiers(biome, List.of(), server);
+
+        assertEquals(before, WorldgenRegistrySnapshotTestBridge.encode(server).getAsJsonObject("biomes"));
+    }
+
     @Test void entriesWithoutAnIdAreReportedOnceForAllBiomes() throws Exception {
         var server = TerrainPredictionFixtures.loadServerAccess();
         var biomes = server.registryOrThrow(Registries.BIOME);

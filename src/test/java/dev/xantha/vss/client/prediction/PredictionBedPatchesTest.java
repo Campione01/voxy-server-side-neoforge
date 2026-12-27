@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.mojang.serialization.MapCodec;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
-import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.util.List;
 import java.util.stream.Stream;
@@ -115,7 +114,7 @@ class PredictionBedPatchesTest {
             @Override public ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean create) { return chunk; }
         };
         var random = new WorldgenRandom(new XoroshiroRandomSource(0));
-        var features = WorldgenFeatureSteps.of(context.generatorContext()).get(STEP).features();
+        var features = dev.xantha.vss.common.worldgen.WorldgenFeatureSteps.of(context.generatorContext()).get(STEP).features();
         for (int z = -6; z < 6; z++) for (int x = -6; x < 6; x++) {
             long seed = random.setDecorationSeed(42, x << 4, z << 4);
             for (int number = 0; number < features.size(); number++) {
@@ -213,6 +212,26 @@ class PredictionBedPatchesTest {
             var sandy = new ClientColumnSample(BED, SEA, biome(context, WET), id(Blocks.SAND), 0, 0, 0, 0, 1, 0, 0, id(Blocks.SAND), id(Blocks.STONE),
                     ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN);
             assertSame(sandy, context.reducedWater(sandy, 16));
+        }
+    }
+
+    @Test void sandOverDirtSurvivesTwoReductionsUnlessWePaintedIt() {
+        try (var context = world()) {
+            for (int flags : new int[]{ClientColumnSample.FLAG_CAPTURED, 0}) {
+                var sample = new ClientColumnSample(BED, SEA, biome(context, WET), id(Blocks.SAND), 0, 0, 0, 0, 1, flags,
+                        0, id(Blocks.DIRT), id(Blocks.STONE), ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN,
+                        ClientColumnSample.NO_SPAN, ClientColumnSample.NO_SPAN);
+                for (int lod = 1; lod <= 2; lod++) {
+                    var parent = new PredictionTileKey(Level.OVERWORLD, 0, 0, lod);
+                    var children = PredictionParentLodTest.children(parent);
+                    for (var child : children.values()) java.util.Arrays.fill(child.samples(), sample);
+                    var input = PredictionParentLod.capture(parent, 8, PredictionParentLodTest.LAYOUT, children,
+                            java.util.Set.of(), java.util.Map.of());
+                    sample = PredictionParentLod.reduce(input, context).samples()[11];
+                    assertFalse(sample.captured());
+                    assertEquals(id(Blocks.SAND), sample.topBlockIndex(), "LOD " + lod);
+                }
+            }
         }
     }
 

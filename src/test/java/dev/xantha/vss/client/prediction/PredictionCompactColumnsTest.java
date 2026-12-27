@@ -73,6 +73,7 @@ class PredictionCompactColumnsTest {
         var next=live.column(runs,"test:b");
         assertSame(first.runs().getFirst(),next.runs().getLast());
         assertNotEquals(first,next);
+        assertEquals(18*4096,next.runs().getFirst().top());
         assertEquals(18*4096,next.exposed().top());
         runs.clear();
         assertEquals(4096,next.runs().size());
@@ -84,6 +85,26 @@ class PredictionCompactColumnsTest {
         var dictionary = page.getType().getDeclaredField("dictionary");
         dictionary.setAccessible(true);
         return dictionary.get(page.get(column.runs()));
+    }
+
+    @Test void retainedColumnsMoveTheirRunsIntoTheNewDictionary() throws Exception {
+        var stone = Blocks.STONE.defaultBlockState();
+        var dirt = Blocks.DIRT.defaultBlockState();
+        var ground = List.of(new Run(-64,60,stone),new Run(60,63,dirt),new Run(63,64,stone));
+        var old = new PredictionVoxyColumns().column(ground,"test:a");
+
+        var refreshed = new PredictionVoxyColumns();
+        var retained = refreshed.retain(old);
+        assertEquals(old,retained);
+        assertNotSame(dictionary(old),dictionary(retained));
+        assertSame(dictionary(refreshed.column(ground,"test:b")),dictionary(retained));
+        assertSame(retained,refreshed.retain(old));
+        var city = refreshed.column(ground,"test:a",true);
+        assertNotEquals(retained,city);
+        assertFalse(retained.cityGround());
+        assertTrue(city.cityGround());
+        assertSame(city,refreshed.column(ground,"test:a",true));
+        assertSame(retained,refreshed.column(ground,"test:a",false));
     }
 
     @Test void retainedSnowColumnsMoveTheirSampledRunsIntoTheNewDictionary() throws Exception {
@@ -102,5 +123,9 @@ class PredictionCompactColumnsTest {
         assertNotSame(dictionary(snowy),dictionary(retained.sampledSnow()));
         assertSame(dictionary(refreshed.column(sampled,"test:b")),dictionary(retained.sampledSnow()));
         assertSame(retained,refreshed.retain(bare));
+        var city = refreshed.retain(new PredictionVoxySource.Column(ground,"test:a",snowy,true));
+        assertTrue(city.cityGround());
+        assertNotEquals(retained,city);
+        assertSame(retained.sampledSnow(),city.sampledSnow());
     }
 }

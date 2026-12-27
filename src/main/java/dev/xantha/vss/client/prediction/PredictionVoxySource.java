@@ -1396,12 +1396,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         if(!sameColumns && sameFeatures && sameSnow && tile.slope()==null && sameFeatureBiomes(observed,tile)) {
             terrainChange=new PredictionTerrainChange();
             for(int i=0;i<tile.columns().length;i++) {
-                // Ownership alone can hide or reveal a taller inherited crown above identical terrain.
-                if (observed.columns()[i].cityGround() != tile.columns()[i].cityGround()) {
+                // The ground can hide or reveal a retained plant in the section above it.
+                var previous = observed.columns()[i];
+                var next = tile.columns()[i];
+                if (previous == next) continue;
+                if (previous.cityGround() != next.cityGround()
+                        || PredictionPlantSupport.blocked(previous) != PredictionPlantSupport.blocked(next)) {
                     terrainChange = null;
                     break;
                 }
-                terrainChange.compare(observed.columns()[i],tile.columns()[i]);
+                terrainChange.compare(previous,next);
             }
             if (terrainChange != null) includeSnowCells(terrainChange,observed,tile,affected);
         }
@@ -1889,9 +1893,15 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
         List<Run> cut = runs;
         for (int i = 1; i < runs.size(); i++) {
             Run ice = runs.get(i), under = runs.get(i - 1);
-            if (under.top() <= ice.bottom() || !ice.state().is(Blocks.ICE) || !water(under) || !lostIce(under, ice.bottom(), step)) continue;
-            if (cut == runs) cut = new ArrayList<>(runs);
-            cut.set(i - 1, new Run(under.bottom(), ice.bottom(), under.state()));
+            int bottom = ice.bottom();
+            if (under.top() < bottom || !ice.state().is(Blocks.ICE) || !water(under) || !lostIce(under, bottom, step)) continue;
+            // A full volume and the surface fluid can both cover the same water.
+            for (int j = i - 1; j >= 0 && water(runs.get(j)); j--) {
+                Run water = runs.get(j);
+                if (water.top() <= bottom) continue;
+                if (cut == runs) cut = new ArrayList<>(runs);
+                cut.set(j, new Run(water.bottom(), bottom, water.state()));
+            }
         }
         return cut;
     }

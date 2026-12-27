@@ -27,15 +27,11 @@ public final class VoxyIngestTracker {
     private static final Map<Long, Integer> UNSCOPED_COLUMNS = new HashMap<>();
     private static final ThreadLocal<RawScope> RAW = new ThreadLocal<>();
     private static final ThreadLocal<WorkerScope> WORKER = new ThreadLocal<>();
-    /** Columns with a job that was accepted but not seen finishing; the world reset reports them. */
-    private static final Set<Long> UNSETTLED = ConcurrentHashMap.newKeySet();
     private static final Set<UnfinishedColumn> UNFINISHED = ConcurrentHashMap.newKeySet();
     /** Columns that lost an accepted section in Voxy's full or closed queue and have not been delivered again, with the number of the last loss. */
     private static final ConcurrentHashMap<Long, Long> EVICTED = new ConcurrentHashMap<>();
     /** The same for dimensions the client is not in, until {@link #takeColumnsLostElsewhere}. */
     private static final Set<LostColumn> LOST_ELSEWHERE = ConcurrentHashMap.newKeySet();
-    /** True from a submission to the job its map put hands back: that one was replaced by newer data, later ones were evicted. */
-    private static final ThreadLocal<Boolean> REPLACING = new ThreadLocal<>();
     static volatile LongSupplier nanoClock = System::nanoTime;
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
@@ -67,7 +63,12 @@ public final class VoxyIngestTracker {
     private static final class Scope { ResourceKey<Level> dimension; }
     private record LostColumn(ResourceKey<Level> dimension, long column) { }
 
-    private record RawScope(Ticket ticket) { }
+    private static final class RawScope {
+        final Ticket ticket;
+        /** The section reached the queue, which has not published a job for it. */
+        boolean offered;
+        RawScope(Ticket ticket) { this.ticket = ticket; }
+    }
     private record Publication(long generation, long nanos) { }
 
     private static final class WorkerScope {
@@ -145,7 +146,8 @@ public final class VoxyIngestTracker {
                                 VoxyIngestControl.ThrowingBooleanSupplier action) throws Throwable {
         RawScope previous = RAW.get();
         Ticket ticket = begin(engine, section, x, z, completion);
-        RAW.set(new RawScope(ticket));
+        RawScope current = new RawScope(ticket);
+        RAW.set(current);
         boolean accepted = false;
         try {
             accepted = action.getAsBoolean();
@@ -154,18 +156,24 @@ public final class VoxyIngestTracker {
             if (previous == null) RAW.remove(); else RAW.set(previous);
             // Includes TRUE-without-job cap drops and all pre-publication exits.
             if (!accepted || !ticket.bound) {
-                // A refusal reaches the caller; a drop reported as accepted does not.
-                if (accepted) unsettled(ticket);
+                // A refusal reaches the caller; a section dropped by a queue that reports it as accepted does not.
+                if (accepted && current.offered) synchronized (LOCK) { lost(ticket); }
                 complete(ticket, false);
             }
         }
     }
 
+    /** Injected at the start of a verified queue method that returns TRUE for the sections it has no room for. */
+    public static void offered() {
+        RawScope scope = RAW.get();
+        if (scope != null) scope.offered = true;
+    }
+
     /** Injected before publication, so even an immediately running worker finds its ticket. */
     public static void submitted(Object task, Object section) {
         published(task);
-        REPLACING.set(Boolean.TRUE);
         RawScope scope = RAW.get();
+        if (scope != null) scope.offered = false;
         if (scope == null || scope.ticket.section != section) return;
         Ticket ticket = scope.ticket;
         synchronized (LOCK) {
@@ -178,30 +186,41 @@ public final class VoxyIngestTracker {
 
     /** Only injected at a verified rawIngest0 publication; the native task may contain a copy. */
     public static void submittedSnapshot(Object task) {
-        published(task);
         RawScope scope = RAW.get();
-        if (scope != null) submitted(task, scope.ticket.section);
+        if (scope == null) published(task);
+        else submitted(task, scope.ticket.section);
     }
 
-    /** Replaced/evicted tasks, those of a closed queue and actual worker tasks share the same exact-once settlement. */
-    public static void discarded(Object task) {
-        boolean replaced = REPLACING.get() == Boolean.TRUE;
-        if (replaced) REPLACING.set(Boolean.FALSE);
+    /** Only the previous value returned by pending.put was superseded by another copy. */
+    public static void replaced(Object task) { settleRemoved(task, true); }
+
+    /** A queue eviction or shutdown dropped an accepted section without a replacement. */
+    public static void discarded(Object task) { settleRemoved(task, false); }
+
+    private static void settleRemoved(Object task, boolean replaced) {
         Ticket ticket;
         synchronized (LOCK) {
             ticket = TASKS.get(task);
             PUBLICATIONS.remove(task);
-            if (!replaced && ticket != null && !ticket.done) {
-                if (Objects.equals(ticket.scope.dimension, scope.dimension)) EVICTED.put(ticket.column, ++evictions);
-                else LOST_ELSEWHERE.add(new LostColumn(ticket.scope.dimension, ticket.column));
-            }
+            if (!replaced && ticket != null) lost(ticket);
         }
-        unsettled(ticket);
         complete(ticket, false);
+    }
+
+    /** Notes the column of a section that was accepted and will not be stored. Guarded by LOCK. */
+    private static void lost(Ticket ticket) {
+        if (ticket.done) return;
+        if (Objects.equals(ticket.scope.dimension, scope.dimension)) EVICTED.put(ticket.column, ++evictions);
+        else LOST_ELSEWHERE.add(new LostColumn(ticket.scope.dimension, ticket.column));
     }
 
     /** Whether any column still lacks evicted sections. Takes no lock, so a client tick may ask every time. */
     public static boolean hasEvictedColumns() { return !EVICTED.isEmpty(); }
+
+    /** Called under Voxy's world lock. Read in transfer order, without taking LOCK. */
+    static boolean hasUnstoredColumns() {
+        return !COLUMNS.isEmpty() || !EVICTED.isEmpty() || !LOST_ELSEWHERE.isEmpty() || !UNFINISHED.isEmpty();
+    }
 
     /**
      * The packed positions of the evicted columns, or none while Voxy still has ingest jobs, its own included: a column
@@ -248,16 +267,37 @@ public final class VoxyIngestTracker {
         }
     }
 
+    /** Snapshot under LOCK, before any dimension or note is retired. */
+    private static Set<LostColumn> unstoredColumns() {
+        Set<LostColumn> missing = new java.util.HashSet<>(LOST_ELSEWHERE);
+        for (long column : EVICTED.keySet()) missing.add(new LostColumn(scope.dimension, column));
+        for (Ticket ticket : ACTIVE_TICKETS.keySet())
+            missing.add(new LostColumn(ticket.scope.dimension, ticket.column));
+        for (UnfinishedColumn note : UNFINISHED)
+            missing.add(new LostColumn(note.scope.dimension, note.column));
+        return missing;
+    }
+
+    /** Before disconnect, forget any receipt that still lacks a confirmed write. Do not call the cache under LOCK. */
+    public static void visitUnstoredColumns(ResourceKey<Level> fallback, BiConsumer<ResourceKey<Level>, Long> visitor) {
+        Set<LostColumn> missing;
+        synchronized (LOCK) { missing = unstoredColumns(); }
+        for (LostColumn column : missing) {
+            var dimension = column.dimension != null ? column.dimension : fallback;
+            if (dimension != null) visitor.accept(dimension, column.column);
+        }
+    }
+
     /**
      * Hands over, once each, the packed positions of columns that lost sections in a dimension the client is not in. Client
      * side, any thread; the taker is called without a lock.
      */
     public static void takeColumnsLostElsewhere(BiConsumer<ResourceKey<Level>, Long> taker) {
-        for (LostColumn lost : LOST_ELSEWHERE) if (LOST_ELSEWHERE.remove(lost)) taker.accept(lost.dimension, lost.column);
-    }
-
-    private static void unsettled(Ticket ticket) {
-        if (ticket != null) synchronized (LOCK) { if (!ticket.done) UNSETTLED.add(ticket.column); }
+        // Keep the loss visible to a concurrent storage close until the receipt has been removed.
+        for (LostColumn lost : LOST_ELSEWHERE) {
+            taker.accept(lost.dimension, lost.column);
+            LOST_ELSEWHERE.remove(lost);
+        }
     }
 
     /**
@@ -269,6 +309,7 @@ public final class VoxyIngestTracker {
 
     /** One owner's note that a received column still lacks sections; see {@link #columnUnfinished}. */
     public static final class UnfinishedColumn {
+        private final Scope scope = VoxyIngestTracker.scope;
         private final long column;
         private UnfinishedColumn(long column) { this.column = column; }
     }
@@ -283,18 +324,15 @@ public final class VoxyIngestTracker {
      * @return never null; close it with {@link #columnFinished}
      */
     public static UnfinishedColumn columnUnfinished(int x, int z) {
-        UnfinishedColumn note = new UnfinishedColumn(column(x, z));
-        UNFINISHED.add(note);
-        return note;
+        synchronized (LOCK) {
+            UnfinishedColumn note = new UnfinishedColumn(column(x, z));
+            UNFINISHED.add(note);
+            return note;
+        }
     }
 
     /** Every section of the column is in Voxy. Null, a second call, and a note from an earlier world do nothing. */
     public static void columnFinished(UnfinishedColumn note) { if (note != null) UNFINISHED.remove(note); }
-
-    /** Takes no lock. COLUMNS first: a reset copies it into UNSETTLED before clearing it. */
-    static boolean hasUnsettledColumns() {
-        return !COLUMNS.isEmpty() || !UNFINISHED.isEmpty() || !UNSETTLED.isEmpty();
-    }
 
     /** Native local and VSS submissions share the same world-session lifetime. */
     public static void published(Object task) {
@@ -360,8 +398,10 @@ public final class VoxyIngestTracker {
         scope.done = true;
         try {
             Ticket ticket;
-            synchronized (LOCK) { ticket = TASKS.get(scope.task); }
-            if (!successful || !scope.committed) unsettled(ticket);
+            synchronized (LOCK) {
+                ticket = TASKS.get(scope.task);
+                if (!successful && ticket != null) lost(ticket);
+            }
             complete(ticket, successful && scope.committed);
             synchronized (LOCK) { PUBLICATIONS.remove(scope.task); }
         } finally {
@@ -407,8 +447,11 @@ public final class VoxyIngestTracker {
         synchronized (LOCK) {
             generation++;
             retired = new ArrayList<>(ACTIVE_TICKETS.keySet());
-            for (Ticket ticket : retired) { ticket.done = true; ticket.task = null; }
-            UNSETTLED.addAll(COLUMNS.keySet());
+            for (Ticket ticket : retired) {
+                lost(ticket);
+                ticket.done = true;
+                ticket.task = null;
+            }
             ACTIVE_TICKETS.clear();
             TASKS.clear(); SECTIONS.clear(); COLUMNS.clear(); ENGINE_COLUMNS.clear(); UNSCOPED_COLUMNS.clear();
         }
@@ -426,15 +469,18 @@ public final class VoxyIngestTracker {
             VoxyRealCoveragePersistence.reset();
         }
         reset();
-        synchronized (LOCK) { scope = new Scope(); EVICTED.clear(); LOST_ELSEWHERE.clear(); }
-        for (UnfinishedColumn note : UNFINISHED) { UNSETTLED.add(note.column); UNFINISHED.remove(note); }
-        long[] columns;
-        synchronized (LOCK) {
-            columns = UNSETTLED.stream().mapToLong(Long::longValue).toArray();
-            UNSETTLED.clear();
-        }
         Consumer<long[]> listener = unsettledListener;
-        if (listener != null && columns.length != 0) listener.accept(columns);
+        Set<LostColumn> missing;
+        synchronized (LOCK) {
+            missing = listener == null ? Set.of() : unstoredColumns();
+            scope = new Scope();
+            EVICTED.clear();
+            LOST_ELSEWHERE.clear();
+            UNFINISHED.clear();
+        }
+        if (listener != null && !missing.isEmpty())
+            listener.accept(missing.stream().mapToLong(LostColumn::column).distinct().toArray());
+        // disconnect has removed the missing receipts and flushed the rest, even if Voxy closed first.
         VoxyStorageRun.endIfSettled();
     }
 

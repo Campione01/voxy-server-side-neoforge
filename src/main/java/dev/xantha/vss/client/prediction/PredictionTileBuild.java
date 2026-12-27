@@ -551,7 +551,7 @@ final class PredictionTileBuild implements Runnable {
                     : new LostCityHints.Snapshot(null, true);
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cityBuildings = citySnapshot.buildings();
             int[] heights = new int[gridSize * gridSize];
-            boolean hintedTerrain = false;
+            boolean hintedTerrain = false, exteriorOnly = false;
             ClientColumnSample[] samples;
             var captureReader = owner.capturedTerrain.new GridReader();
             ClientColumnSample[] capturedOverrides = null;
@@ -581,6 +581,14 @@ final class PredictionTileBuild implements Runnable {
                     resumedGrid = resumableGrid != null;
                 }
                 samples = resumedGrid ? resumableGrid : new ClientColumnSample[gridSize * gridSize];
+                boolean exterior = owner.exteriorView && owner.unifiedVoxy && !surface && !cacheOnly && !displayGoal
+                        && !PredictionWorkOrder.scoped(key, tileLayout, owner.buildFocus)
+                        && stepBlocks == 1 && gridSize == 66 && cityBuildings == null && !captureChanged
+                        && !owner.dirtyTiles.contains(key) && owner.sampler instanceof PredictionExteriorGrid;
+                if (resumedGrid && !exterior) {
+                    for (int i = 0; i < samples.length; i++)
+                        if (samples[i] != null && samples[i].exteriorOnly()) samples[i] = null;
+                }
                 PredictionTile reusable = resident;
                 for (int z = 0; z < gridSize; z++) for (int x = 0; x < gridSize; x++) {
                     // Bound capture/retained lookups by points rather than eight potentially wide rows.
@@ -634,8 +642,13 @@ final class PredictionTileBuild implements Runnable {
                     owner.sampler.reuseSurfaceGrid(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, provisional);
                     // Keep partial direct grids private. Only a completed grid may reach
                     // columns, mesh, disk or the renderer. First coverage never yields.
-                    if (denseUpgrade && resumeIdentity != null && owner.denseAdmission.slice(key, resumedGrid)) {
-                        boolean complete = provisional.completeSlice(baseBlockX, baseBlockZ, gridSize, samples, 32_000_000L, 8);
+                    boolean sliced = denseUpgrade && resumeIdentity != null && owner.denseAdmission.slice(key, resumedGrid);
+                    var gridCurrent = provisional;
+                    boolean filled = exterior && PredictionExteriorGrid.prepare((PredictionExteriorGrid) owner.sampler,
+                            baseBlockX, baseBlockZ, gridSize, samples, sliced, () -> owner.exteriorView && gridCurrent.getAsBoolean());
+                    if (sliced) {
+                        boolean complete = filled ? java.util.Arrays.stream(samples).noneMatch(PredictionSurfaceRefinement::required)
+                                : provisional.completeSlice(baseBlockX, baseBlockZ, gridSize, samples, 32_000_000L, 8);
                         if (!complete) {
                             owner.requireBuildCurrent(key, captureEpoch, revision, activeAxis, false, false, buildView);
                             if (navigation == owner.navigationGeneration && !owner.dirtyTiles.contains(key)) {
@@ -720,6 +733,7 @@ final class PredictionTileBuild implements Runnable {
                         sample = owner.gridSampler.sampleAt(blockX, blockZ, key.lod(), stepBlocks);
                     }
                     // Partial capture mips can blend a fallback and replace its flags.
+                    exteriorOnly |= sample.exteriorOnly();
                     hintedTerrain |= sample.terrainHint();
                     if (!owner.sampler.interiorTerrain())
                         sample = owner.capturedTerrain.sample(blockX, blockZ, stepBlocks, sample, captureReader);
@@ -786,6 +800,7 @@ final class PredictionTileBuild implements Runnable {
             // Record provenance before cropping the halo or replacing city ground can hide a hint.
             boolean retainedPlants = resident != null && !surface && (retainSurface || localEdit)
                     && (voxels.approximateDecorations() || voxels.hasVegetation());
+            mesh.exteriorOnly = exteriorOnly;
             mesh.hintedTerrain = hintedTerrain || retainedPlants && resident.data().hintedTerrain;
             mesh.provisional = provisional == null ? null : provisional.look();
             // Retained templates stood on the ground before this one. Without a certificate they are planted again.
@@ -839,7 +854,7 @@ final class PredictionTileBuild implements Runnable {
                 owner.persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                 // An unusually large feature set can exceed the voxel codec's limit.
                 // Keep terrain recovery for that case without writing every grid twice.
-                if (diskLease != null && !diskHit && derivedParent == null && !mesh.hintedTerrain
+                if (diskLease != null && !diskHit && derivedParent == null && !mesh.hintedTerrain && !mesh.exteriorOnly
                         && completed.data().voxyTile.features().size() > PredictionVoxelCache.MAX_FEATURES
                         && PredictionVoxelCache.persistable(completed, owner.decorationRange).data().voxyTile.features().size()
                         > PredictionVoxelCache.MAX_FEATURES) {

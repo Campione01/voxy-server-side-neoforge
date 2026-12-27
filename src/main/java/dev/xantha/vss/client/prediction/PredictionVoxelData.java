@@ -11,7 +11,7 @@ public final class PredictionVoxelData {
     volatile byte[] cacheContentIdentity;
     int retainedSampleObjects = -1;
     long retainedVolumeBytes;
-    boolean hintedTerrain;
+    boolean hintedTerrain, exteriorOnly;
     /** Set if columns of this tile stand in for terrain that the generator had not decided. Null for the generator's own. */
     PredictionProvisionalTerrain.Look provisional;
     // The resident terrain is fully covered by templates, but exact placement has not run.

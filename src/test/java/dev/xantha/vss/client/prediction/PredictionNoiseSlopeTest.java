@@ -111,12 +111,14 @@ class PredictionNoiseSlopeTest {
         var level = new PredictionDecorationLevel(terrain, terrain, terrain.decorationAccess(), 0, 0);
         var placement = new PlacementContext(level, terrain.generatorContext(), Optional.of(placed));
         var random = new WorldgenRandom(new XoroshiroRandomSource(0));
-        var counts = new HashSet<Integer>();
+        var counts = new HashMap<BlockPos,Integer>();
+        var planted = new HashMap<BlockPos,Integer>();
         var bySite = new HashMap<BlockPos,PredictionFarDecoration.Anchor>();
         for (var tree : actual) {
             if (tree.x()<BX || tree.x()>=BX+SPAN || tree.z()<BZ || tree.z()>=BZ+SPAN) continue;
             var key = new BlockPos(tree.x(),tree.y(),tree.z());
             assertNull(bySite.put(key,tree), "duplicate tree at " + key);
+            planted.merge(new BlockPos(tree.x() & ~15,terrain.profile().minY(),tree.z() & ~15),1,Integer::sum);
         }
         int attempts = 0, rejected = 0;
         for (int z=BZ; z<BZ+SPAN; z+=16) for (int x=BX; x<BX+SPAN; x+=16) {
@@ -127,20 +129,22 @@ class PredictionNoiseSlopeTest {
             try (var sites = placed.placement().getFirst().getPositions(placement,random,origin)) {
                 count = Math.toIntExact(sites.count()) * 4;
             }
-            counts.add(count);
+            counts.put(origin,count);
+            int blocked = 0;
             var occupied = new HashSet<BlockPos>();
             for (int i=0; i<count; i++) {
                 attempts++;
                 var site = new BlockPos(x+random.nextInt(16),64,z+random.nextInt(16));
-                if (occupied.contains(site)) { rejected++; continue; }
+                if (occupied.contains(site)) { rejected++; blocked++; continue; }
                 var tree = bySite.remove(site);
                 assertNotNull(tree,"missing unobstructed slope attempt " + site);
                 int rotation = (int)PredictionFarDecoration.mix(tree.id()^41)&3;
                 for (var span : model.rotated(tree.model(),rotation))
                     if (span.state().blocksMotion()) occupied.add(site.offset(span.x(),0,span.z()));
             }
+            assertEquals(count - blocked, planted.getOrDefault(origin,0), "slope density after obstructions at " + origin);
         }
-        assertTrue(counts.size()>2, "the slope must vary across the tile");
+        assertTrue(new HashSet<>(counts.values()).size()>2, "the slope must vary across the tile");
         assertTrue(rejected>0 && rejected<attempts, "only attempts on earlier crowns should be lost");
         assertTrue(bySite.isEmpty(),"unexplained sites: " + bySite.size());
         System.out.println("SLOPE attempts="+attempts+" occupied="+rejected);

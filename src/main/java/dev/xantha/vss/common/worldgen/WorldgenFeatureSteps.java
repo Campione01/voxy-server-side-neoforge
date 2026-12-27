@@ -19,8 +19,13 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.biome.CheckerboardColumnBiomeSource;
 import net.minecraft.world.level.biome.FeatureSorter;
+import net.minecraft.world.level.biome.FixedBiomeSource;
+import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
+import net.minecraft.world.level.biome.TheEndBiomeSource;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.configurations.FeatureConfiguration;
@@ -30,13 +35,17 @@ import net.neoforged.neoforge.common.util.Lazy;
 /**
  * The number a feature has within its generation step. The number seeds every placement of the feature, so a client that
  * numbers the same features differently plants all of them somewhere else. It follows from the order in which the server
- * lists its biomes and from its sorter, which mods replace, so the server's result travels instead of being repeated.
+ * lists its biomes and from its sorter, which mods replace. Wherever a client could arrive at another result, the server's
+ * own travels.
  */
 public final class WorldgenFeatureSteps {
     /** Generator snapshot: per generation step, the server's features by number. */
     public static final String FIELD = "vss_feature_steps";
     private static final int NAMES_IN_LOG = 20;
     private static final Field STEPS;
+    /** Their codecs carry the biomes in the order the game sorts them in. */
+    private static final Set<Class<?>> ORDERED_SOURCES = Set.of(MultiNoiseBiomeSource.class, TheEndBiomeSource.class,
+            FixedBiomeSource.class, CheckerboardColumnBiomeSource.class);
     /** Generators whose order could not be sent. Their snapshot is built again for later players. */
     private static final Set<ChunkGenerator> REPORTED = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
@@ -60,14 +69,36 @@ public final class WorldgenFeatureSteps {
         } catch (IllegalAccessException impossible) { throw new AssertionError(impossible); }
     }
 
-    /** Server: records the numbering, or leaves root as it is when there is none. Then a client numbers the features on its own. */
+    /**
+     * Server: records the numbering. Leaves root as it is when every client arrives at the same one from the biomes alone,
+     * or when there is none to send.
+     */
     public static void write(JsonObject root, ChunkGenerator generator, RegistryAccess access) {
         try {
-            root.add(FIELD, names(generator, access));
+            if (!plain(generator)) root.add(FIELD, names(generator, access));
         } catch (RuntimeException unordered) {
             if (REPORTED.add(generator))
                 VSSLogger.warn("VSS cannot send this server's feature order; clients sort the features themselves", unordered);
         }
+    }
+
+    /** Nothing but the game itself decided the order: no biome modifier, no mod in the way, and the game's sorter agrees. */
+    private static boolean plain(ChunkGenerator generator) {
+        var source = generator.getBiomeSource();
+        if (generator.getClass() != NoiseBasedChunkGenerator.class || !ORDERED_SOURCES.contains(source.getClass())
+                || WorldgenRuntimeHooks.changed(source.getClass()) || WorldgenRuntimeHooks.changed(FeatureSorter.class)) return false;
+        for (var biome : source.possibleBiomes()) if (AppliedBiomeCodec.changesGeneration(biome.value())) return false;
+        var steps = of(generator);
+        var sorted = FeatureSorter.buildFeaturesPerStep(List.copyOf(source.possibleBiomes()),
+                biome -> generator.getBiomeGenerationSettings(biome).features(), true);
+        if (steps.size() != sorted.size()) return false;
+        for (int step = 0; step < steps.size(); step++) {
+            var used = steps.get(step).features();
+            var own = sorted.get(step).features();
+            if (used.size() != own.size()) return false;
+            for (int number = 0; number < used.size(); number++) if (used.get(number) != own.get(number)) return false;
+        }
+        return true;
     }
 
     private static JsonArray names(ChunkGenerator generator, RegistryAccess access) {

@@ -40,22 +40,13 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                 var child = (Holder<?>)config.getClass().getMethod("feature").invoke(config);
                 return List.of(new Branch((PlacedFeature)child.value(),1));
             }
-            if (type.equals(prefix+"WeightedSelectorConfig")) {
-                Object weighted = config.getClass().getMethod("features").invoke(config);
-                var entries = (List<?>)weighted.getClass().getMethod("unwrap").invoke(weighted);
-                var result = new ArrayList<Branch>();
-                for (Object entry : entries) {
-                    var child = (Holder<?>)entry.getClass().getMethod("value").invoke(entry);
-                    int weight = (int)entry.getClass().getMethod("weight").invoke(entry);
-                    result.add(new Branch((PlacedFeature)child.value(),weight));
-                }
-                return List.copyOf(result);
-            }
         } catch (ReflectiveOperationException | ClassCastException changed) {
             // Other mod versions retain the original opaque template path.
             return null;
         }
-        return null;
+        if (!(config instanceof FeatureConfiguration typed)) return null;
+        var weighted = LithostitchedWeightedSelector.branches(typed);
+        return weighted == null ? null : weighted.stream().map(b -> new Branch(b.feature(), b.weight())).toList();
     }
 
     // OTTYG tests each red marker downwards before placing a standard tree.
@@ -142,10 +133,13 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         private final Set<PlacedFeature> failed = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
         private final Map<Integer,Plan[]> byBiome = new HashMap<>();
         private final Map<Integer,List<Rule>> grid = new HashMap<>();
+        final Map<Integer,List<Rule>> corners = new HashMap<>();
+        boolean hasCornerPlans;
 
         void split(int biome, List<Rule> rules) {
             var scheduled = new TreeMap<Integer,Plan>();
             var remaining = new ArrayList<Rule>();
+            var fixed = new LinkedHashSet<Rule>();
             int lastForest = -1;
             for (var rule : rules) {
                 var p = plans.get(rule);
@@ -155,11 +149,26 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                 var cover = covers.get(rule);
                 if (cover != null && cover.index < lastForest) scheduled.put(cover.index,cover);
                 var p = plans.get(rule);
-                if (p == null) remaining.add(rule);
-                else scheduled.put(p.index,p);
+                if (p != null) {
+                    // The real selector runs once, including when just one branch has in_square.
+                    scheduled.put(p.index,p);
+                    hasCornerPlans |= rule.choices().stream().anyMatch(Choice::corner);
+                } else if (rule.choices().stream().noneMatch(Choice::corner)) remaining.add(rule);
+                else {
+                    for (var part : rule.choices().stream().collect(java.util.stream.Collectors.partitioningBy(Choice::corner)).entrySet()) {
+                        var choices = part.getValue();
+                        double count = choices.stream().mapToDouble(Choice::weight).sum();
+                        if (count <= 0) continue;
+                        boolean woody = choices.stream().anyMatch(c -> c.models().stream().anyMatch(Template::woody));
+                        var split = new Rule(rule.salt(),count,List.copyOf(choices),woody,rule.slope());
+                        if (part.getKey()) fixed.add(split);
+                        else remaining.add(split);
+                    }
+                }
             }
             byBiome.put(biome,scheduled.values().toArray(new Plan[0]));
             grid.put(biome,List.copyOf(remaining));
+            if (!fixed.isEmpty()) corners.put(biome,List.copyOf(fixed));
         }
 
         List<Rule> gridRules(int biome, Map<Integer,List<Rule>> rules) {
@@ -464,7 +473,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                 : (int)Long.remainderUnsigned(mix(id^31),variants.size());
         var model=variants.get(variant);
         if (trace!=null) trace.observed(null,"template-soil");
-        if (!supportsSoil(model,soil)) return;
+        if (model.terrestrial() && ground.ice() || !supportsSoil(model,soil)) return;
         if (trace!=null) trace.observed(null,"trunk-clearance");
         // A wide trunk cannot start through a higher adjacent bank.
         if (configured.config() instanceof TreeConfiguration tree) {

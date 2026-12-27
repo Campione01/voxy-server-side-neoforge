@@ -4,7 +4,6 @@ import dev.xantha.vss.common.VSSConstants;
 import dev.xantha.vss.common.PositionUtil;
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.compat.ModCompat;
-import dev.xantha.vss.compat.VoxyIngestTracker;
 import dev.xantha.vss.compat.VoxyStorageRun;
 import dev.xantha.vss.networking.payloads.RegionPresenceC2SPayload;
 import java.io.BufferedInputStream;
@@ -69,7 +68,6 @@ final class ClientLodPresenceCache {
 
     static {
         VoxyStorageRun.onClose(run -> appendClosedRun(cachePath().resolveSibling(CLOSED_RUNS_FILE), run));
-        VoxyIngestTracker.onUnsettledColumns(ClientLodPresenceCache::forgetReceived);
     }
 
     private ClientLodPresenceCache() {
@@ -120,7 +118,9 @@ final class ClientLodPresenceCache {
         int slot = localSlot(cx, cz);
         long previous = region.timestamp(slot);
         byte[] sectionManifest = encodeSectionManifest(replacementSectionYs);
-        if (previous == timestamp && Arrays.equals(region.sectionManifest(slot), sectionManifest)) {
+        VoxyStorageRun run = VoxyStorageRun.current();
+        if (previous == timestamp && Arrays.equals(region.sectionManifest(slot), sectionManifest)
+                && (run.closed() || region.runs[slot] == run)) {
             region.markRecentlyAccepted(slot, System.nanoTime() + POST_INGEST_VERIFY_DELAY_NANOS);
             return;
         }
@@ -130,38 +130,10 @@ final class ClientLodPresenceCache {
                 sectionManifest,
                 true,
                 System.nanoTime() + POST_INGEST_VERIFY_DELAY_NANOS,
-                VoxyStorageRun.current());
+                run);
         dimensionCache.columnCount += previous <= 0L ? 1 : 0;
         trimDimension(dimensionCache);
         markDirty();
-    }
-
-    /** Forgets these positions where a column arrived since the game started; records confirmed earlier stay. */
-    private static synchronized void forgetReceived(long[] columns) {
-        boolean changed = false;
-        for (ScopeCache scope : scopes.values()) {
-            for (DimensionCache dimension : scope.dimensions.values()) {
-                for (long packed : columns) {
-                    int cx = PositionUtil.unpackX(packed);
-                    int cz = PositionUtil.unpackZ(packed);
-                    long key = regionKey(Math.floorDiv(cx, RegionPresenceC2SPayload.REGION_SIZE),
-                            Math.floorDiv(cz, RegionPresenceC2SPayload.REGION_SIZE));
-                    RegionPresence region = dimension.regions.get(key);
-                    int slot = localSlot(cx, cz);
-                    if (region == null || region.runs[slot] == null || !region.remove(slot)) {
-                        continue;
-                    }
-                    dimension.columnCount = Math.max(0, dimension.columnCount - 1);
-                    if (region.count == 0) {
-                        dimension.regions.remove(key);
-                    }
-                    changed = true;
-                }
-            }
-        }
-        if (changed) {
-            markDirty();
-        }
     }
 
     static synchronized void removeColumn(String scopeKey, ResourceKey<Level> dimension, long packed) {
@@ -868,6 +840,7 @@ final class ClientLodPresenceCache {
             }
             timestamps[slot] = 0L;
             sectionManifests[slot] = new byte[0];
+            if (runs[slot] != null) runs[slot].invalidateSnapshot();
             runs[slot] = null;
             verified[slot] = false;
             verificationDeadlines[slot] = 0L;

@@ -30,7 +30,7 @@ class VoxyRootOrderMixinTest {
              "plugin":"dev.xantha.vss.mixin.voxy.VoxyPredictionPlugin","compatibilityLevel":"JAVA_17",
              "client":["voxy.VoxyRootOrderMixin"],"injectors":{"defaultRequire":1}}
             """);
-        byte[] ring = harness.apply(RING), consumer = harness.apply(RING + "$IUpdateConsumer");
+        byte[] ring = loadable(harness.apply(RING)), consumer = loadable(harness.apply(RING + "$IUpdateConsumer"));
         class Loader extends ClassLoader {
             Loader() { super(VoxyRootOrderMixinTest.class.getClassLoader()); }
             @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
@@ -43,6 +43,13 @@ class VoxyRootOrderMixinTest {
         var loader = new Loader();
         ringType = loader.loadClass(RING);
         consumerType = loader.loadClass(RING + "$IUpdateConsumer");
+    }
+
+    /** Some Voxy builds target Java 25. Their ring uses nothing newer, so this JVM can run it under its own version. */
+    private static byte[] loadable(byte[] type) {
+        var bytes = java.nio.ByteBuffer.wrap(type);
+        bytes.putShort(6, (short) Math.min(bytes.getShort(6), Runtime.version().feature() + 44));
+        return type;
     }
 
     /** The native ring plus the roots its callbacks left alive. */

@@ -75,13 +75,11 @@ class ClientLodPresenceDurabilityTest {
         receive(FIRST);
         receive(SECOND);
         VoxyIngestTracker.complete(finished);
-        LodRequestManager manager = new LodRequestManager(SCOPE);
-        manager.onSessionConfig(new SessionConfigS2CPayload(1, true, 128, 0, 0, 0, 0, 0, 128, true, 0L, 1L));
-        field(LodRequestManager.class, "lastDimension").set(manager, Level.OVERWORLD);
-        field(VSSClientNetworking.class, "requestManager").set(null, manager);
-        leave();
+        LodRequestManager manager = leave();
         AtomicBoolean processed = new AtomicBoolean();
         assertFalse(manager.processLocalPregenColumn(Level.OVERWORLD, 9, 9, 100L, new int[0], () -> { processed.set(true); return true; }));
+        assertEquals(LodRequestManager.ColumnProcessingResult.STALE,
+                manager.processColumnIfCurrent(-1, Level.OVERWORLD, 9, 9, 100L, new int[0], () -> { processed.set(true); return true; }));
         assertFalse(processed.get());
         VoxyStorageRun.flushed(storage);
         nextGameStart();
@@ -119,7 +117,10 @@ class ClientLodPresenceDurabilityTest {
         receive(FIRST);
         receive(SECOND);
         ClientLodPresenceCache.flush();
+        VoxyIngestTracker.reset();
+        assertTrue(VoxyIngestTracker.hasEvictedColumns());
         VoxyStorageRun.flushed(storage); // Voxy dropped its queue, but VSS stays in the world.
+        assertFalse(VoxyStorageRun.current().closed());
         Object restarted = openStorage();
         receive(SECOND);
         ClientLodPresenceCache.flush();
@@ -139,6 +140,29 @@ class ClientLodPresenceDurabilityTest {
         assertTrue(known(SECOND));
     }
 
+    @Test void switchingDimensionsCannotConfirmAFileThatStillListsALostColumn() throws Exception {
+        Object storage = openStorage();
+        VoxyIngestTracker.enterDimension(Level.OVERWORLD);
+        VoxyIngestTracker.begin(new Object(), PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
+        receive(FIRST);
+        ClientLodPresenceCache.flush();
+        VoxyIngestTracker.reset();
+        VoxyIngestTracker.enterDimension(Level.NETHER);
+        assertFalse(VoxyIngestTracker.hasEvictedColumns());
+        VoxyStorageRun.flushed(storage);
+        assertFalse(VoxyStorageRun.current().closed(), "the other dimension still has a lost column");
+        Object restarted = openStorage();
+        VoxyIngestTracker.takeColumnsLostElsewhere((dimension, packed) -> {
+            assertEquals(Level.OVERWORLD, dimension);
+            ClientLodPresenceCache.removeColumn(SCOPE, dimension, packed);
+        });
+        assertFalse(known(FIRST));
+        VoxyStorageRun.flushed(restarted);
+        assertTrue(VoxyStorageRun.current().closed());
+        nextGameStart(); // Killed before the next presence save.
+        assertFalse(known(FIRST));
+    }
+
     @Test void leavingEndsASessionWhoseVoxyWasAlreadyClosed() throws Exception {
         Object storage = openStorage();
         VoxyIngestTracker.begin(new Object(), PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
@@ -153,12 +177,17 @@ class ClientLodPresenceDurabilityTest {
 
     @Test void leavingForgetsColumnsAnotherModHasNotFinished() throws Exception {
         Object storage = openStorage();
+        VoxyIngestTracker.enterDimension(Level.OVERWORLD);
         var finished = VoxyIngestTracker.columnUnfinished(PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
         VoxyIngestTracker.columnUnfinished(PositionUtil.unpackX(SECOND), PositionUtil.unpackZ(SECOND));
         receive(FIRST);
         receive(SECOND);
         VoxyIngestTracker.columnFinished(finished);
         assertFalse(VoxyIngestTracker.pendingColumn(PositionUtil.unpackX(SECOND), PositionUtil.unpackZ(SECOND)));
+        VoxyIngestTracker.enterDimension(Level.NETHER);
+        VoxyIngestTracker.columnUnfinished(PositionUtil.unpackX(FIRST), PositionUtil.unpackZ(FIRST));
+        ClientLodPresenceCache.recordColumn(SCOPE, Level.NETHER, FIRST, 100L, new int[] {0});
+        VoxyIngestTracker.enterDimension(Level.OVERWORLD);
         ClientLodPresenceCache.flush();
         VoxyStorageRun.flushed(storage); // Voxy restarts inside the world; the open note keeps the session unconfirmed.
         Object restarted = openStorage();
@@ -167,6 +196,7 @@ class ClientLodPresenceDurabilityTest {
         nextGameStart();
         assertTrue(known(FIRST));
         assertFalse(known(SECOND));
+        assertNull(ClientLodPresenceCache.sectionManifest(SCOPE, Level.NETHER, FIRST));
 
         storage = openStorage(); // The note ended with its world.
         receive(SECOND);
@@ -199,10 +229,19 @@ class ClientLodPresenceDurabilityTest {
         assertEquals(Long.BYTES, Files.size(game.resolve("vss-lod-presence.closed")));
     }
 
-    private static void leave() throws Exception {
+    private static LodRequestManager leave() throws Exception {
+        LodRequestManager manager = new LodRequestManager(SCOPE);
+        manager.onSessionConfig(new SessionConfigS2CPayload(1, true, 128, 0, 0, 0, 0, 0, 128, true, 0L, 1L));
+        manager.lastDimension = Level.OVERWORLD;
+        Field current = field(VSSClientNetworking.class, "requestManager");
+        Object previous = current.get(null);
         Field voxy = field(ModCompat.class, "voxyLoaded");
+        boolean loaded = voxy.getBoolean(null);
+        current.set(null, manager);
         voxy.setBoolean(null, true);
-        try { VSSClientNetworking.stopClientSessionForWorldShutdown(); } finally { voxy.setBoolean(null, false); }
+        try { VSSClientNetworking.stopClientSessionForWorldShutdown(); }
+        finally { voxy.setBoolean(null, loaded); current.set(null, previous); }
+        return manager;
     }
     private static void receive(long packed) {
         ClientLodPresenceCache.recordColumn(SCOPE, Level.OVERWORLD, packed, 100L, new int[] {-4, 0});
@@ -212,13 +251,16 @@ class ClientLodPresenceDurabilityTest {
     }
     /** Drops what a process holds in memory, whether it was killed or ended. */
     private static void nextGameStart() throws Exception {
-        VoxyIngestTracker.reset();
-        ((Set<?>) field(VoxyIngestTracker.class, "UNSETTLED").get(null)).clear();
         ((Set<?>) field(VoxyStorageRun.class, "OPEN").get(null)).clear();
         field(VoxyStorageRun.class, "current").set(null, field(VoxyStorageRun.class, "NONE").get(null));
+        var reset = VoxyIngestTracker.class.getDeclaredMethod("resetWorld");
+        reset.setAccessible(true);
+        reset.invoke(null);
         ((Map<?, ?>) field(ClientLodPresenceCache.class, "scopes").get(null)).clear();
         field(ClientLodPresenceCache.class, "loaded").setBoolean(null, false);
         field(ClientLodPresenceCache.class, "dirty").setBoolean(null, false);
+        field(ClientLodPresenceCache.class, "saveFailed").setBoolean(null, false);
+        field(ClientLodPresenceCache.class, "obsoleteClosedRuns").set(null, Set.of());
     }
 
     private static Object openStorage() throws Exception {

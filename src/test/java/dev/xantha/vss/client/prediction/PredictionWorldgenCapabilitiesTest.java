@@ -10,6 +10,29 @@ class PredictionWorldgenCapabilitiesTest {
         assertTrue(PredictionWorldgenCapabilities.nativeTerrainRejection(root, new com.google.gson.JsonObject()).contains("UltraTerraForged"));
     }
 
+    record TerrainContext(Object fluvialOverlay) {}
+    record HydrologyPreset(Rivers rivers) {}
+    static final class Rivers {
+        public String hydrologyMode = "REALISTIC";
+    }
+
+    @Test void realRiversUseTheLocalOverlayAndReportWhenOnlyTheRemoteServerHasIt() {
+        var root = JsonParser.parseString("""
+                {"settings":{},"biome_source":{},"vss_freeterraforged_variant":"reterraforged"}
+                """).getAsJsonObject();
+        var preset = new HydrologyPreset(new Rivers());
+        assertNull(PredictionWorldgenCapabilities.rejection(root));
+        assertEquals("REALISTIC", LegacyRtfRuntime.hydrology(new TerrainContext(new Object()), preset));
+        assertEquals(LegacyRtfRuntime.HYDROLOGY_WITHOUT_OVERLAY,
+                LegacyRtfRuntime.hydrology(new TerrainContext(null), preset));
+        preset.rivers().hydrologyMode = "FLAT";
+        assertEquals("FLAT", LegacyRtfRuntime.hydrology(new TerrainContext(null), preset));
+        root.addProperty("vss_freeterraforged_variant", "freeterraforged");
+        assertNull(PredictionWorldgenCapabilities.rejection(root));
+        root.addProperty("vss_unsupported_reason", "region context");
+        assertEquals("region context", PredictionWorldgenCapabilities.rejection(root));
+    }
+
     @Test void sourceAndJavaOnlyPlansCannotAccidentallyUseTheRustGraph() {
         var root = JsonParser.parseString("{\"settings\":{},\"biome_source\":{\"type\":\"minecraft:fixed\"}}").getAsJsonObject();
         var plan = dev.xantha.vss.common.worldgen.TerrainPredictionPlan.noise("example:java_context", 1, false);

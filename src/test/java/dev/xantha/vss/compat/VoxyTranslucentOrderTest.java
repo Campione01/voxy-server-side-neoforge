@@ -6,6 +6,7 @@ import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -35,7 +36,14 @@ class VoxyTranslucentOrderTest {
         }
 
         @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
-            if (!name.equals(COMMON)) return super.findClass(name);
+            if (!name.equals(COMMON)) try (var in = super.getResourceAsStream(name.replace('.', '/') + ".class")) {
+                if (in == null) throw new ClassNotFoundException(name);
+                byte[] code = in.readAllBytes();
+                // Some Voxy builds target Java 25. Their meshes use nothing newer, so this JVM can run them under its own version.
+                var version = ByteBuffer.wrap(code);
+                version.putShort(6, (short) Math.min(version.getShort(6), Runtime.version().feature() + 44));
+                return defineClass(name, code, 0, code.length);
+            } catch (java.io.IOException failure) { throw new ClassNotFoundException(name, failure); }
             var writer = new ClassWriter(0);
             writer.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, COMMON.replace('.', '/'), null, "java/lang/Object", null);
             for (String arguments : new String[]{"(Ljava/lang/String;)Z", "(Ljava/lang/String;Z)Z"}) {

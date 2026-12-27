@@ -65,18 +65,21 @@ import org.junit.jupiter.api.io.TempDir;
 class WorldgenFeatureStepsTest {
     private static final long SEED = 42;
     private static final int PLANTS = GenerationStep.Decoration.VEGETAL_DECORATION.ordinal();
-    private static final List<ResourceKey<Biome>> SERVER_ORDER = List.of(Biomes.TAIGA, Biomes.PLAINS, Biomes.SWAMP, Biomes.JUNGLE);
+    private static final List<ResourceKey<Biome>> SERVER_ORDER = List.of(Biomes.TAIGA, Biomes.PLAINS, Biomes.SWAMP, Biomes.JUNGLE, Biomes.DESERT);
     private static final List<ResourceKey<Biome>> CLIENT_ORDER = SERVER_ORDER.reversed();
 
     @BeforeAll static void bootstrap() { TerrainPredictionFixtures.bootstrap(); }
 
     @AfterEach void closeCaches() throws Exception { PredictionResources.awaitRetired(); PredictionCacheTestFiles.awaitBackgroundClose(); }
 
-    /** One server's registries and generator, and what it sends. */
+    /** One server's registries and generator, and what it sends. A biome modifier gives its desert one plant more. */
     private static final class Server {
         final RegistryAccess access = TerrainPredictionFixtures.loadServerAccess();
-        final NoiseBasedChunkGenerator generator = new NoiseBasedChunkGenerator(source(access, SERVER_ORDER),
-                access.registryOrThrow(Registries.NOISE_SETTINGS).getHolderOrThrow(NoiseGeneratorSettings.OVERWORLD));
+        NoiseBasedChunkGenerator generator = generator(access, source(access, SERVER_ORDER));
+
+        Server() { this(true); }
+
+        Server(boolean modified) { if (modified) add(Biomes.DESERT, List.of(feature(VegetationPlacements.BAMBOO))); }
 
         Holder<PlacedFeature> feature(ResourceKey<PlacedFeature> key) { return access.registryOrThrow(Registries.PLACED_FEATURE).getHolderOrThrow(key); }
 
@@ -128,6 +131,10 @@ class WorldgenFeatureStepsTest {
         }
     }
 
+    private static NoiseBasedChunkGenerator generator(RegistryAccess access, CheckerboardColumnBiomeSource source) {
+        return new NoiseBasedChunkGenerator(source, access.registryOrThrow(Registries.NOISE_SETTINGS).getHolderOrThrow(NoiseGeneratorSettings.OVERWORLD));
+    }
+
     /** The same dimension as its client rebuilds it from those bytes. */
     private static final class Client implements AutoCloseable {
         final JsonObject snapshot;
@@ -136,12 +143,14 @@ class WorldgenFeatureStepsTest {
         final DimensionProfile profile = new DimensionProfile(Level.OVERWORLD.location(), SEED, -64, 384, "noise", "minecraft:overworld", 0L);
         final ClientTerrainSampler sampler;
 
-        Client(Server server, JsonObject snapshot) throws Exception {
+        Client(Server server, JsonObject snapshot) throws Exception { this(server, snapshot, CLIENT_ORDER); }
+
+        Client(Server server, JsonObject snapshot, List<ResourceKey<Biome>> order) throws Exception {
             this.snapshot = snapshot;
             registrySnapshot = WorldgenRegistrySnapshotTestBridge.encode(server.access);
             var registries = ClientWorldgenRegistries.decode(registrySnapshot, RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY), List.of());
             access = registries.access();
-            sampler = ClientWorldgenProfileDecoder.decodeJavaSampler(profile, snapshot, registries, access, source(access, CLIENT_ORDER));
+            sampler = ClientWorldgenProfileDecoder.decodeJavaSampler(profile, snapshot, registries, access, source(access, order));
         }
 
         NoiseBasedChunkGenerator generator() { return (NoiseBasedChunkGenerator) sampler.decorationContext().generatorContext(); }
@@ -150,8 +159,11 @@ class WorldgenFeatureStepsTest {
     }
 
     private static CheckerboardColumnBiomeSource source(RegistryAccess access, List<ResourceKey<Biome>> order) {
-        var biomes = access.registryOrThrow(Registries.BIOME);
-        return new CheckerboardColumnBiomeSource(HolderSet.direct(order.stream().map(biomes::getHolderOrThrow).toList()), 2);
+        return new CheckerboardColumnBiomeSource(holders(access, order), 2);
+    }
+
+    private static HolderSet<Biome> holders(RegistryAccess access, List<ResourceKey<Biome>> order) {
+        return HolderSet.direct(order.stream().map(access.registryOrThrow(Registries.BIOME)::getHolderOrThrow).toList());
     }
 
     private static List<List<String>> names(RegistryAccess access, List<List<PlacedFeature>> steps) {
@@ -166,6 +178,26 @@ class WorldgenFeatureStepsTest {
     private static List<List<PlacedFeature>> ownSort(NoiseBasedChunkGenerator generator) {
         return features(FeatureSorter.buildFeaturesPerStep(List.copyOf(generator.getBiomeSource().possibleBiomes()),
                 biome -> generator.getBiomeGenerationSettings(biome).features(), true));
+    }
+
+    /** Where the client is sure to arrive at the same numbers, the snapshot is what it was before there was a field for them. */
+    @Test void onlyAServerThatCanNumberDifferentlySendsItsNumbers() throws Exception {
+        var plain = new Server(false);
+        assertFalse(plain.snapshot().has(WorldgenFeatureSteps.FIELD));
+        // The game applies its modifiers to every biome, also when there are none for it.
+        plain.add(Biomes.TAIGA, List.of());
+        assertFalse(plain.snapshot().has(WorldgenFeatureSteps.FIELD));
+        try (var client = new Client(plain, plain.snapshot(), SERVER_ORDER)) {
+            assertEquals(names(plain.access, features(WorldgenFeatureSteps.of(plain.generator))),
+                    names(client.access, features(WorldgenFeatureSteps.of(client.generator()))));
+        }
+        plain.number(new ArrayList<>(WorldgenFeatureSteps.of(plain.generator)).reversed());
+        assertTrue(plain.snapshot().has(WorldgenFeatureSteps.FIELD), "a mod sorts in another way");
+
+        var unknown = new Server(false);
+        unknown.generator = generator(unknown.access, new CheckerboardColumnBiomeSource(holders(unknown.access, SERVER_ORDER), 2) { });
+        assertTrue(unknown.snapshot().has(WorldgenFeatureSteps.FIELD), "a mod's source can list its biomes in another way");
+        assertTrue(new Server().snapshot().has(WorldgenFeatureSteps.FIELD), "a modifier added a feature");
     }
 
     @Test @SuppressWarnings("unchecked") void plantingUsesTheServersNumbers() throws Exception {
@@ -457,6 +489,7 @@ class WorldgenFeatureStepsTest {
                             (key, full) -> owned.add(full), (key, early) -> owned.add(early));
                     assertEquals(2, owned.size(), dimension);
                     var early = assertInstanceOf(PredictionCacheSampler.class, owned.get(0));
+                    assertEquals(owned.get(1).decorationContext().featureNumbering(), early.featureNumbering(), dimension);
                     assertTrue(early.matches(owned.get(1)), dimension);
                     var storage = new PredictionCacheStorage(game.resolve(dimension.replace(':', '-')), null);
                     save(storage, owned.get(1));

@@ -81,6 +81,12 @@ class TerraBlenderEndBiomeSourceTest {
     /** The server numbers the features of the biomes in its End. A biome listed only here would have features without a number. */
     @Test void theServersFeatureNumbersFitTheRoutedEnd() throws Exception {
         var access = TerrainPredictionFixtures.loadServerAccess();
+        // Without the mod's own changes to the source only a biome modifier makes this server send its numbers.
+        var highlands = access.registryOrThrow(Registries.BIOME).getHolderOrThrow(net.minecraft.world.level.biome.Biomes.END_HIGHLANDS);
+        var bamboo = access.registryOrThrow(Registries.PLACED_FEATURE).getHolderOrThrow(net.minecraft.data.worldgen.placement.VegetationPlacements.BAMBOO);
+        highlands.value().modifiableBiomeInfo().applyBiomeModifiers(highlands, List.of(new net.neoforged.neoforge.common.world.BiomeModifiers.AddFeaturesBiomeModifier(
+                net.minecraft.core.HolderSet.direct(highlands), net.minecraft.core.HolderSet.direct(bamboo),
+                net.minecraft.world.level.levelgen.GenerationStep.Decoration.VEGETAL_DECORATION)), access);
         var server = new NoiseBasedChunkGenerator(TheEndBiomeSource.create(access.lookupOrThrow(Registries.BIOME)),
                 access.registryOrThrow(Registries.NOISE_SETTINGS).getHolderOrThrow(NoiseGeneratorSettings.END));
         var root = WorldgenRegistrySnapshotTestBridge.encodeGenerator(server, access);

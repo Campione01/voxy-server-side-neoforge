@@ -21,6 +21,36 @@ public class VoxyIngestBytecodeTest {
 
     @BeforeEach void reset() { VoxyIngestTracker.reset(); }
 
+    @Test void droppingADirectSnapshotCannotBeMistakenForAPendingMapReplacement() throws Throwable {
+        VoxyIngestTracker.resetWorld();
+        try {
+            Object task = new Object();
+            assertTrue(VoxyIngestTracker.runRawIngest(new Object(), -7, 9, () -> {
+                VoxyIngestTracker.submittedSnapshot(task);
+                return true;
+            }));
+            VoxyIngestTracker.discarded(task);
+            assertArrayEquals(new long[] {dev.xantha.vss.common.PositionUtil.packPosition(-7, 9)},
+                    VoxyIngestTracker.evictedColumnsOnceIdle());
+        } finally { VoxyIngestTracker.resetWorld(); }
+    }
+
+    @Test void failedPublicationCannotHideAnUnrelatedEviction() throws Throwable {
+        VoxyIngestTracker.resetWorld();
+        try {
+            Probe p = fixture();
+            assertTrue(p.offer(new Object(), 3));
+            Object section = new Object();
+            assertThrows(IllegalStateException.class, () -> VoxyIngestTracker.runRawIngest(section, 8, 1, () -> {
+                VoxyIngestTracker.submitted(new Object(), section);
+                throw new IllegalStateException("put failed before returning a replaced job");
+            }));
+            p.shutdown();
+            assertTrue(VoxyIngestTracker.lastEviction(dev.xantha.vss.common.PositionUtil.packPosition(3, 0)) > 0);
+            assertEquals(0, VoxyIngestTracker.pendingTasks());
+        } finally { VoxyIngestTracker.resetWorld(); }
+    }
+
     @Test void replacementCompletesTheActualTaskInsteadOfTheStaleQueueNode() throws Throwable {
         Probe p = fixture();
         Object first = new Object(), second = new Object();
@@ -134,6 +164,24 @@ public class VoxyIngestBytecodeTest {
                 VoxyIngestTracker.evictedColumnsOnceIdle());
         VoxyIngestTracker.resetWorld();
         assertFalse(VoxyIngestTracker.hasEvictedColumns());
+    }
+
+    @Test void aSectionTheRealQueueHasNoRoomForIsNotedAndARefusedOneIsNot() throws Throwable {
+        VoxyIngestTracker.resetWorld();
+        Probe p = nativeEnqueue();
+        assertTrue(p.offer(new Object(), 0));
+        Object service = p.type.getField("service").get(p.instance);
+        service.getClass().getField("fail").setBoolean(service, true);
+        assertFalse(p.offer(new Object(), 1));
+        assertTrue(VoxyIngestTracker.runRawIngest(new Object(), 2, 0, () -> true), "a layout that is not known to do this");
+        assertFalse(VoxyIngestTracker.hasEvictedColumns());
+        int waiting = p.queued().getAndSet(40000);
+        assertTrue(p.offer(new Object(), 5));
+        p.queued().set(waiting);
+        while (p.queued().get() > 0) p.process();
+        assertArrayEquals(new long[] {dev.xantha.vss.common.PositionUtil.packPosition(5, 0)},
+                VoxyIngestTracker.evictedColumnsOnceIdle());
+        VoxyIngestTracker.resetWorld();
     }
 
     @Test void whatTheRealQueueStillHoldsWhenItClosesIsNotedAndNothingElse() throws Throwable {

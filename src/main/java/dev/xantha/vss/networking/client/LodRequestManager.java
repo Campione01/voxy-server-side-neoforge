@@ -665,6 +665,7 @@ public final class LodRequestManager {
         if (version <= 0 || version < dirtyColumnTimestamps.get(packed)) return false;
         long currentVersion = columnTimestamps.get(packed);
         if (currentVersion > version) return true;
+        if (lastDimension == null) VoxyIngestTracker.enterDimension(dimension);
         long eviction = VoxyIngestTracker.lastEviction(packed);
         if (currentVersion == version && eviction == 0L) return sameVersionReplay.getAsBoolean();
         if (filteredSession) presenceReporter.removeKnownColumn(dimension, packed);
@@ -703,6 +704,7 @@ public final class LodRequestManager {
             return ColumnProcessingResult.STALE;
         }
 
+        if (lastDimension == null) VoxyIngestTracker.enterDimension(dimension);
         long eviction = VoxyIngestTracker.lastEviction(packed);
         boolean processed;
         try {
@@ -982,11 +984,13 @@ public final class LodRequestManager {
         }
     }
 
-    /** Final: a column still being processed is refused afterwards. The caller saves the presence cache. */
     public synchronized void disconnect() {
+        // A worker may already hold this manager and be waiting to process a column.
+        sessionConfig = null;
+        VoxyIngestTracker.visitUnstoredColumns(lastDimension, presenceReporter::removeKnownColumn);
         cacheOnlyReload.clear();
         resetRequestState();
-        sessionConfig = null;
+        ClientLodPresenceCache.flush();
     }
 
     public synchronized void forceResync() {
@@ -1493,18 +1497,18 @@ public final class LodRequestManager {
                     getEffectiveLodDistance() + VSSConstants.LOD_DISTANCE_BUFFER)) {
                 columnTimestamps.remove(packed);
             }
-            if (hasKnownColumn(packed)) {
+            boolean known = hasKnownColumn(packed);
+            if (known) {
                 if (room <= 0 || evictionBackoff.isCoolingDown(packed, now)) continue;
                 room--;
                 evictionBackoff.markBackoff(packed, false, false);
                 dirtyColumns.add(packed);
                 deferColumn(packed, true);
                 requestScanPending = true;
-            } else {
-                VoxyIngestTracker.forgetEvictedColumn(packed);
             }
             // Without a presence entry the ordinary scan asks for a column that is out of range now or already missing.
             presenceReporter.removeKnownColumn(lastDimension, packed);
+            if (!known) VoxyIngestTracker.forgetEvictedColumn(packed);
         }
     }
 

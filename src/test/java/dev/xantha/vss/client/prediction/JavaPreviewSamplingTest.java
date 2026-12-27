@@ -166,13 +166,23 @@ class JavaPreviewSamplingTest {
                 return y < 8 ? cave : snowy;
             }
         };
-        var terrain = new ClientTerrainSampler(0,source.profile(),
-                new net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator(biomes,source.generatorContext().generatorSettings()),
-                source.randomStateContext(),LevelHeightAccessor.create(-64,384),63,null,access);
+        var generator = new net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator(biomes,source.generatorContext().generatorSettings());
+        var terrain = new ClientTerrainSampler(0,source.profile(),generator,source.randomStateContext(),
+                LevelHeightAccessor.create(-64,384),63,null,access);
         var preview = terrain.samplePreview(0,0);
         assertTrue(preview.hasFluid() && preview.surfaceY() < 0);
         assertEquals(terrain.captureBiomeIndex(snowy,-1),preview.biomeIndex());
         assertTrue(preview.ice());
+        var sparse = terrain.sampleSparsePreview(0,0);
+        assertEquals(preview.biomeIndex(),sparse.biomeIndex());
+        assertTrue(sparse.ice());
+        var decoded = terrain.sampleSurface(0,0);
+        assertEquals(preview.biomeIndex(), decoded.biomeIndex());
+        assertTrue(decoded.ice());
+
+        var withoutRules = new ClientTerrainSampler(0,source.profile(),generator,source.randomStateContext(),
+                LevelHeightAccessor.create(-64,384),63);
+        assertEquals(withoutRules.samplePreview(0,0).topBlockIndex(), withoutRules.sampleSurface(0,0).topBlockIndex());
     }
 
     /** The surface stage has its bare ground from the generator itself, so only previews and roots between samples have to ask. */

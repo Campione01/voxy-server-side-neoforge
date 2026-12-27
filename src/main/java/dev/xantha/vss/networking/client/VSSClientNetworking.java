@@ -303,6 +303,7 @@ public final class VSSClientNetworking {
             predictionOptionKnown = false;
             lastPredictionActive = false;
             retireRequestManager();
+            ModCompat.onDisconnect();
             FarPlayerClientRenderer.clear();
             COLUMN_PROCESSOR.shutdown();
         }
@@ -578,9 +579,10 @@ public final class VSSClientNetworking {
     public static void onClientLogin(ClientPlayerNetworkEvent.LoggingIn event) {
         dev.xantha.vss.client.prediction.PredictionTemplateRepository.reset();
         WORLDGEN_ASSEMBLY.clear();
-        dev.xantha.vss.compat.StrictLodVisibility.reset();
         ClientPredictionState.clear();
         retireRequestManager();
+        dev.xantha.vss.compat.StrictLodVisibility.reset();
+        ModCompat.onDisconnect();
         serverEnabled = false;
         serverLodDistance = 0;
         serverCapabilities = 0;
@@ -668,8 +670,9 @@ public final class VSSClientNetworking {
             manager.tick();
         }
         var anchor = manager != null && serverEnabled && terrainBatchesEnabled() ? manager.terrainAnchor() : null;
-        if (anchor == null) PredictionTerrainHints.tick(false, 0, 0, 0);
-        else PredictionTerrainHints.tick(true, anchor.cx(), anchor.cz(), manager.serverReadRadius());
+        PredictionTerrainHints.tick(anchor != null, anchor == null ? 0 : anchor.cx(), anchor == null ? 0 : anchor.cz(),
+                anchor == null ? 0 : manager.serverReadRadius(), terrainRegionsEnabled(), wideTerrainRegionsEnabled(),
+                VSSClientNetworking::sendTerrainRegion);
         ClientPredictionState.tick();
         COLUMN_PROCESSOR.scheduleProcessing(serverEnabled);
         ModCompat.clientTick();
@@ -798,7 +801,8 @@ public final class VSSClientNetworking {
             clientCaps |= VSSConstants.CAPABILITY_ZSTD_COLUMNS;
         }
         if (VSSClientConfig.CONFIG.farDynamicRendering) clientCaps |= VSSConstants.CAPABILITY_DYNAMIC
-                | VSSConstants.CAPABILITY_WARFARE_REUSE | VSSConstants.CAPABILITY_LOCAL_TURRET;
+                | VSSConstants.CAPABILITY_WARFARE_REUSE | VSSConstants.CAPABILITY_LOCAL_TURRET
+                | VSSConstants.CAPABILITY_SABLE_DETAIL;
         return clientCaps;
     }
 
@@ -822,18 +826,15 @@ public final class VSSClientNetworking {
         return level != null && player != null && !player.isRemoved();
     }
 
-    /**
-     * The manager stops accepting columns first, then the Voxy reset forgets the received columns Voxy has not finished,
-     * and only then the presence cache is saved.
-     */
+    /** Stop delivery and retire the missing receipts before Voxy clears its per-dimension state. */
     private static void retireRequestManager() {
         LodRequestManager manager = requestManager;
         requestManager = null;
         if (manager != null) {
             manager.disconnect();
+        } else {
+            ClientLodPresenceCache.flush();
         }
-        ModCompat.onDisconnect();
-        ClientLodPresenceCache.flush();
     }
 
     private static void discardSession() {
@@ -847,7 +848,6 @@ public final class VSSClientNetworking {
         PREDICTION_CAPABILITY_SYNC.reset();
         predictionOptionKnown = false;
         lastPredictionActive = false;
-        dev.xantha.vss.compat.StrictLodVisibility.reset();
         ClientPredictionState.clear();
         retireRequestManager();
         serverEnabled = false;
@@ -857,6 +857,8 @@ public final class VSSClientNetworking {
         waitingForHandshake = false;
         handshakeSent = false;
         handshakeRetryTicks = 0;
+        dev.xantha.vss.compat.StrictLodVisibility.reset();
+        ModCompat.onDisconnect();
         FarPlayerClientRenderer.clear();
         COLUMN_PROCESSOR.shutdown();
         if (resetStats) {

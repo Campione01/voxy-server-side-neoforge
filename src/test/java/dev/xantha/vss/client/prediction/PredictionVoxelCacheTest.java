@@ -228,7 +228,7 @@ class PredictionVoxelCacheTest {
             assertEquals(version == 13, PredictionVoxelCache.readable(version));
         assertTrue(PredictionVoxelCache.readable(PredictionVoxelCache.VERSION));
         try (var disk = new PredictionDiskCache(directory,77)) {
-            for (int axis : new int[]{8, 16, 32, 64}) {
+            for (int axis : new int[]{8, 16, 32, 64}) for (int cities : new int[]{0, 1}) {
                 var original = tile(key, axis, true);
                 var v = original.data().voxyTile;
                 original.samples()[1] = original.samples()[1].withSnowDepth(4);
@@ -238,7 +238,7 @@ class PredictionVoxelCacheTest {
                         PredictionVoxyBoxes.of(List.of(new PredictionVoxySource.Box(0,64,0,16,80,16,leaves))),
                         64, 80, null);
                 original.data().voxyTile = new PredictionVoxySource.Tile(key,v.baseX(),v.baseZ(),v.span(),v.axis(),
-                        v.step(),v.columns(),v.features(),v.terrainBytes(),true,1,null,true,v.step(),1,levels);
+                        v.step(),v.columns(),v.features(),v.terrainBytes(),true,cities,null,true,v.step(),v.features().size()-cities,levels);
                 original.data().completedTemplates = true;
                 var bytes = new java.io.ByteArrayOutputStream();
                 PredictionVoxelCache.write(new java.io.DataOutputStream(bytes),PredictionVoxelCache.Data.snapshot(original),
@@ -248,6 +248,7 @@ class PredictionVoxelCacheTest {
                 assertTrue(current.completedTemplates());
                 assertTrue(current.voxels().surfaceComplete());
                 assertEquals(v.features(), current.voxels().features());
+                assertEquals(cities, current.voxels().cityFeatures());
                 assertEquals(levels, current.voxels().levels());
                 assertEquals(4, current.samples()[1].snowLayers());
                 assertArrayEquals(original.heights(), current.heights());
@@ -260,7 +261,7 @@ class PredictionVoxelCacheTest {
                             new java.io.ByteArrayInputStream(legacy)),key,3,identity,null,disk,PredictionVoxelCache.AMBIGUOUS_VERSION);
                     assertFalse(restored.completedTemplates());
                     assertFalse(restored.voxels().surfaceComplete());
-                    assertEquals(v.features().subList(0, 1), restored.voxels().features());
+                    assertEquals(v.features().subList(0, cities), restored.voxels().features());
                     assertNull(restored.voxels().levels());
                     assertArrayEquals(original.heights(), restored.heights());
                     assertArrayEquals(original.groundHeights(), restored.groundHeights());
@@ -539,6 +540,49 @@ class PredictionVoxelCacheTest {
             byte[] bytes=PredictionCacheTestFiles.read(disk,diskKey());
             PredictionCacheTestFiles.write(disk,diskKey(),Arrays.copyOf(bytes,bytes.length-7));
             assertNull(disk.readVoxels(lease,key,3,identity));
+        }
+    }
+
+    @Test void renumberingReplantsScatteredTemplatesAndClearsTheirSnow() throws Exception {
+        var original = tile(key, 32, true);
+        var v = original.data().voxyTile;
+        var leaves = Blocks.OAK_LEAVES.defaultBlockState();
+        var levels = new PredictionFarProjection.Levels(
+                PredictionVoxyBoxes.of(List.of(new PredictionVoxySource.Box(8,72,8,16,80,16,leaves))),
+                PredictionVoxyBoxes.of(List.of(new PredictionVoxySource.Box(0,64,0,16,80,16,leaves))),
+                64, 80, null);
+        original.data().voxyTile = new PredictionVoxySource.Tile(key,v.baseX(),v.baseZ(),v.span(),v.axis(),
+                v.step(),v.columns(),v.features(),v.terrainBytes(),true,1,null,true,v.step(),1,levels);
+        original.data().completedTemplates = true;
+        var bare = original.samples().clone();
+        var plants = org.mockito.Mockito.mock(PredictionVegetation.Tile.class);
+        org.mockito.Mockito.when(plants.weatherVerified(org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyInt())).thenReturn(true);
+        org.mockito.Mockito.when(plants.blocks()).thenReturn(Map.of(
+                new net.minecraft.core.BlockPos(v.baseX(), 64, v.baseZ()), Blocks.SNOW.defaultBlockState()));
+        var judged = PredictionSnowCover.withWeather(original.samples(), v, plants, null);
+        assertNotEquals(judged[0], judged[1]);
+        System.arraycopy(judged, 0, original.samples(), 0, judged.length);
+        String catalog = "a".repeat(64);
+        try (var disk = new PredictionDiskCache(directory,77,null,PredictionVoxelCache.plantIdentity(catalog,"1".repeat(64)));
+             var lease = disk.lease(diskKey())) {
+            assertTrue(disk.writeVoxelsLater(lease,original,3,identity).get(5,TimeUnit.SECONDS));
+            var saved = disk.readVoxels(lease,key,3,identity,true);
+            assertTrue(saved.completedTemplates());
+            assertEquals(v.features(), saved.voxels().features());
+            assertEquals(levels, saved.voxels().levels());
+            assertArrayEquals(judged, saved.samples());
+        }
+        PredictionCacheTestFiles.awaitBackgroundClose();
+        try (var disk = new PredictionDiskCache(directory,77,null,PredictionVoxelCache.plantIdentity(catalog,"2".repeat(64)));
+             var lease = disk.lease(diskKey())) {
+            var saved = disk.readVoxels(lease,key,3,identity,true);
+            assertFalse(saved.completedTemplates());
+            assertFalse(saved.voxels().surfaceComplete());
+            assertEquals(v.features().subList(0,1), saved.voxels().features());
+            assertArrayEquals(v.columns(), saved.voxels().columns());
+            assertArrayEquals(bare, saved.samples());
+            assertNull(saved.voxels().levels());
+            assertNull(saved.cacheIdentity());
         }
     }
 

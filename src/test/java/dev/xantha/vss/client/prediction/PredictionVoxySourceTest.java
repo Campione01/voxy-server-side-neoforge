@@ -16,7 +16,7 @@ class PredictionVoxySourceTest {
                 Blocks.DEAD_BUSH, Blocks.CACTUS, Blocks.SUGAR_CANE, Blocks.SEAGRASS,
                 Blocks.KELP, Blocks.OAK_LEAVES, Blocks.MANGROVE_LOG);
         for (var substrate : List.of(Blocks.SAND, Blocks.RED_SAND, Blocks.ICE, Blocks.PACKED_ICE,
-                Blocks.FROSTED_ICE, Blocks.BLUE_ICE, Blocks.GRASS_BLOCK)) {
+                Blocks.FROSTED_ICE, Blocks.BLUE_ICE, Blocks.WATER, Blocks.LAVA, Blocks.GRASS_BLOCK)) {
             boxes.clear();
             var column = new PredictionVoxySource.Column(List.of(
                     new PredictionVoxySource.Run(0,4,substrate.defaultBlockState())), "minecraft:plains");
@@ -34,6 +34,57 @@ class PredictionVoxySourceTest {
                             substrate + " " + plants.get(x));
                 }
             }
+        }
+    }
+
+    @Test void retainedLandPlantsFollowTheNewWaterlineWithoutErasingAquaticPlants() {
+        var base = tile(0,0,0,32,1,4);
+        var boxes = new ArrayList<PredictionVoxySource.Box>();
+        var plants = List.of(Blocks.SHORT_GRASS, Blocks.DANDELION, Blocks.TALL_GRASS, Blocks.POPPY,
+                Blocks.SEAGRASS, Blocks.KELP, Blocks.LILY_PAD, Blocks.OAK_LEAVES, Blocks.SHORT_GRASS);
+        for (int x=0;x<plants.size();x++) {
+            int y = x==3 || x==4 || x==5 ? 3 : 4;
+            boxes.add(new PredictionVoxySource.Box(x,y,0,x+1,y+1,1,plants.get(x).defaultBlockState()));
+        }
+        var old = new PredictionVoxySource.Tile(base.key(),0,0,32,32,1,base.columns(),boxes,512,true,0);
+        var fine = tile(0,0,0,32,1,4);
+        var wet = new PredictionVoxySource.Column(List.of(
+                new PredictionVoxySource.Run(0,3,Blocks.DIRT.defaultBlockState()),
+                new PredictionVoxySource.Run(3,4,Blocks.WATER.defaultBlockState())), "minecraft:river");
+        Arrays.fill(fine.columns(),0,8,wet);
+        try (var source = new PredictionVoxySource()) {
+            source.put(fine.retainFeatures(old));
+            var data = source.section(VoxyPredictionBridge.position(0,0,0,0),MAPPER);
+            var map = source.mapChunk(0,0);
+            for (int x=0;x<plants.size();x++) {
+                int y=boxes.get(x).minY();
+                long expected=x<3 ? 0L : x==3 ? 2L : 1L;
+                assertEquals(expected<<27, data[(y<<10)|x] & (0xfffffL<<27), plants.get(x).toString());
+                var plant=plants.get(x);
+                assertEquals(x>=4, map.pixels()[x*16].runs().stream().anyMatch(r -> r.state().is(plant)));
+            }
+        }
+    }
+
+    @Test void changingTheShorelineRetiresTheCachedSectionAboveItsSupport() {
+        var base = tile(0,0,0,32,1,32);
+        var trunk = new PredictionVoxySource.Box(0,32,0,1,35,1,Blocks.OAK_LOG.defaultBlockState());
+        var dry = new PredictionVoxySource.Tile(base.key(),0,0,32,32,1,base.columns(),
+                List.of(trunk),512,true,0,null,true);
+        var wet = tile(0,0,0,32,1,32);
+        wet.columns()[0] = new PredictionVoxySource.Column(List.of(
+                new PredictionVoxySource.Run(0,31,Blocks.DIRT.defaultBlockState()),
+                new PredictionVoxySource.Run(31,32,Blocks.WATER.defaultBlockState())), "minecraft:plains");
+        long pos = VoxyPredictionBridge.position(0,0,1,0);
+        try (var source = new PredictionVoxySource()) {
+            source.put(dry);
+            var initial = source.section(pos,MAPPER);
+            assertEquals(1L<<27,initial[0] & (0xfffffL<<27));
+            source.put(wet.retainFeatures(dry));
+            assertEquals(0L,source.section(pos,MAPPER)[0] & (0xfffffL<<27));
+            assertTrue(source.mapChunk(0,0).pixels()[0].runs().stream().noneMatch(r -> r.state().is(Blocks.OAK_LOG)));
+            source.put(dry);
+            assertArrayEquals(initial,source.section(pos,MAPPER));
         }
     }
 
@@ -68,17 +119,25 @@ class PredictionVoxySourceTest {
     }
 
     @Test void coarseTemplateProjectionRechecksShorelineWhenTerrainOwnerChanges() {
+        FarVanillaTags.bootstrap();
+        assertTrue(Blocks.OAK_LOG.defaultBlockState().is(net.minecraft.tags.BlockTags.LOGS));
         var base = tile(0,0,2,32,4,4);
         var boxes = new ArrayList<PredictionVoxySource.Box>();
         for (int x=0;x<128;x+=4) for (int z=0;z<128;z+=4) {
             boxes.add(new PredictionVoxySource.Box(x,4,z,x+4,8,z+4,Blocks.DIRT.defaultBlockState()));
             boxes.add(new PredictionVoxySource.Box(x,4,z,x+4,8,z+4,Blocks.OAK_LOG.defaultBlockState()));
+            // The solid wins the shared cell. The next cell isolates the root support check.
+            boxes.add(new PredictionVoxySource.Box(x,8,z,x+4,12,z+4,Blocks.OAK_LOG.defaultBlockState()));
         }
         var old = new PredictionVoxySource.Tile(base.key(),0,0,128,32,4,base.columns(),boxes,512,true,0,null,true);
         var fine = tile(0,0,0,32,1,4);
         var sand=new PredictionVoxySource.Column(List.of(
                 new PredictionVoxySource.Run(0,4,Blocks.SAND.defaultBlockState())), "minecraft:plains");
         Arrays.fill(fine.columns(),sand);
+        fine.columns()[2*32+6] = new PredictionVoxySource.Column(List.of(
+                new PredictionVoxySource.Run(0,4,Blocks.WATER.defaultBlockState())), "minecraft:river");
+        fine.columns()[2*32+10] = new PredictionVoxySource.Column(List.of(
+                new PredictionVoxySource.Run(0,4,Blocks.LAVA.defaultBlockState())), "minecraft:plains");
         var mapper = new VoxyPredictionBridge.Mapper() {
             @Override public boolean fullSkyFeatures() { return true; }
             @Override public long map(net.minecraft.world.level.block.state.BlockState state, String biome) {
@@ -90,13 +149,16 @@ class PredictionVoxySourceTest {
             source.put(old); direct.put(old);
             long pos=VoxyPredictionBridge.position(2,0,0,0);
             var initial=source.section(pos,mapper);
-            assertEquals(1L<<27,initial[1<<10] & (0xfffffL<<27));
+            assertEquals(3L<<27,initial[1<<10] & (0xfffffL<<27));
+            for (int x=0;x<3;x++) assertEquals(1L<<27,initial[(2<<10)|x] & (0xfffffL<<27));
             assertEquals(1L,source.diagnostics().get("projectionBuilds"));
             source.put(fine); direct.put(fine);
             var data=source.section(pos,mapper);
             assertArrayEquals(direct.section(pos,directMapper),data);
             assertEquals(3L<<27,data[1<<10] & (0xfffffL<<27));
-            assertEquals(1L<<27,data[(1<<10)|8] & (0xfffffL<<27));
+            for (int x=0;x<3;x++) assertEquals(0L,data[(2<<10)|x] & (0xfffffL<<27));
+            assertEquals(3L<<27,data[(1<<10)|8] & (0xfffffL<<27));
+            assertEquals(1L<<27,data[(2<<10)|8] & (0xfffffL<<27));
             assertEquals(1L,source.diagnostics().get("projectionHits"));
             for (int face=0;face<6;face++) assertArrayEquals(direct.face(pos,directMapper,face),source.face(pos,mapper,face));
             source.remove(fine.key());
