@@ -60,7 +60,9 @@ final class PredictionFarDecorations {
 
     // The exact fallback also ran weather. Pass that proof to the mesh samples
     // without retaining the placement map in the published tile.
-    record Completion(PredictionVoxySource.Tile tile, PredictionVegetation.Tile placement) { }
+    record Completion(PredictionVoxySource.Tile tile, PredictionVegetation.Tile placement, PredictionWorkDeferred deferred) {
+        Completion(PredictionVoxySource.Tile tile, PredictionVegetation.Tile placement) { this(tile, placement, null); }
+    }
 
     /** Publish template coverage without executing the remaining exact placement graph. */
     PredictionVoxySource.Tile preview(PredictionVoxySource.Tile base,
@@ -81,7 +83,19 @@ final class PredictionFarDecorations {
     PredictionVoxySource.Tile templatesOnly(PredictionVoxySource.Tile base, ClientColumnSample[] ground,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, boolean trees,
             LongPredicate captured, BooleanSupplier current) {
-        return build(base,cities,trees,captured,current,true,ground,true).tile();
+        return templatesOnly(base,ground,cities,trees,captured,current,false).tile();
+    }
+    Completion templatesOnly(PredictionVoxySource.Tile base, ClientColumnSample[] ground,
+            dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities, boolean trees,
+            LongPredicate captured, BooleanSupplier current, boolean structuresOnly) {
+        if (!structuresOnly) return build(base,cities,trees,captured,current,true,ground,true);
+        var exclusions = PredictionCityGeometry.templateExclusions(cities,base,captured);
+        try (var scope = models(current).session().enter(current,exclusions,base)) {
+            var placed = structures().tile(base,captured,current);
+            return assemble(base,cities,current,true,false,placed,null,0,base.levels(),exclusions);
+        } catch (PredictionWorkDeferred waiting) {
+            return new Completion(base,PredictionVegetation.Tile.EMPTY,waiting);
+        }
     }
 
     // A template-only completion has no proof of mixed placement. Reuse its geometry and index.
@@ -104,23 +118,25 @@ final class PredictionFarDecorations {
         var session=models(current).session();
         var exclusions = PredictionCityGeometry.templateExclusions(cities,base,captured);
         try(var scope=session.enter(current,exclusions,base)) {
-            // A template-only pass has no placement graph to check its geometry later, so it always plants again.
             boolean regenerate=templatesOnly || !base.approximateDecorations() || base.needsDecorationRefinement()
                     // Recheck the live capture mask at completion. Shared world-space
                     // selection pages keep anchors stable across the two projections.
                     || complete && !base.surfaceComplete() && base.decorationStep() >= 4
                     || PredictionDecorationRange.partial(base);
-            // A busy neighbouring chunk can defer the entire build. Resolve it before projecting crowns.
-            var fallback = templatesOnly && PredictionTemplateStructures.eligible(base.span(), base.step())
-                    ? structures().tile(base, captured, current)
-                    : complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
+            var fallback = complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
                     : PredictionVegetation.Tile.EMPTY;
+            PredictionWorkDeferred deferred = null;
+            if (templatesOnly && PredictionTemplateStructures.eligible(base.span(), base.step())) {
+                try { fallback = structures().tile(base, captured, current); }
+                catch (PredictionWorkDeferred waiting) { deferred = waiting; }
+            }
             if (trees && regenerate && (templatesOnly || !complete || unbatchedJavaTerrain()))
                 previewGround(session, base, ground);
             var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
             var levels = complete && !templatesOnly ? session.levels : refreshable(base, exclusions, session.levels);
-            return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels,
+            var result = assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels,
                     templatesOnly ? exclusions : null);
+            return deferred == null ? result : new Completion(asPreview(result.tile()), fallback, deferred);
         } finally {
             long elapsed=System.nanoTime()-start;
             if(complete)nanos.add(elapsed);else previewNanos.add(elapsed);
@@ -346,10 +362,7 @@ final class PredictionFarDecorations {
                         try {
                             fallback = structures().tile(base, captured, current);
                         } catch (PredictionWorkDeferred waiting) {
-                            // The last region has not touched the accumulated crowns yet.
-                            if (work.cursor == 0) throw waiting;
                             deferred = waiting;
-                            break;
                         }
                     }
                     if (trees && regenerate) {
@@ -366,7 +379,7 @@ final class PredictionFarDecorations {
             var next = new PreviewState(previewOwner, base, trees, version, work);
             long elapsed = System.nanoTime()-start;
             if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);
-            return new PreviewSegment(area, elapsed, 160L + work.retainedBytes(), next, null, deferred);
+            return new PreviewSegment(area, elapsed, 160L + work.retainedBytes(), next, null);
         }
         PredictionVoxySource.Tile tile;
         if (scattered != null) session.levels = refreshable(base, exclusions, session.levels);
@@ -386,7 +399,8 @@ final class PredictionFarDecorations {
         }
         long elapsed = System.nanoTime()-start;
         if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);
-        return new PreviewSegment(area, elapsed, tile.bytes(), null, tile);
+        if (deferred != null) tile = asPreview(tile);
+        return new PreviewSegment(area, elapsed, tile.bytes(), null, tile, deferred);
     }
 
     void invalidate(int x,int z) {

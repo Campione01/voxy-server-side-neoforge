@@ -136,7 +136,7 @@ final class PredictionSchedulePreparation {
             if (retry && !f.defer(false) && (f.dirty || f.axis < f.target() || f.tile != null && !i.previewOnly(key) && PredictionProvisionalTerrain.unfinished(f.tile, i.now())) && !f.visuallySatisfied())
                 work.add(new Request(key, false, hint.terrain(), distance));
             if (retry && !i.previewOnly(key) && !f.defer(true) && i.surfaceDesired().contains(key)
-                    && f.surfaceTerrainReady() && !f.dirty && !i.surfaceReady().contains(key))
+                    && f.surfaceTerrainReady() && !f.dirty && !i.surfaceReady().contains(key) && f.tile.data().structuresDue())
                 work.add(new Request(key, true, hint.surface(), distance));
         }
         // Native node demand can be outside the ordinary plan. Restore every desired

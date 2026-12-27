@@ -271,6 +271,7 @@ final class PredictionTileBuild implements Runnable {
                 if(cacheOnly)owner.surfaceCacheAttempts.put(key,new SurfaceCacheAttempt(captureEpoch,revision,buildSurfaceSettings));
                 var cities = owner.cityHints.cacheSnapshot(base.baseX(), base.baseZ(), base.span()).buildings();
                 PredictionVoxySource.Tile surfaceVoxels;
+                PredictionWorkDeferred structures = null;
                 if (previewSurface) {
                     var turn=owner.new PreviewTurn(previousTerrain,owner.farDecorations(),buildSlots,captureEpoch,
                             buildSurfaceSettings,revision,()->currentSurface.getAsBoolean() && owner.farTemplatePreview(key));
@@ -285,15 +286,21 @@ final class PredictionTileBuild implements Runnable {
                             PredictionSeatTrace.segment(cpuLease,false);
                         }
                         surfaceVoxels=turn.finish(part,buildSlots,reservation);
-                        if (surfaceVoxels == null) {
-                            // The parked preview now owns the reservation. Keep the original input retry signal.
-                            reservation = null;
-                            if (part.deferred() != null) throw part.deferred();
-                        }
+                        if (surfaceVoxels == null) reservation = null;
+                        structures = part.deferred();
                     }
                 } else if (templateBuild) {
-                    surfaceVoxels=owner.farDecorations().templatesOnly(base,previousTerrain.samples(),cities,
-                            tileLayout.trees(),owner.editedCells::contains,currentSurface);
+                    var waiting = previousTerrain.data().structures;
+                    boolean reuse = waiting != null && PredictionTileManager.samePreviewMask(
+                            waiting.range(), PredictionDecorationRange.current(), key);
+                    var pass = owner.farDecorations().templatesOnly(base,previousTerrain.samples(),cities,
+                            tileLayout.trees(),owner.editedCells::contains,currentSurface,reuse);
+                    structures = pass.deferred();
+                    if (reuse && structures != null) {
+                        owner.waitForStructures(previousTerrain, structures);
+                        return;
+                    }
+                    surfaceVoxels = pass.tile();
                 } else if (approximateSurface) {
                     var completion = owner.farDecorations().build(base,cities,tileLayout.trees(),
                             owner.editedCells::contains,()->currentSurface.getAsBoolean() && owner.farRegion(key),true,null);
@@ -313,6 +320,7 @@ final class PredictionTileBuild implements Runnable {
                     if (previewSurface) owner.watchWeather(key,true);
                     var completed = owner.withPlants(previousTerrain, surfaceVoxels, plants, templateBuild,
                             (!complete || approximateSurface) && retainSurface ? previousTerrain : null);
+                    if (structures != null) completed.data().deferStructures(structures);
                     if (previewSurface) owner.watchWeather(key,false);
                     if (templateBuild) {
                         var before = previousTerrain.data();

@@ -152,7 +152,10 @@ class PredictionSchedulerRegionTest {
         assertEquals(1,((LongAdder)manager.metrics.publishedTileCount).sum());
     }
 
-    @Test void deferredStructureResumesWithTheFirstThreeCrownRegionsIntact() throws Exception {
+    @Test void readyStructuresPublishWithWideCrownsOnce() throws Exception { wideCrowns(false); }
+    @Test void delayedStructuresReusePublishedWideCrowns() throws Exception { wideCrowns(true); }
+
+    private void wideCrowns(boolean defer) throws Exception {
         manager.setNearPreload(0,0,16);
         var columns = new Column[64*64];
         Arrays.fill(columns,base.data().voxyTile.columns()[0]);
@@ -165,26 +168,54 @@ class PredictionSchedulerRegionTest {
                 base.depthBound(),0,12,64,8);
         manager.ready.put(KEY,terrain);
         var structures = org.mockito.Mockito.mock(PredictionTemplateStructures.class);
-        org.mockito.Mockito.when(structures.tile(org.mockito.Mockito.same(raw),org.mockito.Mockito.any(),org.mockito.Mockito.any()))
-                .thenThrow(PredictionWorkDeferred.awaiting(0)).thenReturn(PredictionVegetation.Tile.EMPTY);
+        var input = org.mockito.Mockito.mock(PredictionInputWait.class);
+        var roof = PredictionVegetation.Tile.of(Map.of(new BlockPos(4,90,1028),Blocks.BRICKS.defaultBlockState()),
+                0,1024,512,1,1);
+        var calls = org.mockito.Mockito.when(structures.tile(org.mockito.Mockito.any(),org.mockito.Mockito.any(),org.mockito.Mockito.any()));
+        if (defer) calls = calls.thenThrow(PredictionWorkDeferred.awaiting(TimeUnit.SECONDS.toNanos(10),input));
+        calls.thenReturn(roof);
         set(manager.farDecorations(),"structures",structures);
 
         for (int i=0;i<3;i++) turn();
         var progress = (PredictionFarProjection.Regions)get(get(parked().get(KEY),"state"),"work");
         assertEquals(3,progress.cursor);
-        long bytes = memory.usedBytes();
-        turn();
-        assertSame(terrain,manager.ready.get(KEY));
-        assertNotNull(manager.deferredUntil.remove(KEY), "advance past the input retry");
-        assertTrue(parked().containsKey(KEY));
-        assertSame(progress,get(get(parked().get(KEY),"state"),"work"));
-        assertEquals(3,progress.cursor);
-        assertEquals(bytes,memory.usedBytes());
         turn();
         assertEquals(4,progress.cursor);
         assertTrue(parked().isEmpty());
-        assertTrue(manager.ready.get(KEY).data().voxyTile.hasVegetation());
+        var first = manager.ready.get(KEY);
+        var crowns = first.data().voxyTile;
         assertEquals(1,manager.metrics.publishedTileCount.sum());
+        assertTrue(crowns.templateFeatures()>0);
+        assertEquals(!defer,first.data().completedTemplates);
+        if (defer) {
+            assertFalse(crowns.surfaceComplete());
+            assertFalse(manager.surfaceBuildReady(KEY));
+            disk.flush();
+            assertFalse(disk.voxelCommitted(PredictionDiskCache.Key.voxels(0,2,3)));
+            var counter = (LongAdder)get(manager.farDecorations(),"woodyAnchors");
+            long anchors = counter.sum();
+            assertTrue(anchors > 0);
+            org.mockito.Mockito.when(input.arrived()).thenReturn(true);
+            assertTrue(manager.surfaceBuildReady(KEY));
+            var ranked = PredictionVoxyWorkPreparation.build(new PredictionVoxyWorkPreparation.Input(
+                    manager.layout(),null,view(8),8,80,8,1000,-64,320,768,0,0,
+                    Set.of(KEY),Set.of(),Set.of(),Set.of(),manager.renderSnapshot(),Map.of(),PredictionFarPolicy.TEMPLATES_ONLY));
+            assertTrue(ranked.plants().contains(KEY));
+            var queue = (PredictionSurfaceQueue<PredictionTileKey>)get(manager,"visibleSurfaceWork");
+            set(manager,"visibleSurfaceWork",queue.replaceWith(ranked.plants()));
+            assertEquals("QUEUED",PredictionTeleportSchedulingTest.invoke(manager,"admitVisibleSurfaces",0,0,Long.MAX_VALUE).toString());
+            executor.getQueue().remove().run();
+            org.mockito.Mockito.verify(input).close();
+            assertEquals(anchors,counter.sum());
+            assertSame(crowns.levels(),manager.ready.get(KEY).data().voxyTile.levels());
+        }
+        var finished = manager.ready.get(KEY).data();
+        assertEquals(defer ? 2 : 1,manager.metrics.publishedTileCount.sum());
+        assertTrue(finished.completedTemplates);
+        assertTrue(finished.voxyTile.features().getLast().state().is(Blocks.BRICKS));
+        assertFalse(manager.surfaceBuildReady(KEY));
+        org.mockito.Mockito.verify(structures,org.mockito.Mockito.times(defer ? 2 : 1))
+                .tile(org.mockito.Mockito.any(),org.mockito.Mockito.any(),org.mockito.Mockito.any());
     }
 
     @Test void viewKeepsProgressButCaptureReleasesIt() throws Exception {

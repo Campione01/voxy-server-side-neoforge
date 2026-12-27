@@ -554,7 +554,7 @@ final class PredictionVoxyWorkPreparation {
             boolean ready = allowed && input.surfaceReady().contains(key);
             if (promote && ready) promotions.add(key);
             if (pending) continue;
-            boolean checkSurface = allowed && !dirty && (promote || !ready);
+            boolean checkSurface = allowed && !dirty && (promote || !ready) && tile.data().structuresDue();
             if (!detail && !checkSurface) continue;
             boolean needsFinerGrid = tile == null || tile.cellAxis() < (previewOnly
                     ? PredictionNearPreload.AXIS : input.layout().cellAxis(key.lod()));

@@ -187,6 +187,40 @@ class PredictionStripPlantsTest {
         assertEquals(content(twice), content(once));
     }
 
+    @Test void theStripPublishesNewTreesBeforeItsDelayedBuilding() throws Exception {
+        open(2, true);
+        // Offer the two turns explicitly so the dispatch thread cannot start the second during inspection.
+        ((PredictionDispatch<?>)get(manager,"dispatch")).close();
+        var service = manager.farDecorations();
+        var structures = org.mockito.Mockito.mock(PredictionTemplateStructures.class);
+        set(structures,"structureBlocks",new LongAdder());
+        var building = PredictionVegetation.Tile.of(java.util.Map.of(new BlockPos(520,80,8),
+                Blocks.BRICKS.defaultBlockState()),512,0,256,1,1);
+        org.mockito.Mockito.when(structures.tile(org.mockito.Mockito.any(),org.mockito.Mockito.any(),org.mockito.Mockito.any()))
+                .thenThrow(PredictionWorkDeferred.awaiting(0)).thenReturn(building);
+        set(service,"structures",structures);
+        arrive(32);
+        quiet();
+        assertEquals("QUEUED",invoke(manager,"enqueue",key,0,0,false,false).toString());
+        long until = System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
+        while (manager.pendingCount()!=0 && System.nanoTime()<until) Thread.sleep(2);
+        var first = residents(manager).get(key);
+        org.mockito.Mockito.verify(structures).tile(org.mockito.Mockito.any(),org.mockito.Mockito.any(),org.mockito.Mockito.any());
+        assertEquals(1,publications());
+        assertNotNull(first.data().structures);
+        assertFalse(first.data().completedTemplates);
+        assertTrue(first.data().voxyTile.features().stream().anyMatch(b -> b.state().is(Blocks.SPRUCE_LOG)));
+        var counter = (LongAdder)get(service,"woodyAnchors");
+        long anchors = counter.sum();
+        assertTrue(anchors > 0);
+        var complete = settle();
+        assertEquals(2,publications());
+        assertTrue(complete.data().completedTemplates);
+        assertTrue(complete.data().voxyTile.features().getLast().state().is(Blocks.BRICKS));
+        assertEquals(anchors,counter.sum());
+        assertSame(first.data().voxyTile.levels(),complete.data().voxyTile.levels());
+    }
+
     @Test void theGroundIsPublishedWhenItsTemplatesFail() throws Exception {
         open(0, true);
         var failures = new LongAdder();

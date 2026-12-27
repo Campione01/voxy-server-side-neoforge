@@ -77,6 +77,7 @@ public final class PredictionTileManager implements AutoCloseable {
         nearPreload = next;
         if (previousMode != templatesOnly()) {
             resetPreviews();
+            for (var key : List.copyOf(structureWaits.keySet())) forgetStructures(key);
             // A template-only finish has no placement proof in mixed mode.
             if (previousMode) {
                 for (var tile : ready.values())
@@ -846,6 +847,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private void discardPreview(PredictionTileKey key, String reason) {
+        forgetStructures(key);
         secondOwners.remove(key);
         forgetWideTurn(key);
         takePreview(key, null, null, reason);
@@ -887,7 +889,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private synchronized void invalidatePreviewMask(long column) {
-        if (parkedPreviews.isEmpty() && runningPreviews.isEmpty()) return;
+        if (parkedPreviews.isEmpty() && runningPreviews.isEmpty() && structureWaits.isEmpty()) return;
         for (var key:captureDependencies(it.unimi.dsi.fastutil.longs.LongSets.singleton(column)))
             discardPreview(key, "capture-mask");
     }
@@ -4799,6 +4801,7 @@ public final class PredictionTileManager implements AutoCloseable {
     boolean surfaceBuildReady(PredictionTileKey key) {
         if (!decorationAllowed(key)) return false;
         PredictionTile tile = ready.get(key);
+        if (tile != null && !tile.data().structuresDue()) return false;
         if (tile!=null && tile.spacingBlocks()>16 && farRegion(key) && !farTemplatePreview(key)) return false;
         // Plants are placed by the generator's own terrain, which is what a provisional tile lacks.
         boolean terrainReady = tile != null && tile.data().voxyTile != null && tile.data().provisional == null
@@ -4853,6 +4856,24 @@ public final class PredictionTileManager implements AutoCloseable {
     /** For a tile that is offered again after the deferral's retry time. */
     void wantAgain(PredictionTileKey key, PredictionWorkDeferred deferred) {
         deferred.wantedAgain(PredictionWorkOrder.scoped(key, layout, buildFocus), viewBand(key), cameraBlockX, cameraBlockZ);
+    }
+
+    // Index only outstanding inputs so retirement and mask changes never scan the resident terrain.
+    private final Map<PredictionTileKey, PredictionVoxelData> structureWaits = new java.util.HashMap<>();
+    private void forgetStructures(PredictionTileKey key) {
+        var data = structureWaits.remove(key);
+        if (data != null) data.forgetStructures();
+    }
+
+    synchronized void waitForStructures(PredictionTile tile, PredictionWorkDeferred input) {
+        var key = tile.key();
+        if (structureWaits.get(key) != tile.data() || !decorationAllowed(key)) {
+            if (input.wait != null) input.wait.close();
+            return;
+        }
+        tile.data().forgetStructures();
+        tile.data().deferStructures(input);
+        wantAgain(key, input);
     }
 
     private void forgetSnow(PredictionTileKey key) {
@@ -4982,9 +5003,11 @@ public final class PredictionTileManager implements AutoCloseable {
                                          java.util.function.BooleanSupplier current) {
         long started = System.nanoTime();
         try {
-            var voxels = farDecorations().templatesOnly(ground.data().voxyTile, ground.samples(), cities, true,
-                    editedCells::contains, current);
-            return withPlants(ground, voxels, PredictionVegetation.Tile.EMPTY, true, ground);
+            var pass = farDecorations().templatesOnly(ground.data().voxyTile, ground.samples(), cities, true,
+                    editedCells::contains, current, false);
+            var tile = withPlants(ground, pass.tile(), PredictionVegetation.Tile.EMPTY, true, ground);
+            if (pass.deferred() != null) tile.data().deferStructures(pass.deferred());
+            return tile;
         } catch (PredictionWorkDeferred loading) {
             return ground;
         } catch (RuntimeException failure) {
@@ -5412,7 +5435,12 @@ public final class PredictionTileManager implements AutoCloseable {
         if (previous != null) previous.close();
         takePreview(tile.key(),null,null);
         if (gridWait != null) gridWait.cancel(tile.key());
+        if (current != tile) forgetStructures(tile.key());
         ready.put(tile.key(), tile);
+        if (tile.data().structures != null) {
+            structureWaits.put(tile.key(),tile.data());
+            wantAgain(tile.key(), tile.data().structures.input());
+        }
         provisionalTerrain.published(current, tile, ready);
         if (current==null && !surface) wakeSeamBase(tile);
         if (tile.cellAxis() == layout.cellAxis(tile.key().lod())) denseAdmission.release(tile.key());
@@ -5677,7 +5705,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     void persistVoxels(PredictionTile tile, long revision, long captureEpoch,
                                             int settings, byte[] identity) {
-        if (diskCache == null || tile.data().hintedTerrain || tile.data().exteriorOnly) return;
+        if (diskCache == null || tile.data().hintedTerrain || tile.data().exteriorOnly || tile.data().structures != null) return;
         var window = decorationRange;
         PredictionDiskCache.Lease lease;
         synchronized(this) {
@@ -5860,6 +5888,8 @@ public final class PredictionTileManager implements AutoCloseable {
             if (tile==null) return;
             var raw = tile.data().voxyTile;
             if (raw == null) return;
+            var structures = tile.data().structures;
+            if (structures != null && !samePreviewMask(structures.range(),next,key)) forgetStructures(key);
             var coverage = partialSurfaceRanges.get(tile.key());
             if (coverage != null && next.allows(raw.baseX(), raw.baseZ(), raw.span()) && !coverage.covers(next)
                     && !coverage.contains(raw.baseX(), raw.baseZ(), raw.span()))
@@ -8675,6 +8705,8 @@ public final class PredictionTileManager implements AutoCloseable {
         meshRevision.incrementAndGet();
         if (VSSClientConfig.CONFIG.farDiagnostics) for (var t:ready.values())
             lifecycle("retire","close",t.key(),t.data().displayTerrain(),null);
+        structureWaits.values().forEach(PredictionVoxelData::forgetStructures);
+        structureWaits.clear();
         ready.clear();
         coverageSpatial.clear(); coverageSpatialSize = 0; cacheScan = retirementScan = null; farRings = null; cacheScanCandidates.clear();
         coverageEpochs.clear();

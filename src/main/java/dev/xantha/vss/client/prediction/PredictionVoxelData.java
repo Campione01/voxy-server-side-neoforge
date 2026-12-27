@@ -21,6 +21,25 @@ public final class PredictionVoxelData {
     volatile boolean visualHeld, visualControl;
     // Only the final templates-only pass can certify a full placement window, and only for the ground it stood on.
     boolean completedTemplates;
+    // Only this resident's crowns can be reused. A new terrain publication has no such proof.
+    record StructureWait(PredictionWorkDeferred input, long retryAt, PredictionDecorationRange range) {
+        boolean due() {
+            return System.nanoTime() - retryAt >= 0 || input.wait != null && input.wait.arrived();
+        }
+    }
+    volatile StructureWait structures;
+    boolean structuresDue() {
+        var pending = structures;
+        return pending == null || pending.due();
+    }
+    void deferStructures(PredictionWorkDeferred input) {
+        structures = new StructureWait(input, System.nanoTime() + input.retryNanos, PredictionDecorationRange.current());
+    }
+    void forgetStructures() {
+        var previous = structures;
+        structures = null;
+        if (previous != null && previous.input.wait != null) previous.input.wait.close();
+    }
     // Only on the copy that is saved for finished templates without that certificate. Its record is a preview, so that
     // the next session plants them again.
     boolean plantAgain;
