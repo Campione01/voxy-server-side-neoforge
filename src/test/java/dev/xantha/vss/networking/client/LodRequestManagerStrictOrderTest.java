@@ -55,7 +55,7 @@ class LodRequestManagerStrictOrderTest {
         field(LodRequestManager.class,"sessionConfig").set(manager,
                 new SessionConfigS2CPayload(1,true,128,0,0,0,0,0,128,true,0L,1L));
         queue().recenter(0,0);
-        Method offsets = LodRequestManager.class.getDeclaredMethod("ensureOrderedOffsets", int.class);
+        Method offsets = LodRequestScan.class.getDeclaredMethod("ensureOrderedOffsets", int.class);
         offsets.setAccessible(true);
         offsets.invoke(manager, 128);
     }
@@ -230,9 +230,9 @@ class LodRequestManagerStrictOrderTest {
         ((LongOpenHashSet) field(LodRequestManager.class, "dirtyColumns").get(manager)).add(dirty);
         int dirtyRequest = tracker.track(dirty, false, false, true, 60_000_000_000L, 0L);
         queue().defer(dirty, true);
-        field(LodRequestManager.class, "scanOffsetIndex").setInt(manager, 10_000);
-        field(LodRequestManager.class, "nearScanOffsetIndex").setInt(manager, 4_225);
-        field(LodRequestManager.class, "nearScanCompletedOnce").setBoolean(manager, true);
+        field(LodRequestScan.class, "scanOffsetIndex").setInt(manager.scan, 10_000);
+        field(LodRequestScan.class, "nearScanOffsetIndex").setInt(manager.scan, 4_225);
+        field(LodRequestScan.class, "nearScanCompletedOnce").setBoolean(manager.scan, true);
         frontier(127);
         VSSClientConfig.CONFIG.enablePrediction = false;
         manager.restartPredictionOrder(false, Level.OVERWORLD, 0, 0);
@@ -242,9 +242,9 @@ class LodRequestManagerStrictOrderTest {
         assertFalse(manager.strictColumnReady(0, 0));
         assertTrue(manager.strictColumnReady(1, 0));
         assertEquals(10L, manager.requestTimestampFor(PositionUtil.packPosition(1, 0)));
-        assertEquals(0, field(LodRequestManager.class, "scanOffsetIndex").getInt(manager));
-        assertEquals(0, field(LodRequestManager.class, "nearScanOffsetIndex").getInt(manager));
-        assertFalse(field(LodRequestManager.class, "nearScanCompletedOnce").getBoolean(manager));
+        assertEquals(0, field(LodRequestScan.class, "scanOffsetIndex").getInt(manager.scan));
+        assertEquals(0, field(LodRequestScan.class, "nearScanOffsetIndex").getInt(manager.scan));
+        assertFalse(field(LodRequestScan.class, "nearScanCompletedOnce").getBoolean(manager.scan));
         assertTrue(queue().contains(dirty));
         assertTrue(tracker.matches(dirtyRequest, dirty));
         assertFalse(queue().contains(PositionUtil.packPosition(100, 0)));
@@ -484,10 +484,10 @@ class LodRequestManagerStrictOrderTest {
         long probe = PositionUtil.packPosition(32,32);
         misses.remove(probe);
         var budget=new ScanBudget(4096,Long.MAX_VALUE,()->0L);
-        Method m=LodRequestManager.class.getDeclaredMethod("collectRequests",int.class,int.class,int.class,int.class,
+        Method m=LodRequestScan.class.getDeclaredMethod("collectRequests",int.class,int.class,int.class,int.class,
                 int[].class,long[].class,long[].class,boolean[].class,boolean[].class,int.class,RequestWindow.class,long.class,ScanBudget.class);
         m.setAccessible(true);
-        assertEquals(1,m.invoke(manager,0,0,128,0,ids,positions,timestamps,generation,probes,96,
+        assertEquals(1,m.invoke(manager.scan,0,0,128,0,ids,positions,timestamps,generation,probes,96,
                 new RequestWindow(0,0,0,0,0,1,0),0L,budget));
         assertEquals(probe,positions[0]); assertTrue(probes[0]); assertFalse(generation[0]);
         assertTrue(4096-budget.remainingCandidates()<=32+256,
@@ -497,10 +497,10 @@ class LodRequestManagerStrictOrderTest {
     }
     private DeferredColumnQueue queue() throws Exception { return (DeferredColumnQueue)field(LodRequestManager.class,"deferredColumns").get(manager); }
     private int collect(RequestWindow window) throws Exception {
-        Method m = LodRequestManager.class.getDeclaredMethod("collectRequests",int.class,int.class,int.class,int.class,
+        Method m = LodRequestScan.class.getDeclaredMethod("collectRequests",int.class,int.class,int.class,int.class,
                 int[].class,long[].class,long[].class,boolean[].class,boolean[].class,int.class,RequestWindow.class,long.class,ScanBudget.class);
         m.setAccessible(true);
-        return (int)m.invoke(manager,0,0,128,0,ids,positions,timestamps,generation,probes,96,
+        return (int)m.invoke(manager.scan,0,0,128,0,ids,positions,timestamps,generation,probes,96,
                 window,0L,new ScanBudget(4096,Long.MAX_VALUE,()->0L));
     }
     private static dev.xantha.vss.api.VoxelColumnData emptyColumn(long timestamp) {
