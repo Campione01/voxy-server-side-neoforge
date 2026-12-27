@@ -56,8 +56,8 @@ class PredictionVoxelCacheIntegrationTest {
             assertEquals(original.data().voxyTile.features(),restored.data().voxyTile.features());
             assertTrue(restored.data().voxyTile.surfaceComplete());
             assertTrue(((Set<?>)field("surfaceReady").get(manager)).contains(key));
-            var count=field("voxelRestores");assertEquals(1,((java.util.concurrent.atomic.LongAdder)count.get(manager)).sum());
-            assertEquals(templates ? 1 : 0,((java.util.concurrent.atomic.LongAdder)field("templateRestores").get(manager)).sum());
+            var count=manager.metrics.voxelRestores;assertEquals(1,((java.util.concurrent.atomic.LongAdder)count).sum());
+            assertEquals(templates ? 1 : 0,((java.util.concurrent.atomic.LongAdder)manager.metrics.templateRestores).sum());
             assertEquals(templates,restored.data().completedTemplates);
             if (templates) assertNull(field("farDecorations").get(manager));
             assertTrue(manager.readyVoxelBytes()>0);
@@ -156,7 +156,7 @@ class PredictionVoxelCacheIntegrationTest {
             assertTrue(restored.data().voxyTile.surfaceComplete());assertEquals(32,restored.cellAxis());
             assertEquals(original.data().voxyTile.features(),restored.data().voxyTile.features());
             assertEquals(0,calls.get());assertTrue(((Set<?>)field("surfaceReady").get(manager)).contains(key));
-            assertEquals(1,((java.util.concurrent.atomic.LongAdder)field("voxelRestores").get(manager)).sum());
+            assertEquals(1,((java.util.concurrent.atomic.LongAdder)manager.metrics.voxelRestores).sum());
         }
         PredictionCacheTestFiles.awaitBackgroundClose();
         assertEquals(0,budget.usedBytes());assertEquals(0,budget.activeBuildCount());

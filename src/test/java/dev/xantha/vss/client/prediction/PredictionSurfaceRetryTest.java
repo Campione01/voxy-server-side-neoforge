@@ -201,7 +201,7 @@ class PredictionSurfaceRetryTest {
                     ((Map<?, ?>) field(manager, "deferredUntil")).clear();
                     enqueue.invoke(manager, key, 0, 0, true, false);
                     await(manager);
-                    assertEquals(attempt + 1, ((AtomicLong) field(manager, "contentionDeferrals")).get());
+                    assertEquals(attempt + 1, ((AtomicLong) manager.metrics.contentionDeferrals).get());
                     assertEquals(0, manager.failedTileCount());
                 }
             } finally { gate.countDown(); owner.join(5000); }

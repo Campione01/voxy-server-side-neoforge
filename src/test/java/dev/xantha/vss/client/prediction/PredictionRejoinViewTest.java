@@ -159,7 +159,7 @@ class PredictionRejoinViewTest {
             if (priorSoil) {
                 assertTrue(next.startupSummary().contains("voxelIdentity={settings=1,"), next.startupSummary());
                 assertTrue(second.readyTiles().isEmpty(), "a hint must never authorize stale templates");
-                assertEquals(0L, ((java.util.concurrent.atomic.LongAdder)get(second, "voxelRestores")).sum());
+                assertEquals(0L, ((java.util.concurrent.atomic.LongAdder)second.metrics.voxelRestores).sum());
                 return;
             }
             assertEquals(1, second.readyTiles().size());
@@ -208,7 +208,7 @@ class PredictionRejoinViewTest {
             assertTrue(second.readyTiles().stream().anyMatch(tile -> tile.key().equals(parent)),
                     "a small cover cannot wait for every unrelated descendant");
             assertTrue(order.waitingForChildren(parent), "early cover must not resolve the child frontier");
-            assertEquals(1L, ((java.util.concurrent.atomic.LongAdder)get(second,"voxelRestores")).sum());
+            assertEquals(1L, ((java.util.concurrent.atomic.LongAdder)second.metrics.voxelRestores).sum());
         }
     }
 

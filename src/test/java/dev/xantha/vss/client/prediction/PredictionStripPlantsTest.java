@@ -124,7 +124,7 @@ class PredictionStripPlantsTest {
         assertTrue(keys(manager, "dirtyTiles").contains(key));
     }
 
-    private long publications() throws Exception { return ((LongAdder) get(manager, "publishedTileCount")).sum(); }
+    private long publications() throws Exception { return ((LongAdder) manager.metrics.publishedTileCount).sum(); }
 
     /** The strip is over: its last column came long enough ago. */
     private void quiet() throws Exception {

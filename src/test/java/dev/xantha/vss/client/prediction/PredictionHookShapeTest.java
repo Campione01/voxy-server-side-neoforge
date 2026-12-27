@@ -25,7 +25,7 @@ class PredictionHookShapeTest {
             "STARTUP","TERRAIN","SURFACE","MEMORY","RETRY","SCOPE","REFINEMENT","MOTION","BACKGROUND","CPU","DETAIL","QUEUE");
     private static final Set<String> ADMISSION_GATES = Set.of(
             MANAGER+".paused", MANAGER+".decorationAllowed", MANAGER+".generationReady", MANAGER+".dimension",
-            MANAGER+".voxyOwnedTiles", MANAGER+".captureRefreshDeferrals", MANAGER+".previewOnly",
+            MANAGER+".voxyOwnedTiles", PACKAGE+"PredictionBuildMetrics.captureRefreshDeferrals", MANAGER+".previewOnly",
             MANAGER+".terrainBuildNeeded", MANAGER+".firstMedium", MANAGER+".outerFull", MANAGER+".firstOuter",
             PACKAGE+"PredictionDispatch$Waits.blocked", PACKAGE+"PredictionGridWait$Queue.blocked",
             PACKAGE+"LegacyGridWait$Ticket.ready");
@@ -33,15 +33,17 @@ class PredictionHookShapeTest {
     private static final String WORKER = "("+KEY+"ZJZJZL"+PACKAGE+"VssLodLayout;L"+PACKAGE+"PredictionCpuBudget$Reservation;L"
             +PACKAGE+"PredictionBuildLifecycle$Slots;IZZJ)V";
     private static final Set<String> WORKER_GATES = Set.of(
-            MANAGER+".captureRefreshDeferrals", MANAGER+".viewDeferredAdmissions", MANAGER+".idleTargets",
-            MANAGER+".reclaimAdmissionTarget", MANAGER+".captureEarlyExits", MANAGER+".effectivelyDesired",
+            PACKAGE+"PredictionBuildMetrics.captureRefreshDeferrals", PACKAGE+"PredictionBuildMetrics.viewDeferredAdmissions", MANAGER+".idleTargets",
+            MANAGER+".reclaimAdmissionTarget", PACKAGE+"PredictionBuildMetrics.captureEarlyExits", MANAGER+".effectivelyDesired",
             MANAGER+".holdOuter", PACKAGE+"PredictionBuildLifecycle$Slots.farPreview", PACKAGE+"PredictionDiskCache.forgetTerrain");
     private static final Set<String> WORKER_COUNTERS = Set.of("ADMIT_NOT_DESIRED","ADMIT_RELEASED","ADMIT_MEDIUM",
             "ADMIT_TERRAIN_NEEDED","ADMIT_SURFACE_READY","ADMIT_NO_PREVIOUS","ADMIT_CPU_BUDGET","ADMIT_NO_RESERVATION");
 
-    private static ClassNode manager() throws Exception {
+    private static ClassNode manager() throws Exception { return type("PredictionTileManager"); }
+
+    private static ClassNode type(String name) throws Exception {
         var node=new ClassNode();
-        try (var in=PredictionTileManager.class.getResourceAsStream("PredictionTileManager.class")) {
+        try (var in=PredictionTileManager.class.getResourceAsStream(name+".class")) {
             new ClassReader(in).accept(node,0);
         }
         return node;
@@ -115,6 +117,7 @@ class PredictionHookShapeTest {
     // Javac ends a guarded region before every return, so a region stands for one exit of the worker.
     @Test void everyWorkerExitFollowsAGateTheAddOnKnows() throws Exception {
         var node=manager();
+        var metrics=type("PredictionBuildMetrics");
         var workers=node.methods.stream().filter(m->m.desc.equals(WORKER) && calls(m,"publishTile")!=0
                 && (m.access&(Opcodes.ACC_STATIC|Opcodes.ACC_SYNTHETIC))==Opcodes.ACC_SYNTHETIC).toList();
         assertEquals(1,workers.size(),"workers with the captured values the add-on expects");
@@ -133,7 +136,7 @@ class PredictionHookShapeTest {
                 heldAgain|=call(x,"deferOuter");
                 if (x instanceof VarInsnNode read && read.getOpcode()==Opcodes.ILOAD && read.var==cacheOnly) last="finishedCacheOnly";
                 var gate=gate(x);
-                if ((MANAGER+".admissionReasons").equals(gate)) last=counter(node,next(x));
+                if ((PACKAGE+"PredictionBuildMetrics.admissionReasons").equals(gate)) last=counter(metrics,next(x));
                 else if (gate!=null && WORKER_GATES.contains(gate)) last=gate;
             }
             if (published) continue;

@@ -137,7 +137,7 @@ class PredictionSchedulerRegionTest {
                 assertEquals(1,parked().size());
                 assertEquals(memory.usedBytes(),get(manager,"parkedPreviewBytes"));
                 assertTrue(memory.usedBytes()>0);
-                assertEquals(0,((LongAdder)get(manager,"publishedTileCount")).sum());
+                assertEquals(0,((LongAdder)manager.metrics.publishedTileCount).sum());
                 manager.setWorkView(view(8));
             }
             assertEquals(65536L*n,((long[])get(get(work,"rotation"),"charged"))[1]);
@@ -149,7 +149,7 @@ class PredictionSchedulerRegionTest {
         assertTrue(result.approximateDecorations());
         assertTrue(result.hasVegetation());
         assertFalse(result.surfaceComplete());
-        assertEquals(1,((LongAdder)get(manager,"publishedTileCount")).sum());
+        assertEquals(1,((LongAdder)manager.metrics.publishedTileCount).sum());
     }
 
     @Test void viewKeepsProgressButCaptureReleasesIt() throws Exception {
@@ -185,7 +185,7 @@ class PredictionSchedulerRegionTest {
         assertNotSame(base,planted,"plants of dated ground must not be thrown away and built again");
         assertTrue(planted.data().voxyTile.hasVegetation());
         assertEquals(base.terrainRevision(),planted.terrainRevision());
-        assertEquals(1,((LongAdder)get(manager,"publishedTileCount")).sum());
+        assertEquals(1,((LongAdder)manager.metrics.publishedTileCount).sum());
         assertTrue(parked().isEmpty());
         // The ground still follows its child once that has published.
         dirty.remove(child);
@@ -574,7 +574,7 @@ class PredictionSchedulerRegionTest {
         assertEquals(1,PredictionVoxelCache.stage(published));
         assertTrue(published.hasVegetation());
         assertNotNull(published.levels());
-        assertEquals(2L,((LongAdder)get(manager,"publishedTileCount")).sum());
+        assertEquals(2L,((LongAdder)manager.metrics.publishedTileCount).sum());
         assertTrue(parked().isEmpty());
         assertEquals(0L,get(manager,"parkedPreviewBytes"));
         int settings=(int)get(manager,"surfaceSettings");

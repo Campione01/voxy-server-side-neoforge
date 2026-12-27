@@ -113,7 +113,7 @@ final class PredictionDetailSampler {
 
         Map<String,Object> finish() {
             var samples=new ArrayList<>(oldest);samples.sort(java.util.Comparator.comparingDouble(v->-(double)v.get("ageSeconds")));
-            return Map.of("remaining",remaining,"byLod",levels,"oldestIncomplete",samples,"maxQueueWaitSeconds",owner.maxQueueWaitNanos.get()/1e9,
+            return Map.of("remaining",remaining,"byLod",levels,"oldestIncomplete",samples,"maxQueueWaitSeconds",owner.metrics.maxQueueWaitNanos.get()/1e9,
                     "agedRendererAdmissions",owner.agedRendererAdmissions,"agedParentAdmissions",owner.agedParentAdmissions,"probes",probes);
         }
     }

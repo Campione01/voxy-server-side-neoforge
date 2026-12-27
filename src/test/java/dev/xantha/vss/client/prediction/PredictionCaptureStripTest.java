@@ -96,7 +96,7 @@ class PredictionCaptureStripTest {
         var next = awaitNext(old);
         for (int x : new int[]{0, 16, 32, 48}) assertTrue(next.samples()[x].captured(), "column at block "+x);
         assertFalse(keys(manager, "dirtyTiles").contains(key));
-        assertEquals(1, ((java.util.concurrent.atomic.LongAdder) get(manager, "publishedTileCount")).sum());
+        assertEquals(1, ((java.util.concurrent.atomic.LongAdder) manager.metrics.publishedTileCount).sum());
     }
 
     @Test void aTileOnItsWayToItsLastGridDoesNotWait() throws Exception {
@@ -197,8 +197,8 @@ class PredictionCaptureStripTest {
         }
         assertNotNull(residents(manager).get(parent).data().parentLod);
         assertEquals(Set.of(), keys(manager, "dirtyTiles"));
-        assertEquals(2, ((java.util.concurrent.atomic.LongAdder) get(manager, "publishedTileCount")).sum());
-        assertEquals(1, ((java.util.concurrent.atomic.LongAdder) get(manager, "terrainResamples")).sum());
+        assertEquals(2, ((java.util.concurrent.atomic.LongAdder) manager.metrics.publishedTileCount).sum());
+        assertEquals(1, ((java.util.concurrent.atomic.LongAdder) manager.metrics.terrainResamples).sum());
     }
 
     @ParameterizedTest @ValueSource(strings = {"a child is missing", "nobody wants the child", "plants of its own", "it took too long"})

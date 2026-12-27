@@ -83,8 +83,8 @@ class PredictionStagedRejoinTest {
             assertEquals(original.data().voxyTile.levels(), raw.levels());
             assertEquals(5000, raw.templateFeatures());
             assertEquals(64, raw.decorationStep());
-            assertEquals(1L, ((java.util.concurrent.atomic.LongAdder)get(m, "voxelRestores")).sum());
-            assertEquals(2L, ((java.util.concurrent.atomic.LongAdder)get(m, "publishedTileCount")).sum());
+            assertEquals(1L, ((java.util.concurrent.atomic.LongAdder)m.metrics.voxelRestores).sum());
+            assertEquals(2L, ((java.util.concurrent.atomic.LongAdder)m.metrics.publishedTileCount).sum());
         }
     }
 

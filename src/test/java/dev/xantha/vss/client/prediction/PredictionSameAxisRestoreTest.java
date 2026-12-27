@@ -103,7 +103,7 @@ class PredictionSameAxisRestoreTest {
             }
             assertEquals(0, manager.pendingCount());
             assertEquals(0, manager.failedTileCount());
-            assertEquals(8, ((LongAdder) get(manager, "voxelRestores")).sum());
+            assertEquals(8, ((LongAdder) manager.metrics.voxelRestores).sum());
             assertFalse(PredictionSurfaceRefinement.pending(ready.get(keys.getFirst())));
             assertTrue(ready.get(keys.get(1)).data().voxyTile.surfaceComplete());
             assertSame(equalQuality, ready.get(keys.get(3)), "equal quality must not replace the resident");
