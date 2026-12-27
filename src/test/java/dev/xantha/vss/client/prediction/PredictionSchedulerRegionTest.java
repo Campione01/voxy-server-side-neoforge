@@ -152,10 +152,14 @@ class PredictionSchedulerRegionTest {
         assertEquals(1,((LongAdder)manager.metrics.publishedTileCount).sum());
     }
 
-    @Test void readyStructuresPublishWithWideCrownsOnce() throws Exception { wideCrowns(false); }
-    @Test void delayedStructuresReusePublishedWideCrowns() throws Exception { wideCrowns(true); }
+    private enum Structures { READY, DELAYED, CANCELLED, REPLACED }
+    @Test void readyStructuresPublishWithWideCrownsOnce() throws Exception { wideCrowns(Structures.READY); }
+    @Test void delayedStructuresReusePublishedWideCrowns() throws Exception { wideCrowns(Structures.DELAYED); }
+    @Test void cancelledCrownsReleaseUnpublishedWait() throws Exception { wideCrowns(Structures.CANCELLED); }
+    @Test void replacementWaitRejectsStaleStructures() throws Exception { wideCrowns(Structures.REPLACED); }
 
-    private void wideCrowns(boolean defer) throws Exception {
+    private void wideCrowns(Structures timing) throws Exception {
+        boolean defer = timing != Structures.READY;
         manager.setNearPreload(0,0,16);
         var columns = new Column[64*64];
         Arrays.fill(columns,base.data().voxyTile.columns()[0]);
@@ -172,14 +176,27 @@ class PredictionSchedulerRegionTest {
         var roof = PredictionVegetation.Tile.of(Map.of(new BlockPos(4,90,1028),Blocks.BRICKS.defaultBlockState()),
                 0,1024,512,1,1);
         var calls = org.mockito.Mockito.when(structures.tile(org.mockito.Mockito.any(),org.mockito.Mockito.any(),org.mockito.Mockito.any()));
-        if (defer) calls = calls.thenThrow(PredictionWorkDeferred.awaiting(TimeUnit.SECONDS.toNanos(10),input));
-        calls.thenReturn(roof);
+        if (defer) calls = calls.thenAnswer(call -> {
+            if (timing == Structures.CANCELLED) manager.runningPreviews.get(KEY).cancelled = true;
+            throw PredictionWorkDeferred.awaiting(TimeUnit.SECONDS.toNanos(10),input);
+        });
+        var replacement = PredictionWorkDeferred.awaiting(0);
+        calls.thenAnswer(call -> {
+            if (timing == Structures.REPLACED) manager.waitForStructures(manager.ready.get(KEY),replacement);
+            return roof;
+        });
         set(manager.farDecorations(),"structures",structures);
 
         for (int i=0;i<3;i++) turn();
         var progress = (PredictionFarProjection.Regions)get(get(parked().get(KEY),"state"),"work");
         assertEquals(3,progress.cursor);
         turn();
+        if (timing == Structures.CANCELLED) {
+            assertSame(terrain,manager.ready.get(KEY));
+            assertEquals(0,manager.metrics.publishedTileCount.sum());
+            org.mockito.Mockito.verify(input).close();
+            return;
+        }
         assertEquals(4,progress.cursor);
         assertTrue(parked().isEmpty());
         var first = manager.ready.get(KEY);
@@ -188,6 +205,7 @@ class PredictionSchedulerRegionTest {
         assertTrue(crowns.templateFeatures()>0);
         assertEquals(!defer,first.data().completedTemplates);
         if (defer) {
+            org.mockito.Mockito.verify(input,org.mockito.Mockito.never()).close();
             assertFalse(crowns.surfaceComplete());
             assertFalse(manager.surfaceBuildReady(KEY));
             disk.flush();
@@ -207,6 +225,12 @@ class PredictionSchedulerRegionTest {
             executor.getQueue().remove().run();
             org.mockito.Mockito.verify(input).close();
             assertEquals(anchors,counter.sum());
+            if (timing == Structures.REPLACED) {
+                assertSame(first,manager.ready.get(KEY));
+                assertSame(replacement,first.data().structures.input());
+                assertEquals(1,manager.metrics.publishedTileCount.sum());
+                return;
+            }
             assertSame(crowns.levels(),manager.ready.get(KEY).data().voxyTile.levels());
         }
         var finished = manager.ready.get(KEY).data();

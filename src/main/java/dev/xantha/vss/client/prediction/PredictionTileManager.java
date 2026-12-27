@@ -5255,6 +5255,10 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (!current.getAsBoolean()) return false;
                 if (tile.data().exteriorOnly && !exteriorView) return false;
                 if (ready.get(tile.key()) != observed) continue;
+                var build = surface ? PredictionTileBuild.ACTIVE.get() : null;
+                if (build != null && build.structureBase != null && (observed != build.structureBase
+                        || structureWaits.get(tile.key()) != observed.data()
+                        || observed.data().structures != build.expectedStructures)) return false;
                 var turn=surface ? runningPreviews.get(tile.key()) : null;
                 if (turn!=null) turn.check();
                 // A deferred display may have committed while we compared the raw arrays.
@@ -5439,6 +5443,8 @@ public final class PredictionTileManager implements AutoCloseable {
         ready.put(tile.key(), tile);
         if (tile.data().structures != null) {
             structureWaits.put(tile.key(),tile.data());
+            var build = PredictionTileBuild.ACTIVE.get();
+            if (build != null && build.unclaimed == tile.data().structures.input().wait) build.unclaimed = null;
             wantAgain(tile.key(), tile.data().structures.input());
         }
         provisionalTerrain.published(current, tile, ready);

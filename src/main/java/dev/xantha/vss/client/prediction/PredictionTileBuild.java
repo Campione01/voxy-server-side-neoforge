@@ -51,6 +51,17 @@ final class PredictionTileBuild implements Runnable {
     private int seedSamples, pendingSeeds;
     private boolean resumedGrid;
     private LegacyGridWait.Attempt gridAttempt;
+    // Keep ownership across canopy generation and publication, including the strip path.
+    static final ThreadLocal<PredictionTileBuild> ACTIVE = new ThreadLocal<>();
+    PredictionInputWait unclaimed;
+    PredictionTile structureBase;
+    PredictionVoxelData.StructureWait expectedStructures;
+
+    static PredictionWorkDeferred holdStructures(PredictionWorkDeferred deferred) {
+        var build = ACTIVE.get();
+        if (build != null) build.unclaimed = deferred.wait;
+        return deferred;
+    }
 
     @Override
     public void run() {
@@ -152,6 +163,7 @@ final class PredictionTileBuild implements Runnable {
                 return;
             }
             decorationRequest = owner.decorationRange.enter();
+            ACTIVE.set(this);
             if (surface && !owner.sampler.basicInteriorTerrain())
                 groundRequest = new PredictionDecorationLevel.GroundScope(owner.sampler, owner.capturedTerrain);
             boolean previewSurface=surface && !cacheOnly && owner.farTemplatePreview(key);
@@ -300,6 +312,8 @@ final class PredictionTileBuild implements Runnable {
                         owner.waitForStructures(previousTerrain, structures);
                         return;
                     }
+                    structureBase = reuse ? previousTerrain : null;
+                    expectedStructures = waiting;
                     surfaceVoxels = pass.tile();
                 } else if (approximateSurface) {
                     var completion = owner.farDecorations().build(base,cities,tileLayout.trees(),
@@ -446,6 +460,8 @@ final class PredictionTileBuild implements Runnable {
                 metrics.captureDiscardNanos.add(System.nanoTime() - buildStartedNanos);
             try (var terrain = terrainRequest; var decoration = decorationRequest;
                  var disk = diskLease; var ground = groundRequest) {
+                ACTIVE.remove();
+                if (unclaimed != null) unclaimed.close();
                 // Close in the original order even if a scope fails to unwind.
             } finally {
                 owner.activeBuildThreads.remove(Thread.currentThread());

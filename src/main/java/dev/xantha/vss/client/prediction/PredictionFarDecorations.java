@@ -128,7 +128,7 @@ final class PredictionFarDecorations {
             PredictionWorkDeferred deferred = null;
             if (templatesOnly && PredictionTemplateStructures.eligible(base.span(), base.step())) {
                 try { fallback = structures().tile(base, captured, current); }
-                catch (PredictionWorkDeferred waiting) { deferred = waiting; }
+                catch (PredictionWorkDeferred waiting) { deferred = PredictionTileBuild.holdStructures(waiting); }
             }
             if (trees && regenerate && (templatesOnly || !complete || unbatchedJavaTerrain()))
                 previewGround(session, base, ground);
@@ -362,7 +362,7 @@ final class PredictionFarDecorations {
                         try {
                             fallback = structures().tile(base, captured, current);
                         } catch (PredictionWorkDeferred waiting) {
-                            deferred = waiting;
+                            deferred = PredictionTileBuild.holdStructures(waiting);
                         }
                     }
                     if (trees && regenerate) {
