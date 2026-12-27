@@ -152,6 +152,41 @@ class PredictionSchedulerRegionTest {
         assertEquals(1,((LongAdder)manager.metrics.publishedTileCount).sum());
     }
 
+    @Test void deferredStructureResumesWithTheFirstThreeCrownRegionsIntact() throws Exception {
+        manager.setNearPreload(0,0,16);
+        var columns = new Column[64*64];
+        Arrays.fill(columns,base.data().voxyTile.columns()[0]);
+        var raw = new PredictionVoxySource.Tile(KEY,0,1024,512,64,8,columns,List.of(),1024);
+        var samples = new ClientColumnSample[65*65];
+        Arrays.fill(samples,PredictionVoxelFixtures.sample(68));
+        int[] heights = new int[samples.length];
+        Arrays.fill(heights,68);
+        var terrain = new PredictionTile(KEY,heights,heights,samples,PredictionVoxelData.forVoxy(raw),
+                base.depthBound(),0,12,64,8);
+        manager.ready.put(KEY,terrain);
+        var structures = org.mockito.Mockito.mock(PredictionTemplateStructures.class);
+        org.mockito.Mockito.when(structures.tile(org.mockito.Mockito.same(raw),org.mockito.Mockito.any(),org.mockito.Mockito.any()))
+                .thenThrow(PredictionWorkDeferred.awaiting(0)).thenReturn(PredictionVegetation.Tile.EMPTY);
+        set(manager.farDecorations(),"structures",structures);
+
+        for (int i=0;i<3;i++) turn();
+        var progress = (PredictionFarProjection.Regions)get(get(parked().get(KEY),"state"),"work");
+        assertEquals(3,progress.cursor);
+        long bytes = memory.usedBytes();
+        turn();
+        assertSame(terrain,manager.ready.get(KEY));
+        assertNotNull(manager.deferredUntil.remove(KEY), "advance past the input retry");
+        assertTrue(parked().containsKey(KEY));
+        assertSame(progress,get(get(parked().get(KEY),"state"),"work"));
+        assertEquals(3,progress.cursor);
+        assertEquals(bytes,memory.usedBytes());
+        turn();
+        assertEquals(4,progress.cursor);
+        assertTrue(parked().isEmpty());
+        assertTrue(manager.ready.get(KEY).data().voxyTile.hasVegetation());
+        assertEquals(1,manager.metrics.publishedTileCount.sum());
+    }
+
     @Test void viewKeepsProgressButCaptureReleasesIt() throws Exception {
         turn();
         var first=get(parked().get(KEY),"state");

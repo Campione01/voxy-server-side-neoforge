@@ -260,7 +260,11 @@ final class PredictionFarDecorations {
         }
     }
     record PreviewSegment(int area, long elapsedNanos, long retainedBytes, PreviewState next,
-                          PredictionVoxySource.Tile tile) { }
+                          PredictionVoxySource.Tile tile, PredictionWorkDeferred deferred) {
+        PreviewSegment(int area, long elapsedNanos, long retainedBytes, PreviewState next, PredictionVoxySource.Tile tile) {
+            this(area, elapsedNanos, retainedBytes, next, tile, null);
+        }
+    }
 
     private final Object previewOwner = new Object();
 
@@ -328,22 +332,26 @@ final class PredictionFarDecorations {
         PredictionFarDecoration session = null;
         PredictionFarDecoration.Result scattered = null;
         var fallback = PredictionVegetation.Tile.EMPTY;
+        PredictionWorkDeferred deferred = null;
         while (work.cursor < work.across * work.across) {
             int dx = work.cursor % work.across * side, dz = work.cursor / work.across * side;
             int cost = Math.min(side, base.span()-dx) * Math.min(side, base.span()-dz);
-            if (areaAllowance - area < cost || deadlineNanos != Long.MAX_VALUE && System.nanoTime()-deadlineNanos >= 0) {
-                checkPreview(current);
-                var next = new PreviewState(previewOwner, base, trees, version, work);
-                long elapsed = System.nanoTime()-start;
-                if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);
-                return new PreviewSegment(area, elapsed, 160L + work.retainedBytes(), next, null);
-            }
+            if (areaAllowance - area < cost || deadlineNanos != Long.MAX_VALUE && System.nanoTime()-deadlineNanos >= 0) break;
             boolean placeStructures = templatesOnly && work.cursor + 1 == work.across * work.across
                     && PredictionTemplateStructures.eligible(base.span(), base.step());
             if (trees && regenerate || placeStructures) {
                 if (session == null) session = models(current).session();
                 try (var scope = session.enter(current, exclusions, base)) {
-                    if (placeStructures) fallback = structures().tile(base, captured, current);
+                    if (placeStructures) {
+                        try {
+                            fallback = structures().tile(base, captured, current);
+                        } catch (PredictionWorkDeferred waiting) {
+                            // The last region has not touched the accumulated crowns yet.
+                            if (work.cursor == 0) throw waiting;
+                            deferred = waiting;
+                            break;
+                        }
+                    }
                     if (trees && regenerate) {
                         previewGround(session, base, ground);
                         scattered = session.generateRegion(work);
@@ -352,6 +360,13 @@ final class PredictionFarDecorations {
             } else work.cursor++;
             area += cost;
             checkPreview(current);
+        }
+        if (work.cursor < work.across * work.across) {
+            checkPreview(current);
+            var next = new PreviewState(previewOwner, base, trees, version, work);
+            long elapsed = System.nanoTime()-start;
+            if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);
+            return new PreviewSegment(area, elapsed, 160L + work.retainedBytes(), next, null, deferred);
         }
         PredictionVoxySource.Tile tile;
         if (scattered != null) session.levels = refreshable(base, exclusions, session.levels);

@@ -285,6 +285,11 @@ final class PredictionTileBuild implements Runnable {
                             PredictionSeatTrace.segment(cpuLease,false);
                         }
                         surfaceVoxels=turn.finish(part,buildSlots,reservation);
+                        if (surfaceVoxels == null) {
+                            // The parked preview now owns the reservation. Keep the original input retry signal.
+                            reservation = null;
+                            if (part.deferred() != null) throw part.deferred();
+                        }
                     }
                 } else if (templateBuild) {
                     surfaceVoxels=owner.farDecorations().templatesOnly(base,previousTerrain.samples(),cities,
@@ -300,7 +305,6 @@ final class PredictionTileBuild implements Runnable {
                 if (!cacheOnly && templateBuild != owner.templatesOnly()) throw new PredictionDemandChanged("template-mode");
                 if (previewSurface && surfaceVoxels==null) {
                     // No publication, weather pass, coverage update or disk write on a yield.
-                    reservation=null;
                     metrics.decorationNanos.add(System.nanoTime()-surfaceStarted);
                     continueSurface=true;
                 } else {
