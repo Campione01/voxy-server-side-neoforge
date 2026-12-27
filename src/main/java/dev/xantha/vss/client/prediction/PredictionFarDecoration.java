@@ -193,7 +193,7 @@ final class PredictionFarDecoration {
                 total = otherWeights.addTo(state, weight) + weight;
             }
             var material = Block.stateById(state);
-            if (material.is(BlockTags.LEAVES)) {
+            if (PredictionVegetationTraits.leaves(material)) {
                 leaves += weight;
                 leafLayers |= layers;
                 if (step == 4 || step == 2) {
@@ -279,7 +279,7 @@ final class PredictionFarDecoration {
             Arrays.sort(ids);
             for (int id : ids) {
                 var candidate = Block.stateById(id);
-                if (candidate.is(BlockTags.LEAVES) && (pick -= weightOf(id)) < 0) return candidate;
+                if (PredictionVegetationTraits.leaves(candidate) && (pick -= weightOf(id)) < 0) return candidate;
             }
             return material;
         }
@@ -743,8 +743,8 @@ final class PredictionFarDecoration {
                     spans.add(new Span(cell.x,cell.z,cell.y,cell.y+1,cell.state));
                 }
                 // Fruit trees can use custom LeavesBlock variants without an explicit leaves tag.
-                boolean woody=cells.stream().anyMatch(c -> c.state.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock
-                        || c.state.is(BlockTags.LOGS) || c.state.is(BlockTags.LEAVES));
+                boolean woody=cells.stream().anyMatch(c -> PredictionVegetationTraits.leaves(c.state)
+                        || c.state.is(BlockTags.LOGS));
                 var template = new Template(List.copyOf(spans),cells.stream().mapToInt(Cell::y).max().orElse(0)+1,woody,Set.copyOf(soils));
                 var roots = probe.roots();
                 if (roots!=null) plantingCatalog.roots.put(template,roots);
@@ -1163,7 +1163,7 @@ final class PredictionFarDecoration {
             if (state.isAir() && cell.logLayers != 0) state = cell.wood();
             if (state.isAir()) continue;
             // Even two adjacent accepted cells can have a gap between their leaf layers.
-            boolean crown = state.is(BlockTags.LEAVES);
+            boolean crown = PredictionVegetationTraits.leaves(state);
             int layers = crown ? cell.leafLayers : cell.logLayers != 0 ? cell.logLayers : (1 << step) - 1;
             int wood = crown && step > 1 ? cell.logLayers & ~layers : 0;
             if (crown && step >= 8 && cell.patches != null) {

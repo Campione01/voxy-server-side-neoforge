@@ -46,6 +46,40 @@ class PredictionNativeCanopyTest {
     }
 
     @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")
+    void onlyTemplateTrunksNeedDrySoilInBothNativeLevels() throws Exception {
+        var mapper = fixture().mapper();
+        var key = new PredictionTileKey(Level.OVERWORLD,0,0,1);
+        var columns = new Column[64*64];
+        var ground = List.of(Blocks.SAND, Blocks.WATER, Blocks.ICE);
+        for (int z=0; z<64; z++) {
+            var state = ground.get(z/8 % ground.size()).defaultBlockState();
+            Arrays.fill(columns,z*64,(z+1)*64,new Column(List.of(new Run(0,16,state)),"minecraft:plains"));
+        }
+        var log = Blocks.OAK_LOG.defaultBlockState();
+        // The first two boxes are trees. The structure shares the first cube with one of them.
+        var boxes = List.of(new Box(0,32,0,8,48,48,log), new Box(32,32,0,48,48,48,log),
+                new Box(8,32,0,32,48,48,log));
+        try (var source = new PredictionVoxySource()) {
+            source.put(new Tile(key,0,0,128,64,2,columns,boxes,1024,true,0,null,true,2,2));
+            long mask = 0xfffffL << 27;
+            long wood = mapper.map(log,"minecraft:plains") & mask;
+            assertNotEquals(0L,wood);
+            for (int level : new int[]{3,4}) {
+                var data = source.section(VoxyPredictionBridge.position(level,0,0,0),mapper);
+                for (int z=0; z<48; z+=16) {
+                    int row = (32>>level)*1024 + (z>>level)*32;
+                    assertEquals(wood,data[row+(16>>level)] & mask);
+                    assertEquals(0L,data[row+(32>>level)] & mask);
+                    if (level == 3) {
+                        assertEquals(0L,data[row] & mask);
+                        assertEquals(wood,data[row+1] & mask);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test @EnabledIfSystemProperty(named="vss.nativeMipJar", matches=".+")
     void pairedLevelsReuseThePageOnlyWithinOneTileRevision() throws Exception {
         var mapper=fixture().mapper();
         var key=new PredictionTileKey(Level.OVERWORLD,-1,0,3);

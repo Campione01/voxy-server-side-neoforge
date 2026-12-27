@@ -53,9 +53,12 @@ final class PredictionVegetationTraits {
     static long generation() { return generation; }
     static synchronized void invalidate() { cache = new ConcurrentHashMap<>(); generation++; }
 
+    static boolean leaves(BlockState state) {
+        return state.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock || state.is(BlockTags.LEAVES);
+    }
+
     private static Traits classify(BlockState state) {
-        boolean woody = state.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock
-                || state.is(BlockTags.LOGS) || state.is(BlockTags.LEAVES)
+        boolean woody = leaves(state) || state.is(BlockTags.LOGS)
                 || state.is(Blocks.MUSHROOM_STEM) || state.is(Blocks.RED_MUSHROOM_BLOCK)
                 || state.is(Blocks.BROWN_MUSHROOM_BLOCK) || state.is(Blocks.CRIMSON_STEM) || state.is(Blocks.WARPED_STEM)
                 || state.is(Blocks.NETHER_WART_BLOCK) || state.is(Blocks.WARPED_WART_BLOCK);

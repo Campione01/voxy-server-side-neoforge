@@ -56,6 +56,23 @@ class PredictionCanopyTest {
         return data[(y << 10) | x] & (0xfffffL << 27);
     }
 
+    @Test void untaggedFruitLeavesKeepTheirCrownLayers() {
+        var leaf = Blocks.CHERRY_LEAVES.defaultBlockState();
+        var fruit = org.mockito.Mockito.spy(leaf);
+        org.mockito.Mockito.doReturn(false).when(fruit).is(net.minecraft.tags.BlockTags.LEAVES);
+        int id = Block.getId(leaf);
+        try (var blocks = org.mockito.Mockito.mockStatic(Block.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            blocks.when(() -> Block.stateById(id)).thenReturn(fruit);
+            var cell = new MaterialVotes(4);
+            cell.addStateWeight(id,16,2,0,0xffff);
+            assertEquals(16,cell.leaves);
+            assertTrue(PredictionVoxySource.probed(fruit,8));
+            var votes = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<MaterialVotes>();
+            votes.put(BlockPos.asLong(0,32,0),cell);
+            assertEquals(List.of(new Box(0,33,0,4,34,4,fruit)), PredictionFarDecoration.packVotes(votes,16,4,0,0));
+        }
+    }
+
     @Test void occupiedColumnAreaIsIdenticalOnBothPaths() {
         var leaf = Blocks.CHERRY_LEAVES.defaultBlockState();
         for (int step : new int[]{2,4,8,16}) {

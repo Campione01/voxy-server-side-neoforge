@@ -842,9 +842,14 @@ final class PredictionTileBuild implements Runnable {
             metrics.meshingNanos.add(packStarted - meshStarted);
             owner.requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
             exitStage = "plants";
-            PredictionTile completed = strip && owner.takesTemplatesAlong(resident, ground)
-                    ? owner.withTemplates(ground, cityBuildings, owner.new GroundCheck(key, captureEpoch, revision, activeAxis, buildView))
-                    : ground;
+            PredictionTile completed = ground;
+            if (strip && owner.takesTemplatesAlong(resident, ground)) {
+                try (var scope = owner.sampler.basicInteriorTerrain() ? null
+                        : new PredictionDecorationLevel.GroundScope(owner.sampler, owner.capturedTerrain)) {
+                    completed = owner.withTemplates(ground, cityBuildings,
+                            owner.new GroundCheck(key, captureEpoch, revision, activeAxis, buildView));
+                }
+            }
             if (owner.publishTile(completed, reservation, revision, captureEpoch, surface, surface,
                     diskHit && diskLease.valid(), PredictionRelief.of(completed))) {
                 reservation.completeBuild(completed.retainedHeapBytes(), 0, false);

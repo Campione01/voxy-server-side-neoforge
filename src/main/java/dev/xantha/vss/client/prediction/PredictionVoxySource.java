@@ -2472,7 +2472,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     }
                     for (int n=0;n<page.positions().length;n++) {
                         int at=page.positions()[n];
-                        if ((at>>12)!=level-3) continue;
+                        if ((at>>12&1)!=level-3) continue;
                         int x=(px+((at&15)<<3)-bx)>>level;
                         int z=(pz+((at>>4&15)<<3)-bz)>>level;
                         int y=(py+((at>>8&15)<<3)-by)>>level;
@@ -2482,7 +2482,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         int index=outputIndex(width,face,x,y,z);
                         if (result[index]!=air && !scratch.nativeTargets.get(index)) continue;
                         long word=page.values()[n];
-                        if (PredictionPlantSupport.needsCheck(mip.state(word), true)
+                        if ((at & PredictionFarProjection.NativeMip.STRUCTURE_LOG) == 0
+                                && PredictionPlantSupport.needsCheck(mip.state(word), true)
                                 && PredictionPlantSupport.blocked(scratch.owners[i],bx+x*step+step/2,bz+z*step+step/2)) continue;
                         result[index]=word;
                         if (lighting!=null) lighting.opacity[index]=lighting.opacity(mip.state(word));
@@ -2497,7 +2498,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
     }
 
     private static boolean woody(BlockState state) {
-        return state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS);
+        return PredictionVegetationTraits.leaves(state) || state.is(BlockTags.LOGS);
     }
 
     static boolean probed(BlockState state, int step) {
@@ -2888,7 +2889,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             if (compactPreview) {
                 // Only the reduced woody patches fit a finer mesh. A full
                 // template cell would recreate the wall during refinement.
-                if (ex - fx > 4 || ez - fz > 4 || !(state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS))) continue;
+                if (ex - fx > 4 || ez - fz > 4 || !woody(state)) continue;
             }
             Tile[] selectedOwners = city ? owners : template ? templateOwners : featureOwners;
             int minX=Math.max(x0,Math.floorDiv(tile.baseX()+fx-bx,step));
@@ -2896,7 +2897,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int maxX=Math.min(x1,-Math.floorDiv(bx-tile.baseX()-ex,step));
             int maxZ=Math.min(z1,-Math.floorDiv(bz-tile.baseZ()-ez,step));
             int minY=Math.max(y0,Math.floorDiv(fy-by,step)), maxY=Math.min(y1,-Math.floorDiv(by-ey,step));
-            boolean woody=step>1 && !city && (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS));
+            boolean woody=step>1 && !city && woody(state);
             // Sample other non-solid placements at the same point, so a
             // flower or a layer anywhere in the footprint cannot own the whole voxel. Liquids keep their surface.
             boolean probed = !city && probed(state,step);

@@ -473,6 +473,22 @@ class PredictionFirstRingHoldTest {
         leavesTwoSeats(cpu,7);
     }
 
+    @Test void fullGridsAndRingPreviewsUseTheSmallerOfCpuSeatsAndHeadroom() throws Exception {
+        var cpu=new PredictionCpuBudget(()->8,()->0L);
+        open(Level.OVERWORLD,cpu);
+        want(at(0,2,3));
+        assertEquals("DEFERRED",offer(bare(at(0,1,4))));
+        var headroom=(PredictionHeadroom)get(manager,"headroom");
+        long step=500_000_000L;
+        for (int i=0;i<=2;i++) headroom.sample(8,PredictionPerformanceProfile.MEDIUM,i*step,i*step*15,16);
+        assertEquals(7,headroom.limit());
+        assertAll(() -> assertEquals(5,invoke(manager,"freeFullGridSeats")),
+                () -> assertEquals(4,invoke(manager,"secondLimit")));
+        cpu.observeLocalGeneration(true,2);
+        assertEquals(4,invoke(manager,"freeFullGridSeats"));
+        assertEquals(3,invoke(manager,"secondLimit"));
+    }
+
     @Test void repairingAFullGridTakesOneOfTheirSeats() throws Exception {
         open(Level.OVERWORLD,PredictionCpuBudget.fixed(3));
         var repair=want(at(0,3,4));

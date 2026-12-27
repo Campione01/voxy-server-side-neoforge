@@ -146,11 +146,14 @@ final class PredictionSurfaceTerrainSampler extends ClientTerrainSampler impleme
     // when less than a fifth was sealed, then periodically probe again.
     private final java.util.concurrent.atomic.AtomicLongArray exteriorHistory = new java.util.concurrent.atomic.AtomicLongArray(64);
 
+    boolean canSampleExterior() {
+        return nativeTerrain != null && cells.get() == Cells.VERIFIED && !exteriorDisabled
+                && surfaces.hasFreeTerraForgedPlan() && net.minecraft.world.level.Level.OVERWORLD.location().equals(profile().dimension());
+    }
+
     @Override public boolean fillExterior(int x, int z, int chunks, ClientColumnSample[] samples,
                                            int offset, int stride, java.util.function.BooleanSupplier current) {
-        if (nativeTerrain == null || cells.get() != Cells.VERIFIED || exteriorDisabled
-                || !surfaces.hasFreeTerraForgedPlan() || !"minecraft:overworld".equals(profile().dimension().toString()))
-            return false;
+        if (!canSampleExterior()) return false;
         long area = ((long)(x >> 8) << 32) | ((z >> 8) & 0xffffffffL);
         int bucket = Long.hashCode(area) & 63;
         long key = area << 4;

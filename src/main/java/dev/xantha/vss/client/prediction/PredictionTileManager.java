@@ -1161,7 +1161,7 @@ public final class PredictionTileManager implements AutoCloseable {
     final AtomicInteger activeFullGrids = new AtomicInteger();
 
     private int freeFullGridSeats() {
-        return PredictionWorkOrder.fullGridLimit(cpuBudget.predictionSeats())-activeFullGrids.get();
+        return PredictionWorkOrder.fullGridLimit(Math.min(cpuBudget.predictionSeats(),headroom.limit()))-activeFullGrids.get();
     }
 
     private boolean roomForFullGrid() { return freeFullGridSeats()>0; }
@@ -2778,7 +2778,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // One slot, or every seat that full grids leave idle while they wait for the first ring.
     private int secondLimit() {
-        return ringBest==0 || !ringWaits() ? 1 : Math.max(1,cpuBudget.predictionSeats()
+        return ringBest==0 || !ringWaits() ? 1 : Math.max(1,Math.min(cpuBudget.predictionSeats(),headroom.limit())
                 -activeFullGrids.get()-PredictionWorkOrder.SHORT_WORK_SEATS-1);
     }
 

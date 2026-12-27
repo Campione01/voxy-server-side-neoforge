@@ -988,8 +988,9 @@ final class PredictionFarProjection {
             next.clear();
         }
 
-        // A short packs three local 8-cell indices and one level bit. Keep
-        // the native long intact, including light, fill, species and biome.
+        // Bits 0..11 hold the three coordinates, bit 12 the level and bit 13 log provenance.
+        // Keep the native long intact, including light, fill, species and biome.
+        static final int STRUCTURE_LOG = 1 << 13;
         record Page(short[] positions, long[] values) {
             long bytes() { return 10L*values.length+320; }
         }
@@ -1021,7 +1022,7 @@ final class PredictionFarProjection {
                         last[slot]=entry;
                         if(!active.get(slot)) {
                             var state=boxes.state(id);
-                            if(state.is(BlockTags.LEAVES)||state.is(BlockTags.LOGS)
+                            if(PredictionVegetationTraits.leaves(state)||state.is(BlockTags.LOGS)
                                     ||state.is(Blocks.SNOW))active.set(slot);
                         }
                         int bounds=Math.max(0,x0-dx) | Math.max(0,y0-dy)<<4 | Math.max(0,z0-dz)<<8
@@ -1042,10 +1043,14 @@ final class PredictionFarProjection {
                             BlockState material=state(word);
                             if (material==null) continue;
                             int px=dx+(u<<level), py=dy+(j<<level), pz=dz+(k<<level);
-                            if (!material.is(BlockTags.LEAVES) && !material.is(BlockTags.LOGS)
+                            if (!PredictionVegetationTraits.leaves(material) && !material.is(BlockTags.LOGS)
                                     && !(material.is(Blocks.SNOW)
                                     && crownSnow(tile,x+px,y+py,z+pz,1<<level))) continue;
-                            positions.add((short)((level-3)<<12 | py<<5 | pz<<1 | px>>3));
+                            int at=(level-3)<<12 | py<<5 | pz<<1 | px>>3;
+                            if (PredictionPlantSupport.trunk(material) && tile.templateFeatures() != boxes.size()
+                                    && structureLog(tile, first[slot], material, x+px, y+py, z+pz, 1<<level))
+                                at |= STRUCTURE_LOG;
+                            positions.add((short)at);
                             values.add(word);
                         }
                     }
@@ -1053,6 +1058,21 @@ final class PredictionFarProjection {
             }
             clearEntries();
             return new Page(positions.toShortArray(),values.toLongArray());
+        }
+
+        // A native cube may contain both trees and buildings. Only a matching log
+        // in this winner's footprint can exempt it from the template soil check.
+        private boolean structureLog(PredictionVoxySource.Tile tile, int firstEntry, BlockState material,
+                                     int x, int y, int z, int side) {
+            var boxes = tile.boxes();
+            for (int i = firstEntry; i >= 0; i = next.getInt(i)) {
+                int id = (int)(entries.getLong(i) >>> 32);
+                if (tile.template(id) || boxes.state(id) != material) continue;
+                if (boxes.coordinate(id,0) < x+side && boxes.coordinate(id,3) > x
+                        && boxes.coordinate(id,1) < y+side && boxes.coordinate(id,4) > y
+                        && boxes.coordinate(id,2) < z+side && boxes.coordinate(id,5) > z) return true;
+            }
+            return false;
         }
 
         private void reduce(PredictionVoxySource.Tile tile, int x, int y, int z, int firstEntry) {
@@ -1176,13 +1196,13 @@ final class PredictionFarProjection {
                     if (layer==null || !layer.is(Blocks.SNOW)) continue;
                     if (h>0) {
                         var below=state(words[at-256]);
-                        if (below!=null && (below.is(BlockTags.LEAVES)||below.is(BlockTags.LOGS))) return true;
+                        if (below!=null && (PredictionVegetationTraits.leaves(below)||below.is(BlockTags.LOGS))) return true;
                     } else {
                         int px=x+u-baseX, pz=z+v-baseZ;
                         tile.featureIndex().intersect(px,y-1,pz,px+1,y,pz+1,hits);
                         if (!hits.isEmpty()) {
                             var below=tile.boxes().state(hits.getInt(hits.size()-1));
-                            if (below.is(BlockTags.LEAVES)||below.is(BlockTags.LOGS)) return true;
+                            if (PredictionVegetationTraits.leaves(below)||below.is(BlockTags.LOGS)) return true;
                         }
                     }
                 }
