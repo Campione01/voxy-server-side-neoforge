@@ -10,6 +10,16 @@ final class PredictionFarDecorations {
     }
     private final ClientTerrainSampler terrain;
     private volatile PredictionVegetation vegetation;
+    private volatile PredictionTemplateStructures structures;
+
+    private PredictionTemplateStructures structures() {
+        var value = structures;
+        if (value != null) return value;
+        synchronized (this) {
+            if (structures == null) structures = new PredictionTemplateStructures(terrain);
+            return structures;
+        }
+    }
     private volatile PredictionFarDecoration models;
     private PredictionFarDecoration initializingModels;
     private final java.util.concurrent.atomic.LongAdder woodyAnchors=new java.util.concurrent.atomic.LongAdder();
@@ -100,7 +110,9 @@ final class PredictionFarDecorations {
                     || complete && !base.surfaceComplete() && base.decorationStep() >= 4
                     || PredictionDecorationRange.partial(base);
             // A busy neighbouring chunk can defer the entire build. Resolve it before projecting crowns.
-            var fallback=complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
+            var fallback = templatesOnly && PredictionTemplateStructures.eligible(base.span(), base.step())
+                    ? structures().tile(base, captured, current)
+                    : complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
                     : PredictionVegetation.Tile.EMPTY;
             if (trees && regenerate && (templatesOnly || !complete))
                 previewGround(session, base, ground);
@@ -141,8 +153,20 @@ final class PredictionFarDecorations {
         } else if(!regenerate) boxes.addRange(base.features(),base.cityFeatures(),base.cityFeatures()+base.templateFeatures());
         int templateFeatures=boxes.size()-retained.cityFeatures();
         // A geometric upgrade replaces templates; completed fallback placement stays immutable.
-        if (templateExclusions != null) retainPlacements(base, boxes, templateExclusions);
-        else if(base.approximateDecorations() && (base.surfaceComplete() || !complete))
+        if (templateExclusions != null) {
+            // Replace completed structures at block precision, outside the canopy partition.
+            // A partial exact pass may already have contributed independent placements.
+            boolean partialPlacement = (!base.surfaceComplete() || !base.approximateDecorations())
+                    && base.features().size() > base.cityFeatures() + base.templateFeatures();
+            if (!partialPlacement) boxes.addRange(retained.features(), retained.cityFeatures(), retained.features().size());
+            else if (retained.features().size() == retained.cityFeatures()) retainPlacements(base, boxes, templateExclusions);
+            else {
+                var partial = new PredictionVoxyBoxes.Builder();
+                retainPlacements(base, partial, templateExclusions);
+                var placements = retained.boxes().retainVegetation(retained.cityFeatures(), partial.build(), 0);
+                boxes.addRange(placements, retained.cityFeatures(), placements.size());
+            }
+        } else if(base.approximateDecorations() && (base.surfaceComplete() || !complete))
             boxes.addRange(base.features(),base.cityFeatures()+base.templateFeatures(),base.features().size());
         else if(!complete)boxes.addRange(base.features(),base.cityFeatures(),base.features().size());
         else boxes.addRange(retained.features(),retained.cityFeatures(),retained.features().size());
@@ -294,6 +318,7 @@ final class PredictionFarDecorations {
                 || PredictionDecorationRange.partial(base);
         PredictionFarDecoration session = null;
         PredictionFarDecoration.Result scattered = null;
+        var fallback = PredictionVegetation.Tile.EMPTY;
         while (work.cursor < work.across * work.across) {
             int dx = work.cursor % work.across * side, dz = work.cursor / work.across * side;
             int cost = Math.min(side, base.span()-dx) * Math.min(side, base.span()-dz);
@@ -304,11 +329,16 @@ final class PredictionFarDecorations {
                 if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);
                 return new PreviewSegment(area, elapsed, 160L + work.retainedBytes(), next, null);
             }
-            if (trees && regenerate) {
+            boolean placeStructures = templatesOnly && work.cursor + 1 == work.across * work.across
+                    && PredictionTemplateStructures.eligible(base.span(), base.step());
+            if (trees && regenerate || placeStructures) {
                 if (session == null) session = models(current).session();
                 try (var scope = session.enter(current, captured, base)) {
-                    previewGround(session, base, ground);
-                    scattered = session.generateRegion(work);
+                    if (placeStructures) fallback = structures().tile(base, captured, current);
+                    if (trees && regenerate) {
+                        previewGround(session, base, ground);
+                        scattered = session.generateRegion(work);
+                    } else work.cursor++;
                 }
             } else work.cursor++;
             area += cost;
@@ -316,7 +346,7 @@ final class PredictionFarDecorations {
         }
         PredictionVoxySource.Tile tile;
         if (scattered != null) session.levels = refreshable(base, captured, session.levels);
-        if (scattered != null && base.features().isEmpty()) {
+        if (scattered != null && base.features().isEmpty() && fallback == PredictionVegetation.Tile.EMPTY) {
             // There is no city prefix or exact suffix to splice. Keep the
             // just-packed pages instead of copying every fine box again.
             tile = new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),base.span(),base.axis(),
@@ -327,7 +357,7 @@ final class PredictionFarDecorations {
             scatteredBoxes.add(scattered.boxes().size());
             if (templatesOnly) builds.increment(); else previews.increment();
         } else {
-            tile = assemble(base,cities,current,templatesOnly,regenerate,PredictionVegetation.Tile.EMPTY,
+            tile = assemble(base,cities,current,templatesOnly,regenerate,fallback,
                     scattered,work.woody,session == null ? null : session.levels,templatesOnly ? captured : null).tile();
         }
         long elapsed = System.nanoTime()-start;
@@ -335,18 +365,31 @@ final class PredictionFarDecorations {
         return new PreviewSegment(area, elapsed, tile.bytes(), null, tile);
     }
 
-    void invalidate(int x,int z) { var value=vegetation;if(value!=null)value.invalidate(x,z); }
+    void invalidate(int x,int z) {
+        var value=vegetation;
+        if(value!=null)value.invalidate(x,z);
+        var placed = structures;
+        if (placed != null) placed.invalidate(x, z);
+    }
     java.util.Map<String,Object> catalog() {
         var active = models;
         return active == null ? java.util.Map.of() : active.initialization();
     }
     java.util.Map<String,Object> performanceSnapshot() {
         var active=models;
-        return java.util.Map.of("initialized",models!=null,"previewBuilds",previews.sum(),"previewNanos",previewNanos.sum(),
-                "completionBuilds",builds.sum(),"completionNanos",nanos.sum(),"woodyAnchors",woodyAnchors.sum(),"boxes",scatteredBoxes.sum(),
-                "selectionCache",active==null?java.util.Map.of():active.selections.statistics(),
-                "rotationCache",active==null?java.util.Map.of():active.rotations.statistics(),
-                "projectionCache",active==null?java.util.Map.of():active.projections.statistics());
+        var placed = structures;
+        return java.util.Map.ofEntries(
+                java.util.Map.entry("structureBlocks", placed == null ? 0L : placed.structureBlocks.sum()),
+                java.util.Map.entry("initialized", models != null),
+                java.util.Map.entry("previewBuilds", previews.sum()),
+                java.util.Map.entry("previewNanos", previewNanos.sum()),
+                java.util.Map.entry("completionBuilds", builds.sum()),
+                java.util.Map.entry("completionNanos", nanos.sum()),
+                java.util.Map.entry("woodyAnchors", woodyAnchors.sum()),
+                java.util.Map.entry("boxes", scatteredBoxes.sum()),
+                java.util.Map.entry("selectionCache", active == null ? java.util.Map.of() : active.selections.statistics()),
+                java.util.Map.entry("rotationCache", active == null ? java.util.Map.of() : active.rotations.statistics()),
+                java.util.Map.entry("projectionCache", active == null ? java.util.Map.of() : active.projections.statistics()));
     }
     String diagnostics() { return "farDecoration="+performanceSnapshot(); }
 }

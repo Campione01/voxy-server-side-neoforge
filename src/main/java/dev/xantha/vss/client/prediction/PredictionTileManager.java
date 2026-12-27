@@ -133,15 +133,21 @@ public final class PredictionTileManager implements AutoCloseable {
     private record VoxelIdentity(long tags, byte[] bytes) { }
     private volatile VoxelIdentity voxelIdentity;
     private long residentTagGeneration = PredictionVegetationTraits.generation();
+    private final Object voxelIdentityLock = new Object();
 
     byte[] voxelContentIdentity() {
-        long tags = PredictionVegetationTraits.generation();
         var current = voxelIdentity;
-        if (current == null || current.tags() != tags) {
-            current = new VoxelIdentity(tags,PredictionVoxelCache.identity(sampler));
-            voxelIdentity = current;
+        if (current != null && current.tags() == PredictionVegetationTraits.generation()) return current.bytes();
+        // The first restore workers race the profile worker. Decompress/hash once, off the manager lock.
+        synchronized (voxelIdentityLock) {
+            long tags = PredictionVegetationTraits.generation();
+            current = voxelIdentity;
+            if (current == null || current.tags() != tags) {
+                current = new VoxelIdentity(tags, PredictionVoxelCache.identity(sampler));
+                voxelIdentity = current;
+            }
+            return current.bytes();
         }
-        return current.bytes();
     }
     final PredictionMemoryBudget memoryBudget;
     final PredictionCpuBudget cpuBudget;
@@ -175,10 +181,15 @@ public final class PredictionTileManager implements AutoCloseable {
     private int rendererTurnCursor;
     long agedRendererAdmissions, agedParentAdmissions;
     private final Map<PredictionTileKey, Long> parentSince = PredictionInputSnapshots.concurrentMap();
+    // Rotate the two refinement queues without restarting the original renderer or parent wait.
+    private final Map<PredictionTileKey, Long> terrainPublished = PredictionInputSnapshots.concurrentMap();
     private PredictionTileKey reservedRendererTurn;
     private static final long RENDERER_WAIT_NANOS = 2_000_000_000L;
     private ArrayDeque<PredictionTileKey> nearbyRendererWork = new ArrayDeque<>();
     private ArrayDeque<PredictionTileKey> nearbyRendererGridWork = new ArrayDeque<>();
+    private ArrayDeque<PredictionTileKey> expansionWork = new ArrayDeque<>(), materialWork = new ArrayDeque<>();
+    private final PredictionHeadroom headroom = new PredictionHeadroom();
+    private long expansionAdmissions, materialAdmissions, coalescedCaptureChanges;
     private long nearbyRendererAdmissions;
     private boolean voxyDemandRefill;
     private Set<PredictionVoxySource.Detail> lastVoxyDemand = Set.of();
@@ -253,7 +264,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     renderSnapshot(),viewBands,farDecorationRadius(), coverageEstablished(), rendererDemand, inputSnapshots.map(parentSince),
                     inputSnapshots.set(refinableSurfaces), decorationRange, inputSnapshots.set(pending),
                     coverageEstablished() && workView != null ? ordinaryTargets.keySet() : Set.of(),
-                    canopyWork.small.ages(),nearPreload));
+                    canopyWork.small.ages(),nearPreload,inputSnapshots.map(terrainPublished)));
         }
     }
 
@@ -311,6 +322,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private void removeVoxyTarget(PredictionTileKey key) {
         if (!voxyDetailTargets.remove(key)) return;
         parentSince.remove(key);
+        terrainPublished.remove(key);
         detailTraces.remove(key);
         if (!ordinaryTargets.containsKey(key) && !fallbackKeys.contains(key)) {
             desiredKeys.remove(key);
@@ -354,6 +366,8 @@ public final class PredictionTileManager implements AutoCloseable {
             if (rendererTurnCursor >= rendererTurns.size()) rendererTurnCursor = 0;
             nearbyRendererWork = prepared.nearbyQueue();
             nearbyRendererGridWork = sampler.stagedSurface() ? prepared.gridQueue() : new ArrayDeque<>();
+            expansionWork = prepared.expansionQueue();
+            materialWork = prepared.materialQueue();
             visibleSurfaceWork = visibleSurfaceWork.replaceWith(prepared.plants());
             canopyWork = canopyWork.replaceWith(prepared.previews());
             acceptParentDemand(prepared);
@@ -705,9 +719,18 @@ public final class PredictionTileManager implements AutoCloseable {
                 && firstPreviewRing(key) != 0) && farTemplatePreview(key);
     }
 
+    private boolean templatesEnabled() {
+        return layout.trees() && VSSClientConfig.CONFIG.predictionDecorations && VSSClientConfig.CONFIG.predictionFarDecorations;
+    }
+
     boolean templatesOnly() {
-        return nearPreload.radius() > 0 && layout.trees() && VSSClientConfig.CONFIG.predictionFarDecorations
-                && PredictionFarDecorations.supported(sampler);
+        return nearPreload.radius() > 0 && templatesEnabled() && PredictionFarDecorations.supported(sampler);
+    }
+
+    boolean restoreTemplates() {
+        // The early sampler can display validated records but cannot generate anything.
+        var current = sampler;
+        return templatesEnabled() && (current instanceof PredictionCacheSampler || PredictionFarDecorations.supported(current));
     }
     boolean farRegion(PredictionTileKey key) {
         if (templatesOnly()) return true;
@@ -2830,17 +2853,25 @@ public final class PredictionTileManager implements AutoCloseable {
         }
         boolean stagedSurface = sampler.stagedSurface();
         if (!fair && (stagedSurface ? coverage || nearGenerationAdmissions == 0
-                : coverage && nearGenerationAdmissions == 0)) {
+                : coverage && (nearGenerationAdmissions == 0 || nearGenerationAdmissions == 1 && !expansionWork.isEmpty()))) {
             long generationBefore = generationEnqueues;
-            // The first two visible turns advance geometry across the view.
-            // The third advances material slices, and the fair turn serves other lanes.
+            // Spare turns after first coverage serve near gaps, expansion and material slices.
+            // Empty or blocked queues lend the turn to the normal renderer lanes.
             Admission near = Admission.DEFERRED;
-            if (stagedSurface && nearGenerationAdmissions < 2)
+            if (coverage && nearGenerationAdmissions == 0)
+                near = serviceNearTerrainGoals(cx, cz, until);
+            if (coverage && nearGenerationAdmissions == 1) {
+                near = serviceNearbyRendererWork(expansionWork, true, cx, cz, until, true);
+                if (generationEnqueues != generationBefore) expansionAdmissions++;
+            }
+            if (coverage && stagedSurface && nearGenerationAdmissions == 2) {
+                near = serviceNearbyRendererWork(materialWork, false, cx, cz, until, true);
+                if (generationEnqueues != generationBefore) materialAdmissions++;
+            }
+            if (near == Admission.DEFERRED && stagedSurface && nearGenerationAdmissions < 2)
                 near = serviceNearbyRendererWork(nearbyRendererGridWork, true, cx, cz, until, coverage);
             if (near == Admission.DEFERRED)
                 near = serviceNearbyRendererWork(nearbyRendererWork, false, cx, cz, until, coverage);
-            if (near == Admission.DEFERRED && coverage && nearGenerationAdmissions == 0)
-                near = serviceNearTerrainGoals(cx, cz, until);
             if (near == Admission.CPU_BUSY) return false;
             if (near == Admission.QUEUED) {
                 if (generationEnqueues != generationBefore) chargeOrdinary();
@@ -2901,7 +2932,12 @@ public final class PredictionTileManager implements AutoCloseable {
                 work.addLast(key);
                 continue;
             }
-            var admission = pending.contains(key) || passOver(key) ? Admission.DEFERRED : enqueue(key, cx, cz, false);
+            if (work == materialWork && (resident == null || resident.cellAxis() < targetCellAxis(key)
+                    || dirtyTiles.contains(key) || !PredictionSurfaceRefinement.pending(resident))) continue;
+            if (work == expansionWork) reservedRendererTurn = key;
+            Admission admission;
+            try { admission = pending.contains(key) || passOver(key) ? Admission.DEFERRED : enqueue(key, cx, cz, false); }
+            finally { if (work == expansionWork) reservedRendererTurn = null; }
             if (admission == Admission.CPU_BUSY) {
                 work.addFirst(key);
                 return admission;
@@ -3240,6 +3276,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private static final int FAIR_WORK_PRIORITY = Integer.MIN_VALUE;
     private static final int NEAR_WORK_BURST = 3;
     volatile double cameraBlockX, cameraBlockY, cameraBlockZ;
+    volatile PredictionGridRequest.Origin gridOrigin;
     private boolean cameraInitialized;
     final PredictionFlightCoverage flight = new PredictionFlightCoverage();
     List<PredictionTileKey> flightWork = List.of();
@@ -3250,6 +3287,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private long voxyUploadRevision = -1;
     volatile VssLodFocus buildFocus;
     volatile PredictionWorkView workView;
+    final PredictionZoomFocus zoomFocus = new PredictionZoomFocus();
     private volatile double schedulingPixels = 1;
     private volatile PredictionWorkView lastScheduledView;
     private volatile PredictionVisibilityFeedback.Snapshot visibilityFeedback = PredictionVisibilityFeedback.Snapshot.EMPTY;
@@ -3409,9 +3447,9 @@ public final class PredictionTileManager implements AutoCloseable {
         Long last = grace.get(key);
         return last != null && now - last <= graceNanos;
     }
-    private final Set<Long> authoritativeCells = ConcurrentHashMap.newKeySet();
+    private final Set<Long> authoritativeCells = PredictionColumnSet.concurrent();
     /** Chunks whose real blocks replace the prediction. Tiles are planted without them. */
-    final Set<Long> editedCells = PredictionInputSnapshots.concurrentSet();
+    final Set<Long> editedCells = PredictionColumnSet.tracked();
     /** Chunks Voxy turned out to have no data for. Tiles planted before that still lack their plants. */
     private final Set<Long> formerlyEditedCells = ConcurrentHashMap.newKeySet();
     /** Plants of a chunk reach this far into its neighbours. */
@@ -3731,20 +3769,28 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     /** Reserve the next ordinary turn for useful nearby work, without cancelling running jobs. */
+    private boolean canReserveNearby(PredictionTileKey key, boolean surface) {
+        if (!nearbyDetail(key) || pending.contains(key) || voxyOwnedTiles.contains(key)
+                || captureHandoff.blocked(key) || !retryReady(key)
+                || admissionBatch && waits.blocked(key, surface ? Stage.SURFACE : Stage.TERRAIN)
+                || deferBackground(key, surface) || previewOnly(key) && surface
+                || dirtyTiles.contains(key) && (captureWaits(key) || captureRefresh.defer(key, System.nanoTime()))) return false;
+        if (surface) return activeSurfaceBuilds.get() < PredictionWorkOrder.surfaceBuildLimit(
+                executor.getCorePoolSize(), refinementLimit()) && surfaceBuildReady(key);
+        return localWorkAllowed(key, false) && !idleWork(key) && terrainBuildNeeded(key) && !fullGridWaits(key);
+    }
+
     private boolean nearbyDetailWaiting() {
         int checked=0;
         for(var key:voxyDetailWork) {
             if(checked++==64)break;
-            if(nearbyDetail(key) && !pending.contains(key) && voxyDetail(key) && retryReady(key)
-                    && terrainBuildNeeded(key) && !fullGridWaits(key) && !captureWaits(key))return true;
+            if (voxyDetail(key) && canReserveNearby(key, false)) return true;
         }
         checked=0;
         for(var request:preparedWork) {
             if(checked++==64)break;
             var key=request.key();
-            if(nearbyDetail(key) && !pending.contains(key) && desiredKeys.contains(key) && retryReady(key)
-                    && (request.surface()?surfaceBuildReady(key)
-                        :terrainBuildNeeded(key) && !fullGridWaits(key) && !captureWaits(key)))return true;
+            if (desiredKeys.contains(key) && canReserveNearby(key, request.surface())) return true;
         }
         return false;
     }
@@ -3803,6 +3849,8 @@ public final class PredictionTileManager implements AutoCloseable {
             return;
         }
         refreshWorkerAllocation();
+        if (unifiedVoxy && cpuBudget == PredictionCpuBudget.SHARED)
+            headroom.update(executor.getCorePoolSize(), PredictionPerformanceProfile.current());
         schedulingPixels = pixelsPerBlock;
         VssLodLayout nextLayout = createLayout();
         boolean changed = !nextLayout.equals(layout) || surfaceSettings() != surfaceSettings
@@ -3830,6 +3878,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 cameraInitialized ? cameraZ-cameraBlockZ : 0,System.nanoTime());
         boolean relocated = cameraInitialized && (jumped || Math.abs(cameraY-cameraBlockY)>128);
         cameraInitialized = true;
+        gridOrigin = new PredictionGridRequest.Origin(cameraX, cameraZ);
         cameraBlockX = cameraX; cameraBlockY = cameraY; cameraBlockZ = cameraZ; buildFocus = focus;
         updateSeam(Math.floorDiv((int)Math.floor(cameraX),16), Math.floorDiv((int)Math.floor(cameraZ),16), vanillaRadius);
         // Filter once against the new camera AND layout, before polling any old results.
@@ -3845,6 +3894,7 @@ public final class PredictionTileManager implements AutoCloseable {
         var transit = unifiedVoxy && focus == null ? flight.transit(cameraX, cameraZ, now) : null;
         boolean transitChanged = (nearPreload.transit() == null) != (transit == null);
         updatePreviewWindow(nearPreload.withTransit(transit));
+        if (PredictionPerformanceMonitor.active()) sampleDetails(PredictionPerformanceMonitor.detailInterval());
         boolean ownershipChanged = refreshUploadedOwnership();
         boolean planChanged = publishPlan(now);
         boolean demandChanged = publishViewWork();
@@ -3924,13 +3974,14 @@ public final class PredictionTileManager implements AutoCloseable {
                     > (double)layout.maxDistanceBlocks()*layout.maxDistanceBlocks());
         voxyDetailWork.removeIf(key -> !voxyDetailTargets.contains(key));
         nearbyRendererWork.clear();
-        nearbyRendererGridWork.clear();
+        nearbyRendererGridWork.clear(); expansionWork.clear(); materialWork.clear();
         visibleSurfaceWork.clear(); canopyWork.clear(); nextCanopyTurn=generationEnqueues; surfaceHandoffs.clear();
         nextFarTurn = generationEnqueues + FAR_PREVIEW_INTERVAL - 4; nextFarRing = 1;
         seamPreviewDue = true;
         seamProbe = 0;
         detailTraces.keySet().retainAll(voxyDetailTargets);
         parentSince.keySet().retainAll(voxyDetailTargets);
+        terrainPublished.keySet().retainAll(voxyDetailTargets);
         desiredKeys.clear(); desiredKeys.addAll(voxyDetailTargets); desiredGrace.clear(); fallbackKeys.clear();
         terrainLeaves.clear(); ordinaryTargets = terrainTargets = transitionTargets = idleTargets = Map.of();
         surfaceDesired = Set.of(); mediumCoverage = PredictionMediumCoverage.EMPTY; mediumCoveragePending = false;
@@ -3948,14 +3999,7 @@ public final class PredictionTileManager implements AutoCloseable {
         java.util.Arrays.fill(smallCursor,0);
         clearValidatedReclaim(); reclaimTarget = reclaimAdmissionTarget = null; scheduledHints = Map.of();
         queuedRefresh = new Runnable[0]; queuedRefreshIndex = 0;
-        for (var pool : List.of(executor, cacheExecutor)) {
-            for (Runnable runnable : pool.getQueue().toArray(Runnable[]::new)) {
-                if (runnable instanceof PredictionTask task && task.key != null && pool.getQueue().remove(task)) {
-                    task.releaseAdmission(); pending.remove(task.key);
-                }
-            }
-        }
-        cleanupPending();
+        cancelQueuedBuilds();
         foregroundWorkPending = previewWorkPending = surfacePreviewWorkPending = true;
         loadingProgress = PredictionLoadingProgress.INITIALIZING;
         viewStartedNanos = System.nanoTime(); viewCompletionRecorded = false;
@@ -3979,7 +4023,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 768, sampler.profile().minY(),
                 sampler.profile().minY() + sampler.profile().height(), decorationsAvailable(), List.copyOf(axes),
                 surfaceSettings, meshRevision.get(), ClientPredictionState.exactCoverageRemovalRevision(), residents,
-                inputSnapshots.map(relief), inputSnapshots.set(editedCells), false, candidates, voxyOwnedTiles, uploaded,
+                inputSnapshots.map(relief), inputSnapshots.set(editedCells), candidates, voxyOwnedTiles, uploaded,
                 voxyRadius, mediumCoverageLevelBias,
                 visibilityFeedback, inputSnapshots.set(dirtyTiles), viewBands, viewDependencies, inputSnapshots.map(failedAt),
                 inputSnapshots.map(deferredUntil), idleRefinement.copy(), busy,
@@ -4587,7 +4631,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         && (task.surface && visibleSurface(key) || !ordinaryRefinement(key) || refinementPending.contains(key))
                         && (!backgroundWork(key) || requiredCoverage(key, false) || backgroundPending.contains(key)));
             if (!retain) {
-                if (executor.getQueue().remove(task)) { task.releaseAdmission(); pending.remove(key); }
+                if (executor.getQueue().remove(task)) cancelQueued(task);
                 continue;
             }
             var hint = (voxyDetail(key) && !task.surface || task.surface && visibleSurface(key))
@@ -4604,12 +4648,22 @@ public final class PredictionTileManager implements AutoCloseable {
                 executor.getQueue().offer(new PredictionTask(key, priority, hint.distance(), task.surface, task.delegate, task.cpuReservation, task.buildSlots, task.owner));
         }
         if (queuedRefreshIndex == queuedRefresh.length) { queuedRefresh = new Runnable[0]; queuedRefreshIndex = 0; }
-        cleanupPending();
     }
 
-    private void cleanupPending() {
-        cachePending.retainAll(pending); surfacePending.retainAll(pending); idlePending.retainAll(pending);
-        scopePending.retainAll(pending); backgroundPending.retainAll(pending); refinementPending.retainAll(pending);
+    /** Only after successful queue removal. A running worker owns its own release. */
+    private void cancelQueued(PredictionTask task) {
+        task.releaseAdmission();
+        builds.finish(task.key);
+    }
+
+    private void cancelQueuedBuilds() {
+        for (var pool : List.of(executor, cacheExecutor)) {
+            var queue = pool.getQueue();
+            for (var runnable : queue.toArray(Runnable[]::new)) {
+                if (runnable instanceof PredictionTask task && task.key != null && queue.remove(task))
+                    cancelQueued(task);
+            }
+        }
     }
 
     /** Reinsert only unstarted work: changing a priority in place breaks the heap. */
@@ -5061,6 +5115,7 @@ public final class PredictionTileManager implements AutoCloseable {
                                 PredictionMemoryBudget.Reservation reservation,
                                 long revision, long captureEpoch, boolean surface, boolean refreshAncestors,
                                 boolean stored, PredictionRelief error) {
+        if (captureHandoff.blocked(tile.key())) return false;
         tile.data().surfacePending = PredictionSurfaceRefinement.pending(tile);
         if (error != null && dimension.equals(net.minecraft.world.level.Level.OVERWORLD)
                 && PredictionVisualQuality.supported(sampler))
@@ -5285,9 +5340,11 @@ public final class PredictionTileManager implements AutoCloseable {
                 && current.data().voxyTile.surfaceComplete() && !current.data().voxyTile.approximateDecorations())return false;
         boolean terrainChanged = current == null || current.terrainRevision() != tile.terrainRevision();
         boolean contentChanged = current == null || current.data().voxyTile != tile.data().voxyTile;
-        boolean preservesOrdinaryReadiness = optional && current != null && !current.scopeOnly()
-                && !dirtyTiles.contains(tile.key()) && current.cellAxis() >= ordinaryTargets.getOrDefault(
-                        tile.key(), layout.cellAxis(tile.key().lod()));
+        // Material refinement must not revoke an already drawable grid unless it loses a required surface.
+        boolean preservesOrdinaryReadiness = (optional || unifiedVoxy) && current != null
+                && !current.scopeOnly() && !tile.scopeOnly() && !dirtyTiles.contains(tile.key())
+                && current.cellAxis() >= ordinaryTargets.getOrDefault(tile.key(), layout.cellAxis(tile.key().lod()))
+                && (!surfaceDesired.contains(tile.key()) || !surfaceReady.contains(tile.key()) || plantsComplete(tile));
         // A late disk/build completion cannot undo already published detail.
         if (current != null && current.spacingBlocks() < tile.spacingBlocks()) return false;
         boolean settled = current != null && current.data().provisional == null;
@@ -5348,7 +5405,11 @@ public final class PredictionTileManager implements AutoCloseable {
         localSurfaceEdits.remove(tile.key());
         invalidatedSurfaces.remove(tile.key());
         var trace=detailTraces.get(tile.key());
-        if(trace!=null)trace.published(System.nanoTime(),captureEpoch);
+        if (trace != null) {
+            long now = System.nanoTime();
+            trace.published(now,captureEpoch);
+            if (!surface && (terrainChanged || tile.cellAxis() > current.cellAxis())) terrainPublished.put(tile.key(), now);
+        }
         markCoverageDirty(tile.key(), !preservesOrdinaryReadiness);
         if (terrainChanged) refreshDerivedParent(tile.key());
         // While this tile was dirty its parent could not follow the other children either.
@@ -5520,6 +5581,19 @@ public final class PredictionTileManager implements AutoCloseable {
             markCoverageDirty(key);
         }
         releaseTileResources(key);
+    }
+
+    // Only capture scalar identities for asynchronous completion, never the worker's grid.
+    void persistTerrain(PredictionDiskCache.Lease lease, PredictionTile completed,
+                        ClientColumnSample[] samples, long revision, long captureEpoch) {
+        var key = completed.key();
+        long tileRevision = completed.revision();
+        diskCache.writeTerrainLater(lease, new PredictionDiskCache.TerrainData(
+                samples, Long.MIN_VALUE, null, null, null)).thenAccept(written -> {
+            if (written) synchronized (this) {
+                if (diskCache.terrainCommitted(diskKey(key))) terrainStored(key, tileRevision, revision, captureEpoch);
+            }
+        });
     }
 
     synchronized void terrainStored(PredictionTileKey key, long tileRevision, long revision, long captureEpoch) {
@@ -5734,13 +5808,12 @@ public final class PredictionTileManager implements AutoCloseable {
             for (var runnable : pool.getQueue().toArray(Runnable[]::new))
                 if (runnable instanceof PredictionTask task && task.surface && task.key != null
                         && !decorationAllowed(task.key) && pool.getQueue().remove(task)) {
-                    task.releaseAdmission(); pending.remove(task.key);
+                    cancelQueued(task);
                 }
         if (settingsChanged) {
             visibleSurfaceWork.removeIf(key -> !decorationAllowed(key));
             canopyWork.removeIf(key -> !decorationAllowed(key));
         }
-        cleanupPending();
     }
 
     private void queueDecorationUpdate(PredictionTile tile) {
@@ -6440,13 +6513,19 @@ public final class PredictionTileManager implements AutoCloseable {
             if (arrival && resident != null && !pending.contains(key)
                     && !arrivalTouches(key.tileX(), key.tileZ(), resident.spanBlocks(),
                             arrivalMargin(resident), columns.iterator().nextLong())) continue;
-            dated = true;
-            advanceCaptureEpoch(key);
-            storedTiles.remove(key);
+            // No new build can observe a blocked dirty tile. The last capture still revokes its epoch.
+            boolean merge = captureHandoff.blocked(key) && urgentDirty(key) && !pending.contains(key)
+                    && !storedTiles.contains(key) && (!worldEdit || invalidatedSurfaces.contains(key));
             boolean groundOnly = arrival && (captureRefresh.strip(key) || !urgentDirty(key));
-            markDirty(key,arrival ? "capture-arrival" : worldEdit ? "capture-placement" : "capture-grid");
+            if (!merge) {
+                dated = true;
+                advanceCaptureEpoch(key);
+                storedTiles.remove(key);
+                markDirty(key,arrival ? "capture-arrival" : worldEdit ? "capture-placement" : "capture-grid");
+            }
             if (groundOnly && finished(key, resident)) captureRefresh.arrived(key, now);
             else captureRefresh.changed(key, now);
+            if (merge) { coalescedCaptureChanges++; continue; }
             if (resident != null && horizonKey(key) && resident.spacingBlocks() <= 16)
                 horizonRepairs.add(key);
             else if (needsCoarseRepair(key, resident)) coarseRepairs.add(key);
@@ -6945,7 +7024,7 @@ public final class PredictionTileManager implements AutoCloseable {
         return failed == null || System.nanoTime() - failed > FAILED_RETRY_NANOS;
     }
 
-    final PredictionBuildLifecycle builds = new PredictionBuildLifecycle(this);
+    final PredictionBuildLifecycle<PredictionTileKey> builds = new PredictionBuildLifecycle<>(this, tileStates);
 
     private boolean reserveForNearby(PredictionTileKey key, boolean surface) {
         if (beyondNear) return false;
@@ -7067,7 +7146,13 @@ public final class PredictionTileManager implements AutoCloseable {
         for(int i=0;i<reasons.length;i++)admission.put(reasons[i],metrics.admissionReasons[i].sum());
         result.put("admission",admission);
         result.put("dispatch", dispatch.snapshot());
-        synchronized (this) { result.put("admissionWaits", waits.counts()); }
+        synchronized (this) {
+            result.put("predictionAdmissionLimit", Math.min(executor.getCorePoolSize(), headroom.limit()));
+            result.put("expansionAdmissions", expansionAdmissions);
+            result.put("materialAdmissions", materialAdmissions);
+            result.put("coalescedCaptureChanges", coalescedCaptureChanges);
+            result.put("admissionWaits", waits.counts());
+        }
         result.put("voxyOverlay", dev.xantha.vss.compat.VoxyPredictionBridge.diagnostics());
         result.put("voxySource", voxySource.diagnostics());
         result.put("coreAffinity", PredictionCoreAffinity.diagnostics());
@@ -7615,7 +7700,6 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private synchronized void restoreCached(int centerChunkX, int centerChunkZ) {
-        if (!admissionBatch) cachePending.retainAll(pending);
         if (rejoin != null) {
             dropMissingRecords();
             resumeParents();
@@ -7761,10 +7845,38 @@ public final class PredictionTileManager implements AutoCloseable {
                 && (surface || ready.containsKey(key));
     }
 
+    private VssLodFocus reservedAim;
+    private List<PredictionTileKey> zoomTurns = List.of();
+
+    // Unified rendering has no ordinary scoped leaves. Use only L0 identities already admitted by Voxy.
+    private void refillNativeFocus(int cx, int cz, int limit) {
+        if (!Objects.equals(reservedAim, buildFocus)) {
+            reservedAim = buildFocus;
+            int span = layout.tileBlocks(0);
+            int x = (int)Math.floor(buildFocus.x()/span), z = (int)Math.floor(buildFocus.z()/span);
+            var turns = new ArrayList<PredictionTileKey>(9);
+            turns.add(new PredictionTileKey(dimension, x, z, 0));
+            for (int dz=-1; dz<=1; dz++) for (int dx=-1; dx<=1; dx++) {
+                if (dx==0 && dz==0) continue;
+                var key = new PredictionTileKey(dimension, x+dx, z+dz, 0);
+                if (PredictionWorkOrder.scoped(key,layout,buildFocus)) turns.add(key);
+            }
+            zoomTurns = turns;
+        }
+        for (var key : zoomTurns) {
+            if (scopePending.size() >= limit) break;
+            if (!voxyDetail(key) || pending.contains(key) || !desiredKeys.contains(key)
+                    || !terrainBuildNeeded(key)) continue;
+            var result = enqueue(key,cx,cz,false);
+            if (result == Admission.QUEUED || result == Admission.CPU_BUSY) break;
+        }
+    }
+
     private synchronized void refillScope(int centerChunkX, int centerChunkZ) {
-        if (!admissionBatch) scopePending.retainAll(pending);
         int limit = PredictionWorkOrder.detailBuildLimit(executor.getCorePoolSize(), false, true);
         int inspected = 0; long until = System.nanoTime() + 250_000L;
+        if (unifiedVoxy && !closed && !paused && buildFocus != null && scopePending.size() < limit)
+            refillNativeFocus(centerChunkX, centerChunkZ, limit);
         while (!closed && !paused && buildFocus != null && scopePending.size() < limit && !scopeCandidates.isEmpty()
                 && inspected++ < 32 && System.nanoTime() < until) {
             BuildRequest request = scopeCandidates.removeFirst();
@@ -7794,8 +7906,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (!cacheOnly) { return enqueue(key, centerChunkX, centerChunkZ, false, true); }
         }
         final boolean finishedCacheOnly = !generationReady;
-        if (!admissionBatch) cleanupPending();
-        else if (waits.blocked(key, stage, stage == Stage.TERRAIN && key.equals(reservedRendererTurn))) return Admission.DEFERRED;
+        if (admissionBatch && waits.blocked(key, stage, stage == Stage.TERRAIN && key.equals(reservedRendererTurn))) return Admission.DEFERRED;
         if (!dimension.equals(key.dimension()) || key.lod() < 0 || key.lod() >= layout.levelCount()) return Admission.DEFERRED;
         if (voxyOwnedTiles.contains(key)) return Admission.DEFERRED;
         // Apply the same ordering to ordinary plan, fallback and generation
@@ -7925,7 +8036,7 @@ public final class PredictionTileManager implements AutoCloseable {
         int queueLimit = Math.max(8, Math.min(32, executor.getCorePoolSize() * 4));
         ThreadPoolExecutor selectedExecutor = cacheOnly ? cacheExecutor : executor;
         PredictionCpuBudget.Reservation cpuReservation = cacheOnly ? null
-                : unifiedVoxy ? cpuBudget.tryReserve(urgent) : cpuBudget.tryReserveQueued(urgent, queueLimit);
+                : unifiedVoxy ? cpuBudget.tryReserve(urgent, headroom.limit()) : cpuBudget.tryReserveQueued(urgent, queueLimit);
         if (!cacheOnly && cpuReservation == null) {
             detailEvent(key,"cpu-budget");metrics.admissionReasons[PredictionBuildMetrics.ADMIT_CPU_BUDGET].increment();
             // Preserve an urgent head across a shared capacity refusal. A refused
@@ -7948,7 +8059,7 @@ public final class PredictionTileManager implements AutoCloseable {
             if (cpuReservation != null) cpuReservation.close();
             return deferAdmission(key, stage, Wait.DETAIL);
         }
-        if (!reserveQueuedBuild(pending, selectedExecutor.getQueue(), key, priority, distance, MAX_PENDING)) {
+        if (!reserveQueuedBuild(pending, selectedExecutor.getQueue(), key, priority, distance, MAX_PENDING, builds)) {
             if (cpuReservation != null) cpuReservation.close();
             if (buildSlots != null) buildSlots.close();
             return deferAdmission(key, stage, Wait.QUEUE);
@@ -8024,7 +8135,7 @@ public final class PredictionTileManager implements AutoCloseable {
         } catch (RejectedExecutionException rejected) {
             if (cpuReservation != null) cpuReservation.close();
             if (buildSlots != null) buildSlots.close();
-            builds.rejected(key);
+            builds.finish(key);
             dev.xantha.vss.common.VSSLogger.debug("VSS prediction executor rejected tile " + key);
             return Admission.DEFERRED;
         }
@@ -8034,6 +8145,13 @@ public final class PredictionTileManager implements AutoCloseable {
     static boolean reserveQueuedBuild(Set<PredictionTileKey> pending,
                                       java.util.concurrent.BlockingQueue<Runnable> queue,
                                       PredictionTileKey key, int priority, double distance, int maxPending) {
+        return reserveQueuedBuild(pending, queue, key, priority, distance, maxPending, null);
+    }
+
+    private static boolean reserveQueuedBuild(Set<PredictionTileKey> pending,
+                                      java.util.concurrent.BlockingQueue<Runnable> queue,
+                                      PredictionTileKey key, int priority, double distance, int maxPending,
+                                      PredictionBuildLifecycle<PredictionTileKey> lifecycle) {
         if (pending.contains(key)) return false;
         if (pending.size() >= maxPending) {
             PredictionTask worst = null;
@@ -8043,8 +8161,9 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             if (worst == null || compareWork(priority, distance, key, worst.priority,
                     worst.distanceSquared, worst.key) >= 0 || !queue.remove(worst)) return false;
-            pending.remove(worst.key);
             worst.releaseAdmission();
+            if (lifecycle == null) pending.remove(worst.key);
+            else lifecycle.finish(worst.key);
         }
         return tryReservePending(pending, key, maxPending);
     }
@@ -8373,10 +8492,11 @@ public final class PredictionTileManager implements AutoCloseable {
         rangeBoundary.clear();
         lastVoxyDemand = Set.of();
         voxyDetailTargets.clear(); voxyDetailWork.clear(); nearbyRendererWork.clear();
-        nearbyRendererGridWork.clear(); rendererDemand = Map.of();
+        nearbyRendererGridWork.clear(); expansionWork.clear(); materialWork.clear(); rendererDemand = Map.of();
         rendererTurns = List.of(); rendererTurnCursor = 0;
         detailTraces.clear();
         parentSince.clear();
+        terrainPublished.clear();
         voxySource.close();
         planning.invalidate();
         inputSnapshots.clear(); planningCandidates.clear();
@@ -8402,14 +8522,12 @@ public final class PredictionTileManager implements AutoCloseable {
         coverageHot.clear();
         publishedTiles = null; publishedEpochs = null;
         snapshotChanges.clear(); scopeFamilies.clear();
-        // Release CPU reservations for tasks that never reached a worker.
-        for (Runnable task : executor.getQueue()) {
-            if (task instanceof PredictionTask prediction) prediction.releaseAdmission();
+        // Only tasks returned by shutdownNow are guaranteed not to have started.
+        for (var pool : List.of(executor, cacheExecutor)) {
+            for (Runnable task : pool.shutdownNow()) {
+                if (task instanceof PredictionTask prediction) prediction.releaseAdmission();
+            }
         }
-        for (Runnable task : executor.shutdownNow()) {
-            if (task instanceof PredictionTask prediction) prediction.releaseAdmission();
-        }
-        cacheExecutor.shutdownNow();
         cacheMissUntil.clear();
         surfaceCacheAttempts.clear();
         ready.clear();
@@ -8495,22 +8613,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 preparedWork.clear(); preparedReclaim.clear(); clearValidatedReclaim(); reclaimAdmissionTarget = null;
                 queuedRefresh = new Runnable[0]; queuedRefreshIndex = 0; scheduledHints = Map.of();
                 activeBuildThreads.forEach(Thread::interrupt);
-                cacheExecutor.getQueue().removeIf(task -> {
-                    if (task instanceof PredictionTask prediction && prediction.key != null) {
-                        pending.remove(prediction.key);
-                        cachePending.remove(prediction.key);
-                        return true;
-                    }
-                    return false;
-                });
-                executor.getQueue().removeIf(task -> {
-                    if (task instanceof PredictionTask prediction && prediction.key != null) {
-                        prediction.releaseAdmission();
-                        pending.remove(prediction.key);
-                        return true;
-                    }
-                    return false;
-                });
+                cancelQueuedBuilds();
             }
         }
     }

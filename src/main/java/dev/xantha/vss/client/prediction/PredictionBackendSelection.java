@@ -3,7 +3,6 @@ package dev.xantha.vss.client.prediction;
 import com.google.gson.JsonObject;
 import dev.xantha.vss.common.worldgen.TerrainPredictionPlan;
 import dev.xantha.vss.common.worldgen.WorldgenJson;
-import dev.xantha.vss.common.worldgen.WorldgenRegistryTags;
 
 /** Publication-time diagnostics and algorithm isolation; no work on frame or sample paths. */
 final class PredictionBackendSelection {
@@ -25,34 +24,32 @@ final class PredictionBackendSelection {
             String override = sampler.terrainBackendOverride();
             if (generator != null && !generator.has("vss_biome_chain")
                     && (override == null || override.equals("terrablender")))
-                registries = WorldgenRegistryTags.cacheView(registries);
+                registries = digests.registryView(registries);
             TerrainPredictionPlan plan = generator == null ? TerrainPredictionPlan.noise("vss:legacy", 1, false)
                     : TerrainPredictionPlan.read(generator);
             String executor = sampler instanceof PredictionCacheSampler ? "cache" : sampler instanceof RustTerrainSampler ? "rust"
                     : sampler instanceof PredictionFlatTerrainSampler ? "constant-layers" : "java";
             String identity = null;
-            // New algorithm projections cannot
-            // restore another provider's finished meshes, even when both describe the same world seed.
-            if (generator != null && (plan.kind() == TerrainPredictionPlan.Kind.FLAT_LAYERS
-                    || plan.kind() == TerrainPredictionPlan.Kind.NOISE_GRAPH && !plan.backend().equals("vss:noise_graph")))
-                identity = plan.backend() + ':' + plan.revision() + ':' + WorldgenJson.cacheSha256(generator)
-                        + ':' + WorldgenJson.sha256(registries);
+            // Select the effective namespace before hashing. A staged sampler can also carry
+            // registry tags and a custom plan, both superseded by the declared surface stage.
             boolean explicitOverride = override != null && plan.kind() == TerrainPredictionPlan.Kind.UNAVAILABLE;
-            if (explicitOverride) identity = override + ':' + WorldgenJson.cacheSha256(generator) + ':' + WorldgenJson.sha256(registries);
-            // Previously completed samples lack server tags/End routing semantics.
-            if ((registries != null && registries.has("registry_tags"))
-                    || (generator != null && generator.has("vss_terrablender_end")))
-                identity = COMPAT_WORLDGEN +WorldgenJson.cacheSha256(generator == null ? new JsonObject() : generator)
-                        + ':' + WorldgenJson.sha256(registries == null ? new JsonObject() : registries);
-            // Surface contexts previously bound terrain rules to the origin chunk.
-            // Early cache display and the final sampler must reject the same old records.
-            if (generator != null && generator.has("vss_freeterraforged")
+            var execution = generator == null ? null : PredictionExecutionPlan.resolve(generator, registries);
+            boolean staged = execution != null && (execution.javaSurface() || generator.has("vss_original_stages"));
+            boolean compat = !staged && ((registries != null && registries.has("registry_tags"))
+                    || (generator != null && generator.has("vss_terrablender_end")));
+            String prefix = null;
+            if (staged) prefix = STAGED_WORLDGEN;
+            else if (compat) prefix = COMPAT_WORLDGEN;
+            else if (explicitOverride) prefix = override + ':';
+            else if (generator != null && (plan.kind() == TerrainPredictionPlan.Kind.FLAT_LAYERS
+                    || plan.kind() == TerrainPredictionPlan.Kind.NOISE_GRAPH && !plan.backend().equals("vss:noise_graph")))
+                prefix = plan.backend() + ':' + plan.revision() + ':';
+            if (prefix != null)
+                identity = prefix + WorldgenJson.cacheSha256(compat && generator == null ? new JsonObject() : generator)
+                        + ':' + WorldgenJson.sha256(compat && registries == null ? new JsonObject() : registries);
+            if (!staged && generator != null && generator.has("vss_freeterraforged")
                     && generator.get("vss_freeterraforged").getAsBoolean())
                 identity = "terrain-surface-context-r2:" + (identity == null ? "legacy" : identity);
-            var execution = generator == null ? null : PredictionExecutionPlan.resolve(generator, registries);
-            // Older Java/TerraBlender paths could skip their declared surface stage.
-            if (execution != null && (execution.javaSurface() || generator.has("vss_original_stages")))
-                identity = STAGED_WORLDGEN +WorldgenJson.cacheSha256(generator) + ':' + WorldgenJson.sha256(registries);
             if (generator != null && generator.has("vss_freeterraforged_variant")
                     && generator.get("vss_freeterraforged_variant").getAsString()
                             .equals(dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.LEGACY.namespace))

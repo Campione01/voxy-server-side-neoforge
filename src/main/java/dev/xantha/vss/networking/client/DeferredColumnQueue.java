@@ -171,6 +171,19 @@ final class DeferredColumnQueue implements Iterable<Long> {
     /** Takes out the next columns, whatever they need. */
     LongList pollClosestCandidates(int maxAttempts) { return new Pass(0L).next(maxAttempts, -1); }
 
+    void pollInto(int maxAttempts, LongArrayList candidates) {
+        new Pass(0L).pollInto(maxAttempts, -1, candidates);
+    }
+
+    /** Sent, discarded and already parked members must not be restored again. */
+    void restoreDeferred(LongArrayList candidates, java.util.function.LongPredicate dirty) {
+        if (moved) return; // The next pass rebuilds every entry from active membership.
+        for (int i = 0; i < candidates.size(); i++) {
+            Entry entry = columns.get(candidates.getLong(i));
+            if (entry != null && entry.out) requeue(entry.packed, dirty.test(entry.packed));
+        }
+    }
+
     Pass pass(long now) { return new Pass(now); }
 
     /** One walk over the queue at one time. Nothing may be offered or put back before it ends. */
@@ -200,9 +213,13 @@ final class DeferredColumnQueue implements Iterable<Long> {
          * @param room bits of the needs that can be met now; a pass never sees more room than it had before
          */
         LongList next(int maxAttempts, int room) {
-            int count = Math.min(queued, Math.max(0, maxAttempts));
-            LongArrayList candidates = new LongArrayList(count);
-            if (count == 0) return candidates;
+            LongArrayList candidates = new LongArrayList(Math.min(queued, Math.max(0, maxAttempts)));
+            pollInto(maxAttempts, room, candidates);
+            return candidates;
+        }
+
+        void pollInto(int maxAttempts, int room, LongArrayList candidates) {
+            int count = candidates.size() + Math.min(queued, Math.max(0, maxAttempts));
             while (candidates.size() < count) {
                 if (!collect(candidates, count, room | Need.FRESH.bit)) {
                     if (rings == normal) break;
@@ -210,7 +227,6 @@ final class DeferredColumnQueue implements Iterable<Long> {
                     ring = Integer.MIN_VALUE;
                 }
             }
-            return candidates;
         }
 
         /** Returns false after the last ring. */

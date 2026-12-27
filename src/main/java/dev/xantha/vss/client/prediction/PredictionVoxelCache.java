@@ -87,9 +87,15 @@ final class PredictionVoxelCache {
             String generator = null;
             byte[] data = p.generatorData();
             if (data.length != 0) {
-                var snapshot = generatorSnapshot(data, p.generatorCompression(), p.generatorRawSize());
-                generator = snapshot.content();
-                if (snapshot.object() && route.matches() && contentBound(sampler, snapshot, route)) {
+                boolean routed = route.matches();
+                // Only the profile decoder can attest to the wire generator. Chain and surface
+                // suffixes need additional fields from the parsed payload.
+                boolean decoded = routed && sampler.decodedGeneratorHash != null
+                        && sampler.terrainBackendOverride() == null && !(sampler instanceof PredictionLodSampler)
+                        && route.group(3) == null && route.group(4) == null
+                        && sampler.decodedGeneratorHash.equals(route.group(1)) && catalogBound(sampler);
+                var snapshot = decoded ? null : generatorSnapshot(data, p.generatorCompression(), p.generatorRawSize());
+                if (decoded || routed && snapshot.object() && contentBound(sampler, snapshot, route)) {
                     String registry = route.group(2);
                     var routing = new com.google.gson.JsonArray();
                     routing.add(sampler.terrainBackendOverride());
@@ -99,7 +105,7 @@ final class PredictionVoxelCache {
                             HexFormat.of().parseHex(registry), tagIdentity());
                 }
                 // Opaque backends may depend on the exact payload. FTF records bind runtime content.
-                if (!snapshot.freeTerraForgedRuntime()) generator = snapshot.payload();
+                generator = snapshot.freeTerraForgedRuntime() ? snapshot.content() : snapshot.payload();
             }
             fields.add(namespace); fields.add(sampler.terrainBackendOverride());
             fields.add(generator); fields.add(p.fingerprint());
@@ -140,13 +146,17 @@ final class PredictionVoxelCache {
         return last;
     }
 
+    private static boolean catalogBound(ClientTerrainSampler sampler) {
+        // The separate catalog check covers modern templates, never the old inline format.
+        var templates = sampler.decorationContext().structureTemplates();
+        return templates == null || templates.size() == 0 || templates.has("_vss_catalog");
+    }
+
     private static boolean contentBound(ClientTerrainSampler sampler, GeneratorSnapshot generator,
                                         java.util.regex.Matcher route) {
         String override = sampler.terrainBackendOverride();
         if (override != null && !override.equals("terrablender")) return false;
-        // The separate catalog check covers modern templates, never the old inline format.
-        var templates = sampler.decorationContext().structureTemplates();
-        if (templates != null && templates.size() != 0 && !templates.has("_vss_catalog")) return false;
+        if (!catalogBound(sampler)) return false;
         if (sampler instanceof PredictionLodSampler) return generator.content().equals(route.group(1));
         boolean chain = route.group(3) != null;
         if (chain != generator.biomeChain()) return false;
@@ -222,17 +232,25 @@ final class PredictionVoxelCache {
     private static synchronized byte[] tagIdentity() throws java.security.NoSuchAlgorithmException {
         long generation = PredictionVegetationTraits.generation();
         if (tags == null || generation != tagGeneration) {
+            tags = currentTagIdentity();
+            tagGeneration = generation;
+        }
+        return tags;
+    }
+
+    // Read the registry again on a tag packet. The generation cache still describes the old data.
+    static byte[] currentTagIdentity() {
+        try {
             var hash = MessageDigest.getInstance("SHA-256");
-            // Sort names, never registry IDs. This runs once per tag reload on a worker.
+            // Sort names, never registry IDs. Stable across packet order and numeric ID changes.
             BuiltInRegistries.BLOCK.getTags().sorted(Comparator.comparing(p -> p.getFirst().location().toString()))
                     .forEach(pair -> {
                         hash.update(("#" + pair.getFirst().location()+"\n").getBytes(StandardCharsets.UTF_8));
                         pair.getSecond().stream().map(h -> BuiltInRegistries.BLOCK.getKey(h.value()).toString())
                                 .sorted().forEach(name -> hash.update((name+"\n").getBytes(StandardCharsets.UTF_8)));
                     });
-            tags = hash.digest(); tagGeneration = generation;
-        }
-        return tags;
+            return hash.digest();
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }
 
     /** Compare live immutable publications without serializing or retaining retired payloads. */
@@ -258,7 +276,22 @@ final class PredictionVoxelCache {
                 // original step so a warm restore still schedules the finer replacement.
                 && tile.decorationStep() >= tile.step() && tile.decorationStep() <= 128
                 && Integer.bitCount(tile.decorationStep()) == 1 && tile.decorationStep() <= tile.span() && tile.cityFeatures() >= 0
-                && tile.templateFeatures() == tile.features().size() - tile.cityFeatures();
+                && validTemplatePartition(tile);
+    }
+
+    private static boolean validTemplatePartition(PredictionVoxySource.Tile tile) {
+        int remaining = tile.features().size() - tile.cityFeatures();
+        if (tile.templateFeatures() < 0 || tile.templateFeatures() > remaining) return false;
+        if (tile.templateFeatures() == remaining) return true;
+        if (!PredictionTemplateStructures.eligible(tile.span(), tile.decorationStep())) return false;
+        // Only clipped, one-column structure runs may follow the scattered crowns.
+        var boxes = tile.boxes();
+        for (int i = tile.cityFeatures() + tile.templateFeatures(); i < boxes.size(); i++) {
+            int x = boxes.coordinate(i, 0), z = boxes.coordinate(i, 2);
+            if (x < 0 || z < 0 || x >= tile.span() || z >= tile.span()
+                    || boxes.coordinate(i, 3) != x + 1 || boxes.coordinate(i, 5) != z + 1) return false;
+        }
+        return true;
     }
 
     // Steps 1 and 2 have just the main template layer. Keep their two empty
@@ -870,7 +903,8 @@ final class PredictionVoxelCache {
                 columns, boxes.build(), palette.bytes(), complete, cities, null, approximate, preview, templates, levels);
         // Before the mark a record did not say whether exact placement also ran and found nothing. It is no proof of that.
         // Its identity stays that of its bytes: the mark alone is no reason to write it again.
-        if (version == AMBIGUOUS_VERSION && complete && validTemplates(tile)) finished = true;
+        // Version 13 never wrote structure runs after crowns. Such a tail belongs to mixed placement.
+        if (version == AMBIGUOUS_VERSION && complete && templates == features - cities && validTemplates(tile)) finished = true;
         if (finished && !validTemplates(tile)) throw new IOException("Invalid template partition or resolution");
         var data = new Data(tile,heights,ground,samples,bounds,null,refinement,finished);
         int canonicalSampleVersion = disk.mappings() != null ? 6

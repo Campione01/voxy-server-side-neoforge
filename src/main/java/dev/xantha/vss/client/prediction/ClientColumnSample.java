@@ -60,6 +60,9 @@ public record ClientColumnSample(
     /** Leave these bits out when all flags of two columns are compared: they change neither the shape nor the ground. */
     static final int SNOW_DEPTH_MASK = 7 << SNOW_LAYERS_SHIFT | FLAG_SNOW_SLIDES | FLAG_SNOW_DEPTH_KNOWN | FLAG_SNOW_OTHER_GROUND;
     // Snow verification uses bits 15 and 17. Exterior profile spacing uses bits 21-22.
+    /** Renderable as preview, but must pass the current distance and step gate again on reuse. */
+    static final int FLAG_SPARSE_PREVIEW = 1 << 10;
+    boolean sparsePreview() { return (flags & FLAG_SPARSE_PREVIEW) != 0; }
     /** Session-local server preview. Never resume it as a retained or persisted point. */
     static final int FLAG_TERRAIN_HINT = 1 << 14;
     boolean terrainHint() { return (flags & FLAG_TERRAIN_HINT) != 0; }
@@ -96,9 +99,9 @@ public record ClientColumnSample(
                 && groundFeatureKind == 0 && underBlockIndex == deepBlockIndex && volume == null;
     }
     boolean reusableFor(boolean preview) {
-        return (flags & (FLAG_PARENT_LOD | FLAG_CAPTURE_MIP)) == 0 && !cityGround() && (preview || captured() || (!surfacePending() && !approximate() && (flags & FLAG_DISPLAY) == 0));
+        return !sparsePreview() && (flags & (FLAG_PARENT_LOD | FLAG_CAPTURE_MIP)) == 0 && !cityGround() && (preview || captured() || (!surfacePending() && !approximate() && (flags & FLAG_DISPLAY) == 0));
     }
-    boolean reusableForDisplay() { return (flags & (FLAG_PARENT_LOD | FLAG_CAPTURE_MIP)) == 0 && !cityGround() && (!approximate() || captured() || (flags & FLAG_DISPLAY) != 0); }
+    boolean reusableForDisplay() { return !sparsePreview() && (flags & (FLAG_PARENT_LOD | FLAG_CAPTURE_MIP)) == 0 && !cityGround() && (!approximate() || captured() || (flags & FLAG_DISPLAY) != 0); }
 
     ClientColumnSample withBiomeIndex(int index) {
         return index == biomeIndex ? this : new ClientColumnSample(surfaceY, fluidY, index, topBlockIndex,

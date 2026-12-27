@@ -21,6 +21,16 @@ final class FreeTerraForgedSamples implements AutoCloseable {
 
     FreeTerraForgedSamples(int capacity) { this.capacity = capacity; }
 
+    ClientColumnSample cached(int x, int z) {
+        long key = (long) x << 32 | z & 0xffffffffL;
+        synchronized (answers) {
+            check();
+            var cached = answers.getAndMoveToLast(key);
+            if (cached != null) hits.increment();
+            return cached;
+        }
+    }
+
     // A synchronous reader that has joined must receive the original result
     // (or error). A reader that loses the race retries against the new owner.
     private final class Flight extends CompletableFuture<ClientColumnSample> implements BooleanSupplier {
@@ -57,11 +67,8 @@ final class FreeTerraForgedSamples implements AutoCloseable {
         long key = (long) x << 32 | z & 0xffffffffL;
         CompletableFuture<ClientColumnSample> future;
         while (true) {
-            synchronized (answers) {
-                check();
-                var cached = answers.getAndMoveToLast(key);
-                if (cached != null) { hits.increment(); return cached; }
-            }
+            var hit = cached(x, z);
+            if (hit != null) return hit;
             future = LegacyGridWait.accepts(x, z) ? new Flight(key) : new CompletableFuture<>();
             var previous = pending.putIfAbsent(key, future);
             if (previous == null) break;

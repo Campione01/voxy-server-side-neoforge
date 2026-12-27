@@ -1,7 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.client.prediction.PredictionTerrainHints.Gate;
-import java.util.Arrays;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTile;
 
@@ -85,7 +84,7 @@ final class PredictionGridSampler {
     }
 
     ClientColumnSample[] sampleGridFast(int baseBlockX, int baseBlockZ,
-                                                int stepBlocks, int gridSize, ClientColumnSample[] samples, boolean preview, boolean display, boolean basicSurface, boolean allowHints,
+                                                int stepBlocks, int gridSize, ClientColumnSample[] samples, boolean preview, boolean display, boolean basicSurface, boolean allowPreviewSeeds,
                                                 java.util.function.BooleanSupplier captureCurrent) {
         if (!captureCurrent.getAsBoolean()) return samples;
         boolean floating = owner.sampler.floatingTerrain();
@@ -130,7 +129,8 @@ final class PredictionGridSampler {
             }
             return samples;
         }
-        boolean hintPreview = preview && allowHints && !display && !owner.sampler.supportsLodGrid()
+        boolean initialPreview = preview && allowPreviewSeeds && !display;
+        boolean hintPreview = initialPreview && !owner.sampler.supportsLodGrid()
                 && stepBlocks >= 4 && PredictionTerrainHints.supportedStep(stepBlocks, gridSize - 2 * VssLodLayout.SAMPLE_MARGIN) && Integer.bitCount(stepBlocks) == 1;
         if (hintPreview) {
             if (PredictionTerrainHints.demandEnabled()) Gate.GRID.hit();
@@ -154,7 +154,8 @@ final class PredictionGridSampler {
             try {
                 // FTF can finish each filtered region across the full tile. Other backends keep small batches.
                 if (provisional != null && provisional.begin(gridX, gridZ, gridSize, samples, valid)
-                        || owner.sampler.sampleLodGridRequest(gridX, gridZ, stepBlocks, gridSize, samples, preview, valid)) return samples;
+                        || owner.sampler.sampleLodGridRequest(gridX, gridZ, stepBlocks, gridSize, samples, preview,
+                                new PredictionGridRequest(initialPreview ? owner.gridOrigin : null, valid))) return samples;
             } catch (PredictionWorkDeferred deferred) {
                 if (provisional == null) throw deferred;
                 provisional.settle(deferred, gridX, gridZ, gridSize, samples, valid);
@@ -177,15 +178,25 @@ final class PredictionGridSampler {
             }
             if (!preview) return samples;
             long revision = owner.meshRevision.get();
-            for (int z = 0; z < gridSize; z++) for (int x = 0; x < gridSize; x++) {
-                if (!captureCurrent.getAsBoolean()) return samples;
-                if (owner.closed || owner.paused || revision != owner.meshRevision.get() || Thread.currentThread().isInterrupted()) {
-                    throw new java.util.concurrent.CancellationException();
-                }
-                if (samples[z * gridSize + x] == null) {
-                    samples[z * gridSize + x] = owner.sampler.samplePreview(
-                            baseBlockX + (x - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
-                            baseBlockZ + (z - VssLodLayout.SAMPLE_MARGIN) * stepBlocks, stepBlocks);
+            // Keep each 16x16 surface context hot across adjacent preview rows.
+            // Never reorder unknown samplers, sparse one-point chunks or small grids.
+            boolean group = staged && owner.sampler instanceof PredictionSurfaceTerrainSampler
+                    && stepBlocks > 0 && stepBlocks < 16 && (long)(gridSize-1)*stepBlocks >= 8*16;
+            for (int z0=0,z1;z0<gridSize;z0=z1) {
+                z1=group ? PredictionSurfaceRefinement.end(baseBlockZ,z0,stepBlocks,gridSize) : gridSize;
+                for (int x0=0,x1;x0<gridSize;x0=x1) {
+                    x1=group ? PredictionSurfaceRefinement.end(baseBlockX,x0,stepBlocks,gridSize) : gridSize;
+                    for (int z=z0;z<z1;z++) for (int x=x0;x<x1;x++) {
+                        if (!captureCurrent.getAsBoolean()) return samples;
+                        if (owner.closed || owner.paused || revision != owner.meshRevision.get() || Thread.currentThread().isInterrupted()) {
+                            throw new java.util.concurrent.CancellationException();
+                        }
+                        if (samples[z * gridSize + x] == null) {
+                            samples[z * gridSize + x] = owner.sampler.samplePreview(
+                                    baseBlockX + (x - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
+                                    baseBlockZ + (z - VssLodLayout.SAMPLE_MARGIN) * stepBlocks, stepBlocks);
+                        }
+                    }
                 }
             }
             return samples;

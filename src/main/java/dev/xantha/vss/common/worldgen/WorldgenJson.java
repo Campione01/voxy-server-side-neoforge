@@ -32,17 +32,28 @@ public final class WorldgenJson {
 
     public static final class SharedDigests implements AutoCloseable {
         private final Map<JsonElement, String> exact, cache;
+        private final Map<JsonObject, JsonObject> registryViews;
         private final SharedDigests outer;
 
         private SharedDigests(SharedDigests outer) {
             this.outer = outer;
             exact = outer == null ? new IdentityHashMap<>() : outer.exact;
             cache = outer == null ? new IdentityHashMap<>() : outer.cache;
+            registryViews = outer == null ? new IdentityHashMap<>() : outer.registryViews;
             SHARED.set(this);
+        }
+        public JsonObject registryView(JsonObject registries) {
+            return registryViews.computeIfAbsent(registries, WorldgenRegistryTags::cacheView);
         }
         @Override public void close() {
             if (outer == null) SHARED.remove(); else SHARED.set(outer);
         }
+    }
+
+    /** A decoder can reuse the digest already computed for this exact tree during publication. */
+    public static String knownCacheSha256(JsonElement value) {
+        var shared = SHARED.get();
+        return shared == null ? null : shared.cache.get(value);
     }
 
     /** Hash the same canonical bytes without retaining another full snapshot string. */
@@ -87,17 +98,17 @@ public final class WorldgenJson {
 
     private static String cacheDigest(JsonElement value) {
         if (value == null || !value.isJsonObject()) return sha256(value == null ? JsonNull.INSTANCE : value);
-        var root=value.getAsJsonObject();
+        var root=BiolithCacheIdentity.project(value.getAsJsonObject());
         if (root.has(WorldgenFeatureSteps.FIELD)) {
             var terrain=new JsonObject();
             for (var entry:root.entrySet())
                 if (!entry.getKey().equals(WorldgenFeatureSteps.FIELD)) terrain.add(entry.getKey(),entry.getValue());
-            value=root=terrain;
+            root=terrain;
         }
         var runtime=root.get("vss_freeterraforged_runtime");
-        if (runtime == null || !runtime.isJsonObject()) return sha256(value);
+        if (runtime == null || !runtime.isJsonObject()) return sha256(root);
         var epoch=runtime.getAsJsonObject();
-        if (!epoch.has("schema") || epoch.get("schema").getAsInt()!=1) return sha256(value);
+        if (!epoch.has("schema") || epoch.get("schema").getAsInt()!=1) return sha256(root);
         var stable=root.deepCopy();
         epoch=stable.getAsJsonObject("vss_freeterraforged_runtime");
         if (epoch.has("tag_fingerprint")) epoch.remove("tag_sequence");
@@ -116,8 +127,21 @@ public final class WorldgenJson {
     private static void write(JsonWriter writer, JsonElement value) throws IOException {
         if (value.isJsonObject()) {
             writer.beginObject();
-            for (String key : value.getAsJsonObject().keySet().stream().sorted().toList()) {
-                writer.name(key);write(writer,value.getAsJsonObject().get(key));
+            var object = value.getAsJsonObject();
+            // Large climate snapshots repeat the same small, already sorted objects thousands of times.
+            String previous = null;
+            for (String key : object.keySet()) {
+                if (previous != null && previous.compareTo(key) > 0) {
+                    String[] keys = object.keySet().toArray(String[]::new);
+                    java.util.Arrays.sort(keys);
+                    for (String sorted : keys) { writer.name(sorted); write(writer, object.get(sorted)); }
+                    writer.endObject();
+                    return;
+                }
+                previous = key;
+            }
+            for (var entry : object.entrySet()) {
+                writer.name(entry.getKey()); write(writer, entry.getValue());
             }
             writer.endObject();
         } else if (value.isJsonArray()) {

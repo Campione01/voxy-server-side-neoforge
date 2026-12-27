@@ -199,7 +199,11 @@ public final class ClientPredictionState {
         // Revision checks apply even while a dimension is still being decoded.
         if (payload != null && acceptedProfile != null && payload.revision() < revision) return;
         if (payload != null && payload.formatVersion() == WorldgenProfileS2CPayload.FORMAT_VERSION
-                && !payload.dimensions().isEmpty() && payload.registries().length != 0) dimensionProfiles.remember(payload);
+                && !payload.dimensions().isEmpty() && payload.registries().length != 0) {
+            dimensionProfiles.remember(payload);
+            // Login can clear the first tags notification before the initial profile arrives.
+            if (observedBlockTags == null) observedBlockTags = PredictionVoxelCache.currentTagIdentity();
+        }
         if (confirmLogin(payload)) return;
         if (payload != null && payload.sameWorldgen(acceptedProfile)) {
             revision = Math.max(revision, payload.revision());
@@ -556,10 +560,11 @@ public final class ClientPredictionState {
         // crosshair. Pick their resident footprint without recomputing density.
         return pickViewFocus((x,z) -> {
             var tile = snapshot.coveringTileAtDetail(Math.floorDiv(x,16), Math.floorDiv(z,16), 0);
-            if (tile == null) return Integer.MIN_VALUE;
+            if (tile == null || tile.samples() == null) return Integer.MIN_VALUE;
             int sx = Math.max(0, Math.min(tile.cellAxis()-1, Math.floorDiv(x-tile.baseBlockX(),tile.spacingBlocks())));
             int sz = Math.max(0, Math.min(tile.cellAxis()-1, Math.floorDiv(z-tile.baseBlockZ(),tile.spacingBlocks())));
             var sample = tile.samples()[sz*(tile.cellAxis()+1)+sx];
+            if (sample == null) return Integer.MIN_VALUE;
             if (sample.hasFluid()) return Math.max(sample.fluidY(), sample.hasSurface() ? sample.surfaceY() : Integer.MIN_VALUE);
             return sample.hasSurface() ? tile.heightAt(x-tile.baseBlockX(),z-tile.baseBlockZ()) : Integer.MIN_VALUE;
         }, origin, direction, range, tanHalfFov, scale, 2.0D);
@@ -685,7 +690,10 @@ public final class ClientPredictionState {
                     look.x(), look.y(), look.z(), minecraft.options.fov().get(),
                     target.width / (double) Math.max(1, target.height)));
             if (manager.usesVoxyRendering())
-                manager.tick(camera.x, camera.y, camera.z, pixelsPerBlock, null, vanillaRadiusBlocks(minecraft.options));
+                manager.tick(camera.x, camera.y, camera.z, pixelsPerBlock,
+                        manager.zoomFocus.update(PredictionRenderer.frame(), player.isScoping(),
+                                VSSClientConfig.CONFIG.predictionSpyglassLoading, System.nanoTime(), manager::renderSnapshot),
+                        vanillaRadiusBlocks(minecraft.options));
         }
         long now = System.nanoTime();
         requestTimes.forEach((key, started) -> {
@@ -1137,7 +1145,12 @@ public final class ClientPredictionState {
         clearLevelTracking();
     }
 
-    public static void clear() { VoxyPredictionBridge.reset(); dimensionProfiles.clear(); reset(false); }
+    public static void clear() {
+        observedBlockTags = null;
+        VoxyPredictionBridge.reset();
+        dimensionProfiles.clear();
+        reset(false);
+    }
 
     /** Refresh resource-derived colors; Voxy owns model/atlas and GPU reconstruction. */
     static void resourcesChanged() {
@@ -1159,9 +1172,16 @@ public final class ClientPredictionState {
         PredictionRenderer.resetOcclusion();
     }
 
+    // Client thread only. Compare the same canonical block tags that key persisted voxels.
+    private static byte[] observedBlockTags;
+
     public static void tagsChanged() {
         // Until the server's packet confirms it, a login run is only worth keeping while its inputs still hold.
         if (loginRun != null && acceptedProfile == null) reset(false);
+        byte[] current = PredictionVoxelCache.currentTagIdentity();
+        if (java.util.Arrays.equals(current, observedBlockTags)) return;
+        observedBlockTags = current;
+        RustWorldgenDocument.invalidateSharedInputs();
         PredictionVegetationTraits.invalidate();
         MANAGERS.values().forEach(PredictionTileManager::invalidateContent);
     }

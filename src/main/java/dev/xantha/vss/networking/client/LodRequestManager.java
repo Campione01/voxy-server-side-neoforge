@@ -1,6 +1,5 @@
 package dev.xantha.vss.networking.client;
 
-import dev.xantha.vss.common.ChebyshevRingOffsets;
 import dev.xantha.vss.common.PositionUtil;
 import dev.xantha.vss.common.VSSConstants;
 import dev.xantha.vss.common.VSSLogger;
@@ -13,8 +12,6 @@ import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.LodAnchorS2CPayload;
 import dev.xantha.vss.networking.payloads.BatchChunkRequestC2SPayload;
 import dev.xantha.vss.networking.payloads.SessionConfigS2CPayload;
-import it.unimi.dsi.fastutil.longs.LongIterator;
-import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.Collection;
@@ -149,7 +146,6 @@ public final class LodRequestManager {
     private int lastPlayerChunkZ = Integer.MIN_VALUE;
     int scanTickCounter = SCAN_INTERVAL_TICKS - 1;
     private boolean requestScanPending = true;
-    final LodRequestScan scan = new LodRequestScan(this);
     private int scanBoostTicks;
     private int presenceAuditTickCounter;
     private int lastEffectiveLodDistance = -1;
@@ -164,7 +160,7 @@ public final class LodRequestManager {
     private int diagnosticGenerationLimit;
     private boolean diagnosticXaeroBackpressure;
 
-    private static class RequestBuffers {
+    static final class RequestBuffers {
         final int[] requestIds = new int[VSSConstants.MAX_BATCH_CHUNK_REQUESTS];
         final long[] positions = new long[VSSConstants.MAX_BATCH_CHUNK_REQUESTS];
         final long[] timestamps = new long[VSSConstants.MAX_BATCH_CHUNK_REQUESTS];
@@ -172,7 +168,8 @@ public final class LodRequestManager {
         final boolean[] cacheProbe = new boolean[VSSConstants.MAX_BATCH_CHUNK_REQUESTS];
     }
 
-    private final RequestBuffers requestBuffers = new RequestBuffers();
+    final RequestBuffers requestBuffers = new RequestBuffers();
+    final LodRequestScan scan = new LodRequestScan(this);
 
     public LodRequestManager() {
         this(ClientLodPresenceCache.currentScope(), new ClientRequestTracker(), () -> {
@@ -1232,7 +1229,6 @@ public final class LodRequestManager {
         ScanBudget scanBudget = ScanBudget.create(scanBoostTicks > 0, isIntegratedServer());
 
         count = scan.collectRequests(playerCx, playerCz, lodDistance, protectedSyncDistance,
-                requestIds, positions, timestamps, allowGeneration, cacheProbe,
                 maxCount, requestWindow, now, scanBudget);
         if (scanBoostTicks > 0) {
             scanBoostTicks--;
@@ -1582,11 +1578,6 @@ public final class LodRequestManager {
 
     int appendRequest(
             long packed,
-            int[] requestIds,
-            long[] positions,
-            long[] timestamps,
-            boolean[] allowGeneration,
-            boolean[] cacheProbeFlags,
             int count,
             boolean generationCandidate,
             boolean cacheProbeRequest,
@@ -1599,9 +1590,9 @@ public final class LodRequestManager {
                 timeoutFor(packed, requestTracker.size()),
                 now);
         suppressedResponses.remove(packed);
-        requestIds[count] = requestId;
-        positions[count] = packed;
-        timestamps[count] = requestTimestampFor(packed);
+        requestBuffers.requestIds[count] = requestId;
+        requestBuffers.positions[count] = packed;
+        requestBuffers.timestamps[count] = requestTimestampFor(packed);
         if (!generationCandidate && !cacheProbeRequest && !dirtyColumns.contains(packed)
                 && serverAnchorRequired && nearGenerationOnly() && !covers(serverAnchor, packed)
                 && lastPlayerChunkX != Integer.MIN_VALUE && chebyshevDistance(packed, lastPlayerChunkX, lastPlayerChunkZ)
@@ -1610,8 +1601,8 @@ public final class LodRequestManager {
             nearReopened++;
             dev.xantha.vss.compat.StrictLodVisibility.workChanged();
         }
-        allowGeneration[count] = generationCandidate;
-        cacheProbeFlags[count] = cacheProbeRequest;
+        requestBuffers.allowGeneration[count] = generationCandidate;
+        requestBuffers.cacheProbe[count] = cacheProbeRequest;
         if (lastDimension != null) {
             ClientPredictionState.markRequested(
                     lastDimension,
@@ -1937,10 +1928,6 @@ public final class LodRequestManager {
         deferredColumns.defer(packed, urgent);
     }
 
-    void requeueDeferredColumn(long packed, boolean urgent) {
-        deferredColumns.requeue(packed, urgent);
-    }
-
     private static int maxRequestsPerTick() {
         return isIntegratedServer() ? INTEGRATED_MAX_REQUESTS_PER_TICK : MAX_REQUESTS_PER_TICK;
     }
@@ -1990,17 +1977,10 @@ public final class LodRequestManager {
         evictionBackoff.clearAll();
         lastPlayerChunkX = Integer.MIN_VALUE;
         lastPlayerChunkZ = Integer.MIN_VALUE;
-        scan.scanOffsetIndex = 0;
-        scan.nearScanOffsetIndex = 0;
-        scan.presenceAuditOffsetIndex = 0;
+        scan.resetScanCursor();
         presenceAuditTickCounter = 0;
         scan.softFrontierRadius = 0;
         lastEffectiveLodDistance = -1;
-        scan.scanCompletedForCurrentOffsets = false;
-        scan.nearScanCompletedForCurrentOffsets = false;
-        scan.nearScanCompletedOnce = false;
-        scan.nextFullScanRetryNanos = 0L;
-        scanTickCounter = SCAN_INTERVAL_TICKS - 1;
         dirtyRefreshBudget = 0.0D;
         presenceReporter.reset(lastDimension);
         armScanBoost();
@@ -2012,26 +1992,6 @@ public final class LodRequestManager {
 
     static int getVanillaProtectedSyncDistance() {
         return 0;
-    }
-
-    static int maxFrontierRadius(int lodDistance) {
-        return lodDistance;
-    }
-
-    private static long encodeOffset(int dx, int dz) {
-        return ChebyshevRingOffsets.encode(dx, dz);
-    }
-
-    static int decodeOffsetX(long offset) {
-        return ChebyshevRingOffsets.decodeX(offset);
-    }
-
-    static int decodeOffsetZ(long offset) {
-        return ChebyshevRingOffsets.decodeZ(offset);
-    }
-
-    static int offsetRing(long offset) {
-        return ChebyshevRingOffsets.ring(offset);
     }
 
     boolean isCoolingDown(long packed, long now) {

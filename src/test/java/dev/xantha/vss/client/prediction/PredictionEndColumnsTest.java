@@ -4,9 +4,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.google.gson.JsonParser;
 import com.mojang.serialization.Lifecycle;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.core.*;
@@ -234,11 +234,35 @@ class PredictionEndColumnsTest {
         hash.update((p.seed()+":"+p.dimension()+":"+p.minY()+":"+p.height()+":"+p.generatorType()+":"
                 +p.generatorSettings()+":"+p.fingerprint()).getBytes(StandardCharsets.UTF_8));
         hash.update(p.generatorData());
-        var method=PredictionVoxelCache.class.getDeclaredMethod("tagIdentity");method.setAccessible(true);
-        hash.update((byte[])method.invoke(null));return hash.digest();
+        return hash.digest(PredictionVoxelCache.currentTagIdentity());
     }
+
+    // These profiles have no generator payload. Compare the current framed identity
+    // to the same profile treated as a heightfield, isolating the floating-terrain bit.
+    private static byte[] heightfieldIdentity(ClientTerrainSampler sampler) throws Exception {
+        var p = sampler.profile();
+        assertEquals(0, p.generatorData().length);
+        var fields = new com.google.gson.JsonArray();
+        fields.add(p.seed());
+        fields.add(p.dimension().toString());
+        fields.add(p.minY());
+        fields.add(p.height());
+        fields.add(p.generatorType());
+        fields.add(p.generatorSettings());
+        fields.add(false);
+        fields.add(sampler.predictionCacheNamespace());
+        fields.add(sampler.terrainBackendOverride());
+        fields.add(com.google.gson.JsonNull.INSTANCE);
+        fields.add(p.fingerprint());
+        var hash = MessageDigest.getInstance("SHA-256");
+        hash.update(dev.xantha.vss.common.worldgen.WorldgenJson.bytes(fields));
+        return hash.digest(PredictionVoxelCache.currentTagIdentity());
+    }
+
     @Test void finishedEndVoxelCachesInvalidateWithoutChangingOtherDimensionsOrCachePaths(@TempDir Path directory) throws Exception {
         var end=terrain(true);var overworld=terrain(false);
+        assertFalse(Arrays.equals(heightfieldIdentity(end), PredictionVoxelCache.identity(end)));
+        assertArrayEquals(heightfieldIdentity(overworld), PredictionVoxelCache.identity(overworld));
         assertFalse(Arrays.equals(legacyVoxelIdentity(end),PredictionVoxelCache.identity(end)),"Reject old filled End geometry");
         // The framing change applies to every dimension. A fresh equivalent
         // Overworld must still match; the old unframed digest must not.

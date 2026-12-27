@@ -61,6 +61,9 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
     private int biomeEntries;
     private final VssLodSampleCache sharedColumns;
     private ClientColumnSample[] columns;
+    // A placement can read across the entire 5x5 bounded window. Reuse the
+    // immutable post-surface page, never the overlaid feature/structure edits.
+    private PredictionSurfaceStage.VolumePage[] surfacePages;
     private ClientColumnSample[] displaySamples;
     @Override public net.minecraft.resources.ResourceLocation predictionDimension() { return terrain.profile().dimension(); }
     // State IDs are richer than ClientColumnSample's block IDs. Retain the
@@ -415,6 +418,26 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         return result;
     }
 
+    private int interiorBlock(int x, int y, int z) {
+        if (!(terrain instanceof PredictionSurfaceTerrainSampler staged))
+            return predictedColumn(x,z).volume().blockAt(y);
+        checkColumnBounds(x,z);
+        int slot=columnSlot(x,z);
+        var sample=columns==null ? null : columns[slot];
+        if (sample!=null) return sample.volume().blockAt(y);
+        int axis=COLUMN_CACHE_AXIS / 16;
+        int index=((z-originZ+32)>>4)*axis+((x-originX+32)>>4);
+        if (surfacePages==null) surfacePages=new PredictionSurfaceStage.VolumePage[axis*axis];
+        var page=surfacePages[index];
+        if (page==null) {
+            // Previously resolved single columns can outlive an evicted surface page.
+            sample=sharedColumns==null ? null : sharedColumns.get(key(x,z));
+            if (sample!=null) return sample.volume().blockAt(y);
+            page=surfacePages[index]=staged.volumePage(x,z);
+        }
+        return page.block(x,y,z);
+    }
+
     private BlockState resolveBlockState(BlockPos pos) {
         BlockState placed = placed().get(pos);
         if (placed != null) return placed;
@@ -425,7 +448,7 @@ final class PredictionDecorationLevel extends FeatureStampLevel {
         // Staged Overworld sampling also uses volumes. Keep the underground
         // volume below the captured cap, but never let it cover a walked anchor.
         if (interiorTerrain() && (walked == null || pos.getY() < walked.surfaceY() - 4)) {
-            int block = predictedColumn(pos.getX(), pos.getZ()).volume().blockAt(pos.getY());
+            int block = interiorBlock(pos.getX(), pos.getY(), pos.getZ());
             return block == ClientColumnSample.NO_BLOCK ? Blocks.AIR.defaultBlockState()
                     : BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
         }

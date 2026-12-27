@@ -79,12 +79,19 @@ final class PredictionSurfaceStage implements AutoCloseable {
     boolean hasFreeTerraForgedPlan() { return freeTerraForged != null; }
     private static final int UNRESOLVED_BIOME = Integer.MIN_VALUE;
     private static final int WATER_ID = BuiltInRegistries.BLOCK.getId(Blocks.WATER);
+    private final BiomeManager blockBiomes;
+    // Expose only an immutable block lookup. The volume page stays private to its
+    // stage and a decoration job can pin it without resolving 256 surface biomes.
+    interface VolumePage { int block(int x,int y,int z); }
     /** A null ice leaves each column's to sample: the prediction add-on makes results of the asked columns alone. */
     private record Result(PredictionColumnVolume[] columns, int[] biomes, java.util.BitSet ice, long bytes)
-            implements PredictionSurfaceCache.Sized {
+            implements PredictionSurfaceCache.Sized, VolumePage {
         Result(PredictionColumnVolume[] columns, int[] biomes, long bytes) { this(columns, biomes, null, bytes); }
+        @Override public int block(int x,int y,int z) {
+            return columns[(z & 15)*16+(x & 15)].blockAt(y);
+        }
     }
-    private final BiomeManager blockBiomes;
+    VolumePage volumePage(int x,int z) { return chunk(x,z); }
 
     PredictionSurfaceStage(ClientTerrainSampler context,BiConsumer<ChunkPos,ProtoChunk> terrain) {
         this.context=context;this.terrain=terrain;

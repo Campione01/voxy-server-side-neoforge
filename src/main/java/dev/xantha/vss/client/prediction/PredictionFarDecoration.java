@@ -116,7 +116,12 @@ final class PredictionFarDecoration {
 
         boolean matches(BlockState state) { return predicate.test(state)==expected; }
     }
-    record Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils) {}
+    record Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils,boolean terrestrial) {
+        Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils) {
+            this(spans,height,woody,soils,spans.stream().anyMatch(s -> s.bottom == 0
+                    && PredictionPlantSupport.needsCheck(s.state,true)));
+        }
+    }
     record Choice(ConfiguredFeature<?,?> feature,double weight,List<Template> models) {}
     record Rule(long salt,double count,List<Choice> choices,boolean woody,boolean tinyOnly,PlacementModifier slope) {
         Rule(long salt,double count,List<Choice> choices,boolean woody) {
@@ -775,6 +780,7 @@ final class PredictionFarDecoration {
     }
 
     static boolean supportsSoil(Template model,BlockState soil) {
+        if (model.terrestrial && PredictionPlantSupport.unsuitable(soil)) return false;
         for(var predicate:model.soils)if(!predicate.matches(soil))return false;
         return true;
     }
@@ -837,7 +843,8 @@ final class PredictionFarDecoration {
                 var model=choice.models.get((int)Long.remainderUnsigned(mix(hash^31),choice.models.size()));
                 if(omitTiny && model.height<=2 && !model.woody)continue;
                 int y = support.surfaceY();
-                if (!model.soils.isEmpty()) {
+                if (model.terrestrial && support.ice()) continue;
+                if (model.terrestrial || !model.soils.isEmpty()) {
                     var surface = BuiltInRegistries.BLOCK.byId(support.topBlockIndex()).defaultBlockState();
                     var soil = previewGround != null && !previewGround.interpolated(x,z,support)
                             ? surface : previewSoil(x, z, y, surface);
@@ -978,6 +985,9 @@ final class PredictionFarDecoration {
                 }
                 if(!PredictionDecorationRange.placementPoint(x,z) || isCaptured(x,z))continue;
                 var model=site.model;
+                // Shared sites are independent of the current display tile. Recheck here
+                // before either projection path emits any part of the tree, including its crown.
+                if (model.terrestrial && PredictionPlantSupport.blocked(displayGround,x,z)) continue;
                 if(coarse && step>=4 && model.height<=2 && !model.woody){tinyOmitted++;continue;}
                 accepted++;
                 if(model.woody) {

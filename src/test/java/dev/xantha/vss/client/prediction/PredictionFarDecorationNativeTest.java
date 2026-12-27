@@ -350,15 +350,26 @@ class PredictionFarDecorationNativeTest {
         var entries=new JsonObject();registry.listElements().forEach(h->entries.add(h.key().location().toString(),codec.encodeStart(ops,h.value()).getOrThrow()));out.add(name,entries);
     }
 
-    @Test @SuppressWarnings("unchecked") void managerDispatchesFarWorkAndPromotesAfterTeleport()throws Exception {
+    @Test void managerDispatchesFarWorkAndPromotesAfterTeleport()throws Exception {
+        dispatchFarWork(false);
+    }
+
+    @Test void managerCompletesTemplatesDirectlyWithNearPreload()throws Exception {
+        dispatchFarWork(true);
+    }
+
+    @SuppressWarnings("unchecked") private void dispatchFarWork(boolean templatesOnly)throws Exception {
         var config=dev.xantha.vss.config.VSSClientConfig.CONFIG;
-        boolean enabled=config.predictionFarDecorations;int radius=config.predictionExactDistanceBlocks;
-        config.predictionFarDecorations=true;config.predictionExactDistanceBlocks=4096;
+        boolean enabled=config.predictionFarDecorations, decorations=config.predictionDecorations;
+        int radius=config.predictionExactDistanceBlocks;
         var terrain=sampler();
+        config.predictionDecorations=true;config.predictionFarDecorations=true;config.predictionExactDistanceBlocks=4096;
         try(var manager=new PredictionTileManager(Level.OVERWORLD,terrain,new PredictionMemoryBudget(
                 1024L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,1),null)) {
             field("layout").set(manager,VssLodLayout.of(8192,2,true,false));
             field("unifiedVoxy").setBoolean(manager,true);
+            if(templatesOnly)manager.setNearPreload(0,0,16);
+            assertEquals(templatesOnly,manager.templatesOnly());
             var key=new PredictionTileManager.PredictionTileKey(Level.OVERWORLD,80,0,0);
             var raw=ground(terrain,5120,0,64,4);
             var base=new PredictionVoxySource.Tile(key,5120,0,64,raw.axis(),4,raw.columns(),raw.features(),raw.terrainBytes());
@@ -372,9 +383,14 @@ class PredictionFarDecorationNativeTest {
             ((PredictionVoxySource)field("voxySource").get(manager)).put(base);
             var service=org.mockito.Mockito.spy(new PredictionFarDecorations(terrain));
             var entered=new CountDownLatch(1);var release=new CountDownLatch(1);
-            org.mockito.Mockito.doAnswer(invocation->{
+            var blocked=org.mockito.Mockito.doAnswer(invocation->{
                 entered.countDown();assertTrue(release.await(60,TimeUnit.SECONDS));return invocation.callRealMethod();
-            }).when(service).build(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyBoolean(),
+            }).when(service);
+            if (templatesOnly) blocked.previewRegion(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyBoolean(),
+                    org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyInt(),org.mockito.ArgumentMatchers.anyLong());
+            else blocked.build(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyBoolean(),
                     org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),
                     org.mockito.ArgumentMatchers.eq(true),org.mockito.ArgumentMatchers.isNull());
             field("farDecorations").set(manager,service);
@@ -388,14 +404,19 @@ class PredictionFarDecorationNativeTest {
                 }
                 assertEquals(0,entered.getCount(),manager.surfaceDiagnostics());
                 var partial=manager.renderSnapshot().tiles().get(key).data().voxyTile;
-                assertTrue(partial.approximateDecorations());assertFalse(partial.surfaceComplete());
-                assertFalse(partial.features().isEmpty(),"Templates must be published before blocked fallback starts");
+                if (templatesOnly) assertSame(base,partial,"Do not replace the resident terrain until templates are ready");
+                else {
+                    assertTrue(partial.approximateDecorations());assertFalse(partial.surfaceComplete());
+                    assertFalse(partial.features().isEmpty(),"Templates must be published before blocked fallback starts");
+                }
                 assertFalse(((Set<?>)field("surfaceReady").get(manager)).contains(key));
-                assertEquals(1,((java.util.concurrent.atomic.AtomicInteger)field("activeFarCompletions").get(manager)).get());
+                assertEquals(templatesOnly ? 0 : 1,((java.util.concurrent.atomic.AtomicInteger)field("activeFarCompletions").get(manager)).get());
             } finally {release.countDown();}
             finish(manager,key,true);
             var far=manager.renderSnapshot().tiles().get(key).data().voxyTile;
             assertTrue(far.approximateDecorations(),manager.surfaceDiagnostics());
+            assertTrue(far.surfaceComplete());
+            assertFalse(far.features().isEmpty(),"Completed far tile must publish templates");
             var completionCount=service.performanceSnapshot().get("completionBuilds");
             var rawFine=ground(terrain,5120,0,64,1);
             var fine=new PredictionVoxySource.Tile(key,5120,0,64,rawFine.axis(),1,
@@ -416,7 +437,15 @@ class PredictionFarDecorationNativeTest {
             var refined=manager.renderSnapshot().tiles().get(key).data().voxyTile;
             assertEquals(1,refined.decorationStep());assertTrue(refined.surfaceComplete());
             assertFalse(refined.needsDecorationRefinement());
-            assertEquals(completionCount,service.performanceSnapshot().get("completionBuilds"),"Geometric refinement reuses completed fallback");
+            if (templatesOnly) {
+                assertEquals(((Number)completionCount).longValue()+1,service.performanceSnapshot().get("completionBuilds"),
+                        "A finer template tile completes exactly once");
+                org.mockito.Mockito.verify(service,org.mockito.Mockito.never()).build(org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyBoolean(),
+                        org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.eq(true),org.mockito.ArgumentMatchers.any());
+            } else assertEquals(completionCount,service.performanceSnapshot().get("completionBuilds"),
+                    "Geometric refinement reuses completed fallback");
             assertEquals(far.features().subList(far.cityFeatures()+far.templateFeatures(),far.features().size()),
                     refined.features().subList(refined.cityFeatures()+refined.templateFeatures(),refined.features().size()));
             assertFalse(far.features().subList(far.cityFeatures(),far.cityFeatures()+far.templateFeatures()).equals(
@@ -427,6 +456,7 @@ class PredictionFarDecorationNativeTest {
                 synchronized(manager){call(manager,"serviceVisibleSurfaces",new Class<?>[]{int.class,int.class,long.class},0,0,System.nanoTime()+1_000_000);}
             }
             assertEquals(previews,((Number)service.performanceSnapshot().get("previewBuilds")).longValue(),"Completed fine templates do not loop");
+            if(templatesOnly)manager.setNearPreload(0,0,0);
             field("cameraBlockX").setDouble(manager,5120);
             call(manager,"refreshFarSurfaces",new Class<?>[0]);
             assertSame(refined,manager.renderSnapshot().tiles().get(key).data().voxyTile);
@@ -434,7 +464,9 @@ class PredictionFarDecorationNativeTest {
             var exact=manager.renderSnapshot().tiles().get(key).data().voxyTile;
             assertTrue(exact.surfaceComplete());assertFalse(exact.approximateDecorations());
             assertSame(fine.columns(),exact.columns());
-        } finally {config.predictionFarDecorations=enabled;config.predictionExactDistanceBlocks=radius;}
+        } finally {
+            config.predictionDecorations=decorations;config.predictionFarDecorations=enabled;config.predictionExactDistanceBlocks=radius;
+        }
     }
     private static void finish(PredictionTileManager manager,PredictionTileManager.PredictionTileKey key,boolean approximate)throws Exception {
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(90);

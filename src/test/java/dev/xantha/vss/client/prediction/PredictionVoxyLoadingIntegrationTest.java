@@ -781,8 +781,24 @@ class PredictionVoxyLoadingIntegrationTest {
                 assertEquals(generated,calls.get(),"Resource changes must not replay vegetation generation");
                 assertTrue(tile.data().voxyTile.surfaceComplete());assertEquals(0,manager.pendingCount());
             }
-            ClientPredictionState.tagsChanged();
-            assertFalse(manager.hasReadyTiles());
+            // A duplicate packet must retain the resident tile. Simulate a different
+            // previous tag set for the second notification, including on warm reentry.
+            var observed = ClientPredictionState.class.getDeclaredField("observedBlockTags");
+            observed.setAccessible(true);
+            var previous = observed.get(null);
+            try {
+                byte[] current = PredictionVoxelCache.currentTagIdentity();
+                observed.set(null, current);
+                ClientPredictionState.tagsChanged();
+                assertSame(tile, manager.renderSnapshot().tiles().get(tile.key()));
+                byte[] different = current.clone();
+                different[0] ^= 1;
+                observed.set(null, different);
+                ClientPredictionState.tagsChanged();
+                assertFalse(manager.hasReadyTiles());
+            } finally {
+                observed.set(null, previous);
+            }
             long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
             while((int)source.diagnostics().get("voxelTiles")!=0 && System.nanoTime()<until)Thread.sleep(1);
             assertEquals(0,source.diagnostics().get("voxelTiles"));assertNull(source.section(pos,mapper));

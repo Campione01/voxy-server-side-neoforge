@@ -7,6 +7,7 @@ import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
 import dev.xantha.vss.common.processing.LodByteCompression;
 import dev.xantha.vss.common.worldgen.BlueprintSnapshotEncoding;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
+import dev.xantha.vss.common.worldgen.WorldgenJson;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.io.IOException;
@@ -154,7 +155,8 @@ final class ClientWorldgenProfileDecoder {
                 checkActive(active);
                 var dimensionTiming = new PredictionInitializationTiming(profile.dimension().toString());
                 String backend = "worldgen-snapshot";
-                try {
+                // Early and final publication share only this dimension's frozen generator and registry view.
+                try (var snapshot = WorldgenJson.shareDigests()) {
                     JsonObject generatorRoot = profile.generatorData().length == 0 ? null : parse(LodByteCompression.decompress(
                             profile.generatorData(), profile.generatorCompression(), profile.generatorRawSize(),
                             WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES));
@@ -215,8 +217,12 @@ final class ClientWorldgenProfileDecoder {
                     backend = "java";
                     ClientTerrainSampler javaSampler = null;
                     try {
-                        BiomeSource biomeSource = decodeBiomeSource(profile, generatorRoot, registries);
-                        if (cacheReady != null && !generatorRoot.has(dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.FIELD)) {
+                        boolean earlyCache = cacheReady != null && !generatorRoot.has(dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.FIELD);
+                        boolean paletteOnly = earlyCache && BiolithBiomeSource.standalone(generatorRoot);
+                        BiomeSource biomeSource = paletteOnly
+                                ? new BiolithBiomeSource(generatorRoot.getAsJsonObject("vss_biolith"), registries)
+                                : decodeBiomeSource(profile, generatorRoot, registries);
+                        if (earlyCache) {
                             var cacheSampler = new PredictionCacheSampler(profile, biomeSource, registries.templates());
                             cacheSampler.bindFeatureNumbering(WorldgenFeatureSteps.identity(generatorRoot, biomeSource, registries.access()));
                             try {
@@ -229,6 +235,7 @@ final class ClientWorldgenProfileDecoder {
                             dimensionTiming.mark("cacheContext");
                         }
                         checkActive(active);
+                        if (paletteOnly) biomeSource = decodeBiomeSource(profile, generatorRoot, registries);
                         javaSampler = decodeJavaSampler(profile, generatorRoot, registries, clientRegistries, biomeSource);
                     } catch (java.util.concurrent.CancellationException cancelled) {
                         throw cancelled;
@@ -317,6 +324,10 @@ final class ClientWorldgenProfileDecoder {
             PredictionCacheSampler.Warmup.beforeBinding();
             checkActive(active);
             PredictionBackendSelection.bind(sampler, generatorRoot, registryRoot);
+            // Blueprint unpacking and biome-chain substitution do not preserve the wire generator.
+            if (sampler.profile() == profile && sampler.terrainBackendOverride() == null && !(sampler instanceof PredictionLodSampler)
+                    && generatorRoot != null && !generatorRoot.has("vss_blueprint") && !generatorRoot.has("vss_biome_chain"))
+                sampler.decodedGeneratorHash = WorldgenJson.knownCacheSha256(generatorRoot);
             VSSLogger.info("VSS terrain plan: dimension=" + profile.dimension() + ',' + sampler.predictionBackendDiagnostics());
             sampler.legacyCacheIdentity(legacyIdentity);
             checkActive(active);
@@ -344,6 +355,9 @@ final class ClientWorldgenProfileDecoder {
 
     private static BiomeSource decodeBiomeSource(DimensionProfile profile,
             JsonObject generatorRoot, ClientWorldgenRegistries registries) {
+        // Standalone Biolith supplies the complete routing; the vanilla tree would be discarded.
+        if (BiolithBiomeSource.standalone(generatorRoot))
+            return new BiolithBiomeSource(generatorRoot.getAsJsonObject("vss_biolith"), profile.seed(), registries);
         BiomeSource biomeSource = generatorRoot.has("vss_blueprint")
                 ? BlueprintBiomeCompat.decode(generatorRoot.getAsJsonObject("vss_blueprint"), profile.seed(), registries,
                         (routing, original) -> TerraBlenderBackend.buildRoutingSource(routing, original, profile.seed(), registries))

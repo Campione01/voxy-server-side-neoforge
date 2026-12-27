@@ -68,6 +68,12 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
         if (mixin.endsWith(".ConfluencePinePredictionMixin"))
             return dev.xantha.vss.compat.confluence.PinePatch.available(target);
         if (mixin.endsWith(".ReTerraForgedPredictionFeatureMixin")) return ReTerraForgedFeatureHooks.released(target);
+        if (mixin.endsWith(".VoxyColdSectionMixin")) {
+            try {
+                return dev.xantha.vss.compat.transform.VoxyResidencyTransformer.supportsSection(
+                        MixinService.getService().getBytecodeProvider().getClassNode(target));
+            } catch (Exception | LinkageError unavailable) { return false; }
+        }
         if (mixin.endsWith(".C2meSplineSupportMixin")) {
             try {
                 return C2meSplineTransformer.supports(MixinService.getService().getBytecodeProvider().getClassNode(target));
@@ -210,6 +216,10 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
     @Override public void preApply(String target, ClassNode node, String mixin, IMixinInfo info) {
         if (mixin.endsWith(".ConfluencePinePredictionMixin"))
             dev.xantha.vss.compat.confluence.PinePatch.apply(node);
+        if (mixin.endsWith(".VoxyResidencyMixin"))
+            dev.xantha.vss.compat.transform.VoxyResidencyTransformer.instrument(node);
+        if (mixin.endsWith(".VoxyQuadUploadMixin"))
+            dev.xantha.vss.compat.transform.VoxyGeometryTransformer.instrument(node);
         if (mixin.endsWith(".C2meSplineSupportMixin")) C2meSplineTransformer.instrument(node);
         if(mixin.endsWith(".FreeTerraForgedPredictionDecorationMixin"))
             dev.xantha.vss.compat.transform.FreeTerraForgedDecorationTransformer.adapt(node);

@@ -1,5 +1,6 @@
 package dev.xantha.vss.networking.client;
 
+/** A slice charges the shared parent for every candidate and obeys both deadlines. */
 final class ScanBudget {
     private static final int MAX_SCAN_CANDIDATES_PER_TICK = 4096;
     private static final int BOOSTED_SCAN_CANDIDATES_PER_TICK = 32768;

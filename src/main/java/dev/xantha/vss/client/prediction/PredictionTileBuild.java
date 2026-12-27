@@ -2,7 +2,6 @@ package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.client.prediction.PredictionDispatch.Wait;
 import dev.xantha.vss.client.prediction.PredictionDispatch.Stage;
-import java.util.Arrays;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTile;
@@ -216,7 +215,7 @@ final class PredictionTileBuild implements Runnable {
                             && VSSClientConfig.CONFIG.predictionFarDecorations
                             ? PredictionVoxelCache.staged(key,owner.new TerrainHandoff(lease,revision,captureEpoch,scopePromoted))
                                     .budget(owner.memoryBudget).observe(VSSClientConfig.CONFIG.farDiagnostics?owner.stageMemory:null) : null) {
-                        saved = owner.diskCache.readVoxels(lease,key,buildSurfaceSettings,voxelIdentity,owner.templatesOnly());
+                        saved = owner.diskCache.readVoxels(lease,key,buildSurfaceSettings,voxelIdentity,owner.restoreTemplates());
                     }
                     owner.requireCaptureCurrent(key,captureEpoch,revision);
                     if (saved != null && (!lease.valid() || saved.voxels().axis() > tileLayout.cellAxis(key.lod()))) saved = null;
@@ -449,12 +448,11 @@ final class PredictionTileBuild implements Runnable {
                 if (buildSlots != null) buildSlots.close();
                 if (reservation != null) { reservation.finishBuild(buildOutcome); reservation.close(); }
                 if (cpuLease != null) cpuLease.close();
-                owner.builds.finish(key);
+                owner.builds.finish(key, yieldedGrid != null);
                 if (yieldedGrid != null) {
                     owner.releaseGrid(yieldedGrid);
                     if (!owner.closed && !owner.paused) owner.dispatch.signal();
                 } else {
-                    owner.pending.remove(key);
                     if (!owner.closed && !owner.paused) owner.dispatch.finish(new PredictionDispatch.Done<>(key, navigation, revision,
                             captureEpoch, !surface, continueSurface, cacheOnly, buildAdmitted, System.nanoTime()));
                 }
@@ -607,7 +605,8 @@ final class PredictionTileBuild implements Runnable {
                     if (captureChanged) retained = owner.sampler.retainAfterCapture(retained);
                     if (captured != null || retained != null) metrics.reusedPointBuilds.increment();
                     int index = z * gridSize + x;
-                    if (resumedGrid && samples[index] != null && samples[index].terrainHint()) samples[index] = null;
+                    if (resumedGrid && samples[index] != null
+                            && (samples[index].terrainHint() || samples[index].sparsePreview())) samples[index] = null;
                     boolean seed = resumeIdentity != null && samples[index] == null;
                     // A point cache can contain a preview. Keep completed slices
                     // from this grid, while still giving real captures precedence.
@@ -837,13 +836,7 @@ final class PredictionTileBuild implements Runnable {
                         && completed.data().voxyTile.features().size() > PredictionVoxelCache.MAX_FEATURES
                         && PredictionVoxelCache.persistable(completed, owner.decorationRange).data().voxyTile.features().size()
                         > PredictionVoxelCache.MAX_FEATURES) {
-                    owner.diskCache.writeTerrainLater(diskLease, new PredictionDiskCache.TerrainData(
-                            samples, Long.MIN_VALUE, null, null, null)).thenAccept(written -> {
-                        if (written) synchronized (owner) {
-                            if (owner.diskCache.terrainCommitted(PredictionTileManager.diskKey(key)))
-                                owner.terrainStored(key, completed.revision(), revision, captureEpoch);
-                        }
-                    });
+                    owner.persistTerrain(diskLease, completed, samples, revision, captureEpoch);
                 }
                 metrics.commitNanos.add(System.nanoTime() - commitStartedNanos);
                 if (!surface && cellAxis >= PredictionWorkOrder.PREVIEW_CELL_AXIS

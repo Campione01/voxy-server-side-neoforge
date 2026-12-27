@@ -1,8 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
@@ -15,7 +13,10 @@ final class PredictionDetailSampler {
     }
 
     Map<String,Object> latest() {
-        return lastDetails;
+        var result = lastDetails;
+        if (detailNavigation != owner.navigationGeneration || PredictionPerformanceMonitor.active()
+                && detailEpoch != PredictionPerformanceMonitor.detailInterval()) return null;
+        return result;
     }
 
     double ageMillis() {
@@ -30,10 +31,10 @@ final class PredictionDetailSampler {
     }
 
     private DetailScan scanInProgress;
-    private Map<String,Object> lastDetails;
+    private volatile Map<String,Object> lastDetails;
     private long detailEpoch = -1, detailNavigation = -1, detailCompletedAt;
 
-    /** Render thread only. A slow frame never has to catch up with an unfinished census. */
+    /** Bounded client tick work. Only complete scans become visible to the monitor. */
     void sample(long interval) {
         if (detailEpoch != interval || detailNavigation != owner.navigationGeneration) {
             detailEpoch = interval;
@@ -51,8 +52,9 @@ final class PredictionDetailSampler {
             if ((i & 15) == 15 && System.nanoTime() - start >= 350_000L) break;
         }
         if (!scan.keys.hasNext()) {
-            lastDetails = scan.finish();
+            var result = scan.finish();
             detailCompletedAt = System.nanoTime();
+            lastDetails = result;
             scanInProgress = null;
         }
     }

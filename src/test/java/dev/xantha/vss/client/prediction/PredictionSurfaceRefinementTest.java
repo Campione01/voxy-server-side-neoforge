@@ -138,15 +138,13 @@ class PredictionSurfaceRefinementTest {
         };
         try(var manager=new PredictionTileManager(Level.OVERWORLD,sampler,new PredictionMemoryBudget(512L*PredictionMemoryBudget.MIB,
                 0,()->Long.MAX_VALUE,System::nanoTime,1),null,PredictionCpuBudget.fixed(1))) {
-            var method=PredictionGridSampler.class.getDeclaredMethod("sampleGridFast",int.class,int.class,int.class,int.class,
-                    ClientColumnSample[].class,boolean.class,boolean.class,boolean.class,java.util.function.BooleanSupplier.class);
-            method.setAccessible(true);var samples=new ClientColumnSample[16];
-            method.invoke(manager.gridSampler,0,0,16,4,samples,true,false,true,(java.util.function.BooleanSupplier)()->true);
+            var samples=new ClientColumnSample[16];
+            manager.gridSampler.sampleGridFast(0,0,16,4,samples,true,false,true,(java.util.function.BooleanSupplier)()->true);
             assertEquals(16,basicCalls.get());assertEquals(0,hookCalls.get());assertTrue(PredictionSurfaceRefinement.pending(samples));
-            method.invoke(manager.gridSampler,0,0,16,4,samples,true,false,false,(java.util.function.BooleanSupplier)()->true);
+            manager.gridSampler.sampleGridFast(0,0,16,4,samples,true,false,false,(java.util.function.BooleanSupplier)()->true);
             assertTrue(hookCalls.get()>0 && hookCalls.get()<=8);assertTrue(PredictionSurfaceRefinement.pending(samples));
             for(int i=0;i<16 && PredictionSurfaceRefinement.pending(samples);i++)
-                method.invoke(manager.gridSampler,0,0,16,4,samples,true,false,false,(java.util.function.BooleanSupplier)()->true);
+                manager.gridSampler.sampleGridFast(0,0,16,4,samples,true,false,false,(java.util.function.BooleanSupplier)()->true);
             assertEquals(16,hookCalls.get());assertFalse(PredictionSurfaceRefinement.pending(samples));
             for(var sample:samples)assertEquals(80,sample.surfaceY());
         }
