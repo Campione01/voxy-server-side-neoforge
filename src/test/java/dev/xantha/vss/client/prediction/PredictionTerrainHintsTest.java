@@ -133,17 +133,17 @@ class PredictionTerrainHintsTest {
         try (var manager = new PredictionTileManager(net.minecraft.world.level.Level.OVERWORLD, sampler,
                 new PredictionMemoryBudget(512L * PredictionMemoryBudget.MIB, 0, () -> Long.MAX_VALUE, System::nanoTime, 1),
                 null, PredictionCpuBudget.fixed(1))) {
-            var method = PredictionTileManager.class.getDeclaredMethod("sampleGridFast", int.class, int.class, int.class,
+            var method = PredictionGridSampler.class.getDeclaredMethod("sampleGridFast", int.class, int.class, int.class,
                     int.class, ClientColumnSample[].class, boolean.class, boolean.class, boolean.class, boolean.class,
                     java.util.function.BooleanSupplier.class);
             method.setAccessible(true);
             PredictionTerrainHints.accept(TerrainHintS2CPayload.pack(DIM, 20, 20, List.of(point(0))));
             var grid = new ClientColumnSample[16];
-            method.invoke(manager, 320, 320, 16, 4, grid, true, false, false, true, (java.util.function.BooleanSupplier) () -> true);
+            method.invoke(manager.gridSampler, 320, 320, 16, 4, grid, true, false, false, true, (java.util.function.BooleanSupplier) () -> true);
             assertEquals(15, calls.get());
             assertTrue(PredictionTerrainHints.containsHint(grid));
             PredictionTerrainHints.invalidate(PositionUtil.packPosition(20, 20));
-            method.invoke(manager, 320, 320, 16, 4, new ClientColumnSample[16], true, false, false, true,
+            method.invoke(manager.gridSampler, 320, 320, 16, 4, new ClientColumnSample[16], true, false, false, true,
                     (java.util.function.BooleanSupplier) () -> true);
             assertEquals(31, calls.get());
         }

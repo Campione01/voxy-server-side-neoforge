@@ -56,13 +56,14 @@ public final class PredictionTileManager implements AutoCloseable {
      * re-derived only on the next 5-tick replan.
      */
     private static final int MAX_PENDING = 512;
+    final PredictionGridSampler gridSampler = new PredictionGridSampler(this);
     final PredictionDetailSampler detailSampler = new PredictionDetailSampler(this);
     private final ResourceKey<Level> dimension;
-    private volatile ClientTerrainSampler sampler;
+    volatile ClientTerrainSampler sampler;
     private volatile boolean generationReady;
     private final boolean earlyRestore;
     final PredictionBuildMetrics metrics = new PredictionBuildMetrics();
-    private volatile PredictionNearPreload nearPreload = PredictionNearPreload.OFF;
+    volatile PredictionNearPreload nearPreload = PredictionNearPreload.OFF;
 
     synchronized void setNearPreload(int x, int z, int radius) {
         var next = radius > 0 ? new PredictionNearPreload(x, z, radius) : PredictionNearPreload.OFF;
@@ -163,7 +164,7 @@ public final class PredictionTileManager implements AutoCloseable {
     // it stored, and closing revokes the stored tiles.
     private final Map<Long, Boolean> unannouncedCaptures = new java.util.HashMap<>();
     private final Set<Long> captureEdits = new HashSet<>();
-    private final PredictionCapturedTerrain capturedTerrain;
+    final PredictionCapturedTerrain capturedTerrain;
     final Map<PredictionTileKey, PredictionTile> ready = new ConcurrentHashMap<>();
     private final PredictionVoxySource voxySource = new PredictionVoxySource(ready);
     private final PredictionVisualQuality visualQuality = new PredictionVisualQuality();
@@ -3435,11 +3436,11 @@ public final class PredictionTileManager implements AutoCloseable {
     private final Set<Long> formerlyEditedCells = ConcurrentHashMap.newKeySet();
     /** Plants of a chunk reach this far into its neighbours. */
     private static final int PLACEMENT_HALO_BLOCKS = 64;
-    private final VssLodSampleCache sampleCache = new VssLodSampleCache();
-    private final PredictionSampleStore sampleStore;
+    final VssLodSampleCache sampleCache = new VssLodSampleCache();
+    final PredictionSampleStore sampleStore;
     private final PredictionDiskCache diskCache;
     private final Set<PredictionTileKey> storedTiles = tileStates.flag(8);
-    private final AtomicLong meshRevision = new AtomicLong();
+    final AtomicLong meshRevision = new AtomicLong();
     private final AtomicLong meshIds = new AtomicLong();
     final Map<PredictionTileKey, Long> captureEpochs = tileStates.values(3);
     final Set<PredictionTileKey> dirtyTiles = tileStates.flag(9);
@@ -3466,8 +3467,8 @@ public final class PredictionTileManager implements AutoCloseable {
     private final PredictionCaptureRefresh captureRefresh = new PredictionCaptureRefresh();
     private final AtomicBoolean templateFailureLogged = new AtomicBoolean();
     private volatile VssLodLayout layout;
-    private volatile boolean closed;
-    private volatile boolean paused;
+    volatile boolean closed;
+    volatile boolean paused;
     private final Set<Thread> activeBuildThreads = ConcurrentHashMap.newKeySet();
     private int selectionTicks;
     private final PredictionTickRound tickRound = new PredictionTickRound();
@@ -8743,7 +8744,7 @@ public final class PredictionTileManager implements AutoCloseable {
                             }
                             continue;
                         }
-                        ClientColumnSample captured = cachedGridSample(blockX, blockZ, stepBlocks, captureReader);
+                        ClientColumnSample captured = gridSampler.cachedGridSample(blockX, blockZ, stepBlocks, captureReader);
                         if (captured != null && captured.captured()) {
                             if (capturedOverrides == null) capturedOverrides = new ClientColumnSample[samples.length];
                             capturedOverrides[z * gridSize + x] = captured;
@@ -8751,7 +8752,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         boolean staged = sampler.stagedSurface();
                         boolean replaceWithCache = captured != null && (!staged || captured.captured());
                         ClientColumnSample retained = replaceWithCache ? null
-                                : retainedSample(reusable, x, z, stepBlocks, (preview || staged) && !surface, !preview && !surface && !staged);
+                                : PredictionGridSampler.retainedSample(reusable, x, z, stepBlocks, (preview || staged) && !surface, !preview && !surface && !staged);
                         if (captureChanged) retained = sampler.retainAfterCapture(retained);
                         if (captured != null || retained != null) metrics.reusedPointBuilds.increment();
                         int index = z * gridSize + x;
@@ -8804,7 +8805,7 @@ public final class PredictionTileManager implements AutoCloseable {
                             // Full geometry can still use a staged display grid. Never seed this
                             // upgrade with new server hints or let it mark surface rules complete.
                             if (displayGoal && !resumedGrid) visualQuality.basicUpgrade();
-                            batch = sampleGridFast(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples,
+                            batch = gridSampler.sampleGridFast(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples,
                                     (preview || displayGoal) && !surface, !preview && !surface, basicSurface,
                                     !cacheOnly && !displayGoal, provisional);
                         } finally {
@@ -8845,7 +8846,7 @@ public final class PredictionTileManager implements AutoCloseable {
                         ClientColumnSample sample = derivedParent != null ? batch[sampleIndex]
                                 : sampler.stagedSurface() ? batch[sampleIndex] : sampler.interiorTerrain() ? null
                                 : !diskHit && capturedOverrides != null && capturedOverrides[sampleIndex] != null
-                                        ? capturedOverrides[sampleIndex] : cachedGridSample(blockX, blockZ, stepBlocks, captureReader);
+                                        ? capturedOverrides[sampleIndex] : gridSampler.cachedGridSample(blockX, blockZ, stepBlocks, captureReader);
                         if (sample == null && previousTerrain != null && dx >= 1 && dz >= 1) {
                             sample = previousTerrain.samples()[(dz - 1) * (cellAxis + 1) + dx - 1];
                             if (!sample.reusableFor(false) || sampler.interiorTerrain() && sample.volume() == null) sample = null;
@@ -8859,7 +8860,7 @@ public final class PredictionTileManager implements AutoCloseable {
                             if (!cacheOnly)
                                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, false, buildView);
                             metrics.colorFallbackPoints.increment();
-                            sample = sampleAt(blockX, blockZ, key.lod(), stepBlocks);
+                            sample = gridSampler.sampleAt(blockX, blockZ, key.lod(), stepBlocks);
                         }
                         // Partial capture mips can blend a fallback and replace its flags.
                         hintedTerrain |= sample.terrainHint();
@@ -8914,8 +8915,8 @@ public final class PredictionTileManager implements AutoCloseable {
                 if (!surface && retainSurface) mesh.weatherPending = PredictionVoxelCache.weatherStillPending(voxels, resident);
                 requireBuildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView);
                 int meshGridSize = cellAxis + 1;
-                ClientColumnSample[] meshSamples = cropMargin(samples, gridSize, meshGridSize);
-                int[] meshHeights = cropMargin(heights, gridSize, meshGridSize);
+                ClientColumnSample[] meshSamples = PredictionGridSampler.cropMargin(samples, gridSize, meshGridSize);
+                int[] meshHeights = PredictionGridSampler.cropMargin(heights, gridSize, meshGridSize);
                 if (cityBuildings != null) {
                     meshSamples = PredictionCityGeometry.ground(meshSamples, cityBuildings, baseBlockX, baseBlockZ,
                             stepBlocks, meshGridSize, null).samples();
@@ -9214,236 +9215,6 @@ public final class PredictionTileManager implements AutoCloseable {
         return false;
     }
 
-    static ClientColumnSample[] cropMargin(ClientColumnSample[] source,
-                                            int sourceGridSize, int targetGridSize) {
-        int margin = VssLodLayout.SAMPLE_MARGIN;
-        validateCrop(sourceGridSize, targetGridSize, margin);
-        ClientColumnSample[] result = new ClientColumnSample[targetGridSize * targetGridSize];
-        for (int z = 0; z < targetGridSize; z++) {
-            for (int x = 0; x < targetGridSize; x++) {
-                result[z * targetGridSize + x] =
-                        source[(z + margin) * sourceGridSize + x + margin];
-            }
-        }
-        return result;
-    }
-
-    static int[] cropMargin(int[] source, int sourceGridSize, int targetGridSize) {
-        int margin = VssLodLayout.SAMPLE_MARGIN;
-        validateCrop(sourceGridSize, targetGridSize, margin);
-        int[] result = new int[targetGridSize * targetGridSize];
-        for (int z = 0; z < targetGridSize; z++) {
-            System.arraycopy(source, (z + margin) * sourceGridSize + margin,
-                    result, z * targetGridSize, targetGridSize);
-        }
-        return result;
-    }
-
-    private static void validateCrop(int sourceGridSize, int targetGridSize, int margin) {
-        if (sourceGridSize <= 0 || targetGridSize <= 0 || margin < 0
-                || margin + targetGridSize > sourceGridSize) {
-            throw new IllegalArgumentException("invalid the sample crop");
-        }
-    }
-
-    /**
-     * Batched native grid sampling fast path.  The grid origin includes the
-     * one-sample the margin, matching the per-column loop's
-     * {@code (dx - SAMPLE_MARGIN) * step} coordinates.  Returns null when no
-     * native sampler is active so the caller keeps the per-column path.
-     */
-    static ClientColumnSample retainedSample(PredictionTile resident, int x, int z, int step) {
-        return retainedSample(resident,x,z,step,false);
-    }
-
-    static ClientColumnSample retainedSample(PredictionTile resident, int x, int z, int step, boolean preview) {
-        return retainedSample(resident,x,z,step,preview,false);
-    }
-
-    static ClientColumnSample retainedSample(PredictionTile resident, int x, int z, int step, boolean preview, boolean display) {
-        if (resident == null || resident.spacingBlocks() <= 0 || resident.samples() == null) return null;
-        int localX = (x - VssLodLayout.SAMPLE_MARGIN) * step;
-        int localZ = (z - VssLodLayout.SAMPLE_MARGIN) * step;
-        int oldStep = resident.spacingBlocks(), axis = resident.cellAxis() + 1;
-        var progress=resident.data().surfaceRefinement;
-        int fullGrid=axis+1;
-        if(progress!=null && progress.length==fullGrid*fullGrid && localX%oldStep==0 && localZ%oldStep==0
-                && localX>=-oldStep && localZ>=-oldStep && localX/oldStep<axis && localZ/oldStep<axis) {
-            var sample=progress[(localZ/oldStep+1)*fullGrid+localX/oldStep+1];
-            if(sample!=null && (display?sample.reusableForDisplay():sample.reusableFor(preview)))return sample;
-        }
-        if (localX < 0 || localZ < 0 || localX % oldStep != 0 || localZ % oldStep != 0
-                || localX / oldStep >= axis || localZ / oldStep >= axis
-                || resident.samples().length != axis * axis) return null;
-        ClientColumnSample sample = resident.samples()[localZ / oldStep * axis + localX / oldStep];
-        return sample != null && (display ? sample.reusableForDisplay() : sample.reusableFor(preview))
-                ? PredictionSnowCover.terrainSample(sample) : null;
-    }
-
-    // Refinement passes never acquire new approximate server seeds.
-    private ClientColumnSample[] sampleGridFast(int x, int z, int step, int size, ClientColumnSample[] samples,
-            boolean preview, boolean display, boolean basic, java.util.function.BooleanSupplier current) {
-        return sampleGridFast(x, z, step, size, samples, preview, display, basic, false, current);
-    }
-
-    private ClientColumnSample[] sampleGridFast(int baseBlockX, int baseBlockZ,
-                                                int stepBlocks, int gridSize, ClientColumnSample[] samples, boolean preview, boolean display, boolean basicSurface, boolean allowHints,
-                                                java.util.function.BooleanSupplier captureCurrent) {
-        if (!captureCurrent.getAsBoolean()) return samples;
-        boolean floating = sampler.floatingTerrain();
-        boolean staged = sampler.stagedSurface();
-        var provisional = PredictionProvisionalTerrain.of(captureCurrent);
-        int gridX = baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks, gridZ = baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks;
-        if (staged && !basicSurface) {
-            // Sparse basic columns establish the new grid immediately. Full hooks improve it in bounded slices.
-            sampleGridFast(baseBlockX,baseBlockZ,stepBlocks,gridSize,samples,true,false,true,captureCurrent);
-            if (!captureCurrent.getAsBoolean()) return samples;
-            for(int i=0;i<samples.length;i++)if(samples[i]!=null && !samples[i].reusableFor(false))
-                samples[i]=PredictionSurfaceRefinement.basic(samples[i]);
-            if (provisional != null && provisional.stoodIn()) return samples;
-            try {
-                PredictionSurfaceRefinement.completeGridSlice(sampler,baseBlockX,baseBlockZ,stepBlocks,gridSize,samples,captureCurrent);
-            } catch (PredictionWorkDeferred deferred) {
-                if (provisional == null) throw deferred;
-                provisional.settle(deferred, gridX, gridZ, gridSize, samples, captureCurrent);
-            }
-            return samples;
-        }
-        if (basicSurface && !LegacyGridWait.resumingGrid(samples)) {
-            sampler.reuseSurfaceGrid(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, captureCurrent);
-            if (!captureCurrent.getAsBoolean()) return samples;
-        }
-        if ((basicSurface ? sampler.basicInteriorTerrain() : sampler.interiorTerrain()) || floating) {
-            long revision = meshRevision.get();
-            for (int z = 0; z < gridSize; z++) for (int x = 0; x < gridSize; x++) {
-                if (!captureCurrent.getAsBoolean()) return samples;
-                if (closed || paused || revision != meshRevision.get() || Thread.currentThread().isInterrupted())
-                    throw new java.util.concurrent.CancellationException();
-                int i = z * gridSize + x;
-                // End captures keep their real-world authority; generated islands need complete
-                // columns from the first preview, without an earlier surface-only sampling pass.
-                if (floating && samples[i] != null && samples[i].captured()) continue;
-                // A captured height alone cannot replace the entire underground column.
-                if (samples[i] == null || samples[i].volume() == null
-                        || floating && PredictionExteriorColumns.profiled(samples[i]))
-                    samples[i] = (basicSurface ? sampler.sampleBasicInterior(baseBlockX + (x - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
-                            baseBlockZ + (z - VssLodLayout.SAMPLE_MARGIN) * stepBlocks) : sampler.sampleInterior(baseBlockX + (x - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
-                            baseBlockZ + (z - VssLodLayout.SAMPLE_MARGIN) * stepBlocks));
-            }
-            return samples;
-        }
-        boolean hintPreview = preview && allowHints && !display && !sampler.supportsLodGrid()
-                && stepBlocks >= 4 && PredictionTerrainHints.supportedStep(stepBlocks, gridSize - 2 * VssLodLayout.SAMPLE_MARGIN) && Integer.bitCount(stepBlocks) == 1;
-        if (hintPreview) {
-            if (PredictionTerrainHints.demandEnabled()) Gate.GRID.hit();
-            if (!captureCurrent.getAsBoolean()) return samples;
-            if (PredictionTerrainHints.seedGrid(sampler, baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks,
-                    baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks, stepBlocks, gridSize, samples, staged)) {
-                Gate.GRID_BYPASSES.hit();
-                return samples;
-            }
-        }
-        if (sampler.supportsLodGrid()) {
-            long revision = meshRevision.get();
-            if (!captureCurrent.getAsBoolean()) return samples;
-            // LOD providers preserve occupied points. A completed checkpoint needs no dispatch.
-            if (!missingLodSamples(samples, 0, gridSize, gridSize, gridSize)) return samples;
-            java.util.function.BooleanSupplier valid = () -> {
-                if (closed || paused || Thread.currentThread().isInterrupted() || meshRevision.get() != revision)
-                    throw new java.util.concurrent.CancellationException();
-                return captureCurrent.getAsBoolean();
-            };
-            try {
-                // FTF can finish each filtered region across the full tile. Other backends keep small batches.
-                if (provisional != null && provisional.begin(gridX, gridZ, gridSize, samples, valid)
-                        || sampler.sampleLodGridRequest(gridX, gridZ, stepBlocks, gridSize, samples, preview, valid)) return samples;
-            } catch (PredictionWorkDeferred deferred) {
-                if (provisional == null) throw deferred;
-                provisional.settle(deferred, gridX, gridZ, gridSize, samples, valid);
-                return samples;
-            }
-            sampleMissingLodPatches(samples, gridSize, nearPreload.transit() != null, captureCurrent,
-                    (x, z, width, height) -> {
-                        if (closed || paused || Thread.currentThread().isInterrupted() || meshRevision.get() != revision)
-                            throw new java.util.concurrent.CancellationException();
-                        sampler.sampleLodGrid(baseBlockX + (x - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
-                                baseBlockZ + (z - VssLodLayout.SAMPLE_MARGIN) * stepBlocks, stepBlocks,
-                                width, height, samples, z * gridSize + x, gridSize, preview);
-                    });
-            return samples;
-        }
-        if (!(sampler instanceof RustTerrainSampler rust)) {
-            if (display && stepBlocks >= 4 && !strictDisplaySampling()) {
-                return sampleJavaDisplayGrid(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples,
-                        captureCurrent);
-            }
-            if (!preview) return samples;
-            long revision = meshRevision.get();
-            for (int z = 0; z < gridSize; z++) for (int x = 0; x < gridSize; x++) {
-                if (!captureCurrent.getAsBoolean()) return samples;
-                if (closed || paused || revision != meshRevision.get() || Thread.currentThread().isInterrupted()) {
-                    throw new java.util.concurrent.CancellationException();
-                }
-                if (samples[z * gridSize + x] == null) {
-                    samples[z * gridSize + x] = sampler.samplePreview(
-                            baseBlockX + (x - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
-                            baseBlockZ + (z - VssLodLayout.SAMPLE_MARGIN) * stepBlocks, stepBlocks);
-                }
-            }
-            return samples;
-        }
-        // Near staged previews need interpolated density. The raw height search
-        // stops at four-block intervals even when adjacent columns are closer.
-        boolean displayGrid = display || staged && basicSurface && stepBlocks <= 4;
-        long revision = meshRevision.get();
-        int region = displayGrid ? rust.displayRegionSize(gridSize) : gridSize;
-        for (int bz = 0; bz < gridSize; bz += region) for (int bx = 0; bx < gridSize; bx += region) {
-            for (int z = bz; z < Math.min(gridSize, bz + region); z += 8) {
-                for (int x = bx; x < Math.min(gridSize, bx + region); x += 8) {
-                    if (!captureCurrent.getAsBoolean()) return samples;
-                    if (closed || paused || revision != meshRevision.get() || Thread.currentThread().isInterrupted()) {
-                        throw new java.util.concurrent.CancellationException();
-                    }
-                    int width = Math.min(8, gridSize - x), height = Math.min(8, gridSize - z);
-                    int originX = baseBlockX + (x - VssLodLayout.SAMPLE_MARGIN) * stepBlocks;
-                    int originZ = baseBlockZ + (z - VssLodLayout.SAMPLE_MARGIN) * stepBlocks;
-                    if (displayGrid && hintPreview) rust.sampleBasicPreviewGridInPlace(originX, originZ, stepBlocks,
-                            width, height, samples, z * gridSize + x, gridSize);
-                    else if (displayGrid) rust.sampleDisplayGridInPlace(originX, originZ, stepBlocks,
-                            width, height, samples, z * gridSize + x, gridSize);
-                    else rust.sampleGridInPlace(originX, originZ, stepBlocks,
-                            width, height, samples, z * gridSize + x, gridSize, preview);
-                }
-            }
-        }
-        return samples;
-    }
-
-    @FunctionalInterface
-    interface LodPatch {
-        void sample(int x, int z, int width, int height);
-    }
-
-    private static boolean missingLodSamples(ClientColumnSample[] samples, int offset, int stride,
-                                             int width, int height) {
-        for (int row = 0; row < height; row++, offset += stride)
-            for (int i = offset; i < offset + width; i++) if (samples[i] == null) return true;
-        return false;
-    }
-
-    static void sampleMissingLodPatches(ClientColumnSample[] samples, int size, boolean transit,
-                                        java.util.function.BooleanSupplier current, LodPatch patch) {
-        // The fallback provider has no cancellation callback inside a batch. In transit
-        // bound its unchecked work to eight queries, without splitting whole-grid providers.
-        int rows = transit ? 1 : 8;
-        for (int z = 0; z < size; z += rows) for (int x = 0; x < size; x += 8) {
-            int width = Math.min(8, size - x), height = Math.min(rows, size - z);
-            if (!missingLodSamples(samples, z * size + x, size, width, height)) continue;
-            if (!current.getAsBoolean()) return;
-            patch.sample(x, z, width, height);
-        }
-    }
-
     /** Keeps the finished points of a grid that waits for another producer. False when the demand they were made for is gone. */
     private boolean keepWaitingGrid(PredictionTileKey key, PredictionSuspendedSamples.Identity identity,
                                     ClientColumnSample[] grid, int seeds, int pendingSeeds,
@@ -9454,144 +9225,6 @@ public final class PredictionTileManager implements AutoCloseable {
         if (navigation != navigationGeneration || !captureContentCurrent(key, captureEpoch, revision)
                 || dirtyTiles.contains(key) || voxyOwnedTiles.contains(key)) suspendedSamples.discard(key);
         return true;
-    }
-
-    private static boolean strictDisplaySampling() {
-        return Boolean.getBoolean("vss.strictDisplay")
-                || System.getenv("VSS_STRICT_DISPLAY") != null;
-    }
-
-    /**
-     * Java backends do not have the native display envelope.  Apply the same
-     * conservative spatial reduction to their distant exterior grids while
-     * keeping preview, near and interior paths unchanged.
-     */
-    private ClientColumnSample[] sampleJavaDisplayGrid(int baseBlockX, int baseBlockZ,
-                                                        int stepBlocks, int gridSize,
-                                                        ClientColumnSample[] samples,
-                                                        java.util.function.BooleanSupplier captureCurrent) {
-        long revision = meshRevision.get();
-        for (int z = 0; z < gridSize; z += 8) {
-            for (int x = 0; x < gridSize; x += 8) {
-                if (!captureCurrent.getAsBoolean()) return samples;
-                if (closed || paused || revision != meshRevision.get()
-                        || Thread.currentThread().isInterrupted()) {
-                    throw new java.util.concurrent.CancellationException();
-                }
-                int width = Math.min(8, gridSize - x);
-                int height = Math.min(8, gridSize - z);
-                ClientColumnSample[] retained = new ClientColumnSample[width * height];
-                for (int row = 0; row < height; row++) {
-                    System.arraycopy(samples, (z + row) * gridSize + x, retained, row * width, width);
-                }
-                final int patchX = x;
-                final int patchZ = z;
-                ClientColumnSample[] batch = PredictionAdaptiveDisplayGrid.sample(stepBlocks, retained,
-                        index -> {
-                            if (!captureCurrent.getAsBoolean()
-                                    || closed || paused || revision != meshRevision.get()
-                                    || Thread.currentThread().isInterrupted()) {
-                                throw new java.util.concurrent.CancellationException();
-                            }
-                            int localX = index % width;
-                            int localZ = index / width;
-                            ClientColumnSample existing = retained[index];
-                            if (existing != null && !existing.approximate()
-                                    && (existing.flags() & ClientColumnSample.FLAG_DISPLAY) == 0
-                                    && !existing.captured()) return existing;
-                            return sampler.sampleForLod(
-                                    baseBlockX + (patchX + localX - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
-                                    baseBlockZ + (patchZ + localZ - VssLodLayout.SAMPLE_MARGIN) * stepBlocks,
-                                    stepBlocks);
-                        });
-                if (width == 8 && height == 8) {
-                    boolean accepted = java.util.Arrays.stream(batch)
-                            .allMatch(value -> value != null
-                                    && (value.flags() & ClientColumnSample.FLAG_DISPLAY) != 0);
-                    if (accepted) {
-                        metrics.adaptiveDisplayAccepted.increment();
-                        metrics.adaptiveDisplayFilled.add(28);
-                    } else {
-                        metrics.adaptiveDisplayRejected.increment();
-                    }
-                }
-                for (int row = 0; row < height; row++) {
-                    System.arraycopy(batch, row * width, samples, (z + row) * gridSize + x, width);
-                }
-            }
-        }
-        return samples;
-    }
-
-    private ClientColumnSample sampleAt(int blockX, int blockZ, int lod, int stepBlocks) {
-        if (sampler.interiorTerrain()) return sampler.sampleInterior(blockX, blockZ);
-        ClientColumnSample captured = cachedSample(blockX, blockZ);
-        if (captured != null && stepBlocks == 1) return captured;
-        if (stepBlocks > 1) {
-            ClientColumnSample base = captured != null ? captured : sampler.sampleForLod(blockX, blockZ, stepBlocks);
-            return capturedTerrain.sample(blockX, blockZ, stepBlocks, base);
-        }
-        // Keep the LOD hook for custom backends. Both Java paths sample only
-        // the exterior surface; near tiles also reuse the column cache.
-        if (stepBlocks >= 16) {
-            return sampler.sampleForLod(blockX, blockZ, stepBlocks);
-        }
-        // The full the sample grid resolves one column per grid node at
-        // every level, so intermediate spacings keep their own sample instead
-        // of blending four neighbours: a blended representative erases the
-        // per-column steps that give distant terrain its block structure.
-        if (stepBlocks >= 2) {
-            return sampleSingle(blockX, blockZ);
-        }
-        if (VSSClientConfig.CONFIG.predictionSupersample && lod <= 1) {
-            ClientColumnSample a = sampleSingle(blockX - 1, blockZ - 1);
-            ClientColumnSample b = sampleSingle(blockX + 1, blockZ - 1);
-            ClientColumnSample c = sampleSingle(blockX - 1, blockZ + 1);
-            ClientColumnSample d = sampleSingle(blockX + 1, blockZ + 1);
-            int surface = (a.surfaceY() + b.surfaceY() + c.surfaceY() + d.surfaceY()) / 4;
-            int fluidY = (a.fluidY() + b.fluidY() + c.fluidY() + d.fluidY()) / 4;
-            return new ClientColumnSample(surface, fluidY, a.biomeIndex(), a.topBlockIndex(),
-                    a.structureIndex(), a.treeKind(), a.treeDensity(), a.treeHeight(), a.fluid(),
-                    a.flags(), a.groundFeatureKind(), a.underBlockIndex(), a.deepBlockIndex(),
-                    a.surfaceBottom(), a.lowerTop(), a.lowerBottom(), a.spanFloor());
-        }
-        return sampleSingle(blockX, blockZ);
-    }
-
-    private ClientColumnSample cachedGridSample(int blockX, int blockZ, int step, PredictionCapturedTerrain.GridReader reader) {
-        if (step < PredictionCapturedTerrain.MIP_STEP_BLOCKS) {
-            ClientColumnSample real = reader.exact(blockX, blockZ);
-            return real != null ? real : cachedPrediction(blockX, blockZ);
-        }
-        // Coarse grids read area mips later, without probing thousands of unrelated fine chunk records.
-        return sampleStore == null ? null : sampleStore.get(pack(blockX, blockZ));
-    }
-
-    private ClientColumnSample cachedSample(int blockX, int blockZ) {
-        ClientColumnSample real = capturedTerrain.exact(blockX, blockZ);
-        return real != null ? real : cachedPrediction(blockX, blockZ);
-    }
-
-    private ClientColumnSample cachedPrediction(int blockX, int blockZ) {
-        long sampleKey = pack(blockX, blockZ);
-        ClientColumnSample sample = sampleCache.get(sampleKey);
-        if (sample == null && sampleStore != null) {
-            sample = sampleStore.get(sampleKey);
-            if (sample != null) sampleCache.put(sampleKey, sample);
-        }
-        return sample;
-    }
-
-    private ClientColumnSample sampleSingle(int blockX, int blockZ) {
-        long sampleKey = pack(blockX, blockZ);
-        ClientColumnSample sample = sampler.interiorTerrain() ? null : cachedSample(blockX, blockZ);
-        if (sample == null) {
-            sample = sampler.sampleSurface(blockX, blockZ);
-            sampleCache.put(sampleKey, sample);
-            // Prediction grids persist in compressed tile files. The small
-            // legacy sample store now contains authoritative captures only.
-        }
-        return sample;
     }
 
     // A planner request, a CPU tile and even a queued mesh are insufficient to release a cover.
@@ -10086,7 +9719,7 @@ public final class PredictionTileManager implements AutoCloseable {
         }
     }
 
-    private static long pack(int chunkX, int chunkZ) {
+    static long pack(int chunkX, int chunkZ) {
         return (long) chunkX << 32 | (long) chunkZ & 0xFFFFFFFFL;
     }
 

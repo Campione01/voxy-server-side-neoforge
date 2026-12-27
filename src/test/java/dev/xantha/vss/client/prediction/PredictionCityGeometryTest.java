@@ -45,8 +45,8 @@ class PredictionCityGeometryTest {
         assertTrue(result.samples()[0].surfaceOnly());
         var resident = new PredictionTileManager.PredictionTile(null, new int[4], new int[4],
                 result.samples(), null, new PredictionDepthBound(0, 100), 0, 1, 1, 16);
-        assertNull(PredictionTileManager.retainedSample(resident, 1, 1, 8, true, false));
-        assertNull(PredictionTileManager.retainedSample(resident, 1, 1, 8, false, true));
+        assertNull(PredictionGridSampler.retainedSample(resident, 1, 1, 8, true, false));
+        assertNull(PredictionGridSampler.retainedSample(resident, 1, 1, 8, false, true));
         assertFalse(result.samples()[0].reusableFor(false));
         assertTrue(sample.reusableForDisplay(), "raw terrain is still reusable");
     }
