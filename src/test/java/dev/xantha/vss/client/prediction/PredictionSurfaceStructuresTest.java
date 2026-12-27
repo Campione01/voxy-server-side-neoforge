@@ -4,10 +4,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.config.VSSClientConfig;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
@@ -17,6 +23,10 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.biome.FixedBiomeSource;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.LegacyRandomSource;
+import net.minecraft.world.level.levelgen.WorldgenRandom;
+import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement;
+import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadType;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import org.junit.jupiter.api.BeforeAll;
@@ -104,9 +114,11 @@ class PredictionSurfaceStructuresTest {
         {
             var manager = PredictionStructureTemplates.open(templates);
             var structure = access.registryOrThrow(Registries.STRUCTURE).iterator().next();
+            long before = PredictionTileManager.currentCpuNanos();
             var start = structure.generate(access, context.generatorContext(), context.biomeSourceContext(),
                     context.randomStateContext(), manager, 42, new net.minecraft.world.level.ChunkPos(0, 0), 0,
                     net.minecraft.world.level.LevelHeightAccessor.create(-64, 384), biome -> true);
+            long cpu = PredictionTileManager.currentCpuNanos() - before;
             assertTrue(start.isValid());
             assertTrue(start.getPieces().size() > 10, "a village must contain roads/houses beyond its start: " + start.getPieces().size());
             var elements = start.getPieces().stream()
@@ -115,12 +127,12 @@ class PredictionSurfaceStructuresTest {
                     .toList();
             assertTrue(elements.stream().anyMatch(element -> element.contains("/streets/")), "assembled village roads");
             assertTrue(elements.stream().anyMatch(element -> element.contains("/houses/")), "assembled village houses");
-            System.out.println("VILLAGE_RUNTIME pieces=" + start.getPieces().size() + " roads=true houses=true");
+            System.out.println("VILLAGE_RUNTIME pieces=" + start.getPieces().size() + " roads=true houses=true cpuNanos=" + cpu);
         }
     }
 
-    @Test void syncedVanillaHouseIsPlacedAsBlocksAndMissingTemplateProducesNothing() throws Exception {
-        JsonObject root = JsonParser.parseString("""
+    private static JsonObject houseRegistry() {
+        return JsonParser.parseString("""
                 {"noises":{},"density_functions":{},
                  "biomes":{"vss:plain":{"has_precipitation":false,"temperature":0.7,"downfall":0.0,
                     "effects":{"fog_color":0,"water_color":0,"water_fog_color":0,"sky_color":0},
@@ -139,6 +151,85 @@ class PredictionSurfaceStructuresTest {
                  "structure_sets":{"vss:houses":{"structures":[{"structure":"vss:house","weight":1}],
                     "placement":{"type":"minecraft:random_spread","spacing":32,"separation":8,"salt":10387312}}}}
                 """).getAsJsonObject();
+    }
+
+    @Test void lastOf72LocalVillageMembersWinsInOneStart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var root = houseRegistry();
+        var pos = new RandomSpreadStructurePlacement(32, 8, RandomSpreadType.LINEAR, 10387312)
+                .getPotentialStructureChunk(42, 0, 0);
+        // Use the vanilla equal-weight draw to assign the only matching biome to the last entry.
+        var random = new WorldgenRandom(new LegacyRandomSource(0));
+        random.setLargeFeatureSeed(42, pos.x, pos.z);
+        var order = new java.util.ArrayList<Integer>();
+        for (int i = 0; i < 72; i++) order.add(i);
+        while (order.size() > 1) order.remove(random.nextInt(order.size()));
+        int winner = order.getFirst();
+        var biomes = root.getAsJsonObject("biomes");
+        biomes.add("vss:other", biomes.get("vss:plain").deepCopy());
+        var pools = root.getAsJsonObject("template_pools");
+        var pool = pools.remove("vss:house").getAsJsonObject();
+        var entries = root.getAsJsonObject("structures");
+        var house = entries.remove("vss:house").getAsJsonObject();
+        var members = root.getAsJsonObject("structure_sets").getAsJsonObject("vss:houses").getAsJsonArray("structures");
+        var member = members.remove(0).getAsJsonObject();
+        var resources = new java.util.HashMap<ResourceLocation, byte[]>();
+        try (var in = getClass().getResourceAsStream("/data/minecraft/structure/village/plains/houses/plains_small_house_1.nbt")) {
+            byte[] bytes = in.readAllBytes();
+            for (int i = 0; i < 72; i++) {
+                String name = "vss:house_" + i;
+                resources.put(ResourceLocation.parse(name), bytes);
+                var next = pool.deepCopy();
+                next.getAsJsonArray("elements").get(0).getAsJsonObject().getAsJsonObject("element").addProperty("location", name);
+                pools.add(name, next);
+                var structure = house.deepCopy();
+                structure.addProperty("start_pool", name);
+                if (i != winner) structure.getAsJsonArray("biomes").set(0, new JsonPrimitive("vss:other"));
+                entries.add(name, structure);
+                var selection = member.deepCopy();
+                selection.addProperty("structure", name);
+                members.add(selection);
+            }
+        }
+        var manifest = PredictionTemplateRepositoryTest.manifest(resources);
+        var access = ClientWorldgenRegistries.decode(root, RegistryAccess.EMPTY).access();
+        var current = PredictionTemplateRepository.class.getDeclaredField("current");
+        current.setAccessible(true);
+        var previous = current.get(null);
+        var reads = new AtomicInteger();
+        var prefix = new AtomicLong();
+        try (var io = Executors.newSingleThreadExecutor()) {
+            var repository = new PredictionTemplateRepository(manifest, directory, (id, digest) -> resources.get(id),
+                    request -> fail("Unexpected download"), task -> {
+                        if (reads.incrementAndGet() == 72) prefix.set(PredictionTileManager.currentCpuNanos());
+                        io.execute(task);
+                    }, System::nanoTime);
+            current.set(null, repository);
+            PredictionStructureTemplates.clearShared();
+            var context = sampler(access, manifest);
+            var structures = new PredictionSurfaceStructures(context);
+            var run = new FutureTask<>(() -> {
+                long start = PredictionTileManager.currentCpuNanos();
+                var found = structures.touchingSurface(pos.x, pos.z, pos.x, pos.z, () -> {});
+                long elapsed = PredictionTileManager.currentCpuNanos() - start;
+                assertEquals(1, found.size(), structures.diagnostics());
+                assertEquals("vss:house_" + winner, access.registryOrThrow(Registries.STRUCTURE)
+                        .getKey(found.getFirst().getStructure()).toString());
+                System.out.println("VILLAGE_LOCAL rejected71CpuNanos=" + (prefix.get() - start) + " all72CpuNanos=" + elapsed);
+                return true;
+            });
+            PredictionCoreAffinity.newWorker(run, "village-test").start();
+            assertTrue(run.get(30, TimeUnit.SECONDS));
+            assertEquals(72, reads.get());
+            var starts = (PredictionSharedCache<?, ?>) PredictionPlanningTestSupport.get(structures, "starts");
+            assertEquals(1L, starts.statistics().get("loads"));
+        } finally {
+            PredictionTemplateRepository.reset();
+            current.set(null, previous);
+        }
+    }
+
+    @Test void syncedVanillaHouseIsPlacedAsBlocksAndMissingTemplateProducesNothing() throws Exception {
+        JsonObject root = houseRegistry();
         JsonObject templates = new JsonObject();
         String id = "minecraft:village/plains/houses/plains_small_house_1";
         try (var input = getClass().getResourceAsStream("/data/minecraft/structure/village/plains/houses/plains_small_house_1.nbt")) {
