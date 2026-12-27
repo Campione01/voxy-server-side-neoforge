@@ -152,6 +152,9 @@ final class RustTerrainSampler extends ClientTerrainSampler implements Predictio
             javaSurface = PredictionExecutionPlan.resolve(generator, registries).javaSurface();
             javaBiomes=generator.has("vss_java_biomes");
             if (generator.has("vss_surface_stage")) {
+                legacyRtf = generator.has("vss_freeterraforged_variant")
+                        && generator.get("vss_freeterraforged_variant").getAsString()
+                            .equals(dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.LEGACY.namespace);
                 surfaceStage = new PredictionSurfaceStage(context, this::fillNativeChunk);
                 if (!generator.has("vss_freeterraforged") && !generator.has("vss_freeterraforged_runtime"))
                     surfaceStage.enableColumns(this::rawInteriorColumn, this::wetHeight);
@@ -963,10 +966,16 @@ final class RustTerrainSampler extends ClientTerrainSampler implements Predictio
         if (surfaceStage != null) surfaceStage.reuseGrid(baseX, baseZ, step, grid, samples, current);
     }
     private final PredictionExteriorBatch exterior = new PredictionExteriorBatch();
+    private boolean legacyRtf;
+
+    @Override public boolean canSampleExterior() {
+        return surfaceStage != null && !legacyRtf && exterior.enabled()
+                && net.minecraft.world.level.Level.OVERWORLD.location().equals(profile().dimension());
+    }
 
     @Override public boolean fillExterior(int x, int z, int chunks, ClientColumnSample[] samples,
             int offset, int stride, java.util.function.BooleanSupplier current) {
-        return exterior.fill(this, surfaceStage, () -> true, x, z, chunks, samples, offset, stride, current);
+        return exterior.fill(this, surfaceStage, this::canSampleExterior, x, z, chunks, samples, offset, stride, current);
     }
 
     ExteriorRegion exteriorRegion(int x, int z, int chunks, java.util.function.BooleanSupplier current) {
