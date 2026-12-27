@@ -107,10 +107,10 @@ public final class PredictionTileManager implements AutoCloseable {
     private int surfaceSettings;
     private int surfaceContextSettings;
     private final Object surfaceContextLock = new Object();
-    private final java.util.concurrent.atomic.AtomicInteger activeSurfaceBuilds = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicInteger activeFarCompletions = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicInteger activeFarPreviews = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicInteger activeDetailBuilds = new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger activeSurfaceBuilds = new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger activeFarCompletions = new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger activeFarPreviews = new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger activeDetailBuilds = new java.util.concurrent.atomic.AtomicInteger();
     private volatile boolean previewWorkPending;
     private volatile PredictionLoadingProgress loadingProgress = PredictionLoadingProgress.INITIALIZING;
     private volatile PredictionLoadingProgress loadingDisplayProgress = PredictionLoadingProgress.INITIALIZING;
@@ -735,7 +735,7 @@ public final class PredictionTileManager implements AutoCloseable {
         return parent!=null && !parent.scopeOnly() && !dirtyTiles.contains(parent.key());
     }
 
-    private int firstPreviewRing(PredictionTileKey key) {
+    int firstPreviewRing(PredictionTileKey key) {
         var tile = ready.get(key);
         if (tile == null || tile.scopeOnly() || workView == null || scheduledOccluded.contains(key)
                 || PredictionWorkOrder.scoped(key, layout, buildFocus) || occludedWork(key)) return 0;
@@ -774,7 +774,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
     // Only the seam turn can lend a pending near tile the preview path. Keep
     // that decision local to the admitted key, including worker revalidation.
-    private volatile PredictionTileKey seamPreviewKey;
+    volatile PredictionTileKey seamPreviewKey;
 
     private boolean bareSeam(PredictionTileKey key, PredictionTile tile) {
         if (tile == null || key.lod() > 1 || !sampler.stagedSurface() || !layout.trees()
@@ -798,8 +798,8 @@ public final class PredictionTileManager implements AutoCloseable {
             new java.util.LinkedHashMap<>();
     private final Map<PredictionTileKey,PreviewTurn> runningPreviews = new java.util.HashMap<>();
     private long parkedPreviewBytes;
-    private volatile long previewGeneration;
-    private final AtomicInteger activeWidePreviews = new AtomicInteger();
+    volatile long previewGeneration;
+    final AtomicInteger activeWidePreviews = new AtomicInteger();
 
     private PredictionFarDecorations.PreviewState takePreview(PredictionTileKey key,
             PredictionFarDecorations owner, PredictionFarDecorations.PreviewVersion version) {
@@ -894,7 +894,7 @@ public final class PredictionTileManager implements AutoCloseable {
         volatile boolean cancelled;
         String discardReason;
 
-        PreviewTurn(PredictionTile base,PredictionFarDecorations owner,BuildSlots slots,
+        PreviewTurn(PredictionTile base,PredictionFarDecorations owner,PredictionBuildLifecycle.Slots slots,
                     long epoch,int settings,long revision,java.util.function.BooleanSupplier current) {
             this.base=base;
             this.owner=owner;
@@ -939,7 +939,7 @@ public final class PredictionTileManager implements AutoCloseable {
         // If this returns null, ownership of the workspace has been converted
         // to a parked-state charge and the normal worker finally releases CPU.
         PredictionVoxySource.Tile finish(PredictionFarDecorations.PreviewSegment result,
-                                         BuildSlots slots,PredictionMemoryBudget.Reservation workspace) {
+                                         PredictionBuildLifecycle.Slots slots,PredictionMemoryBudget.Reservation workspace) {
             if (watch!=null) watch.segment(result);
             boolean parked=false;
             try {
@@ -1142,13 +1142,13 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     /** Whether the next terrain job of this resident samples its final grid. From level 3 up that can take minutes. */
-    private boolean fullGrid(PredictionTileKey key) {
+    boolean fullGrid(PredictionTileKey key) {
         if (!unifiedVoxy || key.lod()<3) return false;
         var tile=ready.get(key);
         return tile!=null && terrainCellAxis(key,tile,targetCellAxis(key))==layout.cellAxis(key.lod());
     }
 
-    private final AtomicInteger activeFullGrids = new AtomicInteger();
+    final AtomicInteger activeFullGrids = new AtomicInteger();
 
     private int freeFullGridSeats() {
         return PredictionWorkOrder.fullGridLimit(cpuBudget.predictionSeats())-activeFullGrids.get();
@@ -2611,7 +2611,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final java.util.LinkedHashSet<PredictionTileKey> horizonRepairs = new java.util.LinkedHashSet<>();
     private final java.util.LinkedHashSet<PredictionTileKey> coarseRepairs = new java.util.LinkedHashSet<>();
     private boolean coarseRepairTurn = true;
-    private volatile PredictionTileKey repairing;
+    volatile PredictionTileKey repairing;
     private long nextRepairTurn;
 
     private boolean coarseHorizon(PredictionTile tile) {
@@ -2693,7 +2693,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private long nextSmallTurn;
     private boolean smallTurn, beyondNear, preferMiddle = true;
     private final int[] smallCursor = new int[4];
-    private final AtomicInteger activeSmallPreviews = new AtomicInteger();
+    final AtomicInteger activeSmallPreviews = new AtomicInteger();
 
     // Spend at most one ordinary turn per burst. A stale head never requires
     // a full queue walk. Global CPU refusal keeps its place for the next wake.
@@ -2780,7 +2780,7 @@ public final class PredictionTileManager implements AutoCloseable {
 
     // A first layer can borrow a surplus surface slot. Park it between
     // segments under its own key, never taking the primary pair's state.
-    private final AtomicInteger activeSecond = new AtomicInteger();
+    final AtomicInteger activeSecond = new AtomicInteger();
     private final java.util.LinkedHashSet<PredictionTileKey> secondOwners = new java.util.LinkedHashSet<>();
     private PredictionTileKey secondRequest;
     private long nextSecondTurn;
@@ -3392,9 +3392,9 @@ public final class PredictionTileManager implements AutoCloseable {
     private final PredictionQueueTimings backgroundQueueTimings = new PredictionQueueTimings();
     private volatile long viewStartedNanos, lastViewReadyNanos;
     private volatile boolean viewCompletionRecorded;
-    private final Set<PredictionTileKey> backgroundPending = tileStates.flag(1);
-    private final Set<PredictionTileKey> surfacePending = tileStates.flag(2);
-    private final Set<PredictionTileKey> refinementPending = tileStates.flag(3);
+    final Set<PredictionTileKey> backgroundPending = tileStates.flag(1);
+    final Set<PredictionTileKey> surfacePending = tileStates.flag(2);
+    final Set<PredictionTileKey> refinementPending = tileStates.flag(3);
     private RenderSnapshot renderSnapshot;
     private PredictionTileTable<PredictionTile> publishedTiles;
     private PredictionTileTable<Long> publishedEpochs;
@@ -3402,7 +3402,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private final PredictionScopeFamilies.Index scopeFamilies = new PredictionScopeFamilies.Index();
     private volatile int surfaceRadius = 768;
     final Set<PredictionTileKey> pending = tileStates.flag(4);
-    private final Set<PredictionTileKey> cachePending = tileStates.flag(5);
+    final Set<PredictionTileKey> cachePending = tileStates.flag(5);
     private final java.util.ArrayDeque<PredictionTileKey> cacheCandidates = new java.util.ArrayDeque<>();
     private final ArrayDeque<PredictionTileKey> horizonCandidates = new ArrayDeque<>();
     private final ArrayDeque<PredictionTileKey> farCovers = new ArrayDeque<>();
@@ -3422,7 +3422,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private volatile String startupCacheState = "waiting";
     /** Keep several independent disk decodes in flight without opening an unbounded IO lane. */
     private static final int CACHE_RESTORE_IN_FLIGHT = 8;
-    private final Set<PredictionTileKey> scopePending = tileStates.flag(6);
+    final Set<PredictionTileKey> scopePending = tileStates.flag(6);
     private final java.util.ArrayDeque<BuildRequest> scopeCandidates = new java.util.ArrayDeque<>();
     /**
      * Tiles whose build exhausted the memory budget, with the failure time.
@@ -3458,7 +3458,7 @@ public final class PredictionTileManager implements AutoCloseable {
     private PredictionIdleRefinement idleRefinement = new PredictionIdleRefinement();
     private volatile Map<PredictionTileKey, Integer> ordinaryTargets = Map.of();
     private volatile Map<PredictionTileKey, Integer> idleTargets = Map.of();
-    private final Set<PredictionTileKey> idlePending = tileStates.flag(7);
+    final Set<PredictionTileKey> idlePending = tileStates.flag(7);
     private final Map<PredictionTileKey, Long> idleResidents = new ConcurrentHashMap<>();
     private volatile boolean idleAllowed;
     private volatile String idleState = "ordinary-work";
@@ -7378,33 +7378,7 @@ public final class PredictionTileManager implements AutoCloseable {
         return failed == null || System.nanoTime() - failed > FAILED_RETRY_NANOS;
     }
 
-    /** Held from admission through completion, including queue cancellation/reprioritization. */
-    private final class BuildSlots implements AutoCloseable {
-        final boolean surface;
-        final boolean farCompletion;
-        final boolean farPreview;
-        final int previewRing;
-        boolean wide, companion, second, fullGrid;
-        final long viewGeneration = previewGeneration;
-        final AtomicBoolean held = new AtomicBoolean(true);
-        BuildSlots(boolean surface, boolean farCompletion, boolean farPreview, int previewRing) {
-            this.previewRing = previewRing;
-            this.surface = surface;
-            this.farCompletion = farCompletion;
-            this.farPreview = farPreview;
-        }
-        @Override public void close() {
-            if (!held.compareAndSet(true, false)) return;
-            if (surface) activeSurfaceBuilds.decrementAndGet();
-            if (farCompletion) activeFarCompletions.decrementAndGet();
-            if (fullGrid) activeFullGrids.decrementAndGet();
-            if (wide && !second) activeWidePreviews.decrementAndGet();
-            if (second) activeSecond.decrementAndGet();
-            else if (companion) activeSmallPreviews.decrementAndGet();
-            else if (farPreview) activeFarPreviews.decrementAndGet();
-            activeDetailBuilds.decrementAndGet();
-        }
-    }
+    final PredictionBuildLifecycle builds = new PredictionBuildLifecycle(this);
 
     private boolean reserveForNearby(PredictionTileKey key, boolean surface) {
         if (beyondNear) return false;
@@ -7417,7 +7391,7 @@ public final class PredictionTileManager implements AutoCloseable {
         return nearbyDetailWaiting();
     }
 
-    private BuildSlots tryReserveBuildSlots(PredictionTileKey key,boolean surface,boolean farCompletion) {
+    private PredictionBuildLifecycle.Slots tryReserveBuildSlots(PredictionTileKey key,boolean surface,boolean farCompletion) {
         if (!surface && fullGridCapped(key)) { admissionReasons[ADMIT_NO_DETAIL_SLOT].increment(); return null; }
         boolean nearWaiting = reserveForNearby(key, surface);
         if (!unifiedVoxy || nearWaiting) {
@@ -7475,20 +7449,7 @@ public final class PredictionTileManager implements AutoCloseable {
                 && activeFarCompletions.get() >= Math.max(1,surfaceLimit-1)) {
             admissionReasons[ADMIT_NO_SURFACE_SLOT].increment();return null;
         }
-        activeDetailBuilds.incrementAndGet();
-        if (surface) activeSurfaceBuilds.incrementAndGet();
-        if (farCompletion) activeFarCompletions.incrementAndGet();
-        if (second) activeSecond.incrementAndGet();
-        else if (companion) activeSmallPreviews.incrementAndGet();
-        else if (farPreview) activeFarPreviews.incrementAndGet();
-        var slots = new BuildSlots(surface, farCompletion, farPreview, farPreview ? firstPreviewRing(key) : 0);
-        slots.companion = companion;
-        slots.wide = wide;
-        slots.second = second;
-        slots.fullGrid = !surface && fullGrid(key);
-        if (slots.fullGrid) activeFullGrids.incrementAndGet();
-        if (wide && !second) activeWidePreviews.incrementAndGet();
-        return slots;
+        return builds.reserve(key, surface, farCompletion, farPreview, companion, wide, second);
     }
 
     private void refreshMediumCoverage(List<PredictionTileKey> leaves) {
@@ -8427,7 +8388,7 @@ public final class PredictionTileManager implements AutoCloseable {
         boolean needsDetail = !cacheOnly && (surface || endInteriorDetail || current != null && (voxyDetail(key)
                 || Math.max(current.cellAxis(), Math.min(targetCellAxis(key), current.cellAxis() * 2))
                     > PredictionWorkOrder.PREVIEW_CELL_AXIS));
-        BuildSlots buildSlots = needsDetail ? tryReserveBuildSlots(key,surface,surface && farCompletion(key)) : null;
+        PredictionBuildLifecycle.Slots buildSlots = needsDetail ? tryReserveBuildSlots(key,surface,surface && farCompletion(key)) : null;
         if (needsDetail && buildSlots == null) {
             boolean turn=surface && horizonKey(key) && activeFarPreviews.get()==0
                     && (generationEnqueues<nextCanopyTurn || secondOwners.contains(key) || !parkedPreviews.isEmpty());
@@ -9275,14 +9236,7 @@ public final class PredictionTileManager implements AutoCloseable {
                     if (buildSlots != null) buildSlots.close();
                     if (reservation != null) { reservation.finishBuild(buildOutcome); reservation.close(); }
                     if (cpuLease != null) cpuLease.close();
-                    backgroundPending.remove(key);
-                    surfacePending.remove(key);
-                    if (key.equals(seamPreviewKey)) seamPreviewKey = null;
-                    if (key.equals(repairing)) repairing = null;
-                    idlePending.remove(key);
-                    refinementPending.remove(key);
-                    cachePending.remove(key);
-                    scopePending.remove(key);
+                    builds.finish(key);
                     if (yieldedGrid != null) {
                         releaseGrid(yieldedGrid);
                         if (!closed && !paused) dispatch.signal();
@@ -9330,13 +9284,7 @@ public final class PredictionTileManager implements AutoCloseable {
         } catch (RejectedExecutionException rejected) {
             if (cpuReservation != null) cpuReservation.close();
             if (buildSlots != null) buildSlots.close();
-            idlePending.remove(key);
-            backgroundPending.remove(key);
-            surfacePending.remove(key);
-            refinementPending.remove(key);
-            cachePending.remove(key);
-            scopePending.remove(key);
-            pending.remove(key);
+            builds.rejected(key);
             dev.xantha.vss.common.VSSLogger.debug("VSS prediction executor rejected tile " + key);
             return Admission.DEFERRED;
         }
@@ -10263,7 +10211,7 @@ public final class PredictionTileManager implements AutoCloseable {
         private final boolean surface;
         private final Runnable delegate;
         private final PredictionCpuBudget.Reservation cpuReservation;
-        private final BuildSlots buildSlots;
+        private final PredictionBuildLifecycle.Slots buildSlots;
         private final PredictionTileManager owner;
 
         PredictionTask(PredictionTileKey key, int priority, double distanceSquared, Runnable delegate) {
@@ -10280,12 +10228,12 @@ public final class PredictionTileManager implements AutoCloseable {
         }
 
         PredictionTask(PredictionTileKey key, int priority, double distanceSquared, boolean surface,
-                       Runnable delegate, PredictionCpuBudget.Reservation cpuReservation, BuildSlots buildSlots) {
+                       Runnable delegate, PredictionCpuBudget.Reservation cpuReservation, PredictionBuildLifecycle.Slots buildSlots) {
             this(key, priority, distanceSquared, surface, delegate, cpuReservation, buildSlots, null);
         }
 
         private PredictionTask(PredictionTileKey key, int priority, double distanceSquared, boolean surface,
-                       Runnable delegate, PredictionCpuBudget.Reservation cpuReservation, BuildSlots buildSlots,
+                       Runnable delegate, PredictionCpuBudget.Reservation cpuReservation, PredictionBuildLifecycle.Slots buildSlots,
                        PredictionTileManager owner) {
             this.key = key;
             this.priority = priority;

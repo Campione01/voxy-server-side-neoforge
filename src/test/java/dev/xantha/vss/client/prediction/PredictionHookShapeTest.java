@@ -31,11 +31,11 @@ class PredictionHookShapeTest {
             PACKAGE+"LegacyGridWait$Ticket.ready");
     // The add-on selects the worker by this descriptor, so the order of its captured values counts too.
     private static final String WORKER = "("+KEY+"ZJZJZL"+PACKAGE+"VssLodLayout;L"+PACKAGE+"PredictionCpuBudget$Reservation;L"
-            +MANAGER+"$BuildSlots;IZZJ)V";
+            +PACKAGE+"PredictionBuildLifecycle$Slots;IZZJ)V";
     private static final Set<String> WORKER_GATES = Set.of(
             MANAGER+".captureRefreshDeferrals", MANAGER+".viewDeferredAdmissions", MANAGER+".idleTargets",
             MANAGER+".reclaimAdmissionTarget", MANAGER+".captureEarlyExits", MANAGER+".effectivelyDesired",
-            MANAGER+".holdOuter", MANAGER+"$BuildSlots.farPreview", PACKAGE+"PredictionDiskCache.forgetTerrain");
+            MANAGER+".holdOuter", PACKAGE+"PredictionBuildLifecycle$Slots.farPreview", PACKAGE+"PredictionDiskCache.forgetTerrain");
     private static final Set<String> WORKER_COUNTERS = Set.of("ADMIT_NOT_DESIRED","ADMIT_RELEASED","ADMIT_MEDIUM",
             "ADMIT_TERRAIN_NEEDED","ADMIT_SURFACE_READY","ADMIT_NO_PREVIOUS","ADMIT_CPU_BUDGET","ADMIT_NO_RESERVATION");
 
