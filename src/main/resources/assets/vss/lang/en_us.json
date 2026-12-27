@@ -109,6 +109,8 @@
   "vss.voxy_options.singleplayer_generation_radius.tooltip": "How far around you missing real chunks are generated in singleplayer. Default: 2048. Farther terrain stays predicted, and chunks already generated are still shown. In multiplayer the server owner sets this.",
   "vss.voxy_options.generation_player_concurrency": "Generate at once per server player",
   "vss.voxy_options.generation_player_concurrency.tooltip": "Missing real chunks a dedicated server may generate at once per player. Default: 4. Singleplayer uses its own limit. Higher values increase server load.",
+  "vss.voxy_options.multiplayer_generation_radius": "Generation range per server player",
+  "vss.voxy_options.multiplayer_generation_radius.tooltip": "How far around each player missing real chunks are generated for LAN guests and on a dedicated server. Default: 16. Set by the host or server owner.",
   "vss.voxy_options.generation_global_concurrency": "Generate at once globally",
   "vss.voxy_options.generation_global_concurrency.tooltip": "How many missing LOD chunks the whole server may generate at the same time. With C2ME installed, this can usually be raised; other background settings are assigned automatically from hardware performance.",
   "vss.voxy_options.auto": "Auto",

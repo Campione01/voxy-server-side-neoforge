@@ -16,7 +16,7 @@ class SingleplayerGenerationConfigTest {
         config.validate();
         assertEquals(16, config.singleplayerGenerationRadiusChunks);
         assertEquals(2048, config.multiplayerGenerationRadiusChunks);
-        assertEquals(0, config.advertisedGenerationRadius(true));
+        assertEquals(config.effectiveColumnSyncDistanceChunks(), config.advertisedGenerationRadius(true));
     }
 
     @Test void generationDefaultsOnWithoutOverwritingSavedChoices() throws Exception {

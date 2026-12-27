@@ -269,9 +269,9 @@ public class VSSServerConfig extends JsonConfig {
     }
 
     public int advertisedGenerationRadius(boolean multiplayer) {
-        int radius = generationRadiusChunks(multiplayer);
-        if (multiplayer && radius == VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS) return radius;
-        return radius < effectiveColumnSyncDistanceChunks() ? radius : 0;
+        // Multiplayer terrain cooperation needs the anchor even at full sync distance.
+        return multiplayer ? Math.min(multiplayerGenerationRadiusChunks, effectiveColumnSyncDistanceChunks())
+                : generationRadiusChunks(false);
     }
 
     public int generationRadiusChunks(net.minecraft.server.MinecraftServer server, net.minecraft.server.level.ServerPlayer player) {

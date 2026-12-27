@@ -11,6 +11,7 @@ import dev.xantha.vss.common.processing.LodByteCompression;
 import dev.xantha.vss.config.VSSServerConfig;
 import dev.xantha.vss.networking.VSSNetworking;
 import dev.xantha.vss.networking.payloads.HandshakeC2SPayload;
+import dev.xantha.vss.networking.payloads.LodAnchorS2CPayload;
 import dev.xantha.vss.networking.payloads.SessionConfigS2CPayload;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload;
 import java.util.ArrayList;
@@ -128,6 +129,18 @@ public final class PlayerSessionManager {
             logIncompatibleClient(logPrefix + " " + player.getGameProfile().getName(), clientProtocolVersion, clientCapabilities);
         }
         return createSessionConfig(player, enabled);
+    }
+
+    public void sendLodAnchor(MinecraftServer server, ServerPlayer player) {
+        if (VSSServerConfig.CONFIG.advertisedGenerationRadius(VSSServerConfig.usesMultiplayerRadius(server, player)) == 0) return;
+        PlayerRequestState state = playerRegistry.get(player.getUUID());
+        if (state == null || !player.connection.hasChannel(LodAnchorS2CPayload.TYPE)) return;
+        var dimension = player.serverLevel().dimension();
+        int x = player.getBlockX() >> 4, z = player.getBlockZ() >> 4;
+        if (state.updateAnchor(dimension, x, z, server.getTickCount())) {
+            VSSNetworking.sendToPlayer(player, new LodAnchorS2CPayload(
+                    dimension.location(), x, z, LodAnchorS2CPayload.UPDATE));
+        }
     }
 
     private void sendSessionConfig(ServerPlayer player) {

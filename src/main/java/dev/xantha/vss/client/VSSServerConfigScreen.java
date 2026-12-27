@@ -5,6 +5,7 @@ import dev.xantha.vss.config.VSSServerConfig;
 import dev.xantha.vss.networking.server.VSSServerNetworking;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntConsumer;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
@@ -21,6 +22,7 @@ final class VSSServerConfigScreen extends Screen {
     private final Screen parent;
     private final VSSServerConfig config;
     private final List<ConfigNumberField> fields = new ArrayList<>();
+    private boolean enabled, generationEnabled, farPlayersEnabled;
     private Button enabledButton;
     private Button generationButton;
     private Button farPlayersButton;
@@ -39,6 +41,9 @@ final class VSSServerConfigScreen extends Screen {
         super(Component.translatable("vss.config.server.title"));
         this.parent = parent;
         this.config = config;
+        enabled = config.enabled;
+        generationEnabled = config.enableChunkGeneration;
+        farPlayersEnabled = config.farPlayerSyncEnabled;
     }
 
     @Override
@@ -62,21 +67,21 @@ final class VSSServerConfigScreen extends Screen {
 
         enabledBaseY = y;
         enabledButton = addRenderableWidget(Button.builder(enabledLabel(), button -> {
-            config.enabled = !config.enabled;
+            enabled = !enabled;
             button.setMessage(enabledLabel());
         }).bounds(inputX, y - 4, inputWidth, 20).build());
         y += rowHeight;
 
         generationBaseY = y;
         generationButton = addRenderableWidget(Button.builder(generationLabel(), button -> {
-            config.enableChunkGeneration = !config.enableChunkGeneration;
+            generationEnabled = !generationEnabled;
             button.setMessage(generationLabel());
         }).bounds(inputX, y - 4, inputWidth, 20).build());
         y += rowHeight;
 
         farPlayersBaseY = y;
         farPlayersButton = addRenderableWidget(Button.builder(farPlayersLabel(), button -> {
-            config.farPlayerSyncEnabled = !config.farPlayerSyncEnabled;
+            farPlayersEnabled = !farPlayersEnabled;
             button.setMessage(farPlayersLabel());
         }).bounds(inputX, y - 4, inputWidth, 20).build());
         y += rowHeight;
@@ -161,7 +166,7 @@ final class VSSServerConfigScreen extends Screen {
         }
     }
 
-    private void addField(String labelKey, int initialValue, int min, int max, IntSetter setter, int left, int inputX, int inputWidth, int y) {
+    private void addField(String labelKey, int initialValue, int min, int max, IntConsumer setter, int left, int inputX, int inputWidth, int y) {
         EditBox editBox = new EditBox(font, inputX, y - 4, inputWidth, 20, Component.translatable(labelKey));
         editBox.setFilter(value -> {
             if (!value.matches("\\d{0,9}")) {
@@ -186,13 +191,15 @@ final class VSSServerConfigScreen extends Screen {
             status = Component.translatable("vss.config.server.remote_locked").withStyle(ChatFormatting.YELLOW);
             return false;
         }
-        for (ConfigNumberField field : fields) {
-            if (!field.apply()) {
-                status = Component.translatable("vss.config.server.invalid", field.label, field.min, field.max)
-                        .withStyle(ChatFormatting.RED);
-                return false;
-            }
+        ConfigNumberField invalid = ConfigNumberField.applyAll(fields);
+        if (invalid != null) {
+            status = Component.translatable("vss.config.server.invalid", invalid.label, invalid.min, invalid.max)
+                    .withStyle(ChatFormatting.RED);
+            return false;
         }
+        config.enabled = enabled;
+        config.enableChunkGeneration = generationEnabled;
+        config.farPlayerSyncEnabled = farPlayersEnabled;
         config.normalizeAndSave();
         if (minecraft != null && minecraft.getSingleplayerServer() != null) {
             VSSServerNetworking.bumpAndRefreshSessionConfigs(minecraft.getSingleplayerServer());
@@ -215,15 +222,15 @@ final class VSSServerConfigScreen extends Screen {
     }
 
     private Component enabledLabel() {
-        return Component.translatable(config.enabled ? "vss.config.server.enabled.on" : "vss.config.server.enabled.off");
+        return Component.translatable(enabled ? "vss.config.server.enabled.on" : "vss.config.server.enabled.off");
     }
 
     private Component generationLabel() {
-        return Component.translatable(config.enableChunkGeneration ? "vss.config.server.generation.on" : "vss.config.server.generation.off");
+        return Component.translatable(generationEnabled ? "vss.config.server.generation.on" : "vss.config.server.generation.off");
     }
 
     private Component farPlayersLabel() {
-        return Component.translatable(config.farPlayerSyncEnabled ? "vss.config.server.far_players.on" : "vss.config.server.far_players.off");
+        return Component.translatable(farPlayersEnabled ? "vss.config.server.far_players.on" : "vss.config.server.far_players.off");
     }
 
     @Override
@@ -317,23 +324,20 @@ final class VSSServerConfigScreen extends Screen {
         return y + 20 > listTop && y < listBottom;
     }
 
-    private record ConfigNumberField(Component label, EditBox editBox, int min, int max, IntSetter setter, int labelX, int y) {
-        boolean apply() {
-            try {
-                int value = Integer.parseInt(editBox.getValue());
-                if (value < min || value > max) {
-                    return false;
+    record ConfigNumberField(Component label, EditBox editBox, int min, int max, IntConsumer setter, int labelX, int y) {
+        static ConfigNumberField applyAll(List<ConfigNumberField> fields) {
+            int[] values = new int[fields.size()];
+            for (int i = 0; i < values.length; i++) {
+                var field = fields.get(i);
+                try {
+                    values[i] = Integer.parseInt(field.editBox.getValue());
+                } catch (NumberFormatException e) {
+                    return field;
                 }
-                setter.set(value);
-                return true;
-            } catch (NumberFormatException e) {
-                return false;
+                if (values[i] < field.min || values[i] > field.max) return field;
             }
+            for (int i = 0; i < values.length; i++) fields.get(i).setter.accept(values[i]);
+            return null;
         }
-    }
-
-    @FunctionalInterface
-    private interface IntSetter {
-        void set(int value);
     }
 }

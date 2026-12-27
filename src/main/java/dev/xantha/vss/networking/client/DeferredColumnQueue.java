@@ -297,7 +297,7 @@ final class DeferredColumnQueue implements Iterable<Long> {
     // Wake only queued columns whose permission changed. Keep their priority and age.
     void reconsiderBoundary(int oldX, int oldZ, int x, int z, int radius, long entering) {
         if (reconsider || active.isEmpty()) return;
-        if (2 * entering >= active.size()) {
+        if (2 * entering >= active.size() || LodRequestManager.disjointWindows(oldX, oldZ, x, z, radius)) {
             for (int i = 0; i < active.size(); i++) {
                 Entry entry = active.get(i);
                 if (entry.need != Need.FRESH && PositionUtil.isOutOfRange(entry.packed, oldX, oldZ, radius)

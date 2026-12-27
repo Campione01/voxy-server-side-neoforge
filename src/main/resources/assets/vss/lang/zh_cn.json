@@ -109,6 +109,8 @@
   "vss.voxy_options.singleplayer_generation_radius.tooltip": "单人游戏在你周围多大范围内自动生成真实区块，默认 2048。范围外显示预测地形，已生成过的区块照常显示。多人游戏由服主设置，不受这里影响。",
   "vss.voxy_options.generation_player_concurrency": "每玩家同时生成",
   "vss.voxy_options.generation_player_concurrency.tooltip": "独立服务器每名玩家最多同时生成的缺失真实区块数，默认 4。单人游戏使用单独的额度；提高会增加服务器负载。",
+  "vss.voxy_options.multiplayer_generation_radius": "每玩家生成范围",
+  "vss.voxy_options.multiplayer_generation_radius.tooltip": "开放局域网时其他玩家、以及独立服务器每名玩家的自动生成范围，默认 16。由房主或服主设置。",
   "vss.voxy_options.generation_global_concurrency": "全服同时生成",
   "vss.voxy_options.generation_global_concurrency.tooltip": "全服最多同时生成多少个缺失的远景区块。装了 C2ME 时可以适当调高；其余后台参数由电脑性能自动分配。",
   "vss.voxy_options.auto": "自动",

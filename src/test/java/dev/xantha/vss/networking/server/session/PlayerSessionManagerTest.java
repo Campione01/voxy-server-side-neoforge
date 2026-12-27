@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.xantha.vss.common.VSSConstants;
+import dev.xantha.vss.networking.VSSNetworking;
+import dev.xantha.vss.networking.payloads.LodAnchorS2CPayload;
 import org.junit.jupiter.api.Test;
 
 class PlayerSessionManagerTest {
@@ -31,6 +33,39 @@ class PlayerSessionManagerTest {
         } finally {
             config.singleplayerGenerationRadiusChunks = saved;
             config.lodDistanceChunks = distance;
+        }
+    }
+
+    @Test void dedicatedFullRangeStillAdvertisesNearGenerationAndSendsAnAnchor() {
+        var config = dev.xantha.vss.config.VSSServerConfig.CONFIG;
+        int range = config.multiplayerGenerationRadiusChunks, sync = config.lodDistanceChunks;
+        var registry = new dev.xantha.vss.networking.server.state.PlayerRequestRegistry();
+        var manager = new PlayerSessionManager(registry, null, () -> {},
+                new dev.xantha.vss.networking.server.runtime.ServerLifecycleGuard());
+        var server = org.mockito.Mockito.mock(net.minecraft.server.MinecraftServer.class);
+        var level = org.mockito.Mockito.mock(net.minecraft.server.level.ServerLevel.class);
+        var player = org.mockito.Mockito.mock(net.minecraft.server.level.ServerPlayer.class);
+        var id = java.util.UUID.randomUUID();
+        org.mockito.Mockito.when(server.isDedicatedServer()).thenReturn(true);
+        org.mockito.Mockito.when(player.getUUID()).thenReturn(id);
+        org.mockito.Mockito.when(player.serverLevel()).thenReturn(level);
+        org.mockito.Mockito.when(level.getServer()).thenReturn(server);
+        org.mockito.Mockito.when(level.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        player.connection = org.mockito.Mockito.mock(net.minecraft.server.network.ServerGamePacketListenerImpl.class);
+        org.mockito.Mockito.when(player.connection.hasChannel(LodAnchorS2CPayload.TYPE)).thenReturn(true);
+        registry.put(id, new dev.xantha.vss.networking.server.state.PlayerRequestState());
+        try (var network = org.mockito.Mockito.mockStatic(VSSNetworking.class)) {
+            config.multiplayerGenerationRadiusChunks = config.lodDistanceChunks = 128;
+            var payload = manager.createSessionConfig(player, true);
+            assertEquals(128, payload.lodDistanceChunks());
+            assertTrue((payload.serverCapabilities() & VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY) != 0);
+            assertEquals(128, VSSConstants.generationRadiusChunks(payload.serverCapabilities()));
+            manager.sendLodAnchor(server, player);
+            network.verify(() -> VSSNetworking.sendToPlayer(player, new LodAnchorS2CPayload(
+                    net.minecraft.world.level.Level.OVERWORLD.location(), 0, 0, LodAnchorS2CPayload.UPDATE)));
+        } finally {
+            config.multiplayerGenerationRadiusChunks = range;
+            config.lodDistanceChunks = sync;
         }
     }
 

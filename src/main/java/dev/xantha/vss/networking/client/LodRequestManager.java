@@ -428,6 +428,10 @@ public final class LodRequestManager {
                 && Math.abs((long) PositionUtil.unpackZ(packed) - anchor.cz()) <= generationRadius();
     }
 
+    static boolean disjointWindows(int oldX, int oldZ, int x, int z, int radius) {
+        return Math.abs((long) x - oldX) > 2L * radius || Math.abs((long) z - oldZ) > 2L * radius;
+    }
+
     private static long enteringCount(int oldX, int oldZ, int x, int z, int radius) {
         long side = 2L * radius + 1;
         return side * side - Math.max(0, side - Math.abs((long) x - oldX))
@@ -447,7 +451,7 @@ public final class LodRequestManager {
                 if ((oldX == Integer.MIN_VALUE || PositionUtil.isOutOfRange(packed, oldX, oldZ, radius))
                         && !PositionUtil.isOutOfRange(packed, x, z, radius)) resumeMiss(packed, local, now);
             }
-        } else if (Math.abs((long) x - oldX) > 2 * radius || Math.abs((long) z - oldZ) > 2 * radius) {
+        } else if (disjointWindows(oldX, oldZ, x, z, radius)) {
             for (int dx = -radius; dx <= radius; dx++)
                 for (int dz = -radius; dz <= radius; dz++)
                     resumeMiss(PositionUtil.packPosition(x + dx, z + dz), local, now);

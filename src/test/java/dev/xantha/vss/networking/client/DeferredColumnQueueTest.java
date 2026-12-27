@@ -18,6 +18,31 @@ import org.junit.jupiter.api.Test;
 class DeferredColumnQueueTest {
 
     @Test
+    void disjointJumpRechecksOnlyQueuedColumns() throws Exception {
+        var queue = new DeferredColumnQueue(2200);
+        var index = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Object>() {
+            int lookups;
+            @Override public Object get(long key) {
+                lookups++;
+                return super.get(key);
+            }
+        };
+        var columns = DeferredColumnQueue.class.getDeclaredField("columns");
+        columns.setAccessible(true);
+        columns.set(queue, index);
+        queue.recenter(0, 0);
+        long leaving = position(1, 0), entering = position(10000, 0);
+        queue.park(leaving, false, Need.GENERATION, 0L);
+        queue.park(entering, false, Need.READ, 0L);
+        // More entries than both squares combined would normally select the strip walk.
+        for (int x = 0; x < 2198; x++) queue.park(position(x, 50), false, Need.SYNC, 0L);
+        index.lookups = 0;
+        queue.reconsiderBoundary(0, 0, 10000, 0, 16, 33L * 33);
+        assertTrue(index.lookups <= queue.size(), "lookups: " + index.lookups);
+        assertIterableEquals(List.of(leaving, entering), queue.pass(1L).next(10, 0));
+    }
+
+    @Test
     void duplicateNormalDefersKeepSingleQueuedEntry() {
         DeferredColumnQueue queue = new DeferredColumnQueue(10);
 
