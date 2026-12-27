@@ -52,25 +52,25 @@ class PredictionMaterialWorkspaceTest {
         var build=PredictionMaterialReplayTest.buildMethod();
         try(var source=new PredictionVoxySource()) {
             var mapper=PredictionVoxyPreparationTest.MAPPER;
-            var expected=new long[32768];build.invoke(source,pos,mapper,List.of(tile),expected,false);
+            var expected=new long[32768];build.invoke(source,pos,mapper,List.of(tile),expected,false,null,null);
             var entered=new AtomicBoolean();
             VoxyPredictionBridge.Mapper nested=(state,biome)->{
                 if(entered.compareAndSet(false,true)) {
                     try {
-                        var inner=new long[32768];build.invoke(source,pos,mapper,List.of(tile),inner,false);
+                        var inner=new long[32768];build.invoke(source,pos,mapper,List.of(tile),inner,false,null,null);
                         assertArrayEquals(expected,inner);
                     } catch(ReflectiveOperationException failure) {throw new AssertionError(failure);}
                 }
                 return mapper.map(state,biome);
             };
-            var actual=new long[32768];build.invoke(source,pos,nested,List.of(tile),actual,false);
+            var actual=new long[32768];build.invoke(source,pos,nested,List.of(tile),actual,false,null,null);
             assertTrue(entered.get());assertArrayEquals(expected,actual);
-            assertThrows(InvocationTargetException.class,()->build.invoke(source,pos,(VoxyPredictionBridge.Mapper)(s,b)->{throw new IllegalStateException("fixture");},List.of(tile),actual,false));
-            build.invoke(source,pos,mapper,List.of(tile),actual,false);assertArrayEquals(expected,actual);
+            assertThrows(InvocationTargetException.class,()->build.invoke(source,pos,(VoxyPredictionBridge.Mapper)(s,b)->{throw new IllegalStateException("fixture");},List.of(tile),actual,false,null,null));
+            build.invoke(source,pos,mapper,List.of(tile),actual,false,null,null);assertArrayEquals(expected,actual);
             var pool=Executors.newFixedThreadPool(4);
             try {
                 var work=new ArrayList<Callable<long[]>>();
-                for(int i=0;i<16;i++)work.add(()->{var data=new long[32768];build.invoke(source,pos,mapper,List.of(tile),data,false);return data;});
+                for(int i=0;i<16;i++)work.add(()->{var data=new long[32768];build.invoke(source,pos,mapper,List.of(tile),data,false,null,null);return data;});
                 for(var result:pool.invokeAll(work))assertArrayEquals(expected,result.get());
             } finally {pool.shutdownNow();}
         }

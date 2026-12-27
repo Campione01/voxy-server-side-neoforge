@@ -46,16 +46,26 @@ class PredictionCacheDecodeTest {
             assertEquals(List.of("cache","generation"),stages);
         } finally {owned.forEach(PredictionResources::releaseSampler);}
     }
-    @Test void reTerraForgedWorldWithRealisticRiversShowsNeitherOldRecordsNorTerrainWithoutThem() throws Exception {
+    @Test void reTerraForgedRealisticRiversAllowMatchingCacheAndGeneration() throws Exception {
         var generator=new JsonObject();generator.addProperty("vss_freeterraforged_variant","reterraforged");
         var owned=new ArrayList<ClientTerrainSampler>();
         try(var session=session(generator)) {
-            // The registry codec of the preset is ReTerraForged's own; only its JSON decides here.
+            // Exercise the decoder's admission and cache identity. RTF itself owns the live river overlay.
             var registries=ClientWorldgenProfileDecoder.Session.class.getDeclaredField("registryRoot");registries.setAccessible(true);
-            ((JsonObject)registries.get(session)).add("custom_registries",com.google.gson.JsonParser.parseString(
+            var snapshot=(JsonObject)registries.get(session);
+            snapshot.add("registry_tags",new JsonObject());
+            snapshot.add("custom_registries",com.google.gson.JsonParser.parseString(
                     "{\"reterraforged:worldgen/preset\":{\"reterraforged:preset\":{\"rivers\":{\"hydrologyMode\":\"REALISTIC\"}}}}"));
+            var registryDigest=dev.xantha.vss.common.worldgen.WorldgenJson.sha256(snapshot);
             session.decode(Level.OVERWORLD,()->true,(key,full)->owned.add(full),(key,cached)->owned.add(cached));
-            assertEquals(List.of(),owned);
+            assertFalse(session.unsupported(Level.OVERWORLD));
+            assertEquals(2,owned.size());
+            var cached=assertInstanceOf(PredictionCacheSampler.class,owned.get(0));
+            var full=owned.get(1);
+            assertNotNull(full.decorationContext().generatorContext());
+            assertTrue(cached.matches(full));
+            assertTrue(full.predictionCacheNamespace().contains(PredictionBackendSelection.RTF_FEATURES));
+            assertTrue(full.predictionCacheNamespace().contains(":"+registryDigest));
         } finally {owned.forEach(PredictionResources::releaseSampler);}
     }
     @Test void cancellationAfterCachePublicationDoesNotPublishOrAllocateAFullBackend() throws Exception {

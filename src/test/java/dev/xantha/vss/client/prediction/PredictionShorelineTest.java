@@ -52,14 +52,17 @@ class PredictionShorelineTest {
         }
     }
 
-    // The saved shoreline has a water column, an overriding support at 62, then a plant at 63.
-    // Both orders must preserve the support; a later discard in paintProjection is too late.
+    // The first column is open water under a retained dirt placement. The next has
+    // actual dry ground at 62. Both write orders must keep the supporting block.
     private static PredictionVoxySource.Tile shore(int level, boolean foliage, boolean reversed) {
         int step = 1 << level;
         var key = new PredictionTileManager.PredictionTileKey(Level.OVERWORLD, 0, 0, level);
         var columns = new PredictionVoxySource.Column[1024];
         Arrays.fill(columns, new PredictionVoxySource.Column(List.of(
                 new PredictionVoxySource.Run(58, 63, Blocks.WATER.defaultBlockState())), "minecraft:plains"));
+        columns[1] = new PredictionVoxySource.Column(List.of(
+                new PredictionVoxySource.Run(58, 62, Blocks.WATER.defaultBlockState()),
+                new PredictionVoxySource.Run(62, 63, Blocks.DIRT.defaultBlockState())), "minecraft:plains");
         var boxes = new ArrayList<PredictionVoxySource.Box>();
         for (int i = 0; i < 600; i++) {
             int x = (i & 31) * step, z = (i >> 5) * step;
@@ -85,8 +88,11 @@ class PredictionShorelineTest {
                 long[] expected = reference.section(pos, SKY);
                 long[] actual = direct.section(pos, SKY::map);
                 assertEquals(1, (actual[y << 10] >>> 27) & 7);
-                if (level == 0) assertEquals(2, (actual[31 << 10] >>> 27) & 7);
-                else assertArrayEquals(expected, actual);
+                assertEquals(1, (actual[(y << 10) | 1] >>> 27) & 7);
+                if (level == 0) {
+                    assertEquals(0, (actual[31 << 10] >>> 27) & 7, "Retained dirt cannot plant a fern on open water");
+                    assertEquals(2, (actual[(31 << 10) | 1] >>> 27) & 7, "The fern on dry ground must remain");
+                } else assertArrayEquals(expected, actual);
                 assertArrayEquals(actual, reversed.section(pos, SKY));
                 assertArrayEquals(actual, cached.section(pos, SKY));
                 if (level >= 2) assertEquals(1L, cached.diagnostics().get("projectionBuilds"));

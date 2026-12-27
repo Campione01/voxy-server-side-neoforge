@@ -2897,11 +2897,12 @@ public final class PredictionTileManager implements AutoCloseable {
             Admission near = Admission.DEFERRED;
             if (coverage && nearGenerationAdmissions == 0)
                 near = serviceNearTerrainGoals(cx, cz, until);
-            if (coverage && nearGenerationAdmissions == 1) {
+            // A pending first-ring gap keeps the nearby seat even after the long-grid hold expires.
+            if (coverage && nearGenerationAdmissions == 1 && firstRingGaps().isEmpty()) {
                 near = serviceNearbyRendererWork(expansionWork, true, cx, cz, until, true);
                 if (generationEnqueues != generationBefore) expansionAdmissions++;
             }
-            if (coverage && stagedSurface && nearGenerationAdmissions == 2) {
+            if (coverage && stagedSurface && nearGenerationAdmissions == 2 && firstRingGaps().isEmpty()) {
                 near = serviceNearbyRendererWork(materialWork, false, cx, cz, until, true);
                 if (generationEnqueues != generationBefore) materialAdmissions++;
             }
@@ -6610,18 +6611,20 @@ public final class PredictionTileManager implements AutoCloseable {
                 storedTiles.remove(key);
                 markDirty(key,arrival ? "capture-arrival" : worldEdit ? "capture-placement" : "capture-grid");
             }
+            boolean coarseRepair = needsCoarseRepair(key, resident);
             if (groundOnly && finished(key, resident)) captureRefresh.arrived(key, now);
             else {
                 boolean batch = unifiedVoxy && !worldEdit && resident != null
                         && !PredictionWorkOrder.scoped(key, layout, buildFocus);
                 boolean interruptedGrid = batch && key.lod() >= 3 && pending.contains(key)
                         && !surfacePending.contains(key) && !cachePending.contains(key);
-                captureRefresh.changed(key, now, interruptedGrid, batch);
+                // A visible gap needs its coarse ground before it can receive its first plants.
+                captureRefresh.changed(key, now, interruptedGrid, batch && !coarseRepair);
             }
             if (merge) { coalescedCaptureChanges++; continue; }
             if (resident != null && horizonKey(key) && resident.spacingBlocks() <= 16)
                 horizonRepairs.add(key);
-            else if (needsCoarseRepair(key, resident)) coarseRepairs.add(key);
+            else if (coarseRepair) coarseRepairs.add(key);
             if (worldEdit) {
                 if (invalidatedSurfaces.add(key)) localSurfaceEdits.add(key);
                 surfaceReady.remove(key);
@@ -7234,7 +7237,9 @@ public final class PredictionTileManager implements AutoCloseable {
         int wideLevel = wideGridLevel(sampler != null && sampler.stagedSurface());
         boolean wideGrid = unifiedVoxy && !surface && key.lod() >= wideLevel && ready.containsKey(key)
                 && !dirtyTiles.contains(key) && !PredictionWorkOrder.scoped(key, layout, buildFocus);
-        if (wideGrid) {
+        // Full grids already leave two seats through fullGridCapped, including parked grid claims.
+        // Count them against other wide work without imposing a second limit on their own queue.
+        if (wideGrid && !fullGrid(key)) {
             int active = builds.wideGrids();
             int limit = wideGridLimit(executor.getCorePoolSize(), headroom.limit(), coverageEstablished(), 0);
             // A long-running fine grid can outlive the recent-admission window.

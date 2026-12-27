@@ -19,6 +19,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.data.worldgen.features.TreeFeatures;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeGenerationSettings;
@@ -92,14 +93,22 @@ class PredictionCornerPlantingTest {
     }
 
     /** Where trees stand in the first 16 x 16 chunks. */
-    private static Set<String> planted(PredictionFarDecoration catalog, int step, boolean preview, LongPredicate captured) {
+    private static List<PredictionFarDecoration.Anchor> anchors(PredictionFarDecoration catalog, int step, boolean preview, LongPredicate captured) {
         var session = catalog.session();
         try (var scope = session.enter(() -> true, captured, ground(step))) {
             if (preview) session.usePreviewGround();
             return session.generate(0, 0, 256, step, step > 1).anchors().stream()
                     .filter(site -> site.x() >= 0 && site.z() >= 0 && site.x() < 256 && site.z() < 256)
-                    .map(site -> site.x() + "," + site.z()).collect(Collectors.toCollection(TreeSet::new));
+                    .toList();
         }
+    }
+
+    private static Set<String> positions(List<PredictionFarDecoration.Anchor> trees) {
+        return trees.stream().map(site -> site.x() + "," + site.z()).collect(Collectors.toCollection(TreeSet::new));
+    }
+
+    private static Set<String> planted(PredictionFarDecoration catalog, int step, boolean preview, LongPredicate captured) {
+        return positions(anchors(catalog, step, preview, captured));
     }
 
     private static Set<String> corners(LongPredicate captured) {
@@ -127,14 +136,35 @@ class PredictionCornerPlantingTest {
 
     @Test void otherTreesStayScattered() {
         var catalog = catalog(oak(InSquarePlacement.spread(), onGround));
-        var scattered = planted(catalog, 1, false, chunk -> false);
+        var first = anchors(catalog, 1, false, chunk -> false);
+        var scattered = positions(first);
         assertTrue(scattered.size() > 150, "about one in each chunk: " + scattered.size());
         assertTrue(scattered.stream().filter(corners(chunk -> false)::contains).count() < 16);
 
+        // The second feature sees the first oak's motion-blocking crown in its own chunk.
+        var blocked = new TreeSet<String>();
+        for (var tree : first) {
+            int x = tree.x() & ~15, z = tree.z() & ~15;
+            int rotation = (int) PredictionFarDecoration.mix(tree.id() ^ 41) & 3;
+            var top = catalog.rotated(tree.model(), rotation).stream()
+                    .filter(span -> tree.x() + span.x() == x && tree.z() + span.z() == z && span.state().blocksMotion())
+                    .max(java.util.Comparator.comparingInt(PredictionFarDecoration.Span::top));
+            if (top.isPresent() && (top.get().state().is(BlockTags.LEAVES) || top.get().state().is(BlockTags.LOGS)))
+                blocked.add(x + "," + z);
+        }
+        blocked.removeAll(scattered);
+        assertFalse(blocked.isEmpty(), "the first oak must overhang at least one otherwise empty corner");
         var both = catalog(oak(InSquarePlacement.spread(), onGround), oak(onGround));
+        var trees = anchors(both, 1, false, chunk -> false);
+        var actual = positions(trees);
+        assertEquals(trees.size(), actual.size(), "a second trunk cannot share the first one's position");
+        var missing = corners(chunk -> false);
+        missing.removeAll(actual);
+        assertEquals(blocked, missing, "only corners occupied by earlier crowns reject another oak");
         var expected = new TreeSet<>(scattered);
         expected.addAll(corners(chunk -> false));
-        assertEquals(expected, planted(both, 1, false, chunk -> false), "a corner tree does not move the others");
+        expected.removeAll(blocked);
+        assertEquals(expected, actual, "a corner tree does not move the others");
     }
 
     /** The square can also belong to the tree that a selector picks. */

@@ -233,18 +233,31 @@ class PredictionDimensionLifecycleTest {
         var appender=new org.apache.logging.log4j.core.appender.AbstractAppender("profile-errors",null,null,true,
                 org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
             @Override public void append(org.apache.logging.log4j.core.LogEvent event) {
-                if(event.getLevel()==org.apache.logging.log4j.Level.ERROR)records.add(event.toImmutable());
+                if(event.getLevel()==org.apache.logging.log4j.Level.ERROR || event.getThrown()==missing
+                        || event.getMessage().getFormattedMessage().startsWith("VSS prediction failed:"))
+                    records.add(event.toImmutable());
             }
         };
         var logger=(org.apache.logging.log4j.core.Logger)org.apache.logging.log4j.LogManager.getLogger("VSS");
+        var oldLevel=logger.getLevel();
         appender.start();logger.addAppender(appender);
+        logger.setLevel(org.apache.logging.log4j.Level.WARN);
         try(var game=mockStatic(Minecraft.class)) {
             game.when(Minecraft::getInstance).thenReturn(minecraft);
             ClientPredictionState.accept(new WorldgenProfileS2CPayload(WorldgenProfileS2CPayload.FORMAT_VERSION,42,1,0,2,
                     new byte[]{'{','}'},List.of(PROFILE)));
             drainDecoder();
-        } finally {logger.removeAppender(appender);appender.stop();}
-        assertEquals(1,records.size(),"The player has no other sign that prediction stopped");
+        } finally {logger.removeAppender(appender);logger.setLevel(oldLevel);appender.stop();}
+        var failures=(PredictionFailureState)get("failures");
+        var detail=failures.get(Level.OVERWORLD);
+        assertNotNull(detail);
+        assertSame(detail,failures.get(Level.NETHER),"The registry snapshot belongs to all dimensions");
+        assertEquals("registries",detail.backend());
+        assertEquals("NoClassDefFoundError: example/mod/OptionalCodecType",detail.reason());
+        assertEquals(1,records.size(),"The failed registry preparation must be reported exactly once");
+        assertEquals(org.apache.logging.log4j.Level.WARN,records.element().getLevel());
+        assertEquals("VSS prediction failed: dimension=minecraft:overworld, backend=registries, "
+                + "stage=registry-prepare, reason="+detail.reason(),records.element().getMessage().getFormattedMessage());
         assertSame(missing,records.element().getThrown());
         assertNull(get("preparedProfile"));assertTrue(clientTasks.isEmpty());
     }

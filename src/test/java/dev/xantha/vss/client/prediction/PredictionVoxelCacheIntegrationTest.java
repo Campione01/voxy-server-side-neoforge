@@ -57,13 +57,22 @@ class PredictionVoxelCacheIntegrationTest {
         try(var cache=new PredictionDiskCache(directory,77);var manager=new PredictionTileManager(PROFILE.levelKey(),sampler,budget,cache,
                 new PredictionCpuBudget(()->1, System::nanoTime))) {
             setup(manager,key,32);
-            // No real-chunk generation session: stored templates must still be reusable.
+            // The full sampler knows the placement policy. Early display precedes the session.
+            if (templates && !early) manager.setNearPreload(0, 0, 16);
             cache.probeTerrain(List.of(PredictionDiskCache.Key.terrain(-1,-1,1)));cache.flush();
             enqueue(manager,key,true);await(manager);
             var restored=manager.readyTiles().iterator().next();
             assertEquals(64,restored.cellAxis());assertEquals(0,calls.get());
             assertEquals(original.data().voxyTile.features(),restored.data().voxyTile.features());
             assertTrue(restored.data().voxyTile.surfaceComplete());
+            if (early) {
+                assertTrue(restored.data().completedTemplates);
+                assertFalse(((Set<?>)field("surfaceReady").get(manager)).contains(key));
+                assertTrue(manager.enableGeneration(sampler(calls, true), null));
+                manager.setNearPreload(0, 0, 16);
+                assertSame(restored, manager.readyTiles().iterator().next());
+                assertEquals(0, calls.get());
+            }
             assertTrue(((Set<?>)field("surfaceReady").get(manager)).contains(key));
             var count=manager.metrics.voxelRestores;assertEquals(1,((java.util.concurrent.atomic.LongAdder)count).sum());
             assertEquals(templates ? 1 : 0,((java.util.concurrent.atomic.LongAdder)manager.metrics.templateRestores).sum());

@@ -26,7 +26,7 @@ class ClientColumnSampleFlagsTest {
         }
         for (var field : ClientColumnSample.class.getDeclaredFields()) {
             if (!field.getName().startsWith("FLAG_")) continue;
-            int bit = field.getInt(null);
+            int bit = mask(ClientColumnSample.class, field.getName());
             assertEquals(1, Integer.bitCount(bit), field.getName());
             assertEquals(0, used & bit, field.getName());
             used |= bit;

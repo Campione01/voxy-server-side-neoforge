@@ -110,7 +110,7 @@ class PredictionHorizonRestoreTest {
                 assertNull(restored.cacheIdentity());
             }
             var bytes = record(preview(false),disk,true);
-            java.nio.ByteBuffer.wrap(bytes).putInt(4,3 | (2 << 27));
+            java.nio.ByteBuffer.wrap(bytes).putInt(4,3 | (3 << 27));
             assertEquals(0,PredictionVoxelCache.stage(decode(bytes,3,new byte[32],disk).voxels()));
             assertThrows(IOException.class,()->decode(bytes,4,new byte[32],disk));
             var other = new byte[32]; other[0]=1;
