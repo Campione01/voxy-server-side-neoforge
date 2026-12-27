@@ -534,7 +534,7 @@ final class PredictionSnowCover {
             if (run.top() == y && run.state().hasProperty(BlockStateProperties.SNOWY))
                 result.set(i, new Run(run.bottom(), y, run.state().setValue(BlockStateProperties.SNOWY, false)));
         }
-        return new Column(List.copyOf(result), column.biome(), restoreOnClip ? column : null);
+        return new Column(List.copyOf(result), column.biome(), restoreOnClip ? column : null, column.cityGround());
     }
 
     private static Column cover(Column column, int y, boolean verified) {
@@ -557,6 +557,6 @@ final class PredictionSnowCover {
             result.add(new Run(y - 1, y, state.setValue(BlockStateProperties.SNOWY, true)));
         }
         result.add(new Run(y, y + 1, Blocks.SNOW.defaultBlockState()));
-        return new Column(List.copyOf(result), column.biome());
+        return new Column(List.copyOf(result), column.biome(), column.cityGround());
     }
 }

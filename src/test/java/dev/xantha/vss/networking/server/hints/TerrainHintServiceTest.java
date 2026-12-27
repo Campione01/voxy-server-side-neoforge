@@ -89,7 +89,24 @@ class TerrainHintServiceTest {
         assertEquals(2, sampler.estimates.sum());
         assertEquals(0, sampler.generated.sum());
         assertEquals(0, sampler.reused.sum());
+        var epoch = new TerrainRegionNoise(heights, 42, random, gen);
+        var outer = new TerrainBatchSampler();
+        var first = outer.predict(queue, grid, Long.MIN_VALUE, gen, random, heights, epoch);
+        assertNotNull(first.payload());
+        var hit = outer.predict(new TerrainDemandQueue(0, 0), grid, Long.MIN_VALUE, gen, random, heights, epoch);
+        assertSame(first.payload(), hit.payload());
+        assertEquals(0, hit.retired(false));
+        assertEquals(Long.MIN_VALUE, hit.retired(true));
+        assertEquals(1, outer.estimates.sum());
+        assertEquals(1, epoch.pageHits.sum());
+        assertNull(epoch.page(grid, 1L << 31)); // Same hash, different mask.
+        assertNull(epoch.page(new TerrainDemandQueue.Grid(-32000, 512, 8), Long.MIN_VALUE));
+        var fresh = new TerrainRegionNoise(heights, 42, random, gen);
+        assertNotSame(first.payload(), outer.predict(queue, grid, Long.MIN_VALUE, gen, random, heights, fresh).payload());
+        assertEquals(2, outer.estimates.sum());
         queue.cancelled = true;
+        assertNull(outer.predict(queue, grid, Long.MIN_VALUE, gen, random, heights, epoch).payload());
+        assertEquals(1, epoch.pageHits.sum());
         assertNull(sampler.predict(queue, grid, -1, gen, random, heights).payload());
         assertEquals(2, sampler.estimates.sum());
     }
@@ -123,6 +140,12 @@ class TerrainHintServiceTest {
             for (long bits = remaining; bits != 0; bits &= bits - 1)
                 targets.add(new TerrainBatchSampler.Target(Long.numberOfTrailingZeros(bits), index.get(key)));
             var result = sampler.sample(index, queue, grid, targets, null, null, gen, random, heights);
+            // A time slice can end after caching the first sample, before the page is ready.
+            if (result.payload() == null) {
+                assertEquals(0, result.processed());
+                assertEquals(0, sampler.failures.sum());
+                continue;
+            }
             for (var sample : result.payload().unpack()) {
                 assertNull(sample.block());
                 assertEquals(gen.getBaseHeight(grid.blockX(sample.slot()), grid.blockZ(sample.slot()),

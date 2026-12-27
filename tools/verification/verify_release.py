@@ -126,9 +126,9 @@ def verify_far_decoration_phases(prefix, manager, decorations, scatter):
             raise ValueError("Missing far decoration call: " + owner + "." + name)
         return {ref for target in targets for ref in methods[target]}
 
-    # The compiler numbers the enqueue worker lambda differently across builds.
+    # The split worker executes both phases in run.
     worker = {ref for (name, _), refs in manager.items()
-              if name == "enqueue" or name.startswith("lambda$enqueue$")
+              if name == "run"
               for ref in refs}
     preview = follow(worker, service, "previewRegion", decorations)
     region = follow(preview, generator, "generateRegion", scatter)
@@ -197,9 +197,11 @@ def verify(jar, platform, build_id, source):
         require("client.FreeTerraForgedPredictionOreMixin" in archive.read("vss.compat.mixins.json").decode(),
                 "FTF non-ore compatibility is not registered")
         prefix="dev/xantha/vss/client/prediction/"
-        manager = check_class("client/prediction/PredictionTileManager", "activeFarCompletions")
+        check_class("client/prediction/PredictionTileManager", "activeFarCompletions")
+        manager = check_class("client/prediction/PredictionTileBuild", "run")
         decorations = check_class("client/prediction/PredictionFarDecorations", "previewBuilds", "previewNanos", "completionBuilds")
         scatter = check_class("client/prediction/PredictionFarDecoration", "densityPlacements")
+        check_class("client/prediction/PredictionFarPlacementCount", "java/lang/invoke/MethodHandle", "ClassValue")
         references = class_references(scatter)
         verify_far_decoration_phases(prefix, class_references(manager), class_references(decorations), references)
         require(any(ref[:2] == (prefix + "PredictionFarPlacementCount", "sample")
@@ -272,7 +274,7 @@ def verify(jar, platform, build_id, source):
             require("client." + name in archive.read("vss.compat.mixins.json").decode(), "UTF preview hook missing: " + name)
         check_class("client/prediction/ClientSurfaceResolver", "WORKERS_PER_THREAD", "requestActive", "request")
         check_class("client/prediction/ClientTerrainSampler", "terrainRequest")
-        check_class("client/prediction/PredictionTileManager", "terrainRequest")
+        check_class("client/prediction/PredictionTileBuild", "terrainRequest")
         check_class("client/prediction/ClientCaptureExtractor", "terrainRequest", "extractInRequest")
         check_class("client/prediction/RustReferenceCapture", "terrainRequest", "captureInRequest")
         check_class("client/prediction/FreeTerraForgedExteriorOrder", "FreeTerraForgedVariant", "NoiseSampler")
@@ -384,7 +386,8 @@ def verify(jar, platform, build_id, source):
         check_class("compat/VoxyPublicationFeedback", "retry", "remeshCommitP95Nanos", "pressureYields", "merge", "republished", "staleCoalesced", "replacementPending")
         check_class("compat/VoxyPendingSections", "oldestTurns")
         check_class("client/prediction/PredictionTileManager", "agedParentAdmissions", "reservedRendererTurn")
-        check_class("client/prediction/PredictionTileManager", "PredictionSnowCover", "displayTerrain", "reuseSurfaceGrid")
+        check_class("client/prediction/PredictionTileManager", "PredictionSnowCover", "displayTerrain")
+        check_class("client/prediction/PredictionGridSampler", "reuseSurfaceGrid")
         check_class("client/prediction/PredictionColumnDecoder", "matches", "triples")
         check_class("client/prediction/PredictionVoxelCache", "PredictionColumnDecoder")
         check_class("client/prediction/PredictionSnowCover", "preview", "snowAt", "supportsSnow")
@@ -396,7 +399,7 @@ def verify(jar, platform, build_id, source):
         check_class("client/prediction/PredictionSamplingTimers", "nativeRawNanos", "javaBiomeNanos")
         check_class("client/prediction/PredictionVegetation", "restoreForRendering")
         check_class("client/prediction/PredictionVegetation$CachedTile", "complete", "tile")
-        check_class("client/prediction/PredictionTileManager", "surfaceCacheAttempts", "restoreForRendering")
+        check_class("client/prediction/PredictionTileBuild", "surfaceCacheAttempts", "restoreForRendering")
         bridge_context=check_class("compat/VoxyPredictionBridge$Context", "notificationIdentity", "earlyUnchangedNotifications", "revokeInput", "revokeNeighborInputs")
         require(b"realRevision" not in bridge_context, "Global native revision still invalidates unrelated reuse")
         check_class("client/prediction/PredictionVoxySource", "notificationIdentity", "cachedNotificationView", "NOT_CACHED", "readFace")
@@ -432,7 +435,8 @@ def verify(jar, platform, build_id, source):
         check_class("compat/VoxyIngestTracker", "realColumnSettled")
         check_class("compat/VoxyIngestTracker", "authorityGeneration", "committed", "PUBLICATIONS", "VoxyRealIngestAccess")
         check_class("compat/VoxyPredictionBridge$RealColumn", "coverageMask", "containsSectionAtLod")
-        check_class("compat/VoxyRealCoverage", "completeColumns", "verticalRange", "coverageMask")
+        check_class("compat/VoxyRealCoverage", "regions", "verticalRange", "coverageMask")
+        check_class("compat/VoxyRealCoverage$Page", "bits", "find", "word")
         check_class("compat/VoxyRealIngestAccess", "VoxyRealCoveragePersistence", "ACCESS", "save")
         check_class("compat/VoxyRealIngestAccess$1", "saveSection", "markDirty")
         check_class("compat/VoxyRealCoveragePersistence", "SHA-256", "getWorldId", "loadedSuccessfully")
@@ -552,7 +556,7 @@ def verify(jar, platform, build_id, source):
         check_class("client/prediction/PredictionDecorationLevel", "LocalPlacementFailure")
         check_class("client/prediction/PredictionVegetation", "localFailures", "LocalPlacementFailure")
         check_class("client/prediction/PredictionTileManager", "detailPipelineSnapshot", "sampleDetails", "detailAgeMs")
-        check_class("client/prediction/PredictionTileManager$DetailScan", "oldestIncomplete", "visibleRemaining")
+        check_class("client/prediction/PredictionDetailSampler$DetailScan", "oldestIncomplete", "visibleRemaining")
         check_class("client/prediction/PredictionVoxelData", "surfacePending")
         require("dev/xantha/vss/client/prediction/PredictionVoxyFeatures$Node.class" not in names, "Object feature tree packaged")
         check_class("client/prediction/PredictionVoxyDetailQueue", "maintainResidency", "dormant")

@@ -222,6 +222,10 @@ final class PredictionTileBuild implements Runnable {
                     if (saved != null && saved.voxels().approximateDecorations()
                             && !VSSClientConfig.CONFIG.predictionFarDecorations) saved = saved.terrainOnly();
                     if (saved != null && PredictionVoxelCache.improves(saved, voxelResident)) {
+                        // Restoring a tile bypasses TerrainGrid. It can predate the first city response.
+                        var cached = saved.voxels();
+                        if (cached.step() <= 16 && owner.decorationAllowed(key))
+                            owner.cityHints.observeArea(cached.baseX() - 16, cached.baseZ() - 16, cached.span() + 32);
                         buildAdmitted = true;
                         var completed = saved.restore(owner.meshIds.incrementAndGet(),
                                 scopePromoted && (voxelResident == null || voxelResident.scopeOnly()),voxelResident);
@@ -518,8 +522,9 @@ final class PredictionTileBuild implements Runnable {
             boolean preview = cellAxis < tileLayout.cellAxis(key.lod());
             boolean displayGoal = resident != null && cellAxis > resident.cellAxis() && !diskHit && !cacheOnly
                     && !surface && !PredictionVisualQuality.control(key)
+                    && (preview || owner.sampler.stagedSurface())
                     && owner.visualTarget(key,resident,false) > 0;
-            boolean basicSurface = !diskHit && derivedParent == null && (displayGoal || PredictionSurfaceRefinement.basicPass(owner.sampler.stagedSurface(),
+            boolean basicSurface = !diskHit && derivedParent == null && (displayGoal && owner.sampler.stagedSurface() || PredictionSurfaceRefinement.basicPass(owner.sampler.stagedSurface(),
                     resident == null ? null : resident.samples(), cellAxis, buildTargetAxis));
             int gridSize = cellAxis + VssLodLayout.SAMPLE_MARGIN * 2;
             int stepBlocks = tileLayout.tileBlocks(key.lod()) / cellAxis;
@@ -625,6 +630,8 @@ final class PredictionTileBuild implements Runnable {
                         () -> owner.buildCurrent(key, captureEpoch, revision, activeAxis, surface, cacheOnly, buildView));
                 if (!surface && !displayGoal && owner.sampler.preferChunkSurfaceGrid(stepBlocks)) {
                     if (!resumedGrid) owner.recordDenseStart(key,resident);
+                    // Published columns should not consume the slice's chunk generation budget.
+                    owner.sampler.reuseSurfaceGrid(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, provisional);
                     // Keep partial direct grids private. Only a completed grid may reach
                     // columns, mesh, disk or the renderer. First coverage never yields.
                     if (denseUpgrade && resumeIdentity != null && owner.denseAdmission.slice(key, resumedGrid)) {
@@ -656,7 +663,7 @@ final class PredictionTileBuild implements Runnable {
                         // upgrade with new server hints or let it mark surface rules complete.
                         if (displayGoal && !resumedGrid) owner.visualQuality.basicUpgrade();
                         batch = owner.gridSampler.sampleGridFast(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples,
-                                (preview || displayGoal) && !surface, !preview && !surface, basicSurface,
+                                (preview || displayGoal) && !surface, (!preview || displayGoal && !basicSurface) && !surface, basicSurface,
                                 !cacheOnly && !displayGoal, provisional);
                     } finally {
                         if (checkpointable) PredictionGridWait.leave();

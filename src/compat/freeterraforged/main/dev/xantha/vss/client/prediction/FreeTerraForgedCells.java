@@ -22,6 +22,10 @@ final class FreeTerraForgedCells implements AutoCloseable {
         return java.util.Map.of("requests", storageReads.sum(), "nanos", storageNanos.sum());
     }
 
+    java.util.Map<String, Long> requestPerformance() {
+        return regions.performanceSnapshot();
+    }
+
     private Object readStorage(int x, int z) throws Throwable {
         boolean timed = PredictionPerformanceMonitor.active();
         long started = timed ? System.nanoTime() : 0L;
@@ -106,15 +110,32 @@ final class FreeTerraForgedCells implements AutoCloseable {
         catch (Throwable failure) { throw new IllegalStateException("FreeTerraForged filtered cell query failed", failure); }
     }
 
+    private Object storageAt(int x, int z) throws Throwable {
+        if (tiled) return readStorage(x, z);
+        long key = (long) (x >> 4) << 32 | (z >> 4) & 0xffffffffL;
+        Object storage = FreeTerraForgedRegions.get(context, key);
+        if (storage == null) {
+            storage = readStorage(x, z);
+            FreeTerraForgedRegions.put(context, key, storage);
+        }
+        return storage;
+    }
+
+    // One filtered lookup for all 256 columns, sharing the task's cache with Java climate and surface rules.
+    void readChunk(int baseX, int baseZ, MethodHandle[] fields, Object heightmap, float[] out) throws Throwable {
+        if (tiled) throw new IllegalStateException("Only filtered chunks support the native cell bridge");
+        Object storage = storageAt(baseX, baseZ);
+        int index = 0;
+        for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+            Object cell = (Object) lookup.invokeExact(storage, x, z);
+            for (var field : fields) out[index++] = (float) field.invokeExact(cell, heightmap);
+        }
+    }
+
     Object cellAt(int x, int z) {
         try {
             if (lone != null) return lone.cellAt(x, z);
-            long key = (long) (x >> 4) << 32 | (z >> 4) & 0xffffffffL;
-            Object storage = tiled ? null : FreeTerraForgedRegions.get(context, key);
-            if (storage == null) {
-                storage = readStorage(x, z);
-                if (!tiled) FreeTerraForgedRegions.put(context, key, storage);
-            }
+            Object storage = storageAt(x, z);
             Column last = unpacked == null ? null : unpacked.get();
             // After the storage was asked: a read that has to wait must not be answered from here.
             if (last != null && last.cell != null && last.x == x && last.z == z) return last.cell;

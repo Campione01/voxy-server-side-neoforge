@@ -102,7 +102,8 @@ final class PredictionFarDecorations {
             LongPredicate captured,BooleanSupplier current,boolean complete,ClientColumnSample[] ground,boolean templatesOnly) {
         long start=System.nanoTime();
         var session=models(current).session();
-        try(var scope=session.enter(current,captured,base)) {
+        var exclusions = PredictionCityGeometry.templateExclusions(cities,base,captured);
+        try(var scope=session.enter(current,exclusions,base)) {
             // A template-only pass has no placement graph to check its geometry later, so it always plants again.
             boolean regenerate=templatesOnly || !base.approximateDecorations() || base.needsDecorationRefinement()
                     // Recheck the live capture mask at completion. Shared world-space
@@ -114,21 +115,27 @@ final class PredictionFarDecorations {
                     ? structures().tile(base, captured, current)
                     : complete && !templatesOnly && !base.surfaceComplete() ? vegetation().tileForRendering(base.baseX(),base.baseZ(),base.span(),1,trees,captured,current)
                     : PredictionVegetation.Tile.EMPTY;
-            if (trees && regenerate && (templatesOnly || !complete))
+            if (trees && regenerate && (templatesOnly || !complete || unbatchedJavaTerrain()))
                 previewGround(session, base, ground);
             var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
-            var levels = complete && !templatesOnly ? session.levels : refreshable(base, captured, session.levels);
+            var levels = complete && !templatesOnly ? session.levels : refreshable(base, exclusions, session.levels);
             return assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels,
-                    templatesOnly ? captured : null);
+                    templatesOnly ? exclusions : null);
         } finally {
             long elapsed=System.nanoTime()-start;
             if(complete)nanos.add(elapsed);else previewNanos.add(elapsed);
         }
     }
+    // A Java generator without a batched sampler must not run the density graph for every root.
+    private boolean unbatchedJavaTerrain() {
+        return !(terrain instanceof RustTerrainSampler) && !terrain.supportsLodGrid()
+                && !(terrain.decorationContext() instanceof RustTerrainSampler) && supported(terrain);
+    }
+
     private void previewGround(PredictionFarDecoration session, PredictionVoxySource.Tile base,
                                ClientColumnSample[] ground) {
         // Completion policy must not change the ground or seed of a preview root.
-        if (base.step() > 16) session.usePreviewGround(ground);
+        if (base.step() > 16 || unbatchedJavaTerrain()) session.usePreviewGround(ground);
         else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
             session.useAnchorGrid(rust, ground);
         else if (terrain.supportsLodGrid() && !(terrain instanceof RustTerrainSampler))
@@ -150,7 +157,7 @@ final class PredictionFarDecorations {
         boxes.addRange(retained.features(),0,retained.cityFeatures());
         if(scattered!=null) {
             boxes.addAll(scattered.boxes());
-        } else if(!regenerate) boxes.addRange(base.features(),base.cityFeatures(),base.cityFeatures()+base.templateFeatures());
+        } else if(!regenerate) base.copyTemplates(boxes,base);
         int templateFeatures=boxes.size()-retained.cityFeatures();
         // A geometric upgrade replaces templates; completed fallback placement stays immutable.
         if (templateExclusions != null) {
@@ -226,8 +233,9 @@ final class PredictionFarDecorations {
         PredictionVoxySource.Tile project(PredictionVoxySource.Tile base, LongPredicate edited,
                                           PredictionVoxyBoxes placements) {
             var session = catalog.session();
+            var exclusions = PredictionCityGeometry.templateExclusions(null, base, edited == null ? this : edited);
             try (var area = range == null ? null : range.enter();
-                 var scope = session.enter(Refresh::active, edited == null ? this : edited, base)) {
+                 var scope = session.enter(Refresh::active, exclusions, base)) {
                 session.usePreviewGround();
                 var page = session.generateForMesh(base.baseX(), base.baseZ(), base.span(), base.step());
                 int cities = base.cityFeatures();
@@ -314,6 +322,7 @@ final class PredictionFarDecorations {
         checkPreview(current);
         int area = 0, side = PredictionFarProjection.Regions.SIDE;
         boolean templatesOnly = version.templatesOnly();
+        var exclusions = PredictionCityGeometry.templateExclusions(cities,base,captured);
         boolean regenerate = templatesOnly || !base.approximateDecorations() || base.needsDecorationRefinement()
                 || PredictionDecorationRange.partial(base);
         PredictionFarDecoration session = null;
@@ -333,7 +342,7 @@ final class PredictionFarDecorations {
                     && PredictionTemplateStructures.eligible(base.span(), base.step());
             if (trees && regenerate || placeStructures) {
                 if (session == null) session = models(current).session();
-                try (var scope = session.enter(current, captured, base)) {
+                try (var scope = session.enter(current, exclusions, base)) {
                     if (placeStructures) fallback = structures().tile(base, captured, current);
                     if (trees && regenerate) {
                         previewGround(session, base, ground);
@@ -345,7 +354,7 @@ final class PredictionFarDecorations {
             checkPreview(current);
         }
         PredictionVoxySource.Tile tile;
-        if (scattered != null) session.levels = refreshable(base, captured, session.levels);
+        if (scattered != null) session.levels = refreshable(base, exclusions, session.levels);
         if (scattered != null && base.features().isEmpty() && fallback == PredictionVegetation.Tile.EMPTY) {
             // There is no city prefix or exact suffix to splice. Keep the
             // just-packed pages instead of copying every fine box again.
@@ -358,7 +367,7 @@ final class PredictionFarDecorations {
             if (templatesOnly) builds.increment(); else previews.increment();
         } else {
             tile = assemble(base,cities,current,templatesOnly,regenerate,fallback,
-                    scattered,work.woody,session == null ? null : session.levels,templatesOnly ? captured : null).tile();
+                    scattered,work.woody,session == null ? null : session.levels,templatesOnly ? exclusions : null).tile();
         }
         long elapsed = System.nanoTime()-start;
         if (templatesOnly) nanos.add(elapsed); else previewNanos.add(elapsed);

@@ -23,6 +23,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override boolean supportsFarDecorations() { return !interiorTerrain(); }
     private final FreeTerraForgedSamples sparseSamples;
     private final FreeTerraForgedCells cells;
+    private final FreeTerraForgedNativeCells nativeCells;
     private final AutoCloseable runtimeOwner;
     /** The mod's own context of this world; null where its terrain is not active. */
     private final Object terrainContext;
@@ -68,6 +69,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             terrainContext = context;
             cells = context == null ? null : new FreeTerraForgedCells(context);
             decidesLater = context != null && FreeTerraForgedCompat.decidesLater(context);
+            nativeCells = FreeTerraForgedNativeCells.create(context, cells);
             sparseSamples = cells != null && cells.supportsSparsePreview() ? new FreeTerraForgedSamples(32768) : null;
             this.runtimeOwner = runtimeOwner;
             water = context == null ? null : new FreeTerraForgedWater(context);
@@ -129,6 +131,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override boolean decided(int minX, int minZ, int maxX, int maxZ) {
         return previewCells == null || previewCells.decided(minX, minZ, maxX, maxZ);
     }
+    @Override FreeTerraForgedNativeCells nativeCells() { return nativeCells; }
 
     private Object prepare(int blockX, int blockZ) {
         return cells == null || FreeTerraForgedDensity.coarse() ? null : cells.cellAt(blockX, blockZ);
@@ -195,6 +198,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
                 "sparse", sparseSamples == null ? java.util.Map.of() : sparseSamples.performanceSnapshot(),
                 "exact", exactSamples.performanceSnapshot(), "preview", previewSamples.performanceSnapshot(),
                 "filteredStorage", cells == null ? java.util.Map.of() : cells.performanceSnapshot(),
+                "taskChunks", cells == null ? java.util.Map.of() : cells.requestPerformance(),
                 "columnSurfaceRuleNanos", surfaceRuleNanos.sum()));
     }
 
@@ -260,13 +264,10 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             java.util.function.BooleanSupplier valid) {
         var origin = sparseSamples == null ? null : PredictionGridRequest.sparseOrigin(preview, step, valid);
         FreeTerraForgedGrid.Query query = preview ? this::samplePreview : this::sampleSurface;
-        if (origin != null) query = (bx, bz) -> origin.distant(bx, bz)
-                ? distantPreview(bx, bz)
-                : samplePreview(bx, bz);
         return FreeTerraForgedGrid.sample(x, z, step, width, height, target, offset, stride, () -> {
             if (closed || Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
             return valid.getAsBoolean();
-        }, query);
+        }, query, origin, this::distantPreview);
     }
 
     @Override Holder<Biome> noiseBiomeForLod(int x, int y, int z, boolean preview) {
@@ -387,6 +388,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             closed = true;
             companion = provisional;
             provisional = null;
+            if (nativeCells != null) nativeCells.close();
             exactSamples.close(); previewSamples.close();
             if (sparseSamples != null) sparseSamples.close();
             if (exterior != null) exterior.close();

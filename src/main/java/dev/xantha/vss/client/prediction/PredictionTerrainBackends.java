@@ -15,6 +15,11 @@ public final class PredictionTerrainBackends {
 
     private static final java.util.concurrent.atomic.AtomicLong FAILED_OPENS = new java.util.concurrent.atomic.AtomicLong();
 
+    static {
+        // Client registration precedes world loading, including the integrated server.
+        ClientSurfaceResolver.installDensityWarnings();
+    }
+
     private PredictionTerrainBackends() {
     }
 

@@ -2,7 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import java.util.function.BooleanSupplier;
 
-/** Cancellation plus an optional, coherent camera snapshot for the first coverage pass.
+/** Cancellation plus an optional, coherent camera snapshot for temporary preview columns.
  * Backends called with just a cancellation predicate must not assume a distant camera. */
 record PredictionGridRequest(Origin origin, BooleanSupplier current) implements BooleanSupplier {
     @Override public boolean getAsBoolean() { return current.getAsBoolean(); }
@@ -16,6 +16,7 @@ record PredictionGridRequest(Origin origin, BooleanSupplier current) implements 
     }
 
     static Origin sparseOrigin(boolean preview, int step, BooleanSupplier valid) {
-        return preview && step >= 16 && valid instanceof PredictionGridRequest request ? request.origin : null;
+        // Only temporary grids may opt in. The backend also checks the density of missing points.
+        return preview && step >= 4 && valid instanceof PredictionGridRequest request ? request.origin : null;
     }
 }

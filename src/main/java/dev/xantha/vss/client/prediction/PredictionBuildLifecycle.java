@@ -7,6 +7,7 @@ import dev.xantha.vss.client.prediction.PredictionTileManager.PredictionTileKey;
 final class PredictionBuildLifecycle<K> {
     private final PredictionTileManager owner;
     private final PredictionTileStates<K> states;
+    private final AtomicInteger wideGrids = new AtomicInteger();
     private final AtomicInteger details, surfaces, completions, previews;
 
     PredictionBuildLifecycle(PredictionTileManager owner, PredictionTileStates<K> states) {
@@ -31,11 +32,18 @@ final class PredictionBuildLifecycle<K> {
     }
 
     Slots reserve(boolean surface, boolean farCompletion, boolean farPreview) {
-        return reserve(null, surface, farCompletion, farPreview, false, false, false);
+        return reserve(surface, farCompletion, farPreview, false);
+    }
+
+    int wideGrids() { return wideGrids.get(); }
+
+    Slots reserve(boolean surface, boolean farCompletion, boolean farPreview, boolean wideGrid) {
+        return reserve(null, surface, farCompletion, farPreview, false, false, false, wideGrid);
     }
 
     Slots reserve(PredictionTileKey key, boolean surface, boolean farCompletion, boolean farPreview,
-                  boolean companion, boolean wide, boolean second) {
+                  boolean companion, boolean wide, boolean second, boolean wideGrid) {
+        if (wideGrid) wideGrids.incrementAndGet();
         details.incrementAndGet();
         if (surface) surfaces.incrementAndGet();
         if (farCompletion) completions.incrementAndGet();
@@ -47,6 +55,7 @@ final class PredictionBuildLifecycle<K> {
         slots.companion = companion;
         slots.wide = wide;
         slots.second = second;
+        slots.wideGrid = wideGrid;
         slots.fullGrid = key != null && !surface && owner.fullGrid(key);
         if (slots.fullGrid) owner.activeFullGrids.incrementAndGet();
         if (wide && !second) owner.activeWidePreviews.incrementAndGet();
@@ -73,7 +82,7 @@ final class PredictionBuildLifecycle<K> {
         final boolean farCompletion;
         final boolean farPreview;
         final int previewRing;
-        boolean wide, companion, second, fullGrid;
+        boolean wide, companion, second, fullGrid, wideGrid;
         final long viewGeneration;
         final AtomicBoolean held;
         Slots(PredictionBuildLifecycle<?> lifecycle, boolean surface, boolean farCompletion, boolean farPreview, int previewRing) {
@@ -91,6 +100,7 @@ final class PredictionBuildLifecycle<K> {
             if (surface) lifecycle.surfaces.decrementAndGet();
             if (farCompletion) lifecycle.completions.decrementAndGet();
             if (fullGrid) owner.activeFullGrids.decrementAndGet();
+            if (wideGrid) lifecycle.wideGrids.decrementAndGet();
             if (wide && !second) owner.activeWidePreviews.decrementAndGet();
             if (second) owner.activeSecond.decrementAndGet();
             else if (companion) owner.activeSmallPreviews.decrementAndGet();

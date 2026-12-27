@@ -55,7 +55,7 @@ final class PredictionVoxelCache {
             + "(?:[|]preview-height-r2:p1)?(?:[|]transition-preview-only-r1)?"
             + "(?:[|]far-height-sampling-r1:(?:precise_low_cost|corner|full))?"
             + "(?:[|]vss-rtf-terrain-identity-r[12])?";
-    private static final Pattern CONTENT_ROUTE = Pattern.compile(
+    static final Pattern CONTENT_ROUTE = Pattern.compile(
             "session-block-mappings-r1:(?:aquifer-material-r1:density-preview-height-r1:)?"
             + "(?:ftf-runtime-surface-r1:)?(?:" + PredictionBackendSelection.RTF_FEATURES + ")?(?:terrain-surface-context-r2:)?"
             + "(?:" + PredictionBackendSelection.COMPAT_WORLDGEN + "|" + PredictionBackendSelection.STAGED_WORLDGEN + ")(" + DIGEST + "):(" + DIGEST + ")"
@@ -833,6 +833,16 @@ final class PredictionVoxelCache {
         int sampleVersion = in.readInt();
         if (sampleVersion != 2 && sampleVersion != 3 && sampleVersion != 6) throw new IOException("voxel sample version invalid");
         var samples = disk.decodeTerrain(in,sampleVersion,size).samples();
+        // The palette shares materials, not ownership. Only split the columns marked by the city samples.
+        if (cities > 0) {
+            var marked = new IdentityHashMap<PredictionVoxySource.Column, PredictionVoxySource.Column>();
+            for (int z = 0; z < axis; z++) for (int x = 0; x < axis; x++) {
+                if ((samples[z * (axis + 1) + x].flags() & ClientColumnSample.FLAG_CITY_GROUND) == 0) continue;
+                int i = z * axis + x;
+                columns[i] = marked.computeIfAbsent(columns[i],
+                        col -> new PredictionVoxySource.Column(col.runs(), col.biome(), col.sampledSnow(), true));
+            }
+        }
         ClientColumnSample[] refinement = null;
         if (version >= 12 && in.readBoolean()) {
             int refinementVersion = in.readInt();

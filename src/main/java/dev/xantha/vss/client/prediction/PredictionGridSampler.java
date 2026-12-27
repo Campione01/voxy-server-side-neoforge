@@ -87,29 +87,63 @@ final class PredictionGridSampler {
                                                 int stepBlocks, int gridSize, ClientColumnSample[] samples, boolean preview, boolean display, boolean basicSurface, boolean allowPreviewSeeds,
                                                 java.util.function.BooleanSupplier captureCurrent) {
         if (!captureCurrent.getAsBoolean()) return samples;
-        boolean floating = owner.sampler.floatingTerrain();
         boolean staged = owner.sampler.stagedSurface();
-        var provisional = PredictionProvisionalTerrain.of(captureCurrent);
-        int gridX = baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks, gridZ = baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks;
-        if (staged && !basicSurface) {
-            // Sparse basic columns establish the new grid immediately. Full hooks improve it in bounded slices.
-            sampleGridFast(baseBlockX,baseBlockZ,stepBlocks,gridSize,samples,true,false,true,captureCurrent);
-            if (!captureCurrent.getAsBoolean()) return samples;
-            for(int i=0;i<samples.length;i++)if(samples[i]!=null && !samples[i].reusableFor(false))
-                samples[i]=PredictionSurfaceRefinement.basic(samples[i]);
-            if (provisional != null && provisional.stoodIn()) return samples;
-            try {
-                PredictionSurfaceRefinement.completeGridSlice(owner.sampler,baseBlockX,baseBlockZ,stepBlocks,gridSize,samples,captureCurrent);
-            } catch (PredictionWorkDeferred deferred) {
-                if (provisional == null) throw deferred;
-                provisional.settle(deferred, gridX, gridZ, gridSize, samples, captureCurrent);
-            }
-            return samples;
-        }
-        if (basicSurface && !LegacyGridWait.resumingGrid(samples)) {
+        boolean initialPreview = preview && allowPreviewSeeds && !display;
+        boolean resuming = LegacyGridWait.resumingGrid(samples);
+        if ((staged || basicSurface) && !resuming) {
             owner.sampler.reuseSurfaceGrid(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, captureCurrent);
             if (!captureCurrent.getAsBoolean()) return samples;
         }
+        if (staged && !basicSurface) {
+            // Dense filtered grids warm the regions for the hooks. An outstanding handoff
+            // or undecided hydrology must also reach the grid before any surface work.
+            boolean grid = owner.sampler.supportsLodGrid();
+            boolean volume = owner.sampler.floatingTerrain() || owner.sampler.basicInteriorTerrain();
+            var provisional = PredictionProvisionalTerrain.of(captureCurrent);
+            int gridX = baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks;
+            int gridZ = baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks;
+            int last = (gridSize - 1) * stepBlocks;
+            boolean previewFirst = volume || grid && (stepBlocks < 16 || resuming
+                    || provisional != null && !owner.sampler.decided(gridX, gridZ, gridX + last, gridZ + last));
+            if (!previewFirst) completeGridSlice(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, captureCurrent);
+            if (!captureCurrent.getAsBoolean()) return samples;
+            if (volume || missingLodSamples(samples, 0, gridSize, gridSize, gridSize)) {
+                // Even at the target resolution the surface wrapper marks holes pending.
+                // Only its temporary fill may use the camera. Hooks always run in full.
+                boolean pendingGrid = grid && owner.sampler instanceof PredictionSurfaceTerrainSampler;
+                fillGrid(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, true, false, true,
+                        false, initialPreview || pendingGrid && allowPreviewSeeds, captureCurrent);
+                if (!captureCurrent.getAsBoolean()) return samples;
+            }
+            for (int i = 0; i < samples.length; i++) {
+                if (samples[i] != null && !samples[i].reusableFor(false))
+                    samples[i] = PredictionSurfaceRefinement.basic(samples[i]);
+            }
+            if (provisional != null && provisional.stoodIn()) return samples;
+            if (previewFirst) completeGridSlice(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, captureCurrent);
+            return samples;
+        }
+        return fillGrid(baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, preview, display,
+                basicSurface, initialPreview, initialPreview, captureCurrent);
+    }
+
+    private void completeGridSlice(int baseBlockX, int baseBlockZ, int stepBlocks, int gridSize,
+            ClientColumnSample[] samples, java.util.function.BooleanSupplier captureCurrent) {
+        try {
+            PredictionSurfaceRefinement.completeGridSlice(owner.sampler, baseBlockX, baseBlockZ, stepBlocks, gridSize, samples, captureCurrent);
+        } catch (PredictionWorkDeferred deferred) {
+            var provisional = PredictionProvisionalTerrain.of(captureCurrent);
+            if (provisional == null) throw deferred;
+            provisional.settle(deferred, baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks,
+                    baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks, gridSize, samples, captureCurrent);
+        }
+    }
+
+    private ClientColumnSample[] fillGrid(int baseBlockX, int baseBlockZ, int stepBlocks, int gridSize,
+            ClientColumnSample[] samples, boolean preview, boolean display, boolean basicSurface,
+            boolean allowHints, boolean allowSparse, java.util.function.BooleanSupplier captureCurrent) {
+        boolean floating = owner.sampler.floatingTerrain();
+        boolean staged = owner.sampler.stagedSurface();
         if ((basicSurface ? owner.sampler.basicInteriorTerrain() : owner.sampler.interiorTerrain()) || floating) {
             long revision = owner.meshRevision.get();
             for (int z = 0; z < gridSize; z++) for (int x = 0; x < gridSize; x++) {
@@ -129,8 +163,7 @@ final class PredictionGridSampler {
             }
             return samples;
         }
-        boolean initialPreview = preview && allowPreviewSeeds && !display;
-        boolean hintPreview = initialPreview && !owner.sampler.supportsLodGrid()
+        boolean hintPreview = allowHints && !owner.sampler.supportsLodGrid()
                 && stepBlocks >= 4 && PredictionTerrainHints.supportedStep(stepBlocks, gridSize - 2 * VssLodLayout.SAMPLE_MARGIN) && Integer.bitCount(stepBlocks) == 1;
         if (hintPreview) {
             if (PredictionTerrainHints.demandEnabled()) Gate.GRID.hit();
@@ -146,6 +179,9 @@ final class PredictionGridSampler {
             if (!captureCurrent.getAsBoolean()) return samples;
             // LOD providers preserve occupied points. A completed checkpoint needs no dispatch.
             if (!missingLodSamples(samples, 0, gridSize, gridSize, gridSize)) return samples;
+            var provisional = PredictionProvisionalTerrain.of(captureCurrent);
+            int gridX = baseBlockX - VssLodLayout.SAMPLE_MARGIN * stepBlocks;
+            int gridZ = baseBlockZ - VssLodLayout.SAMPLE_MARGIN * stepBlocks;
             java.util.function.BooleanSupplier valid = () -> {
                 if (owner.closed || owner.paused || Thread.currentThread().isInterrupted() || owner.meshRevision.get() != revision)
                     throw new java.util.concurrent.CancellationException();
@@ -155,7 +191,7 @@ final class PredictionGridSampler {
                 // FTF can finish each filtered region across the full tile. Other backends keep small batches.
                 if (provisional != null && provisional.begin(gridX, gridZ, gridSize, samples, valid)
                         || owner.sampler.sampleLodGridRequest(gridX, gridZ, stepBlocks, gridSize, samples, preview,
-                                new PredictionGridRequest(initialPreview ? owner.gridOrigin : null, valid))) return samples;
+                                new PredictionGridRequest(allowSparse ? owner.gridOrigin : null, valid))) return samples;
             } catch (PredictionWorkDeferred deferred) {
                 if (provisional == null) throw deferred;
                 provisional.settle(deferred, gridX, gridZ, gridSize, samples, valid);

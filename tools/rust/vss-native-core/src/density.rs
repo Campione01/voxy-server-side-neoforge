@@ -22,6 +22,7 @@ mod horizontal_climate;
 #[cfg(test)]
 mod horizontal_climate_tests;
 mod corner_cache;
+mod sky_cache;
 mod height_plan;
 mod surface_plan;
 pub(crate) use surface_plan::Sign as SurfaceSign;
@@ -103,6 +104,8 @@ enum Node {
     CoordinateShift(Id, [Id; 3]),
     FastNoise(Box<fastnoise_lite::FastNoiseLite>, f64, f64, [Id; 3]),
     FtfNoise(std::sync::Arc<crate::freeterraforged_noise::Noise>, i32),
+    FtfCell(std::sync::Arc<crate::freeterraforged_cells::Cells>, usize),
+    FtfClimateDepth(std::sync::Arc<crate::freeterraforged_cells::Cells>, i32, i32),
     FtfUnit(Id, i32),
     LinearSpline(Id, Vec<(f64, Id)>),
 }
@@ -119,6 +122,7 @@ pub struct Graph {
     arithmetic_plan: arithmetic_plan::Plan,
     shared_corner_safe: Vec<bool>,
     shared_corners: std::sync::Arc<shared_corners::Pool>,
+    sky_cache: sky_cache::SkyCache,
     column_plan: ColumnPlan,
     surface_plan: Option<surface_plan::SurfacePlan>,
     stateful_columns: bool,
@@ -360,9 +364,14 @@ impl Graph {
         s.final_values.get(s.cell_index(p)?).copied()
     }
     pub fn from_document(seed: i64, doc: &Value) -> Result<Self> {
-        Self::build_document(seed, doc, true)
+        Self::with_cells(seed, doc, None)
     }
-    fn build_document(seed: i64, doc: &Value, intern_values: bool) -> Result<Self> {
+    pub(crate) fn with_cells(seed: i64, doc: &Value,
+        cells: Option<std::sync::Arc<crate::freeterraforged_cells::Cells>>) -> Result<Self> {
+        Self::build_document(seed, doc, true, cells)
+    }
+    fn build_document(seed: i64, doc: &Value, intern_values: bool,
+        cells: Option<std::sync::Arc<crate::freeterraforged_cells::Cells>>) -> Result<Self> {
         let legacy = doc["settings"]["legacy_random_source"]
             .as_bool()
             .ok_or("missing legacy_random_source")?;
@@ -372,6 +381,7 @@ impl Graph {
             arithmetic_plan: arithmetic_plan::Plan::default(),
             shared_corner_safe: vec![],
             shared_corners: std::sync::Arc::new(shared_corners::Pool::default()),
+            sky_cache: sky_cache::SkyCache::default(),
             column_plan: ColumnPlan::empty(),
             surface_plan: None,
             stateful_columns: false,
@@ -387,6 +397,7 @@ impl Graph {
             legacy,
         };
         let mut builder = Builder {
+            cells,
             graph,
             doc,
             refs: HashMap::new(),
@@ -432,7 +443,7 @@ impl Graph {
         }
         builder.graph.analyze_column_caches();
         if intern_values && builder.graph.stateful_columns {
-            return Self::build_document(seed, doc, false);
+            return Self::build_document(seed, doc, false, builder.cells);
         }
         builder.graph.column_plan = ColumnPlan::compile(&builder.graph);
         builder.graph.surface_plan = surface_plan::SurfacePlan::compile(&builder.graph);
@@ -456,7 +467,8 @@ impl Graph {
         let mut dependencies = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let uses_y = match node {
-                Node::Constant(_) | Node::End(_) | Node::FtfNoise(..) => false,
+                Node::Constant(_) | Node::End(_) | Node::FtfNoise(..) | Node::FtfCell(..) => false,
+                Node::FtfClimateDepth(..) => true,
                 Node::FtfUnit(input, _) => dependencies[*input],
                 Node::LinearSpline(input, points) => {
                     dependencies[*input] || points.iter().any(|(_, n)| dependencies[*n])
@@ -505,6 +517,7 @@ impl Graph {
         // Root additions may change routing or exposed cache dependencies.
         self.shared_corners.close();
         self.shared_corners = std::sync::Arc::new(shared_corners::Pool::default());
+        self.sky_cache = sky_cache::SkyCache::default();
     }
 
     pub(crate) fn close_shared_corners(&self) {
@@ -536,6 +549,7 @@ impl Graph {
             arithmetic_plan: arithmetic_plan::Plan::default(),
             shared_corner_safe: vec![],
             shared_corners: std::sync::Arc::new(shared_corners::Pool::default()),
+            sky_cache: sky_cache::SkyCache::default(),
             column_plan: ColumnPlan::empty(),
             surface_plan: None,
             stateful_columns: false,
@@ -552,6 +566,10 @@ impl Graph {
         };
         let graph = std::mem::replace(self, placeholder);
         let mut b = Builder {
+            cells: graph.nodes.iter().find_map(|n| match n {
+                Node::FtfCell(source, _) | Node::FtfClimateDepth(source, ..) => Some(source.clone()),
+                _ => None,
+            }),
             intern_values: !graph.stateful_columns,
             graph,
             doc,
@@ -665,8 +683,11 @@ impl Graph {
             return Err("invalid noise cell size".into());
         }
         Ok(Scratch {
+            ftf: None,
             origin_x,
             origin_z,
+            sky_corners: [i32::MAX; 25],
+            sky_finished: 0,
             span: 16,
             width,
             height,
@@ -972,6 +993,8 @@ impl Graph {
         let v = if s.use_column_plan && self.arithmetic_plan.selected(id) {
             self.arithmetic_plan.eval(id, self, p, mode, s)
         } else { match &self.nodes[id] {
+            Node::FtfClimateDepth(cells, depth, height) => cells.climate_depth(&mut s.ftf, p, *depth, *height),
+            Node::FtfCell(cells, field) => cells.sample(&mut s.ftf, x, z, *field),
             Node::FtfNoise(noise, seed) => noise.compute(x as f32, z as f32, *seed) as f64,
             Node::FtfUnit(input, resolution) => ftf_unit(ev(*input, s), *resolution),
             Node::LinearSpline(input, points) => {
@@ -1354,12 +1377,15 @@ pub enum Mode {
     Slice,
 }
 pub struct Scratch {
+    pub(crate) ftf: Option<Box<crate::freeterraforged_cells::Pages>>,
     shared_corner: Option<shared_corners::Lease>,
     shared_attempted: bool,
     shared_suspended: bool,
     pub(crate) climate_targets: crate::climate::targets::Targets,
     origin_x: i32,
     origin_z: i32,
+    sky_corners: [i32; 25],
+    sky_finished: u32,
     pub span: i32,
     width: i32,
     height: i32,
@@ -1397,6 +1423,8 @@ impl Scratch {
     /// reset values before changing it, including fallback traversal state.
     pub(crate) fn reset_chunk(&mut self, x: i32, z: i32) {
         self.release_shared_corners();
+        self.sky_corners.fill(i32::MAX);
+        self.sky_finished = 0;
         self.origin_x = x;
         self.origin_z = z;
         self.span = 16;
@@ -1470,6 +1498,7 @@ impl Scratch {
     }
 }
 struct Builder<'a> {
+    cells: Option<std::sync::Arc<crate::freeterraforged_cells::Cells>>,
     intern_values: bool,
     graph: Graph,
     doc: &'a Value,
@@ -1517,6 +1546,15 @@ impl Builder<'_> {
             let full_type = string(v, "type")?;
             let t = full_type.strip_prefix("minecraft:").unwrap_or(full_type);
             match t {
+                "freeterraforged:climate_depth" => Node::FtfClimateDepth(
+                    self.cells.clone().ok_or("FTF climate depth requires a bound runtime")?,
+                    integer(v, "world_depth")?,
+                    integer(v, "world_height")?,
+                ),
+                "freeterraforged:cell" => Node::FtfCell(
+                    self.cells.clone().ok_or("FTF cell requires a bound runtime")?,
+                    crate::freeterraforged_cells::field(string(v, "field")?)?,
+                ),
                 "reterraforged:noise" | "freeterraforged:noise" => Node::FtfNoise(
                     crate::freeterraforged_noise::Noise::parse(&v["noise"], self.doc,
                         t.split_once(':').unwrap().0)?,
@@ -1940,3 +1978,5 @@ pub fn end_islands(noise: &SimplexNoise, x: i32, z: i32) -> f64 {
 #[cfg(test)]
 #[path = "density/legacy_optimization_tests.rs"]
 mod legacy_optimization_tests;
+
+pub(crate) mod sky;

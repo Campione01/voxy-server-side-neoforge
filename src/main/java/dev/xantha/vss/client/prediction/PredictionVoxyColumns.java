@@ -14,7 +14,7 @@ final class PredictionVoxyColumns {
         // Do not keep entire old dictionaries alive through an unchanged cell.
         var snow = column.sampledSnow();
         if (snow != null && snow.runs() instanceof Slice)
-            column = new Column(column.runs(), column.biome(), retain(snow));
+            column = new Column(column.runs(), column.biome(), retain(snow), column.cityGround());
         if (column.runs() instanceof Slice) return intern(column, column.runs());
         var previous = columns.putIfAbsent(column, column);
         if (previous != null) return previous;
@@ -23,14 +23,18 @@ final class PredictionVoxyColumns {
     }
 
     Column column(List<Run> input, String biome) {
+        return column(input, biome, false);
+    }
+
+    Column column(List<Run> input, String biome, boolean cityGround) {
         // The caller may reuse input. Never put this lookup key in the map.
-        return intern(new Column(input, biome), input);
+        return intern(new Column(input, biome, cityGround), input);
     }
 
     private Column intern(Column lookup, List<Run> input) {
         var previous = columns.get(lookup);
         if (previous != null) return previous;
-        var stored = new Column(palette.store(input), lookup.biome(), lookup.sampledSnow());
+        var stored = new Column(palette.store(input), lookup.biome(), lookup.sampledSnow(), lookup.cityGround());
         columns.put(stored, stored);
         return stored;
     }

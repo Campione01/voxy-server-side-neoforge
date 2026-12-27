@@ -14,8 +14,10 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.BlockColumn;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.ProtoChunk;
@@ -27,6 +29,12 @@ import net.minecraft.world.ticks.ProtoChunkTicks;
 
 /** Evaluates the synced Minecraft surface rules against predicted column geometry. */
 final class ClientSurfaceResolver {
+    static void installDensityWarnings() {
+        // The logging backend is optional and may be replaced by a launcher.
+        try { PredictionDensityWarnings.install(DensityFunctions.class); }
+        catch (LinkageError | RuntimeException unavailable) { /* Keep vanilla logging. */ }
+    }
+
     private static final DensityFunctions.BeardifierOrMarker NO_STRUCTURES = new DensityFunctions.BeardifierOrMarker() {
         @Override public double compute(DensityFunction.FunctionContext context) { return 0; }
         @Override public double minValue() { return 0; }
@@ -51,6 +59,14 @@ final class ClientSurfaceResolver {
     private final PredictionSurfaceProgram rules = PredictionSurfaceProgram.whole();
     /** Empty sections every worker chunk starts with. Read by all workers, written by none. */
     private volatile LevelChunkSection[] emptySections;
+    private final ThreadLocal<java.util.LinkedHashMap<Long, Worker>> stagedWorkers =
+            ThreadLocal.withInitial(() -> new java.util.LinkedHashMap<>(WORKERS_PER_THREAD, 0.75f, true));
+    private volatile BiomeManager stagedZoom;
+
+    void bindStagedZoom(long seed) {
+        if (stagedZoom == null) stagedZoom = new BiomeManager(biomeCache::get, BiomeManager.obfuscateSeed(seed));
+    }
+
     private final ThreadLocal<Boolean> requestActive = new ThreadLocal<>();
 
     ClientTerrainSampler.SamplingScope request() {
@@ -62,17 +78,23 @@ final class ClientSurfaceResolver {
             workers.remove();
             previewWorkers.remove();
             previewNoise.remove();
+            stagedWorkers.remove();
             requestActive.remove();
         };
     }
 
     private Worker worker(int x, int z, ClientTerrainSampler.TerrainFunction terrain, boolean preview)
             throws ReflectiveOperationException {
-        var cache = (preview ? previewWorkers : workers).get();
+        return worker(x, z, terrain, preview, false);
+    }
+
+    private Worker worker(int x, int z, ClientTerrainSampler.TerrainFunction terrain, boolean preview, boolean staged)
+            throws ReflectiveOperationException {
+        var cache = (staged ? stagedWorkers : preview ? previewWorkers : workers).get();
         long key = ChunkPos.asLong(x >> 4, z >> 4);
         Worker worker = cache.get(key);
         if (worker == null || worker.columns >= 4096) {
-            worker = new Worker(preview, new ChunkPos(x >> 4, z >> 4), x, z, terrain);
+            worker = new Worker(preview, staged, new ChunkPos(x >> 4, z >> 4), x, z, terrain);
             cache.put(key, worker);
             if (cache.size() > WORKERS_PER_THREAD) cache.remove(cache.keySet().iterator().next());
         }
@@ -151,12 +173,48 @@ final class ClientSurfaceResolver {
     /** Evaluate every solid run, including cave floors and ceilings, against the synced rules. */
     ClientColumnSample resolveInterior(ClientColumnSample sample, int x, int z,
                                        ClientTerrainSampler.TerrainFunction terrain) {
+        return resolveVolume(sample, x, z, terrain, false);
+    }
+
+    /** Uses seeded surface biomes and the first non-air height (including fluid) for slope tests.
+     * A null result requires the original chunk stage. */
+    ClientColumnSample resolveStagedColumn(ClientColumnSample sample, int x, int z,
+                                           ClientTerrainSampler.TerrainFunction terrain) {
+        if (stagedZoom == null || terrain == null || sample == null) return null;
+        return resolveVolume(sample, x, z, terrain, true);
+    }
+
+    private ClientColumnSample resolveVolume(ClientColumnSample sample, int x, int z,
+                                             ClientTerrainSampler.TerrainFunction terrain, boolean staged) {
         var volume = sample.volume();
-        if (volume == null || volume.size() == 0) return sample;
+        if (volume == null || volume.size() == 0) return staged ? null : sample;
         try {
-            Worker worker = worker(x, z, terrain, false);
+            Worker worker = worker(x, z, terrain, false, staged);
+            int rawTop = volume.maxY();
+            Biome frozen = null;
+            BlockPos.MutableBlockPos at = null;
+            if (staged) {
+                int y = generator.generatorSettings().value().useLegacyRandomSource() ? 0 : rawTop;
+                at = new BlockPos.MutableBlockPos(x, y, z);
+                var biome = worker.biomeAt(at);
+                if (biome.is(Biomes.FROZEN_OCEAN) || biome.is(Biomes.DEEP_FROZEN_OCEAN)) {
+                    if (Extensions.OCEAN == null || Extensions.MIN == null) return null;
+                    frozen = biome.value();
+                } else if (biome.is(Biomes.ERODED_BADLANDS)) {
+                    if (Extensions.BADLANDS == null) return null;
+                    int base = heights.getMinBuildHeight();
+                    int[] rock = new int[heights.getHeight()];
+                    java.util.Arrays.fill(rock, -1);
+                    for (int i = 0; i < volume.size(); i++)
+                        java.util.Arrays.fill(rock, volume.bottom(i) - base, volume.top(i) - base, volume.block(i));
+                    BlockColumn view = new ColumnView(base, rock);
+                    Extensions.BADLANDS.invokeExact(randomState.surfaceSystem(), view, x, z, rawTop, heights);
+                    volume = resample(base, rock);
+                }
+            }
             Access.UPDATE_XZ.invokeExact(worker.context, x, z);
-            int min = volume.minY(), height = volume.maxY() - min;
+            int min = frozen != null ? heights.getMinBuildHeight() : volume.minY();
+            int height = frozen != null ? heights.getHeight() : volume.maxY() - min;
             int[] blocks = new int[height];
             java.util.Arrays.fill(blocks, -1); // Volume sampling uses negative IDs for implicit air.
             int defaultBlock = BuiltInRegistries.BLOCK.getId(generator.generatorSettings().value().defaultBlock().getBlock());
@@ -178,8 +236,9 @@ final class ClientSurfaceResolver {
                     if ((y & 15) == 0 && Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
                     int block = volume.block(i);
                     above++;
-                    if (block == defaultBlock) {
+                    if (staged || block == defaultBlock)
                         Access.UPDATE_Y.invokeExact(worker.context, above, y - solidBottom + 1, water, x, y, z);
+                    if (block == defaultBlock) {
                         BlockState state = (BlockState) Access.APPLY.invokeExact(worker.rule, x, y, z);
                         if (state != null) block = state.isAir() ? -1
                                 : BuiltInRegistries.BLOCK.getId(state.getBlock());
@@ -187,12 +246,52 @@ final class ClientSurfaceResolver {
                     blocks[y - min] = block;
                 }
             }
-            return PredictionColumnVolume.sample(min, height, y -> blocks[y - min], block -> {
-                var state = BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
-                return state.getFluidState().isEmpty() ? 0 : state.is(net.minecraft.world.level.block.Blocks.LAVA) ? 2 : 1;
-            }).asSample();
+            if (frozen != null) {
+                int bottom = (int) Extensions.MIN.invokeExact(worker.context);
+                BlockColumn view = new ColumnView(min, blocks);
+                Extensions.OCEAN.invokeExact(randomState.surfaceSystem(), bottom, frozen, view, at, x, z, rawTop);
+            }
+            return resample(min, blocks).asSample();
         } catch (RuntimeException | Error failure) { throw failure; }
         catch (Throwable failure) { throw new IllegalStateException("Minecraft interior surface rules failed", failure); }
+    }
+
+    private record ColumnView(int base,int[] data) implements BlockColumn {
+        public BlockState getBlock(int y) {
+            int i=y-base;
+            return i<0 || i>=data.length || data[i]<0 ? Blocks.AIR.defaultBlockState()
+                    : BuiltInRegistries.BLOCK.byId(data[i]).defaultBlockState();
+        }
+        public void setBlock(int y, BlockState state) {
+            int i=y-base;
+            if (i>=0 && i<data.length)
+                data[i] = state.isAir() ? -1 : BuiltInRegistries.BLOCK.getId(state.getBlock());
+        }
+    }
+    private static PredictionColumnVolume resample(int min, int[] blocks) {
+        return PredictionColumnVolume.sample(min, blocks.length, y -> blocks[y - min], block -> {
+            var state = BuiltInRegistries.BLOCK.byId(block).defaultBlockState();
+            return state.getFluidState().isEmpty() ? 0 : state.is(Blocks.LAVA) ? 2 : 1;
+        });
+    }
+    private static final class Extensions {
+        static final MethodHandle BADLANDS = find(SurfaceSystem.class, "erodedBadlandsExtension", void.class,
+                BlockColumn.class, int.class, int.class, int.class, LevelHeightAccessor.class);
+        static final MethodHandle OCEAN = find(SurfaceSystem.class, "frozenOceanExtension", void.class,
+                int.class, Biome.class, BlockColumn.class, BlockPos.MutableBlockPos.class, int.class, int.class, int.class);
+        static final MethodHandle MIN = find(Access.CONSTRUCTOR.getDeclaringClass(), "getMinSurfaceLevel", int.class);
+
+        private static MethodHandle find(Class<?> owner, String name, Class<?> result, Class<?>... params) {
+            try {
+                var method = owner.getDeclaredMethod(name, params);
+                if (java.lang.reflect.Modifier.isStatic(method.getModifiers()) || method.getReturnType() != result
+                        || !method.trySetAccessible()) return null;
+                var handle = MethodHandles.lookup().unreflect(method);
+                return result == int.class ? handle.asType(MethodType.methodType(int.class, Object.class)) : handle;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+                return null;
+            }
+        }
     }
 
     private ClientColumnSample resolve(ClientColumnSample sample, int x, int z,
@@ -264,11 +363,13 @@ final class ClientSurfaceResolver {
         private final boolean preview;
         private final ChunkPos position;
         private PreviewNoise ownNoise;
+        private final BiomeManager stagedBiomes;
         private final BiomeManager zoom;
 
         @SuppressWarnings("unchecked")
-        private Worker(boolean preview, ChunkPos position, int blockX, int blockZ,
+        private Worker(boolean preview, boolean staged, ChunkPos position, int blockX, int blockZ,
                        ClientTerrainSampler.TerrainFunction initialTerrain) throws ReflectiveOperationException {
+            this.stagedBiomes = staged ? stagedZoom : null;
             this.preview = preview;
             this.position = position;
             this.x = blockX;
@@ -359,6 +460,7 @@ final class ClientSurfaceResolver {
         }
 
         private Holder<Biome> biomeAt(BlockPos pos) {
+            if (stagedBiomes != null) return stagedBiomes.getBiome(pos);
             if (zoom != null) return zoom.getBiome(pos);
             return (preview ? previewBiomeCache : biomeCache).get(pos.getX() >> 2, pos.getY() >> 2, pos.getZ() >> 2);
         }

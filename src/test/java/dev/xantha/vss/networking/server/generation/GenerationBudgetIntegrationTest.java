@@ -261,11 +261,25 @@ class GenerationBudgetIntegrationTest {
 
     @Test
     void promotionBetweenTicksRechecksDistanceAndPreservesChunky() throws Exception {
+        checkPromotionWithChunky(false);
+        checkPromotionWithChunky(true);
+    }
+
+    private void checkPromotionWithChunky(boolean dedicated) throws Exception {
         try (Fixture f = new Fixture()) {
             ServerPlayer moved = f.queueLivePlayer();
+            when(f.server.isDedicatedServer()).thenReturn(dedicated);
             assertTrue(f.service.submitGeneration(f.chunky, null, 2, f.level, 16, 16, 0));
             when(moved.getBlockZ()).thenReturn(-1);
             f.service.removePlayer(UUID.randomUUID());
+            if (!dedicated) {
+                assertTrue(f.service.tick(f.server).isEmpty());
+                assertEquals(1, f.active.size());
+                f.service.cancelRequest(f.regular, 1);
+                f.service.cancelRequest(f.chunky, 2);
+                f.assertNoRequests();
+                return;
+            }
             assertEquals(Map.of(f.chunky, 1), field("perPlayerActiveCount").get(f.service));
             assertEquals(Map.of(), field("perPlayerQueuedCount").get(f.service));
             var results = f.service.tick(f.server);
@@ -320,17 +334,28 @@ class GenerationBudgetIntegrationTest {
     }
 
     @Test
-    void integratedQueueAndAlreadyStartedTicketsKeepSyncDistance() throws Exception {
+    void integratedQueueRetainsRequestsOutsideTheNearRadius() throws Exception {
         try (Fixture f = new Fixture()) {
             ServerPlayer moved = f.queueLivePlayer();
             when(f.server.isDedicatedServer()).thenReturn(false);
             when(moved.getBlockX()).thenReturn(-1);
             assertTrue(f.service.tick(f.server).isEmpty());
             assertEquals(1, f.active.size());
-            when(f.server.isDedicatedServer()).thenReturn(true);
-            when(moved.getBlockX()).thenReturn(-17);
-            assertTrue(f.service.tick(f.server).isEmpty());
-            assertEquals(1, f.active.size());
+        }
+    }
+
+    @Test
+    void startedTicketsKeepSyncDistanceOnBothServerTypes() throws Exception {
+        for (boolean dedicated : new boolean[] {false, true}) {
+            try (Fixture f = new Fixture()) {
+                ServerPlayer moved = f.queueLivePlayer();
+                when(f.server.isDedicatedServer()).thenReturn(dedicated);
+                assertTrue(f.service.tick(f.server).isEmpty());
+                assertEquals(1, f.active.size());
+                when(moved.getBlockX()).thenReturn(-17);
+                assertTrue(f.service.tick(f.server).isEmpty());
+                assertEquals(1, f.active.size());
+            }
         }
     }
 

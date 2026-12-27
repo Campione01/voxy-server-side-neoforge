@@ -13,21 +13,30 @@ final class PredictionCaptureRefresh {
     // A strip dates a tile and its children alike, so they are due together. Their builds are out within seconds.
     static final long CHILDREN_MAX_NANOS = 10_000_000_000L;
     static final long PAUSE_NANOS = 500_000_000L;
-    private record Burst(long first, long latest, boolean repeated, boolean strip, boolean started) { }
+    private record Burst(long first, long latest, boolean repeated, boolean strip, boolean started, boolean background) {
+        long deadline() { return background ? 1_000_000_000L : MAX_NANOS; }
+    }
     private final Map<PredictionTileKey, Burst> bursts = new HashMap<>();
     private final Map<PredictionTileKey, Long> pausedUntil = new HashMap<>();
     void changed(PredictionTileKey key, long now) {
+        changed(key, now, false);
+    }
+    void changed(PredictionTileKey key, long now, boolean interruptedGrid) {
+        changed(key, now, interruptedGrid, false);
+    }
+    void changed(PredictionTileKey key, long now, boolean interruptedGrid, boolean background) {
         Burst old = bursts.get(key);
-        bursts.put(key, old == null || old.started() ? new Burst(now, now, false, false, false)
-                : new Burst(old.first(), now, true, false, false));
+        bursts.put(key, old == null || old.started()
+                ? new Burst(now, now, interruptedGrid || background, false, false, background)
+                : new Burst(old.first(), now, true, false, false, old.background() && background));
         pausedUntil.remove(key);
     }
     /** Another column has its first real terrain. Only for a tile that is finished and needs its build for nothing else. */
     void arrived(PredictionTileKey key, long now) {
         Burst old = bursts.get(key);
         // A column that comes during the build withdraws it. The strip has waited since its first column all the same.
-        bursts.put(key, old == null ? new Burst(now, now, false, true, false)
-                : new Burst(old.first(), now, true, old.strip(), false));
+        bursts.put(key, old == null ? new Burst(now, now, false, true, false, false)
+                : new Burst(old.first(), now, true, old.strip(), false, false));
     }
     boolean strip(PredictionTileKey key) {
         Burst burst = bursts.get(key);
@@ -37,7 +46,8 @@ final class PredictionCaptureRefresh {
         Burst burst = bursts.get(key);
         if (burst == null || burst.started()) return false;
         return burst.strip() ? now - burst.latest() < STRIP_QUIET_NANOS && now - burst.first() < STRIP_MAX_NANOS
-                : burst.repeated() && now - burst.latest() < QUIET_NANOS && now - burst.first() < MAX_NANOS;
+                : burst.repeated() && now - burst.latest() < (burst.background() ? 250_000_000L : QUIET_NANOS)
+                && now - burst.first() < burst.deadline();
     }
     /** Whether the strip has ended just now, so that a tile can still let its children go first. */
     boolean ended(PredictionTileKey key, long now) {
@@ -62,7 +72,7 @@ final class PredictionCaptureRefresh {
     }
     void started(PredictionTileKey key) {
         bursts.computeIfPresent(key, (k, burst) -> burst.strip()
-                ? new Burst(burst.first(), burst.latest(), false, true, true) : null);
+                ? new Burst(burst.first(), burst.latest(), false, true, true, false) : null);
         pausedUntil.remove(key);
     }
     /** The tile has taken in every change so far. */

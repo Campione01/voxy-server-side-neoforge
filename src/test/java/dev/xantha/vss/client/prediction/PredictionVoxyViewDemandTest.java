@@ -2,6 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
 import dev.xantha.vss.compat.VoxyPredictionBridge;
+import dev.xantha.vss.config.PredictionDetail;
 import java.util.*;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
@@ -9,6 +10,33 @@ import org.joml.Matrix4f;
 import org.junit.jupiter.api.*;
 
 class PredictionVoxyViewDemandTest {
+
+    @Test void wideGridLimitFollowsHeadroomAndLendsUnusedSlotsBack() {
+        assertEquals(2, PredictionTileManager.wideGridLevel(false));
+        assertEquals(3, PredictionTileManager.wideGridLevel(true));
+        assertEquals(2, PredictionTileManager.wideGridLimit(8, 8, false, 0));
+        assertEquals(4, PredictionTileManager.wideGridLimit(8, 8, true, 0));
+        assertEquals(1, PredictionTileManager.wideGridLimit(8, 3, true, 1));
+        assertEquals(1, PredictionTileManager.wideGridLimit(1, 8, false, 1));
+        assertEquals(5, PredictionTileManager.wideGridLimit(8, 5, false, 500_000_000L));
+        assertEquals(4, PredictionTileManager.wideGridLimit(4, 8, true, 800_000_000L));
+    }
+
+    @Test void wideGridReservationClosesExactlyOnce() {
+        var active = new java.util.concurrent.atomic.AtomicInteger();
+        var builds = new PredictionBuildLifecycle<>(new PredictionTileStates<Integer>(11, 1), active,
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger(),
+                new java.util.concurrent.atomic.AtomicInteger());
+        var wide = builds.reserve(false, false, false, true);
+        var near = builds.reserve(false, false, false);
+        assertEquals(1, builds.wideGrids());
+        wide.close();
+        wide.close();
+        assertEquals(0, builds.wideGrids());
+        assertEquals(1, active.get());
+        near.close();
+        assertEquals(0, active.get());
+    }
 
     @Test void settledExtraSplitsRespectFocusWithoutRemovingPeripheralCoverage() {
         var input = input(32,80,0,70,0,4096);
@@ -148,6 +176,65 @@ class PredictionVoxyViewDemandTest {
                     PredictionWorkOrder.orderingDistance(k, in.layout(), in.x(), in.z(), in.focus()))
                     .thenComparingInt(PredictionTileManager.PredictionTileKey::lod)).toList();
             assertEquals(sorted, keys);
+        }
+    }
+
+    private static PredictionVoxySource.DetailInput preset(PredictionDetail detail) {
+        var base = input(32,80,0,70,0,8192);
+        return new PredictionVoxySource.DetailInput(base.x(),base.z(),VssLodLayout.of(8192,detail,true,false),
+                base.view(),base.dimension(),null,-64,320);
+    }
+
+    @Test void detailPresetsKeepProjectionAndReduceSpeculativeWork() {
+        var low = preset(PredictionDetail.LOW);
+        var normal = preset(PredictionDetail.NORMAL);
+        var high = preset(PredictionDetail.HIGH);
+        var coarse = PredictionVoxyViewDemand.build(low);
+        var standard = PredictionVoxyViewDemand.build(normal);
+        var fine = PredictionVoxyViewDemand.build(high);
+        assertTrue(coarse.size() < standard.size() && standard.size() < fine.size(),
+                coarse.size() + "/" + standard.size() + "/" + fine.size());
+        assertEquals(VssLodLayout.of(8192,2,true,false),normal.layout());
+        assertEquals(coarse,PredictionVoxyViewDemand.build(low,true));
+        assertTrue(PredictionVoxyViewDemand.build(high,true).size() > fine.size());
+        assertTrue(coarse.stream().anyMatch(key -> key.lod() == 0));
+        for (var tile : coarse) {
+            var layout = low.layout();
+            double projected = low.view().projectedSize(tile,layout,low.minY(),low.maxY(),0);
+            if (projected * 8 / layout.tileBlocks(tile.lod()) > 3)
+                assertTrue(PredictionWorkOrder.surfaceTile(tile,layout));
+        }
+    }
+
+    @Test void detailPresetsChangeWithoutMovingAndRetainNativeRequests() {
+        var low = preset(PredictionDetail.LOW);
+        var high = preset(PredictionDetail.HIGH);
+        try (var source = new PredictionVoxySource()) {
+            source.refreshDetails(high,0);
+            source.refreshDetails(high,2_000_000_000L);
+            var nativeKey = new PredictionVoxySource.Detail(0, -50, 0);
+            source.requestMeshDetail(VoxyPredictionBridge.position(0,0,0,-100),(x,z) -> false);
+            source.refreshDetails(low,3_000_000_000L);
+            source.refreshDetails(low,30_000_000_000L);
+            assertTrue(source.detailRequests().contains(nativeKey));
+            assertEquals(3L,source.diagnostics().get("viewDemandBuilds"));
+            assertEquals((long) PredictionVoxyViewDemand.build(low).size(),source.diagnostics().get("viewDemandTargets"));
+            source.refreshDetails(high,31_000_000_000L);
+            source.refreshDetails(high,34_000_000_000L);
+            assertEquals(5L,source.diagnostics().get("viewDemandBuilds"));
+        }
+    }
+
+    @Test void detailPresetsPreserveConfigAndFallbacks() {
+        assertEquals(PredictionDetail.NORMAL,PredictionDetail.fromName(null));
+        assertEquals(PredictionDetail.NORMAL,PredictionDetail.fromName("medium"));
+        assertEquals(PredictionDetail.NORMAL,PredictionDetail.fromName("unknown"));
+        assertEquals(PredictionDetail.LOW,PredictionDetail.fromName(" LOW "));
+        assertEquals(2,PredictionDetail.maxOption("normal"));
+        assertEquals(3,PredictionDetail.maxOption("extreme"));
+        for (var detail : PredictionDetail.values()) {
+            assertEquals(detail,PredictionDetail.fromName(detail.configName()));
+            assertEquals(detail,PredictionDetail.option(detail.ordinal()));
         }
     }
 }
