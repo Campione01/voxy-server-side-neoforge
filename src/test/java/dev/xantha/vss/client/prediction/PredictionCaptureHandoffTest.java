@@ -595,9 +595,12 @@ class PredictionCaptureHandoffTest {
     @Test void oversizeTerrainCallbackRequiresAStillCommittedGrid() throws Exception {
         // Invoke the actual fallback callback after IO, without allocating millions of features.
         // Identify it by its captured arguments, independent of the compiler's lambda numbering.
-        var parameters = new Class<?>[]{PredictionTileManager.PredictionTileKey.class,
-                PredictionTileManager.PredictionTile.class,long.class,long.class,Boolean.class};
-        var callback = Arrays.stream(PredictionTileManager.class.getDeclaredMethods())
+        var grid = Class.forName(PredictionTileBuild.class.getName() + "$TerrainGrid");
+        var constructor = grid.getDeclaredConstructor(PredictionTileBuild.class);
+        constructor.setAccessible(true);
+        var parameters = new Class<?>[]{PredictionTileManager.class,PredictionTileManager.PredictionTileKey.class,
+                PredictionTileManager.PredictionTile.class,long.class,Boolean.class};
+        var callback = Arrays.stream(grid.getDeclaredMethods())
                 .filter(method -> method.isSynthetic() && Arrays.equals(parameters,method.getParameterTypes()))
                 .findFirst().orElseThrow();
         callback.setAccessible(true);
@@ -614,7 +617,9 @@ class PredictionCaptureHandoffTest {
                 }
                 assertTrue(written);
                 if (revoke) disk.invalidateCapture(1,1);
-                callback.invoke(manager,key,tile,0L,0L,written);
+                var build = new PredictionTileBuild(manager,key,false,0L,false,0L,false,manager.layout(),
+                        null,null,0,false,false,0L);
+                callback.invoke(constructor.newInstance(build),manager,key,tile,0L,written);
                 assertEquals(!revoke,stored.remove(key),"the fallback must still exist when its callback takes the lock");
             }
         }

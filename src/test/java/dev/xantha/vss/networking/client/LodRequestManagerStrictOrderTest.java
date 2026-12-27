@@ -57,7 +57,7 @@ class LodRequestManagerStrictOrderTest {
         queue().recenter(0,0);
         Method offsets = LodRequestScan.class.getDeclaredMethod("ensureOrderedOffsets", int.class);
         offsets.setAccessible(true);
-        offsets.invoke(manager, 128);
+        offsets.invoke(manager.scan, 128);
     }
     @AfterEach void cleanup() throws Exception {
         ClientLodPresenceCache.clearScopeWithDimensions("strict-order");

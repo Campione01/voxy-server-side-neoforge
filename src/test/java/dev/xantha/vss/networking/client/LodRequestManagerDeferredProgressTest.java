@@ -231,7 +231,7 @@ class LodRequestManagerDeferredProgressTest {
         Method prune = LodRequestManager.class.getDeclaredMethod("pruneStaleGenerationWorkAround", int.class, int.class, int.class);
         move.setAccessible(true); prune.setAccessible(true);
         for (int x = 1; x <= 10; x++) {
-            move.invoke(f.manager, 128);
+            move.invoke(f.manager.scan, 128);
             prune.invoke(f.manager, x, 0, 128);
         }
         assertEquals(30000, scanField("scanOffsetIndex").getInt(f.manager.scan));
