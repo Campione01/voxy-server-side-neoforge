@@ -30,6 +30,8 @@ final class PredictionTemplateStructures {
         columns = new VssLodSampleCache(terrain.interiorTerrain() ? 512 : 32768);
     }
 
+    String diagnostics() { return structures.diagnostics(); }
+
     void invalidate(int x, int z) {
         columns.removeChunk(x, z);
         // Placement can read up to two neighbor chunks. Starts depend on the

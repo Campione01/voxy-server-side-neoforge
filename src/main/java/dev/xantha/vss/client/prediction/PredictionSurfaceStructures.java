@@ -173,14 +173,21 @@ final class PredictionSurfaceStructures {
             } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | java.util.concurrent.CancellationException deferred) {
                 throw deferred;
             } catch (RuntimeException failure) {
-                if (PredictionMissingRegistry.permanent(failure, access)) missingRegistryFailures.add(start.getStructure());
-                failedStarts.increment();
-                lastFailure = failure.toString();
-                if (VSSClientConfig.CONFIG.debugLogging && loggedFailures.add(start.getStructure()))
-                    VSSLogger.debug("VSS surface structure skipped: " + start.getStructure() + ": " + failure);
+                recordFailure(start.getStructure(), "placeInChunk", failure);
             } finally {
                 level.endFeature(success);
             }
+        }
+    }
+
+    private void recordFailure(Structure structure, String stage, RuntimeException failure) {
+        if (PredictionMissingRegistry.permanent(failure, access)) missingRegistryFailures.add(structure);
+        failedStarts.increment();
+        lastFailure = failure.toString();
+        if (VSSClientConfig.CONFIG.debugLogging && loggedFailures.add(structure)) {
+            String name = access.registry(Registries.STRUCTURE).map(registry -> registry.getKey(structure))
+                    .map(Object::toString).orElse(structure.getClass().getName());
+            VSSLogger.debug("VSS surface structure skipped: " + name + " (" + stage + "): " + failure);
         }
     }
 
@@ -216,11 +223,8 @@ final class PredictionSurfaceStructures {
                 } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | java.util.concurrent.CancellationException deferred) {
                     throw deferred;
                 } catch (RuntimeException failure) {
-                    if (PredictionMissingRegistry.permanent(failure, access))
-                        missingRegistryFailures.add(entry.structure().value());
                     // Missing templates cannot produce half a village; abandon this start.
-                    failedStarts.increment();
-                    lastFailure = failure.toString();
+                    recordFailure(entry.structure().value(), "generateStart", failure);
                     result = StructureStart.INVALID_START;
                     break;
                 }

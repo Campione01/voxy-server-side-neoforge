@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.xantha.vss.common.VSSLogger;
+import dev.xantha.vss.config.VSSClientConfig;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
@@ -167,9 +169,30 @@ class PredictionSurfaceStructuresTest {
 
         JsonObject missing = new JsonObject(); missing.addProperty("vss:unrelated", templates.get(id).getAsString());
         var missingSampler = sampler(access, missing);
-        var unsupported = new PredictionSurfaceStructures(missingSampler);
+        var far = new PredictionFarDecorations(missingSampler);
+        assertTrue(far.diagnostics().contains("structures=uninitialized"));
+        assertNull(PredictionPlanningTestSupport.get(far, "structures"));
+        var placement = new PredictionTemplateStructures(missingSampler);
+        PredictionPlanningTestSupport.set(far, "structures", placement);
+        var unsupported = (PredictionSurfaceStructures) PredictionPlanningTestSupport.get(placement, "structures");
         var emptyLevel = new PredictionDecorationLevel(missingSampler, missingSampler, access, candidate.x, candidate.z);
-        unsupported.place(emptyLevel, candidate.x, candidate.z, 0);
+        boolean debug = VSSClientConfig.CONFIG.debugLogging;
+        try (var log = org.mockito.Mockito.mockStatic(VSSLogger.class)) {
+            VSSClientConfig.CONFIG.debugLogging = true;
+            unsupported.place(emptyLevel, candidate.x, candidate.z, 0);
+            var next = spread.getPotentialStructureChunk(42, spread.spacing(), 0);
+            unsupported.touchingSurface(next.x, next.z, next.x, next.z, () -> {});
+            var message = org.mockito.ArgumentCaptor.forClass(String.class);
+            log.verify(() -> VSSLogger.debug(message.capture()));
+            assertTrue(message.getValue().contains("vss:house (generateStart)"), message.getValue());
+            assertTrue(message.getValue().contains("Missing synced structure template: " + id), message.getValue());
+        } finally {
+            VSSClientConfig.CONFIG.debugLogging = debug;
+        }
+        String report = far.diagnostics();
+        assertTrue(report.contains("structures={" + unsupported.diagnostics() + "}"), report);
+        assertTrue(report.contains("structureSets=1,structureChunks=0,skippedStructures=2,"), report);
+        assertTrue(report.contains("disabledRegistryStructures=0,structureFailure=java.lang.UnsupportedOperationException"), report);
         assertTrue(emptyLevel.placed().isEmpty(), "missing templates must not create bounding boxes or partial buildings");
 
         // Use the new async manifest path on the same original vanilla building.

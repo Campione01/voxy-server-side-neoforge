@@ -429,5 +429,10 @@ final class PredictionFarDecorations {
                 java.util.Map.entry("rotationCache", active == null ? java.util.Map.of() : active.rotations.statistics()),
                 java.util.Map.entry("projectionCache", active == null ? java.util.Map.of() : active.projections.statistics()));
     }
-    String diagnostics() { return "farDecoration="+performanceSnapshot(); }
+    String diagnostics() {
+        var details = new java.util.LinkedHashMap<>(performanceSnapshot());
+        var placed = structures;
+        details.put("structures", placed == null ? "uninitialized" : "{" + placed.diagnostics() + "}");
+        return "farDecoration=" + details;
+    }
 }
