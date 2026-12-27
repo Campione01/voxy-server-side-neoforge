@@ -1,10 +1,35 @@
 package dev.xantha.vss.networking.server.request;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.*;
 
+import dev.xantha.vss.common.PositionUtil;
 import dev.xantha.vss.common.VSSConstants;
+import dev.xantha.vss.common.processing.EncodedColumnData;
+import dev.xantha.vss.common.processing.LodByteCompression;
+import dev.xantha.vss.config.VSSServerConfig;
+import dev.xantha.vss.networking.VSSNetworking;
+import dev.xantha.vss.networking.payloads.BatchChunkRequestC2SPayload;
+import dev.xantha.vss.networking.payloads.LodAnchorS2CPayload;
+import dev.xantha.vss.networking.payloads.VoxelColumnS2CPayload;
+import dev.xantha.vss.networking.server.diagnostics.ServerRequestStats;
+import dev.xantha.vss.networking.server.generation.ChunkGenerationService;
+import dev.xantha.vss.networking.server.runtime.DiskTaskRuntime;
+import dev.xantha.vss.networking.server.runtime.ServerLifecycleGuard;
+import dev.xantha.vss.networking.server.sending.ColumnDeliveryService;
+import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
+import dev.xantha.vss.networking.server.state.PlayerRequestState;
+import dev.xantha.vss.networking.server.storage.ColumnLodCache;
+import dev.xantha.vss.networking.server.storage.PersistentColumnWriter;
+import java.util.UUID;
+import java.util.function.Consumer;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.Test;
 
 class ColumnStorageReadPipelineTest {
@@ -94,39 +119,76 @@ class ColumnStorageReadPipelineTest {
     }
 
     @Test
-    void guestAskingForGenerationAtItsLocal2048SettingIsRejectedBeforeCacheOrDisk() throws Exception {
+    void guestAt2048GetsSavedColumnsButCannotGenerateBeyondTheServerRadius() throws Exception {
         dev.xantha.vss.testutil.MinecraftTestBootstrap.initialize();
-        var server = org.mockito.Mockito.mock(net.minecraft.server.MinecraftServer.class);
-        var level = org.mockito.Mockito.mock(net.minecraft.server.level.ServerLevel.class);
-        var player = org.mockito.Mockito.mock(net.minecraft.server.level.ServerPlayer.class);
-        org.mockito.Mockito.when(player.serverLevel()).thenReturn(level);
-        org.mockito.Mockito.when(level.getServer()).thenReturn(server);
-        org.mockito.Mockito.when(level.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
-        org.mockito.Mockito.when(player.getGameProfile()).thenReturn(
-                new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "guest"));
-        var state = new dev.xantha.vss.networking.server.state.PlayerRequestState();
-        var cache = org.mockito.Mockito.mock(dev.xantha.vss.networking.server.storage.ColumnLodCache.class);
-        var pipeline = org.mockito.Mockito.mock(ColumnStorageReadPipeline.class);
-        var delivery = org.mockito.Mockito.mock(dev.xantha.vss.networking.server.sending.ColumnDeliveryService.class);
-        var handler = new ColumnRequestBatchHandler(null, cache, pipeline,
-                new dev.xantha.vss.networking.server.diagnostics.ServerRequestStats(), null, 0L,
-                new dev.xantha.vss.networking.server.runtime.ServerLifecycleGuard(), delivery);
-        var guestConfig = new dev.xantha.vss.config.VSSServerConfig();
+        var server = mock(MinecraftServer.class);
+        var level = mock(ServerLevel.class);
+        var player = mock(ServerPlayer.class);
+        var id = UUID.randomUUID();
+        when(player.getUUID()).thenReturn(id);
+        when(player.getGameProfile()).thenReturn(new com.mojang.authlib.GameProfile(id, "guest"));
+        when(player.serverLevel()).thenReturn(level);
+        player.connection = mock(net.minecraft.server.network.ServerGamePacketListenerImpl.class);
+        when(player.connection.hasChannel(LodAnchorS2CPayload.TYPE)).thenReturn(true);
+        when(level.getServer()).thenReturn(server);
+        when(level.dimension()).thenReturn(Level.OVERWORLD);
+        when(level.getChunkSource()).thenReturn(mock(net.minecraft.server.level.ServerChunkCache.class));
+        when(server.getPlayerList()).thenReturn(mock(net.minecraft.server.players.PlayerList.class));
+        when(server.getPlayerList().getPlayer(id)).thenReturn(player);
+        doAnswer(call -> { call.<Runnable>getArgument(0).run(); return null; }).when(server).execute(any(Runnable.class));
+
+        var registry = new PlayerRequestRegistry();
+        var state = new PlayerRequestState();
+        registry.put(id, state);
+        var cache = mock(ColumnLodCache.class);
+        var generation = mock(ChunkGenerationService.class);
+        var delivery = mock(ColumnDeliveryService.class);
+        when(delivery.isColumnStillRelevant(eq(player), eq(Level.OVERWORLD), eq(17), anyInt())).thenReturn(true);
+        var disk = mock(DiskTaskRuntime.class);
+        var stats = new ServerRequestStats();
+        var lifecycle = new ServerLifecycleGuard();
+        var pipeline = new ColumnStorageReadPipeline(registry, generation, cache, null, mock(PersistentColumnWriter.class),
+                stats, disk, lifecycle, delivery);
+        var handler = new ColumnRequestBatchHandler(registry, cache, pipeline, stats, disk, 0L, lifecycle, delivery);
+
+        // Both miss the LOD store. Return an existing chunk at (17,0) and an absent one at (17,1).
+        when(disk.submitCoalescedRead(any(), anyBoolean(), anyInt(), anyInt(), any(), any(), any())).thenAnswer(call -> {
+            call.<Consumer<Object>>getArgument(5).accept(null);
+            return true;
+        });
+        byte[] bytes = {3, 7, 9};
+        var saved = new EncodedColumnData(17, 0, LodByteCompression.METHOD_NONE, bytes.length, bytes,
+                0L, EncodedColumnData.SCHEMA_VERSION, true);
+        var result = Class.forName(ColumnStorageReadPipeline.class.getName() + "$DiskNbtReadResult");
+        var hit = result.getDeclaredMethod("hit", EncodedColumnData.class);
+        var miss = result.getDeclaredMethod("miss", boolean.class);
+        hit.setAccessible(true);
+        miss.setAccessible(true);
+        when(disk.submitCoalescedNbtRead(any(), anyInt(), anyInt(), anyInt(), any(), any(), any(), any())).thenAnswer(call -> {
+            int z = call.<DiskTaskRuntime.ReadKey>getArgument(0).chunkZ();
+            call.<Consumer<Object>>getArgument(6).accept(z == 0 ? hit.invoke(null, saved) : miss.invoke(null, true));
+            return true;
+        });
+
+        var guestConfig = new VSSServerConfig();
         guestConfig.singleplayerGenerationRadiusChunks = 2048;
-        long pos = dev.xantha.vss.common.PositionUtil.packPosition(17,0);
-        var request = new dev.xantha.vss.networking.payloads.BatchChunkRequestC2SPayload(
-                new int[]{1},new long[]{pos},new long[]{0},new boolean[]{17 <= guestConfig.singleplayerGenerationRadiusChunks},
-                new boolean[]{false},1);
-        var responses = new BatchResponseAccumulator(1);
-        var handle = ColumnRequestBatchHandler.class.getDeclaredMethod("handleColumnRequest",
-                net.minecraft.server.level.ServerPlayer.class,state.getClass(),net.minecraft.server.level.ServerLevel.class,
-                request.getClass(),BatchResponseAccumulator.class,int.class);
-        handle.setAccessible(true);
-        handle.invoke(handler,player,state,level,request,responses,0);
-        assertEquals(1, responses.count());
-        assertEquals(VSSConstants.RESPONSE_RATE_LIMITED, responses.toPayload().responseTypes()[0]);
-        assertFalse(state.isActiveRequest(1));
-        org.mockito.Mockito.verifyNoInteractions(cache,pipeline,delivery);
+        boolean generate = 17 <= guestConfig.singleplayerGenerationRadiusChunks;
+        assertEquals(16, VSSServerConfig.CONFIG.multiplayerGenerationRadiusChunks);
+        var request = new BatchChunkRequestC2SPayload(new int[]{1, 2},
+                new long[]{PositionUtil.packPosition(17, 0), PositionUtil.packPosition(17, 1)},
+                new long[2], new boolean[]{generate, generate}, new boolean[2], 2);
+        try (var network = mockStatic(VSSNetworking.class)) {
+            handler.handle(player, request);
+            var sent = org.mockito.ArgumentCaptor.forClass(VoxelColumnS2CPayload.class);
+            verify(delivery).queueColumn(eq(player), eq(state), sent.capture(), eq(false));
+            assertEquals(1, sent.getValue().requestId());
+            assertArrayEquals(bytes, sent.getValue().decompressedSections());
+            network.verify(() -> VSSNetworking.sendToPlayer(player,
+                    new LodAnchorS2CPayload(Level.OVERWORLD.location(), 0, 0, 2)));
+            network.verifyNoMoreInteractions();
+            assertFalse(state.isActiveRequest(2));
+            verifyNoInteractions(generation);
+        }
     }
 
     @Test

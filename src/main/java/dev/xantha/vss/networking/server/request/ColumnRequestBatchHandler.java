@@ -106,6 +106,10 @@ public final class ColumnRequestBatchHandler {
             return;
         }
 
+        long clientTimestamp = payload.clientTimestamps()[index];
+        if (clientTimestamp > 0L) {
+            state.markClientKnownColumn(level.dimension(), packed, clientTimestamp);
+        }
         boolean allowGeneration = index < payload.allowGeneration().length && payload.allowGeneration()[index];
         boolean cacheProbe = index < payload.cacheProbe().length && payload.cacheProbe()[index];
         if (cacheProbe) {
@@ -113,19 +117,7 @@ public final class ColumnRequestBatchHandler {
             // future clients that accidentally set both flags.
             allowGeneration = false;
         }
-        if (allowGeneration) {
-            requestStats.recordGenerationRequested();
-            if (LiveColumnMode.GENERATE.limit(player, cx, cz) == LiveColumnMode.RADIUS_LIMITED) {
-                requestStats.recordAnchorLimited(false);
-                responses.add(VSSConstants.RESPONSE_RATE_LIMITED, requestId);
-                state.clearRequest(requestId);
-                return;
-            }
-        }
-        long clientTimestamp = payload.clientTimestamps()[index];
-        if (clientTimestamp > 0L) {
-            state.markClientKnownColumn(level.dimension(), packed, clientTimestamp);
-        }
+        if (allowGeneration) requestStats.recordGenerationRequested();
         long dirtyTimestamp = DirtyColumnBroadcaster.latestDirtyTimestamp(level.dimension(), cx, cz);
         boolean priorityRefresh = clientTimestamp > 0L;
         if (!priorityRefresh && state.shouldBackpressureNormalRequests()) {
