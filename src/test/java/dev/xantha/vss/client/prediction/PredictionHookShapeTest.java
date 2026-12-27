@@ -29,9 +29,9 @@ class PredictionHookShapeTest {
             MANAGER+".terrainBuildNeeded", MANAGER+".firstMedium", MANAGER+".outerFull", MANAGER+".firstOuter",
             PACKAGE+"PredictionDispatch$Waits.blocked", PACKAGE+"PredictionGridWait$Queue.blocked",
             PACKAGE+"LegacyGridWait$Ticket.ready");
-    // The add-on selects the worker by this descriptor, so the order of its captured values counts too.
-    private static final String WORKER = "("+KEY+"ZJZJZL"+PACKAGE+"VssLodLayout;L"+PACKAGE+"PredictionCpuBudget$Reservation;L"
-            +PACKAGE+"PredictionBuildLifecycle$Slots;IZZJ)V";
+    private static final String WORKER = PACKAGE+"PredictionTileBuild";
+    private static final String GRID = WORKER+"$TerrainGrid";
+    private static final String BUILD = "(L"+MANAGER+";"+KEY+"ZJZZZL"+MANAGER+"$PredictionTile;[BJ)V";
     private static final Set<String> WORKER_GATES = Set.of(
             PACKAGE+"PredictionBuildMetrics.captureRefreshDeferrals", PACKAGE+"PredictionBuildMetrics.viewDeferredAdmissions", MANAGER+".idleTargets",
             MANAGER+".reclaimAdmissionTarget", PACKAGE+"PredictionBuildMetrics.captureEarlyExits", MANAGER+".effectivelyDesired",
@@ -116,13 +116,14 @@ class PredictionHookShapeTest {
 
     // Javac ends a guarded region before every return, so a region stands for one exit of the worker.
     @Test void everyWorkerExitFollowsAGateTheAddOnKnows() throws Exception {
-        var node=manager();
+        var node=type("PredictionTileBuild");
         var metrics=type("PredictionBuildMetrics");
-        var workers=node.methods.stream().filter(m->m.desc.equals(WORKER) && calls(m,"publishTile")!=0
-                && (m.access&(Opcodes.ACC_STATIC|Opcodes.ACC_SYNTHETIC))==Opcodes.ACC_SYNTHETIC).toList();
+        var workers=node.methods.stream().filter(m->m.name.equals("run") && m.desc.equals("()V") && calls(m,"publishTile")!=0
+                && (m.access&Opcodes.ACC_STATIC)==0).toList();
         assertEquals(1,workers.size(),"workers with the captured values the add-on expects");
         var worker=workers.getFirst();
-        int cacheOnly=worker.localVariables.stream().filter(v->v.name.equals("finishedCacheOnly")).findFirst().orElseThrow().index;
+        var grid=type("PredictionTileBuild$TerrainGrid").methods.stream()
+                .filter(m->m.name.equals("build") && m.desc.equals(BUILD) && calls(m,"publishTile")!=0).findFirst().orElseThrow();
         var unnamed=new ArrayList<Integer>();
         int exits=0, held=0;
         for (var region:worker.tryCatchBlocks) {
@@ -132,9 +133,10 @@ class PredictionHookShapeTest {
             int line=0;
             for (var x=region.start.getNext();x!=region.end;x=x.getNext()) {
                 if (x instanceof LineNumberNode number) line=number.line;
-                published|=call(x,"publishTile");
+                published|=call(x,"publishTile") || x instanceof MethodInsnNode call && call.owner.equals(GRID)
+                        && call.name.equals("build") && call.desc.equals(BUILD);
                 heldAgain|=call(x,"deferOuter");
-                if (x instanceof VarInsnNode read && read.getOpcode()==Opcodes.ILOAD && read.var==cacheOnly) last="finishedCacheOnly";
+                if ((WORKER+".finishedCacheOnly").equals(gate(x))) last="finishedCacheOnly";
                 var gate=gate(x);
                 if ((PACKAGE+"PredictionBuildMetrics.admissionReasons").equals(gate)) last=counter(metrics,next(x));
                 else if (gate!=null && WORKER_GATES.contains(gate)) last=gate;
@@ -146,6 +148,23 @@ class PredictionHookShapeTest {
                 held++;
                 assertEquals(MANAGER+".holdOuter",last,"a grid held again is deferred, not cancelled");
             }
+        }
+        String last=null;
+        boolean published=false;
+        int line=0;
+        for (var x:grid.instructions) {
+            if (x instanceof LineNumberNode number) line=number.line;
+            published|=call(x,"publishTile");
+            var gate=gate(x);
+            if ((PACKAGE+"PredictionBuildMetrics.admissionReasons").equals(gate)) last=counter(metrics,next(x));
+            else if (gate!=null && WORKER_GATES.contains(gate)) last=gate;
+            if (x.getOpcode()!=Opcodes.RETURN) continue;
+            if (!published) {
+                exits++;
+                if (last==null) unnamed.add(line);
+            }
+            last=null;
+            published=false;
         }
         assertTrue(exits>10,"exits found: "+exits);
         assertEquals(1,held);
