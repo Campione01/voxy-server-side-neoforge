@@ -4,6 +4,8 @@ import java.util.function.BooleanSupplier;
 
 /** Optional surface-only pass. Never request an entire region for a halo or a point query. */
 interface PredictionExteriorGrid {
+    default boolean canSampleExterior() { return true; }
+
     boolean fillExterior(int x, int z, int chunks, ClientColumnSample[] samples,
                          int offset, int stride, BooleanSupplier current);
 

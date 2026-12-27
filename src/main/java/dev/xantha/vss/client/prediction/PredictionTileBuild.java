@@ -612,7 +612,8 @@ final class PredictionTileBuild implements Runnable {
                 boolean exterior = owner.exteriorView && owner.unifiedVoxy && !surface && !cacheOnly && !displayGoal
                         && !PredictionWorkOrder.scoped(key, tileLayout, owner.buildFocus)
                         && stepBlocks == 1 && gridSize == 66 && cityBuildings == null && !captureChanged
-                        && !owner.dirtyTiles.contains(key) && owner.sampler instanceof PredictionExteriorGrid;
+                        && !owner.dirtyTiles.contains(key) && owner.sampler() instanceof PredictionExteriorGrid
+                        && owner.sampler().preferChunkSurfaceGrid(stepBlocks);
                 if (resumedGrid && !exterior) {
                     for (int i = 0; i < samples.length; i++)
                         if (samples[i] != null && samples[i].exteriorOnly()) samples[i] = null;
