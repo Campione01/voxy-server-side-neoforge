@@ -435,7 +435,7 @@ class PredictionVoxyLoadingIntegrationTest {
     }
 
     private static Object invoke(PredictionTileManager manager,String name,Class<?>[] types,Object... values) throws Exception {
-        var method=PredictionTileManager.class.getDeclaredMethod(name,types);method.setAccessible(true);return method.invoke(manager.gridSampler,values);
+        var method=PredictionTileManager.class.getDeclaredMethod(name,types);method.setAccessible(true);return method.invoke(manager,values);
     }
 
     @Test @SuppressWarnings("unchecked")
@@ -602,7 +602,7 @@ class PredictionVoxyLoadingIntegrationTest {
                     "The scheduler must admit plants on a voxel tile before its terrain grid reaches 64");
             int terrainCalls=sampled.get();
             var method=PredictionTileManager.class.getDeclaredMethod("enqueue",PredictionTileKey.class,int.class,int.class,boolean.class,boolean.class);
-            method.setAccessible(true); method.invoke(manager.gridSampler,key,0,0,true,false);
+            method.setAccessible(true); method.invoke(manager,key,0,0,true,false);
             // pending can briefly reach zero between a partial cache publication
             // and generation admission. The requested surface is the completion boundary.
             long surfaceDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
@@ -1029,7 +1029,7 @@ class PredictionVoxyLoadingIntegrationTest {
     }
     private static void enqueue(PredictionTileManager manager,PredictionTileKey key,boolean cached) throws Exception {
         var method=PredictionTileManager.class.getDeclaredMethod("enqueue",PredictionTileKey.class,int.class,int.class,boolean.class,boolean.class);
-        method.setAccessible(true); method.invoke(manager.gridSampler,key,0,0,false,cached);
+        method.setAccessible(true); method.invoke(manager,key,0,0,false,cached);
     }
     /** This fixture inspects a single prepared turn, so explicitly await its asynchronous hint handoff. */
     private static void refreshDetails(PredictionTileManager manager) throws Exception {

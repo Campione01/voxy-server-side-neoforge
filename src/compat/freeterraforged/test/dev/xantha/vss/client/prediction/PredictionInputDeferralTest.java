@@ -129,7 +129,7 @@ class PredictionInputDeferralTest {
         assertTrue(cpu.diagnostics().contains("active=0,"), cpu.diagnostics());
     }
 
-    private long count(String name) throws Exception { return ((AtomicLong) get(manager, name)).get(); }
+    private long count(String name) throws Exception { return ((AtomicLong) get(manager.metrics, name)).get(); }
 
     @Test void retriesFollowTheWaitBetweenAQuarterAndTenSeconds() {
         assertEquals(SECOND / 4, PredictionWorkDeferred.awaiting(0).retryNanos);

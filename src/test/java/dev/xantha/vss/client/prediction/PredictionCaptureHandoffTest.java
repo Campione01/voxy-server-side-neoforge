@@ -684,9 +684,10 @@ class PredictionCaptureHandoffTest {
         // Invoke the actual fallback callback after IO, without allocating millions of features.
         // Identify it by its captured arguments, independent of the compiler's lambda numbering.
         var parameters = new Class<?>[]{PredictionTileManager.PredictionTileKey.class,
-                PredictionTileManager.PredictionTile.class,long.class,long.class,Boolean.class};
+                long.class,long.class,long.class,Boolean.class};
         var callback = Arrays.stream(PredictionTileManager.class.getDeclaredMethods())
-                .filter(method -> method.isSynthetic() && Arrays.equals(parameters,method.getParameterTypes()))
+                .filter(method -> method.isSynthetic() && method.getName().startsWith("lambda$persistTerrain$")
+                        && Arrays.equals(parameters,method.getParameterTypes()))
                 .findFirst().orElseThrow();
         callback.setAccessible(true);
         try (var disk = new PredictionDiskCache(directory,77); var manager = manager(source(),disk)) {
@@ -702,7 +703,7 @@ class PredictionCaptureHandoffTest {
                 }
                 assertTrue(written);
                 if (revoke) disk.invalidateCapture(1,1);
-                callback.invoke(manager,key,tile,0L,0L,written);
+                callback.invoke(manager,key,tile.revision(),0L,0L,written);
                 assertEquals(!revoke,stored.remove(key),"the fallback must still exist when its callback takes the lock");
             }
         }
