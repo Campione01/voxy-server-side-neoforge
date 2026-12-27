@@ -504,6 +504,20 @@ public final class VSSVoxyOptionsIntegration {
                             VSSVoxyOptionsIntegration::saveServerConfig),
                     sodium08IntOption(
                             configBuilder,
+                            "singleplayer_generation_radius",
+                            "vss.voxy_options.singleplayer_generation_radius",
+                            "vss.voxy_options.singleplayer_generation_radius.tooltip",
+                            "HIGH",
+                            SingleplayerGenerationRadiusSlider.MAX_INDEX,
+                            0,
+                            SingleplayerGenerationRadiusSlider.MAX_INDEX,
+                            1,
+                            value -> SingleplayerGenerationRadiusSlider.apply(VSSServerConfig.CONFIG, value),
+                            () -> SingleplayerGenerationRadiusSlider.configuredIndex(VSSServerConfig.CONFIG),
+                            VSSVoxyOptionsIntegration::formatGenerationRadius,
+                            VSSVoxyOptionsIntegration::saveServerConfig),
+                    sodium08IntOption(
+                            configBuilder,
                             "generation_player_concurrency",
                             "vss.voxy_options.generation_player_concurrency",
                             "vss.voxy_options.generation_player_concurrency.tooltip",
@@ -876,6 +890,17 @@ public final class VSSVoxyOptionsIntegration {
                             VSSVoxyOptionsIntegration::formatColumns,
                             (VSSServerConfig config, Integer value) -> config.singleplayerGenerationConcurrencyLimit = value,
                             config -> config.singleplayerGenerationConcurrencyLimit),
+                    oldIntOption(
+                            serverStorage,
+                            "vss.voxy_options.singleplayer_generation_radius",
+                            "vss.voxy_options.singleplayer_generation_radius.tooltip",
+                            "HIGH",
+                            0,
+                            SingleplayerGenerationRadiusSlider.MAX_INDEX,
+                            1,
+                            VSSVoxyOptionsIntegration::formatGenerationRadius,
+                            SingleplayerGenerationRadiusSlider::apply,
+                            SingleplayerGenerationRadiusSlider::configuredIndex),
                     oldIntOption(
                             serverStorage,
                             "vss.voxy_options.generation_player_concurrency",
@@ -1329,6 +1354,9 @@ public final class VSSVoxyOptionsIntegration {
         return Component.translatable("vss.voxy_options.chunks", value);
     }
 
+    private static Component formatGenerationRadius(int index) {
+        return formatChunks(SingleplayerGenerationRadiusSlider.chunks(index));
+    }
 
     private static Component formatKbpsAuto(int value) {
         return value == 0

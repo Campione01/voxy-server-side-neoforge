@@ -294,6 +294,31 @@ final class DeferredColumnQueue implements Iterable<Long> {
         compact();
     }
 
+    // Wake only queued columns whose permission changed. Keep their priority and age.
+    void reconsiderBoundary(int oldX, int oldZ, int x, int z, int radius, long entering) {
+        if (reconsider || active.isEmpty()) return;
+        if (2 * entering >= active.size()) {
+            for (int i = 0; i < active.size(); i++) {
+                Entry entry = active.get(i);
+                if (entry.need != Need.FRESH && PositionUtil.isOutOfRange(entry.packed, oldX, oldZ, radius)
+                        != PositionUtil.isOutOfRange(entry.packed, x, z, radius)) wake(entry);
+            }
+        } else {
+            LodRequestManager.visitEnteringColumns(oldX, oldZ, x, z, radius, this::wakeColumn);
+            LodRequestManager.visitEnteringColumns(x, z, oldX, oldZ, radius, this::wakeColumn);
+        }
+    }
+
+    private void wakeColumn(long packed) {
+        Entry entry = columns.get(packed);
+        if (entry != null && entry.need != Need.FRESH) wake(entry);
+    }
+
+    private void wake(Entry entry) {
+        if (moved) entry.need = Need.FRESH;
+        else change(entry, Need.FRESH, 0L);
+    }
+
     LongOpenHashSet matchingOutside(int x, int z, int radius, LongPredicate matches) {
         LongOpenHashSet result = new LongOpenHashSet();
         // Ring links can still refer to an older center until the next poll.

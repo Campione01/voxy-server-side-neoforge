@@ -226,6 +226,12 @@ public final class LodRequestManager {
 
         primeDirtyRefreshBudget();
         deferredColumns.reconsider();
+        if (previousConfig != null && previousConfig.serverCapabilities() != config.serverCapabilities()) {
+            // A radius edit keeps running requests and settled reads. Rediscover holes in ring order.
+            scan.resetScanCursor();
+            requestScanPending = true;
+            armScanBoost();
+        }
         if (previousConfig != null && previousConfig.generationEnabled() != config.generationEnabled()) {
             if (generationAllowed()) {
                 resumeGenerationCandidatesNearPlayer();
@@ -392,8 +398,21 @@ public final class LodRequestManager {
         anchorUpdates++;
         anchorTicksRemaining = 60; // Three missed heartbeats fail closed, never fall back to local generation.
         if (previous == null || previous.cx() != anchor.cx() || previous.cz() != anchor.cz()) {
-            deferredColumns.reconsider(); // What can be read or generated follows the anchor.
-            resumeOverlappingMisses(previous);
+            if (customRadius()) {
+                if (previous == null) deferredColumns.reconsider();
+                else if (Math.max(Math.abs((long) previous.cx() - lastPlayerChunkX),
+                        Math.abs((long) previous.cz() - lastPlayerChunkZ)) > VSSConstants.LOD_DISTANCE_BUFFER
+                        || !dirtyColumns.isEmpty()) {
+                    int read = serverReadRadius();
+                    deferredColumns.reconsiderBoundary(previous.cx(), previous.cz(), anchor.cx(), anchor.cz(), read,
+                            enteringCount(previous.cx(), previous.cz(), anchor.cx(), anchor.cz(), read));
+                }
+                moveGenerationWindow(previous == null ? Integer.MIN_VALUE : previous.cx(),
+                        previous == null ? Integer.MIN_VALUE : previous.cz(), anchor.cx(), anchor.cz(), generationRadius());
+            } else {
+                deferredColumns.reconsider();
+                resumeOverlappingMisses(previous);
+            }
         }
         int id = anchor.readMissId();
         if (id >= 0 && requestTracker.isGenerationRequest(id)) {
@@ -403,10 +422,48 @@ public final class LodRequestManager {
         }
     }
 
-    private static boolean covers(LodAnchorS2CPayload anchor, long packed) {
+    private boolean covers(LodAnchorS2CPayload anchor, long packed) {
         return anchor != null
-                && Math.abs((long) PositionUtil.unpackX(packed) - anchor.cx()) <= VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS
-                && Math.abs((long) PositionUtil.unpackZ(packed) - anchor.cz()) <= VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS;
+                && Math.abs((long) PositionUtil.unpackX(packed) - anchor.cx()) <= generationRadius()
+                && Math.abs((long) PositionUtil.unpackZ(packed) - anchor.cz()) <= generationRadius();
+    }
+
+    private static long enteringCount(int oldX, int oldZ, int x, int z, int radius) {
+        long side = 2L * radius + 1;
+        return side * side - Math.max(0, side - Math.abs((long) x - oldX))
+                * Math.max(0, side - Math.abs((long) z - oldZ));
+    }
+
+    // Either center can move first. Only the intersection allows a settled miss to generate.
+    private void moveGenerationWindow(int oldX, int oldZ, int x, int z, int radius) {
+        long entering = enteringCount(oldX, oldZ, x, z, radius);
+        if (oldX != Integer.MIN_VALUE) deferredColumns.reconsiderBoundary(oldX, oldZ, x, z, radius, entering);
+        if (lastPlayerChunkX == Integer.MIN_VALUE || diskMissedColumns.isEmpty()) return;
+        long now = System.nanoTime();
+        int local = Math.min(getEffectiveLodDistance(), generationRadius());
+        if (entering >= diskMissedColumns.size()) {
+            for (var it = diskMissedColumns.iterator(); it.hasNext();) {
+                long packed = it.nextLong();
+                if ((oldX == Integer.MIN_VALUE || PositionUtil.isOutOfRange(packed, oldX, oldZ, radius))
+                        && !PositionUtil.isOutOfRange(packed, x, z, radius)) resumeMiss(packed, local, now);
+            }
+        } else if (Math.abs((long) x - oldX) > 2 * radius || Math.abs((long) z - oldZ) > 2 * radius) {
+            for (int dx = -radius; dx <= radius; dx++)
+                for (int dz = -radius; dz <= radius; dz++)
+                    resumeMiss(PositionUtil.packPosition(x + dx, z + dz), local, now);
+        } else {
+            visitEnteringColumns(oldX, oldZ, x, z, radius, packed -> resumeMiss(packed, local, now));
+        }
+    }
+
+    private void resumeMiss(long packed, int local, long now) {
+        if (PositionUtil.isOutOfRange(packed, lastPlayerChunkX, lastPlayerChunkZ, local)
+                || serverAnchorRequired && !covers(serverAnchor, packed)
+                || !diskMissedColumns.contains(packed) || deferredColumns.contains(packed)
+                || dirtyColumns.contains(packed) || !shouldRequestColumn(packed, now)) return;
+        deferColumn(packed);
+        if (deferredColumns.contains(packed)) nearRequeued++;
+        requestScanPending = true;
     }
 
     private void resumeOverlappingMisses(LodAnchorS2CPayload previous) {
@@ -560,25 +617,13 @@ public final class LodRequestManager {
                 scan.resetScanCursorPastProtectedSyncWindow(lodDistance);
             } else if (moveDistance > 0) {
                 scan.rebaseScanCursorAfterMove(lodDistance);
-                int radius = nearPreloadRadiusChunks();
-                if (radius > 0 && moveDistance <= 2) {
-                    // Keep the full scan cursor advancing. Only queue the newly exposed strips.
-                    long now = System.nanoTime();
-                    int oldX = lastPlayerChunkX, oldZ = lastPlayerChunkZ;
-                    // A settled outer read can now become a near generation request.
-                    lastPlayerChunkX = playerCx;
-                    lastPlayerChunkZ = playerCz;
-                    visitEnteringColumns(oldX, oldZ, playerCx, playerCz, radius, packed -> {
-                        if (!dirtyColumns.contains(packed) && !deferredColumns.contains(packed)
-                                && shouldRequestColumn(packed, now)) deferColumn(packed);
-                    });
-                }
+                movePlayerWindow(playerCx, playerCz, moveDistance, lodDistance);
                 pruneStaleGenerationWorkAround(playerCx, playerCz, lodDistance);
                 armScanBoost();
             }
             lastPlayerChunkX = playerCx;
             lastPlayerChunkZ = playerCz;
-            if (nearGenerationOnly()) deferredColumns.reconsider(); // The near window moves with the player.
+            if (nearGenerationOnly() && !customRadius()) deferredColumns.reconsider();
         }
         if (!filteredSession) {
             if (++mapStableTicks >= 20) auditMap(level, playerCx, playerCz);
@@ -1056,8 +1101,10 @@ public final class LodRequestManager {
         if (sessionConfig == null) {
             return true;
         }
+        int changed = sessionConfig.serverCapabilities() ^ config.serverCapabilities();
+        changed &= ~(VSSConstants.GENERATION_RADIUS_MASK | VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY);
         return sessionConfig.enabled() != config.enabled()
-                || sessionConfig.serverCapabilities() != config.serverCapabilities()
+                || changed != 0
                 || sessionConfig.disabledSyncBands() != config.disabledSyncBands();
     }
 
@@ -1532,9 +1579,17 @@ public final class LodRequestManager {
                 && (sessionConfig.serverCapabilities() & VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY) != 0;
     }
 
+    boolean customRadius() {
+        return nearGenerationOnly() && (sessionConfig.serverCapabilities() & VSSConstants.GENERATION_RADIUS_MASK) != 0;
+    }
+
+    int generationRadius() {
+        return VSSConstants.generationRadiusChunks(sessionConfig.serverCapabilities());
+    }
+
     boolean outerReadOnly(long packed) {
         return nearGenerationOnly() && (lastPlayerChunkX == Integer.MIN_VALUE
-                || chebyshevDistance(packed, lastPlayerChunkX, lastPlayerChunkZ) > VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS
+                || chebyshevDistance(packed, lastPlayerChunkX, lastPlayerChunkZ) > generationRadius()
                 || serverAnchorRequired && !covers(serverAnchor, packed));
     }
 
@@ -1565,7 +1620,7 @@ public final class LodRequestManager {
     }
 
     private boolean shouldPromoteNotGeneratedToGeneration(long packed) {
-        if (nearGenerationOnly()) return !outerReadOnly(packed);
+        if (nearGenerationOnly() && !customRadius()) return !outerReadOnly(packed);
         if (!generationAllowed()) {
             return false;
         }
@@ -1608,7 +1663,7 @@ public final class LodRequestManager {
         if (!generationCandidate && !cacheProbeRequest && !dirtyColumns.contains(packed)
                 && serverAnchorRequired && nearGenerationOnly() && !covers(serverAnchor, packed)
                 && lastPlayerChunkX != Integer.MIN_VALUE && chebyshevDistance(packed, lastPlayerChunkX, lastPlayerChunkZ)
-                <= VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS) anchorReadOnly++;
+                <= generationRadius()) anchorReadOnly++;
         if (generationCandidate && nearGenerationOnly() && strictUnavailableColumns.remove(packed)) {
             nearReopened++;
             dev.xantha.vss.compat.StrictLodVisibility.workChanged();
@@ -1647,6 +1702,22 @@ public final class LodRequestManager {
     int nearPreloadRadiusChunks() {
         return !filteredSession && generationAllowed()
                 ? Math.min(getEffectiveLodDistance(), VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS) : 0;
+    }
+
+    void movePlayerWindow(int playerCx, int playerCz, int moveDistance, int lodDistance) {
+        int oldX = lastPlayerChunkX, oldZ = lastPlayerChunkZ;
+        lastPlayerChunkX = playerCx;
+        lastPlayerChunkZ = playerCz;
+        int radius = nearPreloadRadiusChunks();
+        if (radius > 0 && moveDistance <= 2) {
+            long now = System.nanoTime();
+            visitEnteringColumns(oldX, oldZ, playerCx, playerCz, radius, packed -> {
+                if (!dirtyColumns.contains(packed) && !deferredColumns.contains(packed)
+                        && shouldRequestColumn(packed, now)) deferColumn(packed);
+            });
+        }
+        if (customRadius())
+            moveGenerationWindow(oldX, oldZ, playerCx, playerCz, Math.min(lodDistance, generationRadius()));
     }
 
     static void visitEnteringColumns(int oldX, int oldZ, int x, int z, int radius,

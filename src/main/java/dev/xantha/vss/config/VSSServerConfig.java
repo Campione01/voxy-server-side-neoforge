@@ -108,6 +108,8 @@ public class VSSServerConfig extends JsonConfig {
     private Integer legacyDisabledSyncBands;
     /** Integrated-server real chunk generation; prediction keeps its own budget. */
     public int singleplayerGenerationConcurrencyLimit = 2;
+    public int singleplayerGenerationRadiusChunks = MAX_LOD_DISTANCE_CHUNKS;
+    public int multiplayerGenerationRadiusChunks = VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS;
     public int generationConcurrencyLimitPerPlayer = 4;
     public int generationConcurrencyLimitGlobal = 32;
     /** Optional automatic-work admission limits; explicit chunky jobs are exempt. */
@@ -202,6 +204,8 @@ public class VSSServerConfig extends JsonConfig {
         help.put("enableChunkNbtColumnSync", "是否允许从区块 NBT 读取 LOD；默认 true。");
         help.put("enableChunkGeneration", "默认开启。允许生成缺失的真实区块并制作 LOD。关闭后，近场只同步已有区块及其变更，无法生成缺失区块或手动预生成。预测 LOD 仍可用。");
         help.put("singleplayerGenerationConcurrencyLimit", "单人游戏（含开放局域网）每名玩家在途真实区块生成任务数，不是预测线程数；默认 2；范围 1-" + MAX_GENERATION_CONCURRENCY_LIMIT_PER_PLAYER + "。不影响独立服务器或 /vss chunky。");
+        help.put("singleplayerGenerationRadiusChunks", "单人玩家和局域网房主自己的自动生成半径，默认 " + MAX_LOD_DISTANCE_CHUNKS + "，范围 " + VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS + "-" + MAX_LOD_DISTANCE_CHUNKS + " 区块。");
+        help.put("multiplayerGenerationRadiusChunks", "独立服务器每名玩家及局域网访客的自动生成半径，由服主设置，默认 " + VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS + "，范围 " + VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS + "-" + MAX_LOD_DISTANCE_CHUNKS + " 区块。");
         help.put("generationConcurrencyLimitPerPlayer", "独立服务器每名玩家在途真实区块生成任务数，不是线程数；默认 4；范围 1-" + MAX_GENERATION_CONCURRENCY_LIMIT_PER_PLAYER + "。");
         help.put("generationConcurrencyLimitGlobal", "全服在途生成任务数，不是线程数，也是自动后台调度的上界；默认 32；范围 1-" + MAX_GENERATION_CONCURRENCY_LIMIT_GLOBAL + "。");
         help.put("generationSnapshotsPerTickLimit", "每 tick 自动快照数量上限；默认 0 不额外限制。已加载区块与自动新生成区块共享预算并公平交接；/vss chunky 豁免。");
@@ -253,6 +257,27 @@ public class VSSServerConfig extends JsonConfig {
         return integrated ? singleplayerGenerationConcurrencyLimit : generationConcurrencyLimitPerPlayer;
     }
 
+    public static boolean usesMultiplayerRadius(net.minecraft.server.MinecraftServer server,
+                                                net.minecraft.server.level.ServerPlayer player) {
+        return server.isDedicatedServer() || !server.isSingleplayerOwner(player.getGameProfile());
+    }
+
+    /** Zero preserves the owner's unrestricted request path, including its distance buffer. */
+    public int generationRadiusChunks(boolean multiplayer) {
+        if (multiplayer) return multiplayerGenerationRadiusChunks;
+        return singleplayerGenerationRadiusChunks < effectiveColumnSyncDistanceChunks() ? singleplayerGenerationRadiusChunks : 0;
+    }
+
+    public int advertisedGenerationRadius(boolean multiplayer) {
+        int radius = generationRadiusChunks(multiplayer);
+        if (multiplayer && radius == VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS) return radius;
+        return radius < effectiveColumnSyncDistanceChunks() ? radius : 0;
+    }
+
+    public int generationRadiusChunks(net.minecraft.server.MinecraftServer server, net.minecraft.server.level.ServerPlayer player) {
+        return generationRadiusChunks(usesMultiplayerRadius(server, player));
+    }
+
     public int automaticGenerationStartsPerTick() {
         return AutomaticGenerationSettings.startsPerTick(availableProcessors(), generationConcurrencyLimitGlobal);
     }
@@ -290,6 +315,8 @@ public class VSSServerConfig extends JsonConfig {
         nbtReadQueueLimit = clamp(nbtReadQueueLimit, 0, 4096);
         migrateSyncRateLimits();
         singleplayerGenerationConcurrencyLimit = clamp(singleplayerGenerationConcurrencyLimit, MIN_GENERATION_LIMIT, MAX_GENERATION_CONCURRENCY_LIMIT_PER_PLAYER);
+        singleplayerGenerationRadiusChunks = clamp(singleplayerGenerationRadiusChunks, VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS, MAX_LOD_DISTANCE_CHUNKS);
+        multiplayerGenerationRadiusChunks = clamp(multiplayerGenerationRadiusChunks, VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS, MAX_LOD_DISTANCE_CHUNKS);
         generationConcurrencyLimitPerPlayer = clamp(generationConcurrencyLimitPerPlayer, MIN_GENERATION_LIMIT, MAX_GENERATION_CONCURRENCY_LIMIT_PER_PLAYER);
         generationConcurrencyLimitGlobal = clamp(generationConcurrencyLimitGlobal, MIN_GENERATION_LIMIT, MAX_GENERATION_CONCURRENCY_LIMIT_GLOBAL);
         generationSnapshotsPerTickLimit = clamp(generationSnapshotsPerTickLimit, 0, 128);

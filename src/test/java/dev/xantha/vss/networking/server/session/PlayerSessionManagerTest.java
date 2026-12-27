@@ -9,6 +9,51 @@ import org.junit.jupiter.api.Test;
 
 class PlayerSessionManagerTest {
     @org.junit.jupiter.api.BeforeAll static void bootstrap() {dev.xantha.vss.testutil.MinecraftTestBootstrap.initialize();}
+    @Test void integratedRadiusUsesOnlyTheSpareBitsAndOnlyInsideTheSyncDistance() throws Exception {
+        var config = dev.xantha.vss.config.VSSServerConfig.CONFIG;
+        int saved = config.singleplayerGenerationRadiusChunks, distance = config.lodDistanceChunks;
+        var caps = PlayerSessionManager.class.getDeclaredMethod("serverCapabilities", boolean.class, boolean.class);
+        caps.setAccessible(true);
+        try {
+            config.lodDistanceChunks = 2048;
+            int original = (int) caps.invoke(null, false, false);
+            assertEquals(0, original & (VSSConstants.GENERATION_RADIUS_MASK | VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY));
+            int dedicated = (int) caps.invoke(null, true, true);
+            assertEquals(VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY, dedicated &
+                    (VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY | VSSConstants.GENERATION_RADIUS_MASK));
+            config.singleplayerGenerationRadiusChunks = 48;
+            int limited = (int) caps.invoke(null, false, false);
+            assertEquals(original | VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY | (48 << 16), limited);
+            assertEquals(dedicated, (int) caps.invoke(null, true, true));
+            config.lodDistanceChunks = 48;
+            assertEquals(original, (int) caps.invoke(null, false, false));
+            assertEquals(2048, VSSConstants.generationRadiusChunks(VSSConstants.generationCapabilities(2048)));
+        } finally {
+            config.singleplayerGenerationRadiusChunks = saved;
+            config.lodDistanceChunks = distance;
+        }
+    }
+
+    @Test void lanOwnerAndGuestReceiveDifferentGenerationWindowsFromTheSameServer() {
+        var manager = new PlayerSessionManager(null, null, () -> {},
+                new dev.xantha.vss.networking.server.runtime.ServerLifecycleGuard());
+        var server = org.mockito.Mockito.mock(net.minecraft.server.MinecraftServer.class);
+        var level = org.mockito.Mockito.mock(net.minecraft.server.level.ServerLevel.class);
+        org.mockito.Mockito.when(level.getServer()).thenReturn(server);
+        var owner = org.mockito.Mockito.mock(net.minecraft.server.level.ServerPlayer.class);
+        var guest = org.mockito.Mockito.mock(net.minecraft.server.level.ServerPlayer.class);
+        var profile = new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "host");
+        org.mockito.Mockito.when(owner.getGameProfile()).thenReturn(profile);
+        org.mockito.Mockito.when(server.isSingleplayerOwner(profile)).thenReturn(true);
+        org.mockito.Mockito.when(owner.serverLevel()).thenReturn(level);
+        org.mockito.Mockito.when(guest.serverLevel()).thenReturn(level);
+        int local = manager.createSessionConfig(owner,true).serverCapabilities();
+        int remote = manager.createSessionConfig(guest,true).serverCapabilities();
+        assertEquals(0, local & VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY);
+        assertTrue((remote & VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY) != 0);
+        assertEquals(16, VSSConstants.generationRadiusChunks(remote));
+    }
+
     @Test void advertisedConcurrencyMatchesTheHostingServer() throws Exception {
         var config=dev.xantha.vss.config.VSSServerConfig.CONFIG;
         int local=config.singleplayerGenerationConcurrencyLimit, dedicated=config.generationConcurrencyLimitPerPlayer;
@@ -16,15 +61,18 @@ class PlayerSessionManagerTest {
             config.singleplayerGenerationConcurrencyLimit=2;config.generationConcurrencyLimitPerPlayer=4;
             var manager=new PlayerSessionManager(null,null,()->{},new dev.xantha.vss.networking.server.runtime.ServerLifecycleGuard());
             var server=org.mockito.Mockito.mock(net.minecraft.server.MinecraftServer.class);
-            var create=PlayerSessionManager.class.getDeclaredMethod("createSessionConfig",net.minecraft.server.MinecraftServer.class,boolean.class);
-            create.setAccessible(true);
+            var player=org.mockito.Mockito.mock(net.minecraft.server.level.ServerPlayer.class);
+            var level=org.mockito.Mockito.mock(net.minecraft.server.level.ServerLevel.class);
+            org.mockito.Mockito.when(player.serverLevel()).thenReturn(level);
+            org.mockito.Mockito.when(level.getServer()).thenReturn(server);
+            org.mockito.Mockito.when(server.isSingleplayerOwner(org.mockito.ArgumentMatchers.isNull())).thenReturn(true);
             org.mockito.Mockito.when(server.isDedicatedServer()).thenReturn(false);
-            var payload=(dev.xantha.vss.networking.payloads.SessionConfigS2CPayload)create.invoke(manager,server,true);
+            var payload=manager.createSessionConfig(player,true);
             assertEquals(2,payload.generationConcurrencyLimitPerPlayer());
             assertTrue(payload.sharedSyncWindow());
             assertFalse((payload.serverCapabilities() & VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY) != 0);
             org.mockito.Mockito.when(server.isDedicatedServer()).thenReturn(true);
-            payload=(dev.xantha.vss.networking.payloads.SessionConfigS2CPayload)create.invoke(manager,server,true);
+            payload=manager.createSessionConfig(player,true);
             assertEquals(4,payload.generationConcurrencyLimitPerPlayer());
             assertTrue(payload.sharedSyncWindow());
             assertTrue((payload.serverCapabilities() & VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY) != 0);

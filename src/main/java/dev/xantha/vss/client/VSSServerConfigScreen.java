@@ -1,5 +1,6 @@
 package dev.xantha.vss.client;
 
+import dev.xantha.vss.common.VSSConstants;
 import dev.xantha.vss.config.VSSServerConfig;
 import dev.xantha.vss.networking.server.VSSServerNetworking;
 import java.util.ArrayList;
@@ -48,6 +49,12 @@ final class VSSServerConfigScreen extends Screen {
         int labelWidth = 170;
         int inputX = left + labelWidth + 10;
         int inputWidth = contentWidth - labelWidth - 10;
+        String singleplayerRadiusLabel = "vss.config.server.singleplayer_generation_radius";
+        String multiplayerRadiusLabel = "vss.config.server.multiplayer_generation_radius";
+        int radiusLabelWidth = Math.max(font.width(Component.translatable(singleplayerRadiusLabel)),
+                font.width(Component.translatable(multiplayerRadiusLabel)));
+        int radiusInputWidth = Math.min(inputWidth, Math.max(40, contentWidth - radiusLabelWidth - 10));
+        int radiusInputX = left + contentWidth - radiusInputWidth;
         int rowHeight = height < 360 ? 25 : 30;
         int y = HEADER_HEIGHT + 8;
         listTop = HEADER_HEIGHT;
@@ -116,9 +123,19 @@ final class VSSServerConfigScreen extends Screen {
                 value -> config.singleplayerGenerationConcurrencyLimit = value, left, inputX, inputWidth, y);
         y += rowHeight;
 
+        addField(singleplayerRadiusLabel, config.singleplayerGenerationRadiusChunks,
+                VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS, VSSServerConfig.MAX_LOD_DISTANCE_CHUNKS,
+                value -> config.singleplayerGenerationRadiusChunks = value, left, radiusInputX, radiusInputWidth, y);
+        y += rowHeight;
+
         addField("vss.config.server.generation_player_concurrency", config.generationConcurrencyLimitPerPlayer,
                 VSSServerConfig.MIN_GENERATION_LIMIT, VSSServerConfig.MAX_GENERATION_CONCURRENCY_LIMIT_PER_PLAYER,
                 value -> config.generationConcurrencyLimitPerPlayer = value, left, inputX, inputWidth, y);
+        y += rowHeight;
+
+        addField(multiplayerRadiusLabel, config.multiplayerGenerationRadiusChunks,
+                VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS, VSSServerConfig.MAX_LOD_DISTANCE_CHUNKS,
+                value -> config.multiplayerGenerationRadiusChunks = value, left, radiusInputX, radiusInputWidth, y);
         y += rowHeight;
 
         addField("vss.config.server.generation_global_concurrency", config.generationConcurrencyLimitGlobal,

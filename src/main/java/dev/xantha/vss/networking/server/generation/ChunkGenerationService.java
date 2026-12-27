@@ -645,7 +645,7 @@ public final class ChunkGenerationService {
                 PendingGeneration generation = selection.generation();
 
                 // A cancellation or logout can promote before the next movement sweep.
-                if (server.isDedicatedServer() && pruneBeforeStart(server, generation, results)) {
+                if (pruneBeforeStart(server, generation, results)) {
                     // The last listener was removed or the shared column was requeued with fresh priority.
                     continue;
                 }
@@ -675,6 +675,7 @@ public final class ChunkGenerationService {
             GenerationCallback callback = generation.callbacks.get(i);
             if (backgroundOwners.contains(callback.playerUuid())) continue;
             ServerPlayer player = server.getPlayerList().getPlayer(callback.playerUuid());
+            if (player != null && config.generationRadiusChunks(server, player) == 0) continue;
             changed |= cancelIndexedRequestAsStale(
                     new RequestKey(callback.playerUuid(), callback.requestId()), player, results);
         }
@@ -846,7 +847,7 @@ public final class ChunkGenerationService {
         if (!level.getServer().isSameThread()) return playerGenerationViews.get(playerUuid);
         ServerPlayer player = level.getServer().getPlayerList().getPlayer(playerUuid);
         if (player != null) {
-            PlayerGenerationView view = PlayerGenerationView.from(player);
+            PlayerGenerationView view = PlayerGenerationView.from(player, config.generationRadiusChunks(level.getServer(), player));
             PlayerGenerationView previous = playerGenerationViews.put(playerUuid, view);
             if (previous != null && !previous.equals(view) && !queued.isEmpty()) {
                 rebuildQueuedPriority();
@@ -1331,7 +1332,7 @@ public final class ChunkGenerationService {
                 continue;
             }
 
-            PlayerGenerationView view = PlayerGenerationView.from(player);
+            PlayerGenerationView view = PlayerGenerationView.from(player, config.generationRadiusChunks(server, player));
             playerGenerationViews.put(playerUuid, view);
             PlayerGenerationView previous = lastPrunedPlayerViews.put(playerUuid, view);
             if (view.equals(previous)) {
@@ -1413,9 +1414,10 @@ public final class ChunkGenerationService {
         if (player != null && player.serverLevel().dimension().equals(key.dimension())) {
             int distance = PositionUtil.chebyshevDistance(key.cx(), key.cz(),
                     player.getBlockX() >> 4, player.getBlockZ() >> 4);
-            radiusLimited = !ticketWait && generation.level.getServer().isDedicatedServer()
+            int radius = config.generationRadiusChunks(generation.level.getServer(), player);
+            radiusLimited = !ticketWait && radius > 0
                     && !backgroundOwners.contains(requestKey.playerUuid())
-                    && distance > VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS;
+                    && distance > radius;
             if (!radiusLimited && distance <= maxSyncDistance()) return false;
         }
 
@@ -1603,12 +1605,12 @@ public final class ChunkGenerationService {
             boolean priority) {
     }
 
-    private record PlayerGenerationView(ResourceKey<Level> dimension, int chunkX, int chunkZ) {
-        private static PlayerGenerationView from(ServerPlayer player) {
+    private record PlayerGenerationView(ResourceKey<Level> dimension, int chunkX, int chunkZ, int radius) {
+        private static PlayerGenerationView from(ServerPlayer player, int radius) {
             return new PlayerGenerationView(
                     player.serverLevel().dimension(),
                     player.getBlockX() >> 4,
-                    player.getBlockZ() >> 4);
+                    player.getBlockZ() >> 4, radius);
         }
     }
 

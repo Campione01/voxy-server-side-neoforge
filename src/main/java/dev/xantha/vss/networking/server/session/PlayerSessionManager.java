@@ -105,7 +105,7 @@ public final class PlayerSessionManager {
             int clientCapabilities,
             String logPrefix) {
         if (lifecycle.isStopping()) {
-            return createSessionConfig(player.level().getServer(), false);
+            return createSessionConfig(player, false);
         }
         VSSServerConfig config = VSSServerConfig.CONFIG;
         boolean compatible = isCompatibleClient(clientProtocolVersion, clientCapabilities);
@@ -127,7 +127,7 @@ public final class PlayerSessionManager {
         } else if (!compatible) {
             logIncompatibleClient(logPrefix + " " + player.getGameProfile().getName(), clientProtocolVersion, clientCapabilities);
         }
-        return createSessionConfig(player.level().getServer(), enabled);
+        return createSessionConfig(player, enabled);
     }
 
     private void sendSessionConfig(ServerPlayer player) {
@@ -135,17 +135,18 @@ public final class PlayerSessionManager {
     }
 
     private void sendSessionConfig(ServerPlayer player, boolean enabled) {
-        VSSNetworking.sendToPlayer(player, createSessionConfig(player.level().getServer(), enabled));
+        VSSNetworking.sendToPlayer(player, createSessionConfig(player, enabled));
     }
 
-    private SessionConfigS2CPayload createSessionConfig(MinecraftServer server, boolean enabled) {
+    SessionConfigS2CPayload createSessionConfig(ServerPlayer player, boolean enabled) {
+        MinecraftServer server = player.serverLevel().getServer();
         VSSServerConfig config = VSSServerConfig.CONFIG;
         int disabled = config.disabledSyncBands();
         return new SessionConfigS2CPayload(
                 VSSConstants.PROTOCOL_VERSION,
                 enabled && !lifecycle.isStopping(),
                 config.effectiveColumnSyncDistanceChunks(),
-                serverCapabilities(server.isDedicatedServer()),
+                serverCapabilities(server.isDedicatedServer(), VSSServerConfig.usesMultiplayerRadius(server, player)),
                 // Keep the original four VarInts for clients without shared-window support.
                 0,
                 (disabled & 1) == 0 ? 8 : 0,
@@ -157,9 +158,12 @@ public final class PlayerSessionManager {
                 configRevision.get());
     }
 
-    private static int serverCapabilities(boolean dedicated) {
+    private static int serverCapabilities(boolean dedicated, boolean multiplayer) {
         int capabilities = VSSConstants.CAPABILITY_VOXEL_COLUMNS | VSSConstants.CAPABILITY_SHARED_SYNC_WINDOW;
-        if (dedicated) capabilities |= VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY;
+        int radius = VSSServerConfig.CONFIG.advertisedGenerationRadius(multiplayer);
+        if (dedicated && radius == VSSConstants.NEAR_PRELOAD_RADIUS_CHUNKS)
+            capabilities |= VSSConstants.CAPABILITY_NEAR_GENERATION_ONLY;
+        else capabilities |= VSSConstants.generationCapabilities(radius);
         if (LodByteCompression.isZstdAvailable()) {
             capabilities |= VSSConstants.CAPABILITY_ZSTD_COLUMNS;
         }
