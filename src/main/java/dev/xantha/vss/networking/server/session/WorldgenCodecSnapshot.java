@@ -16,6 +16,7 @@ import dev.xantha.vss.common.worldgen.LegacyRtfClimate;
 import dev.xantha.vss.common.worldgen.LegacyRtfHydrology;
 import dev.xantha.vss.common.worldgen.ModFileDigest;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
+import dev.xantha.vss.common.worldgen.WorldgenJson;
 import dev.xantha.vss.common.worldgen.WorldgenRegistryDependencies;
 import dev.xantha.vss.common.worldgen.WorldgenSectionCache;
 import dev.xantha.vss.common.worldgen.GeneratorTerrainCapabilities;
@@ -23,6 +24,7 @@ import dev.xantha.vss.common.worldgen.TerrainPredictionPlan;
 import dev.xantha.vss.api.worldgen.TerrainSnapshots;
 import dev.xantha.vss.api.worldgen.TerrainSnapshotContext;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
@@ -112,7 +114,31 @@ final class WorldgenCodecSnapshot {
             logEntryHashes("configured_features", root.getAsJsonObject("configured_features"));
             logEntryHashes("processor_lists", root.getAsJsonObject("processor_lists"));
         }
-        return compress(root);
+        return compressRegistries(root);
+    }
+
+    /** All codecs have finished. Encode independent sections in parallel, preserving the exact wire order. */
+    static Encoded compressRegistries(JsonObject root) {
+        var sections = root.keySet().stream().sorted().map(key -> {
+            var section = new JsonObject();
+            section.add(key, root.get(key));
+            return CompletableFuture.supplyAsync(() -> WorldgenJson.bytes(section));
+        }).toList();
+        return CompletableFuture.allOf(sections.toArray(CompletableFuture[]::new)).thenApplyAsync(done -> {
+            int size = 2 + Math.max(0, sections.size() - 1) + sections.stream().mapToInt(s -> s.join().length - 2).sum();
+            byte[] raw = new byte[size];
+            int offset = 0;
+            raw[offset++] = '{';
+            for (var section : sections) {
+                if (offset > 1) raw[offset++] = ',';
+                byte[] bytes = section.join();
+                // Each single-member object already has the canonical key escaping and colon.
+                System.arraycopy(bytes, 1, raw, offset, bytes.length - 2);
+                offset += bytes.length - 2;
+            }
+            raw[offset] = '}';
+            return compress(raw);
+        }).join();
     }
 
     /** Registry sections between two builds of one server come from WorldgenSectionCache. */
@@ -647,7 +673,10 @@ final class WorldgenCodecSnapshot {
     }
 
     private static Encoded compress(JsonObject object) {
-        byte[] raw = dev.xantha.vss.common.worldgen.WorldgenJson.bytes(object);
+        return compress(WorldgenJson.bytes(object));
+    }
+
+    private static Encoded compress(byte[] raw) {
         LodByteCompression.Result compressed = LodByteCompression.compressForNetwork(raw, false);
         return new Encoded(compressed.method(), compressed.originalLength(), compressed.bytes());
     }

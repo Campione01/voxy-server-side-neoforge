@@ -29,16 +29,23 @@ public final class WorldgenProfileBuilder {
         var references = new dev.xantha.vss.common.worldgen.DensityFunctionReferences();
         var dependencies = new dev.xantha.vss.common.worldgen.WorldgenRegistryDependencies(server.registryAccess());
         var generators = new java.util.LinkedHashMap<ServerLevel, Encoded>();
-        for (ServerLevel level : server.getAllLevels()) {
-            if (dimension != null && !dimension.equals(level.dimension())) continue;
-            if (generators.size() >= WorldgenProfileS2CPayload.MAX_DIMENSIONS) break;
-            generators.put(level, WorldgenCodecSnapshot.withDimensionType(WorldgenCodecSnapshot.withLegacyRtf(
-                    WorldgenCodecSnapshot.withRuntimeBiomeSource(WorldgenCodecSnapshot.encodeGenerator(
-                    level.getChunkSource().getGenerator(), server.registryAccess(), references, dependencies,
-                    TerraBlenderRegionSnapshot.regionTypeFor(level)), level.getChunkSource().getGenerator().getBiomeSource(), level.getSeed()),
-                    dev.xantha.vss.common.worldgen.LegacyRtfHydrology.keptOut(level), level.getChunkSource().randomState()), level.dimensionType()));
+        var resources = server.getResourceManager();
+        var catalog = WorldgenTemplateCatalog.prepare(resources);
+        try {
+            for (ServerLevel level : server.getAllLevels()) {
+                if (dimension != null && !dimension.equals(level.dimension())) continue;
+                if (generators.size() >= WorldgenProfileS2CPayload.MAX_DIMENSIONS) break;
+                generators.put(level, WorldgenCodecSnapshot.withDimensionType(WorldgenCodecSnapshot.withLegacyRtf(
+                        WorldgenCodecSnapshot.withRuntimeBiomeSource(WorldgenCodecSnapshot.encodeGenerator(
+                        level.getChunkSource().getGenerator(), server.registryAccess(), references, dependencies,
+                        TerraBlenderRegionSnapshot.regionTypeFor(level)), level.getChunkSource().getGenerator().getBiomeSource(), level.getSeed()),
+                        dev.xantha.vss.common.worldgen.LegacyRtfHydrology.keptOut(level), level.getChunkSource().randomState()), level.dimensionType()));
+            }
+        } finally {
+            // Drain reads even when a generator fails, before the server can release the packs.
+            if (catalog != null) WorldgenTemplateCatalog.publish(resources, catalog.join());
         }
-        Encoded registries = WorldgenCodecSnapshot.encodeRegistries(server.registryAccess(), server.getResourceManager(), references, dependencies);
+        Encoded registries = WorldgenCodecSnapshot.encodeRegistries(server.registryAccess(), resources, references, dependencies);
         long registryFingerprint = fingerprintBytes(registries.bytes());
         List<DimensionProfile> profiles = new ArrayList<>();
         for (ServerLevel level : generators.keySet()) {
