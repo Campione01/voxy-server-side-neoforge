@@ -394,15 +394,16 @@ final class PredictionGridSampler {
     ClientColumnSample cachedGridSample(int blockX, int blockZ, int step, PredictionCapturedTerrain.GridReader reader) {
         if (step < PredictionCapturedTerrain.MIP_STEP_BLOCKS) {
             ClientColumnSample real = reader.exact(blockX, blockZ);
-            return real != null ? real : cachedPrediction(blockX, blockZ);
+            return owner.capturedTerrain.gridSeed(real != null ? real : cachedPrediction(blockX, blockZ));
         }
         // Coarse grids read area mips later, without probing thousands of unrelated fine chunk records.
-        return owner.sampleStore == null ? null : owner.sampleStore.get(PredictionTileManager.pack(blockX, blockZ));
+        return owner.sampleStore == null ? null
+                : owner.capturedTerrain.gridSeed(owner.sampleStore.get(PredictionTileManager.pack(blockX, blockZ)));
     }
 
     private ClientColumnSample cachedSample(int blockX, int blockZ) {
         ClientColumnSample real = owner.capturedTerrain.exact(blockX, blockZ);
-        return real != null ? real : cachedPrediction(blockX, blockZ);
+        return owner.capturedTerrain.gridSeed(real != null ? real : cachedPrediction(blockX, blockZ));
     }
 
     private ClientColumnSample cachedPrediction(int blockX, int blockZ) {

@@ -10,6 +10,7 @@ import net.minecraft.world.level.biome.Biome;
 /** Direct dispatch to a selected source. Registry checks and JSON parsing never occur in these methods. */
 final class PredictionLodSampler extends ClientTerrainSampler {
     private final PredictionLodSource source;
+    final boolean requiresFullColumns;
     private final List<Holder<Biome>> sourceBiomes;
     private final List<String> sourceBiomeNames;
     private final Map<net.minecraft.resources.ResourceLocation, Integer> sourceBiomeIndices;
@@ -18,6 +19,8 @@ final class PredictionLodSampler extends ClientTerrainSampler {
     PredictionLodSampler(PredictionLodContext context, PredictionLodSource source) {
         super(base(context), null);
         this.source = source;
+        // This provider returns complete runs even for empty columns. Other providers can be heightfields.
+        requiresFullColumns = context.plan().backend().equals("vss_dimension_sources_compat:astral_realm");
         sourceBiomes = List.copyOf(source.biomes());
         sourceBiomeNames = sourceBiomes.stream()
                 .map(b -> b.unwrapKey().map(k -> k.location().toString()).orElseThrow()).toList();
@@ -28,6 +31,7 @@ final class PredictionLodSampler extends ClientTerrainSampler {
         bindPredictionBackend("kind=LOD_SOURCE,backend=" + context.plan().backend() + ",revision="
                 + context.plan().revision() + ",executor=source,clientRevision=" + source.cacheRevision(),
                 context.plan().backend() + ':' + context.plan().revision() + ':' + source.cacheRevision()
+                        + (requiresFullColumns ? ":full-columns-r1" : "")
                         + ":capture-palette-r2:" + String.join(",", sourceBiomeNames) + ':' + context.cacheIdentity());
     }
     private static ClientTerrainSampler base(PredictionLodContext context) {

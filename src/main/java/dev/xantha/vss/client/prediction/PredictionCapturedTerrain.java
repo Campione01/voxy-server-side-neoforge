@@ -17,6 +17,7 @@ final class PredictionCapturedTerrain {
     static final int MAX_ENTRIES = 4096;
     private final PredictionDiskCache disk;
     private final boolean floating;
+    private final boolean requiresFullColumns;
     private final int islandFloor;
     private final long limit;
     private final Map<PredictionDiskCache.Key, Node> cache = new LinkedHashMap<>(128, .75F, true);
@@ -30,6 +31,7 @@ final class PredictionCapturedTerrain {
     PredictionCapturedTerrain(PredictionDiskCache disk, long limit) { this(disk, limit, null); }
     PredictionCapturedTerrain(PredictionDiskCache disk, long limit, ClientTerrainSampler sampler) {
         floating = sampler != null && sampler.floatingTerrain();
+        requiresFullColumns = sampler instanceof PredictionLodSampler lod && lod.requiresFullColumns;
         islandFloor = floating || sampler instanceof PredictionLodSampler ? sampler.profile().minY() : Integer.MAX_VALUE;
         this.disk = disk; this.limit = limit; this.available = disk != null && disk.hasCapturedTerrain();
     }
@@ -273,6 +275,11 @@ final class PredictionCapturedTerrain {
                 || s.floating() && (s.flags() & (PredictionWallEvidence.CHECKED | PredictionExteriorColumns.CHECKED)) == 0;
     }
 
+    // A non-null grid seed suppresses the provider's sampling of this point.
+    ClientColumnSample gridSeed(ClientColumnSample s) {
+        return requiresFullColumns && s != null && !complete(s) ? island(s) : s;
+    }
+
     // Real captures record the first two spans independently of the local cliff profile.
     // The profile assumes rock below its probe floor. Never stretch that rock under an island.
     private ClientColumnSample island(ClientColumnSample s) {
@@ -290,6 +297,10 @@ final class PredictionCapturedTerrain {
         if ((fallback.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0) return fallback;
         if (step <= 1) {
             var exact = reader == null ? exact(x, z) : reader.exact(x, z);
+            if (requiresFullColumns) {
+                var seed = gridSeed(exact);
+                return seed == null ? fallback : seed;
+            }
             var detached = island(exact);
             return detached != null ? detached : exact == null ? fallback : exact;
         }
@@ -307,6 +318,7 @@ final class PredictionCapturedTerrain {
             if (complete(material)) return material;
             var detached = island(material);
             if (detached != null) return detached;
+            if (requiresFullColumns) return fallback;
             ClientColumnSample liquid = null;
             for (int dz = 0; dz < step; dz++) for (int dx = 0; dx < step; dx++) {
                 var s = leaf.columns[(sz + dz) * 16 + sx + dx];
@@ -318,7 +330,7 @@ final class PredictionCapturedTerrain {
                     Summary.material(material, liquid == null ? material : liquid));
         } else {
             // Whole-chunk mips have no runs. Leave floating columns to the full-column pass.
-            if (floating || complete(fallback)) return fallback;
+            if (floating || requiresFullColumns || complete(fallback)) return fallback;
             int level = Integer.numberOfTrailingZeros(step) - 4;
             Node node = get(key(Math.floorDiv(x, step), Math.floorDiv(z, step), level));
             summary = node == null ? null : node.summary;
