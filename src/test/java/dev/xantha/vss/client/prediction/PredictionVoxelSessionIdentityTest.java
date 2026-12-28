@@ -13,6 +13,8 @@ import java.util.concurrent.TimeUnit;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class PredictionVoxelSessionIdentityTest {
     @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
@@ -30,7 +32,9 @@ class PredictionVoxelSessionIdentityTest {
         return sampler;
     }
 
-    @Test void reorderedSessionsReuseOnlyEquivalentVoxels(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reorderedSessionsReuseOnlyEquivalentVoxels(boolean managed, @TempDir Path directory) throws Exception {
         var a = JsonParser.parseString("""
             {"vss_surface_stage":true,"settings":{"sea_level":63,"features":["pine","spruce"]}}
             """).getAsJsonObject();
@@ -45,12 +49,21 @@ class PredictionVoxelSessionIdentityTest {
             {"registry_tags":{"minecraft:worldgen/biome":{"test:trees":["test:forest","test:snow"]}},
              "biomes":{"test:forest":2,"test:snow":1}}
             """).getAsJsonObject();
+        if (managed) {
+            // Rejoining the same RTF world changed only the order of the biome tag on the wire.
+            a.addProperty("vss_freeterraforged_variant", "reterraforged");
+            a.addProperty("vss_rtf_managed_climate", "caves");
+            b = a.deepCopy();
+            next = first.deepCopy();
+            next.getAsJsonObject("registry_tags").getAsJsonObject("minecraft:worldgen/biome")
+                    .add("test:trees", JsonParser.parseString("[\"test:forest\",\"test:snow\"]"));
+        }
         String order = first.toString();
         var original = session(42,a,first);
         var rejoined = session(42,b,next);
         assertEquals(order,first.toString(),"identity sorting must not mutate replay order");
         assertNotEquals(original.profile().fingerprint(),rejoined.profile().fingerprint());
-        assertFalse(Arrays.equals(original.profile().generatorData(),rejoined.profile().generatorData()));
+        assertEquals(managed, Arrays.equals(original.profile().generatorData(),rejoined.profile().generatorData()));
         assertEquals(original.predictionCacheNamespace(),rejoined.predictionCacheNamespace());
         var identity = PredictionVoxelCache.identity(original);
         var restored = PredictionVoxelCache.identity(rejoined);
@@ -74,10 +87,33 @@ class PredictionVoxelSessionIdentityTest {
             assertNull(disk.readVoxels(lease,key,3,other));
         }
         assertEquals("world",PredictionVoxelCache.differences(identity,PredictionVoxelCache.identity(session(43,b,next))));
+        if (managed) {
+            var changed = b.deepCopy();
+            changed.add("vss_rtf_managed_climate", JsonParser.parseString("{\"humidity\":0.75}"));
+            assertEquals("generatorOrRouting", PredictionVoxelCache.differences(identity,
+                    PredictionVoxelCache.identity(session(42, changed, next))));
+        }
         b.getAsJsonObject("settings").add("features",JsonParser.parseString("""
             ["spruce","pine"]
             """));
         assertEquals("generatorOrRouting",PredictionVoxelCache.differences(identity,
                 PredictionVoxelCache.identity(session(42,b,next))));
+    }
+
+    @Test void managedClimateKeepsChainAndSurfaceBindings() {
+        String generator = "a".repeat(64), registry = "b".repeat(64);
+        String chain = "c".repeat(64), surface = "d".repeat(64);
+        String route = "session-block-mappings-r1:rtf-climate-r1:aquifer-material-r1:density-preview-height-r1:"
+                + "rtf-features-r2:staged-worldgen-r6:" + generator + ":" + registry
+                + "|vss-biome-chain-cache-128-r2:" + generator + ":" + registry
+                + "|vss-rtf-biome-chain-140-r1:java-point-fallback-r1:active:" + chain
+                + "|effective-surface-v2-biome-zoom:" + surface
+                + "|sparse-surface-r2:t1,b1|preview-height-r2:p1|far-height-sampling-r1:corner|vss-rtf-terrain-identity-r2";
+        var match = PredictionVoxelCache.CONTENT_ROUTE.matcher(route);
+        assertTrue(match.matches());
+        assertEquals(chain, match.group(3));
+        assertEquals(surface, match.group(4));
+        assertFalse(PredictionVoxelCache.CONTENT_ROUTE.matcher(route.replace("rtf-climate-r1:", "rtf-climate-r2:")).matches());
+        assertFalse(PredictionVoxelCache.CONTENT_ROUTE.matcher(route.replace(registry + "|vss-rtf-biome", generator + "|vss-rtf-biome")).matches());
     }
 }

@@ -8,6 +8,7 @@ import dev.xantha.vss.common.worldgen.WorldgenJson;
 final class PredictionBackendSelection {
     /** Marks records of ReTerraForged worlds whose ground includes the erosion and whose chance forests grow. */
     static final String RTF_FEATURES = "rtf-features-r2:";
+    static final String RTF_CLIMATE = "rtf-climate-r1:";
     /** Older records can use the sea bed biome or lack the provenance of painted bed patches. */
     static final String COMPAT_WORLDGEN = "worldgen-compat-r4:", STAGED_WORLDGEN = "staged-worldgen-r6:";
     private PredictionBackendSelection() { }
@@ -79,7 +80,7 @@ final class PredictionBackendSelection {
 
     private static String climate(JsonObject generator, String identity) {
         return generator != null && generator.has(dev.xantha.vss.common.worldgen.LegacyRtfClimate.FIELD)
-                ? "rtf-climate-r1:" + (identity == null ? "legacy" : identity) : identity;
+                ? RTF_CLIMATE + (identity == null ? "legacy" : identity) : identity;
     }
 
     private static String cacheIdentity(String backend) {

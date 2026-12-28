@@ -59,7 +59,8 @@ final class PredictionVoxelCache {
             + "(?:[|]far-height-sampling-r1:(?:precise_low_cost|corner|full))?"
             + "(?:[|]vss-rtf-terrain-identity-r[12])?";
     static final Pattern CONTENT_ROUTE = Pattern.compile(
-            "session-block-mappings-r1:(?:aquifer-material-r1:density-preview-height-r1:)?"
+            "session-block-mappings-r1:(?:" + PredictionBackendSelection.RTF_CLIMATE + ")?"
+            + "(?:aquifer-material-r1:density-preview-height-r1:)?"
             + "(?:ftf-runtime-surface-r1:)?(?:" + PredictionBackendSelection.RTF_FEATURES + ")?(?:terrain-surface-context-r2:)?"
             + "(?:" + PredictionBackendSelection.COMPAT_WORLDGEN + "|" + PredictionBackendSelection.STAGED_WORLDGEN + ")(" + DIGEST + "):(" + DIGEST + ")"
             // Active biome chains repeat the effective generator and registry digests from the host route.
