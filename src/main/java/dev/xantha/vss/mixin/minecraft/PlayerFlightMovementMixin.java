@@ -37,7 +37,7 @@ abstract class PlayerFlightMovementMixin {
     }
 
     // Keep vanilla movement, collision resolution and validation. Only missing cells read as air.
-    @WrapOperation(method = {"move", "getOnPos", "getBlockSpeedFactor", "getBlockStateOnLegacy", "getBlockStateOn"},
+    @WrapOperation(method = {"move", "getOnPos(F)Lnet/minecraft/core/BlockPos;", "getBlockSpeedFactor", "getBlockStateOnLegacy", "getBlockStateOn"},
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"))
     private BlockState vss$flightBlock(Level level, BlockPos pos, Operation<BlockState> original) {
         if ((Object)this instanceof ServerPlayer player && PlayerFlight.skipping(player)
@@ -45,7 +45,16 @@ abstract class PlayerFlightMovementMixin {
         return original.call(level, pos);
     }
 
-    @WrapOperation(method = {"updateSwimming", "updateFluidOnEyes"},
+    // NeoForge delegates the feet lookup to IEntityExtension instead of reading the fluid here.
+    @WrapOperation(method = "updateSwimming", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/Entity;canStartSwimming()Z", remap = false))
+    private boolean vss$flightSwimming(Entity entity, Operation<Boolean> original) {
+        if (entity instanceof ServerPlayer player && (PlayerFlight.skipping(player) || FlightCruise.skipping(player))
+                && !player.level().hasChunkAt(player.blockPosition())) return false;
+        return original.call(entity);
+    }
+
+    @WrapOperation(method = "updateFluidOnEyes",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;"))
     private FluidState vss$flightFluid(Level level, BlockPos pos, Operation<FluidState> original) {
         if ((Object)this instanceof ServerPlayer player && (PlayerFlight.skipping(player) || FlightCruise.skipping(player))
