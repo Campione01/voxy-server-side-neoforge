@@ -811,6 +811,8 @@ class PredictionFirstRingHoldTest {
     @Test void waitingForNearbyInputLeavesTheWorkerFreeForCoarseCoverage() throws Exception {
         open();
         var waiting=planted(at(0,1,3));
+        var active=planted(at(-1,1,3));
+        keys(manager,"pending").add(active);
         var far=planted(at(0,2,4));
         var coarse=want(at(0,3,4));
         var retries=(Map<PredictionTileKey,Long>)get(manager,"deferredUntil");
@@ -819,8 +821,82 @@ class PredictionFirstRingHoldTest {
         assertEquals("QUEUED",rendererLane());
         drop(coarse);
         assertEquals("DEFERRED",offer(far));
+        keys(manager,"pending").remove(active);
+        planted(active,64);
+        assertEquals("QUEUED",offer(far),"only the tile in backoff is left");
+        drop(far);
         retries.remove(waiting);
+        assertEquals("DEFERRED",offer(far),"newly eligible work gets its first turn");
         fullGridsFollow(List.of(waiting,far));
+    }
+
+    private void publishTerrain(PredictionTile tile) throws Exception {
+        var memory=(PredictionMemoryBudget)get(manager,"memoryBudget");
+        long revision=((AtomicLong)get(manager,"meshRevision")).get();
+        assertEquals(true,invoke(manager,"publishTileLocked",tile,memory.tryReserveBuild(),revision,0L,
+                false,false,false,PredictionRelief.of(tile)));
+        assertSame(tile,residents(manager).get(tile.key()));
+    }
+
+    @Test void aPermanentlyProvisionalTileReleasesDistantGrids() throws Exception {
+        open();
+        var waiting=planted(at(0,1,3),64);
+        var tile=residents(manager).get(waiting);
+        var terrain=(PredictionProvisionalTerrain)get(manager,"provisionalTerrain");
+        var build=terrain.new Build((ClientTerrainSampler)get(manager,"sampler"),waiting,tile,
+                residents(manager),manager.layout(),64,false,()->true);
+        set(build,"columns",1);
+        set(build,"nextNanos",System.nanoTime());
+        tile.data().provisional=build.look();
+        var far=List.of(planted(at(0,3,4)),planted(at(-1,3,4)),planted(at(0,4,4)),planted(at(-1,4,4)));
+        var first=offer(far.getFirst());
+        // The earlier scheduler could start immediately. Use the same workload to compare completed grids.
+        if ("DEFERRED".equals(first)) {
+            set(manager,"nearGridProgressNanos",System.nanoTime()-PredictionTileManager.NEAR_GRID_STALL_NANOS);
+            assertEquals("QUEUED",offer(far.getFirst()));
+        }
+        for (var key:far) {
+            if (!key.equals(far.getFirst())) assertEquals("QUEUED",offer(key));
+            drop(key);
+            publishTerrain(PredictionVoxelCacheTest.tile(key,64,true));
+        }
+        long completed=far.stream().map(residents(manager)::get).filter(t->t.cellAxis()==64).count();
+        System.out.println("Provisional neighbour: first="+first+", completed="+completed);
+        assertEquals(far.size(),completed);
+        assertSame(tile,residents(manager).get(waiting));
+        assertNotNull(tile.data().provisional);
+        assertEquals("DEFERRED",first);
+    }
+
+    @Test void newDemandAndPublishedGridsRenewTheHoldEvenOverEmptySpace() throws Exception {
+        var astral=ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION,
+                net.minecraft.resources.ResourceLocation.parse("yetrealm:astral_realm"));
+        open(astral,PredictionCpuBudget.fixed(8));
+        var last=planted(at(0,2,3));
+        var far=planted(at(0,3,4));
+        assertEquals("DEFERRED",offer(far));
+        set(manager,"nearGridProgressNanos",System.nanoTime()-PredictionTileManager.NEAR_GRID_STALL_NANOS);
+        assertEquals("QUEUED",offer(far));
+        drop(far);
+        var first=planted(at(0,1,3));
+        var second=planted(at(-1,1,3));
+        assertEquals("DEFERRED",offer(far),"the moving view brought new work");
+        for (var key:List.of(first,second,last)) {
+            long before=System.nanoTime()-PredictionTileManager.NEAR_GRID_STALL_NANOS+TimeUnit.SECONDS.toNanos(1);
+            set(manager,"nearGridProgressNanos",before);
+            assertEquals("DEFERRED",offer(far));
+            assertEquals(before,get(manager,"nearGridProgressNanos"),"a scheduling pass alone is not progress");
+            var finished=PredictionVoxelCacheTest.tile(key,64,true);
+            var raw=finished.data().voxyTile;
+            Arrays.fill(raw.columns(),new PredictionVoxySource.Column(List.of(),"minecraft:the_void"));
+            Arrays.fill(finished.samples(),PredictionVoxelFixtures.sample(-64).withFlags(ClientColumnSample.FLAG_NO_SURFACE));
+            finished.data().voxyTile=new PredictionVoxySource.Tile(key,raw.baseX(),raw.baseZ(),raw.span(),64,
+                    raw.step(),raw.columns(),List.of(),raw.terrainBytes(),true,0);
+            publishTerrain(finished);
+            assertTrue((long)get(manager,"nearGridProgressNanos")>before);
+            if (!key.equals(last)) assertEquals("DEFERRED",offer(far));
+        }
+        assertEquals("QUEUED",offer(far),"complete empty columns finish the ring too");
     }
 
     /** Only the plants of this tile are missing. Its own full grid would be an aged turn too, or go before a distant one. */

@@ -1105,6 +1105,13 @@ public final class PredictionTileManager implements AutoCloseable {
     // lack terrain, or they lack first plants and are at least 512 blocks away (384 for a parent borrowed for its plants).
     // Nearer ones get their plants from finer levels.
     private List<PredictionTileKey> firstRingGaps = List.of();
+    static final long NEAR_GRID_STALL_NANOS = TimeUnit.SECONDS.toNanos(15);
+    private static final class NearGridGoal {
+        int axis;
+        long pass;
+    }
+    private final Map<PredictionTileKey,NearGridGoal> nearGridGoals = new java.util.HashMap<>();
+    private long nearGridProgressNanos;
     private boolean nearGridPending;
     private long firstRingPass = -1;
     // The visible level 3 tiles within STAND_IN_BLOCKS that still lack their final grid, nearest first, in the current
@@ -1129,6 +1136,8 @@ public final class PredictionTileManager implements AutoCloseable {
         ringBest=0;
         plantsBest=0;
         firstRingPass=-1;
+        nearGridGoals.clear();
+        nearGridPending=false;
         standInPass=-1;
         plantsPass=-1;
     }
@@ -1266,37 +1275,64 @@ public final class PredictionTileManager implements AutoCloseable {
     private void refreshFirstRing() {
         firstRingPass=waits.turn();
         var gaps=new ArrayList<PredictionTileKey>();
-        nearGridPending=false;
+        long now=System.nanoTime();
+        boolean waiting=false;
         for (var key:nearestParents(PredictionFarPolicy.FIRST_RING_BLOCKS)) {
             if (!inFirstView(key)) continue;
-            if (firstRingGap(key)) gaps.add(key);
-            else if (!nearGridPending && needsLocalGrid(key)) nearGridPending=true;
+            boolean gap=firstRingGap(key);
+            if (gap) gaps.add(key);
+            waiting |= trackLocalGrid(key,gap,now);
         }
-        if (!nearGridPending && unifiedVoxy && workView!=null && !dimension.equals(Level.END)) {
+        if (unifiedVoxy && workView!=null && !dimension.equals(Level.END)) {
             for (var key:nearTerrainGoals) {
-                if (key.lod()<3 && !previewOnly(key) && nearbyDetail(key) && inFirstView(key) && needsLocalGrid(key)) {
-                    nearGridPending=true;
-                    break;
-                }
+                if (key.lod()<3 && !previewOnly(key) && nearbyDetail(key) && inFirstView(key))
+                    waiting |= trackLocalGrid(key,false,now);
             }
         }
+        nearGridGoals.values().removeIf(goal -> goal.pass!=firstRingPass);
+        nearGridPending=waiting && now-nearGridProgressNanos<NEAR_GRID_STALL_NANOS;
         firstRingGaps=gaps;
         trackRing();
     }
 
-    // A coarse tile can already have trees. Its terrain still needs a turn, even while the input is pending.
-    private boolean needsLocalGrid(PredictionTileKey key) {
-        if (!voxyDetail(key) && !desiredKeys.contains(key)) return false;
+    // Remember the same demand through backoff. Retrying it is neither new work nor a publication.
+    private boolean trackLocalGrid(PredictionTileKey key, boolean gap, long now) {
+        if (!gap && !voxyDetail(key) && !desiredKeys.contains(key)) return false;
         var tile=ready.get(key);
         if (tile!=null && tile.scopeOnly()) return false;
-        return (tile==null || tile.cellAxis()<targetCellAxis(key) || tile.data().provisional!=null
-                || PredictionSurfaceRefinement.pending(tile)) && !childrenCover(key);
+        int axis=targetCellAxis(key);
+        boolean complete=tile!=null && completeGrid(tile,axis);
+        if (!gap && (complete || childrenCover(key))) return false;
+        var goal=nearGridGoals.get(key);
+        if (goal!=null) goal.pass=firstRingPass;
+        if (!retryReady(key) || captureHandoff.blocked(key)) return false;
+        var ticket=gridWait==null ? null : gridWait.parked.get(key);
+        if (ticket!=null && !ticket.ready) return false;
+        if (tile!=null && tile.data().provisional!=null && !tile.data().provisional.due(now)) return false;
+        if (goal==null) {
+            goal=new NearGridGoal();
+            goal.pass=firstRingPass;
+            nearGridGoals.put(key,goal);
+            nearGridProgressNanos=now;
+        } else if (goal.axis==0 && !complete) nearGridProgressNanos=now;
+        // A wait for plants alone must not turn re-publications of the same grid into progress.
+        goal.axis=complete ? 0 : axis;
+        return true;
+    }
+
+    private static boolean completeGrid(PredictionTile tile, int goal) {
+        return tile.cellAxis()>=goal && tile.data().provisional==null && !PredictionSurfaceRefinement.pending(tile);
+    }
+
+    private boolean nearGridsWait() {
+        if (firstRingPass!=waits.turn()) refreshFirstRing();
+        return nearGridPending;
     }
 
     // Keep the existing ring hold separate: that hold also applies to the local grids we want to finish.
     private boolean distantDetailWaits(PredictionTileKey key) {
         return !nearbyDetail(key) && !PredictionWorkOrder.scoped(key,layout,buildFocus)
-                && (!firstRingGaps().isEmpty() || nearGridPending);
+                && nearGridsWait();
     }
 
     // Timed like the coverage hold: from the first refusal, and only a new best restarts it.
@@ -1314,7 +1350,7 @@ public final class PredictionTileManager implements AutoCloseable {
     }
 
     private boolean ringWaits() {
-        return !firstRingGaps().isEmpty()
+        return !firstRingGaps().isEmpty() && nearGridPending
                 && (ringBest==0 || System.nanoTime()-ringSinceNanos<COVERAGE_STALL_NANOS);
     }
 
@@ -1387,6 +1423,11 @@ public final class PredictionTileManager implements AutoCloseable {
     // first refusal.
     // Children can finish while their parent waits. Admission refuses it from then on, so it must not stay at the head.
     private PredictionTileKey firstOuter() {
+        // A stalled stand-in must not immediately reclaim the turn released by the progress deadline.
+        if (!nearGridsWait() && !nearGridGoals.isEmpty()) {
+            var released=firstDistantUpgrade();
+            if (released!=null && outerOpen(released) && canStart(released)) return released;
+        }
         for (var key:standIns())
             if (!pending.contains(key) && (gridWait==null || !gridWait.parked.containsKey(key))
                     && gridToCome(key) && outerOpen(key) && canStart(key)) return key;
@@ -1409,6 +1450,10 @@ public final class PredictionTileManager implements AutoCloseable {
             }
         }
         if (near!=null) return near;
+        return firstDistantUpgrade();
+    }
+
+    private PredictionTileKey firstDistantUpgrade() {
         while (!outerUpgrades.isEmpty()) {
             var head=outerUpgrades.getFirst();
             if (!pending.contains(head) && effectivelyDesired(head) && outerFull(head)
@@ -2931,11 +2976,11 @@ public final class PredictionTileManager implements AutoCloseable {
             if (coverage && nearGenerationAdmissions == 0)
                 near = serviceNearTerrainGoals(cx, cz, until);
             // A pending first-ring gap keeps the nearby seat even after the long-grid hold expires.
-            if (coverage && nearGenerationAdmissions == 1 && firstRingGaps().isEmpty() && !nearGridPending) {
+            if (coverage && nearGenerationAdmissions == 1 && !nearGridsWait()) {
                 near = serviceNearbyRendererWork(expansionWork, true, cx, cz, until, true);
                 if (generationEnqueues != generationBefore) expansionAdmissions++;
             }
-            if (coverage && stagedSurface && nearGenerationAdmissions == 2 && firstRingGaps().isEmpty() && !nearGridPending) {
+            if (coverage && stagedSurface && nearGenerationAdmissions == 2 && !nearGridsWait()) {
                 near = serviceNearbyRendererWork(materialWork, false, cx, cz, until, true);
                 if (generationEnqueues != generationBefore) materialAdmissions++;
             }
@@ -5487,6 +5532,13 @@ public final class PredictionTileManager implements AutoCloseable {
         if (gridWait != null) gridWait.cancel(tile.key());
         if (current != tile) forgetStructures(tile.key());
         ready.put(tile.key(), tile);
+        if (!surface && !tile.scopeOnly()) {
+            var goal=nearGridGoals.get(tile.key());
+            if (goal!=null && goal.axis>0 && completeGrid(tile,goal.axis)) {
+                goal.axis=0;
+                nearGridProgressNanos=System.nanoTime();
+            }
+        }
         if (tile.data().structures != null) {
             structureWaits.put(tile.key(),tile.data());
             var build = PredictionTileBuild.ACTIVE.get();
@@ -8212,7 +8264,8 @@ public final class PredictionTileManager implements AutoCloseable {
             }
             // Keep the turn only for a head that can still take a generation seat in it.
             var head=distantGrid(key) && roomForFullGrid() ? firstOuter() : null;
-            if (head!=null && !head.equals(key) && reclaimAdmissionTarget==null && canStart(head)) {
+            if (head!=null && !head.equals(key) && reclaimAdmissionTarget==null && canStart(head)
+                    && (nearGridPending || !nearGridGoals.containsKey(head))) {
                 seatRefusal(key,PredictionSeatTrace.TURN);
                 return Admission.DEFERRED;
             }
