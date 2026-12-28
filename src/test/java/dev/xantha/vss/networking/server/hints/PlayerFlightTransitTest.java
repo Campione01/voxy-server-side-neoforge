@@ -19,6 +19,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.phys.AABB;
 import net.neoforged.fml.ModList;
@@ -27,6 +29,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 public class PlayerFlightTransitTest {
     @BeforeAll static void bootstrap() {
@@ -72,6 +75,15 @@ public class PlayerFlightTransitTest {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void activeWindowYieldsBeforeTheNextTickAndRestoresNormalTicketsOnce(boolean packet) {
+        exercise(packet, null);
+    }
+
+    enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT }
+
+    @ParameterizedTest @EnumSource(Approach.class)
+    void landingOverlap(Approach approach) { exercise(false, approach); }
+
+    private void exercise(boolean packet, Approach approach) {
         assertTrue(new VSSServerConfig().playerFlightSkip);
         var server = mock(MinecraftServer.class);
         var players = mock(PlayerList.class);
@@ -91,8 +103,20 @@ public class PlayerFlightTransitTest {
         when(player.level()).thenReturn(level);
         when(player.isAlive()).thenReturn(true);
         when(player.isFallFlying()).thenReturn(true);
-        when(player.getY()).thenReturn(340.0);
-        when(player.getBoundingBox()).thenReturn(new AABB(0, 340, 0, 1, 342, 1));
+        double height = approach == Approach.LOW ? 239.0 : 340.0;
+        when(player.getY()).thenReturn(height);
+        when(player.getBoundingBox()).thenReturn(new AABB(0, height, 0, 1, height + 2, 1));
+        when(player.chunkPosition()).thenAnswer(call -> new ChunkPos((int) Math.floor(player.getX() / 16), 0));
+        var held = new java.util.HashMap<ChunkPos,Integer>();
+        doAnswer(call -> {
+            held.merge(call.getArgument(1), 1, Integer::sum);
+            assertTrue(held.size() <= 32);
+            return null;
+        }).when(chunks).addRegionTicket(any(), any(ChunkPos.class), eq(0), eq(id));
+        doAnswer(call -> {
+            assertNotNull(held.remove((ChunkPos)call.getArgument(1)));
+            return null;
+        }).when(chunks).removeRegionTicket(any(), any(ChunkPos.class), eq(0), eq(id));
         var registry = new PlayerRequestRegistry();
         var session = new PlayerRequestState();
         session.setClientCapabilities(VSSConstants.CAPABILITY_PREDICTIVE_WORLDGEN);
@@ -113,6 +137,59 @@ public class PlayerFlightTransitTest {
             assertTrue(PlayerFlight.outside(id, level));
             verify(chunks).move(player);
 
+            if (approach == Approach.LOW) {
+                assertTrue(held.containsKey(new ChunkPos(14,0)));
+                return;
+            }
+            verify(chunks, never()).addRegionTicket(any(), any(), anyInt(), any());
+            if (approach == Approach.CRUISE) return;
+            if (approach == Approach.BRAKING) {
+                when(player.getX()).thenReturn(79.5);
+                PlayerFlight.moved(player);
+                assertTrue(held.isEmpty());
+                when(player.getX()).thenReturn(86.5);
+                PlayerFlight.moved(player);
+                assertTrue(held.containsKey(new ChunkPos(14,0)));
+                return;
+            }
+            if (approach != null) {
+                when(server.getTickCount()).thenReturn(10);
+                when(player.getX()).thenReturn(80.0);
+                when(player.getY()).thenReturn(height - (approach == Approach.DIVE || approach == Approach.LEFT ? 3.0 : 0.4));
+                PlayerFlight.moved(player);
+                assertEquals(11,held.size());
+                for (int x=5; x<=15; x++) assertEquals(1,held.get(new ChunkPos(x,0)));
+                PlayerFlight.tick(server,registry);
+                assertTrue(held.values().stream().allMatch(count -> count == 1));
+                if (approach == Approach.DIVE || approach == Approach.LEFT) {
+                    assertFalse(PlayerFlight.skipping(player));
+                    when(server.getTickCount()).thenReturn(14);
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(2,held.get(new ChunkPos(5,0)));
+                    if (approach == Approach.LEFT) when(player.getX()).thenReturn(272.0);
+                    else {
+                        when(player.onGround()).thenReturn(true);
+                        when(chunks.getChunkNow(5,0)).thenReturn(mock(LevelChunk.class));
+                    }
+                    when(server.getTickCount()).thenReturn(15);
+                    PlayerFlight.tick(server, registry);
+                } else {
+                    assertTrue(PlayerFlight.skipping(player));
+                    if (approach == Approach.DESCENT) return;
+                    if (approach == Approach.LOGOUT) PlayerFlight.forget(id);
+                    if (approach == Approach.DIMENSION) {
+                        when(player.level()).thenReturn(mock(ServerLevel.class));
+                        PlayerFlight.tick(server,registry);
+                    }
+                    if (approach == Approach.TRANSIT) {
+                        transit.when(() -> FlightTransit.blocksMove(player)).thenReturn(true);
+                        PlayerFlight.moved(player);
+                        verify(chunks,times(2)).move(player);
+                    }
+                }
+                assertTrue(held.isEmpty());
+                return;
+            }
             transit.when(() -> FlightTransit.blocksMove(player)).thenReturn(true);
             transit.clearInvocations();
             when(server.isSameThread()).thenReturn(false);

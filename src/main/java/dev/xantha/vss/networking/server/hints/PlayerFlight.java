@@ -33,6 +33,7 @@ public final class PlayerFlight {
         }
     }
     private static final Map<UUID, Track> tracks = new HashMap<>();
+    private static final Map<UUID, FlightPlatform.Landing> landings = new HashMap<>();
     private static final Map<UUID, Window> active = new ConcurrentHashMap<>();
     private static long entries, restores, failures;
 
@@ -85,9 +86,19 @@ public final class PlayerFlight {
             this.motion = new FlightPolicy.Motion(player.getX(), player.getY(), player.getZ());
         }
 
+        void record() {
+            Course before = motion.latest();
+            motion.record(player.getX(), player.getY(), player.getZ(), powered);
+            Course step = motion.latest();
+            // A dive can invalidate the course before the next tick's scan is evaluated.
+            if (step != before && (step.descending() || motion.braking()) && step.speed() <= 16
+                    && active.containsKey(player.getUUID()))
+                landing(player.getUUID(), level).approach(step, level.getServer().getTickCount());
+        }
+
         Window advance(int now) {
             // Some equipment moves the player directly on the server.
-            motion.record(player.getX(), player.getY(), player.getZ(), powered);
+            record();
             Course last = motion.finish(now);
             if (last == null) {
                 stable = 0;
@@ -107,11 +118,18 @@ public final class PlayerFlight {
                 pending = FlightTerrain.predict(level, last);
                 if (pending == null) return null;
             }
-            if (!last.canSkip(scan)) return null;
+            if (!last.canSkip(scan)) {
+                if (active.containsKey(player.getUUID()) && last.low(scan))
+                    landing(player.getUUID(), level).approach(last, now);
+                return null;
+            }
             var box = player.getBoundingBox();
             var hull = new FlightPolicy.Hull(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
             if (box.getXsize() > 4 || box.getZsize() > 4 || box.getYsize() > 6
                     || !FlightTerrain.clearLoaded(level, hull, last)) return null;
+            if (last.descending() || last.low(scan) || motion.braking())
+                landing(player.getUUID(), level).approach(last, now);
+            else release(player.getUUID());
             return new Window(player, level, last, powered);
         }
     }
@@ -121,19 +139,33 @@ public final class PlayerFlight {
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player && track.level == player.level()) {
             if (FlightTransit.blocksMove(player)) forget(player.getUUID());
-            else track.motion.record(player.getX(), player.getY(), player.getZ(), track.powered);
+            else track.record();
         }
     }
 
     static void tick(MinecraftServer server, PlayerRequestRegistry registry) {
         var config = VSSServerConfig.CONFIG;
+        var players = server.getPlayerList();
+        landings.entrySet().removeIf(entry -> {
+            UUID id = entry.getKey();
+            var landing = entry.getValue();
+            var player = players.getPlayer(id);
+            if (player != null && player.level() == landing.level && player.isAlive() && !player.isRemoved()
+                    && !player.isSpectator() && !FlightTransit.blocksMove(player)
+                    && (active.containsKey(id) || landing.awaiting(player.chunkPosition(), player.onGround(), server.getTickCount()))) return false;
+            landing.release();
+            return true;
+        });
         if (!config.playerFlightSkip || !TerrainHintService.enabled(config) || !config.enableMissingTerrainHints
-                || !config.enableChunkGeneration || registry.isEmpty()
-                || TerrainHintService.budget(1, FlightPlatform.tickNanos(server), config.generationPauseAboveMspt, 0) == 0) {
+                || !config.enableChunkGeneration || registry.isEmpty()) {
             reset();
             return;
         }
-        var players = server.getPlayerList();
+        if (TerrainHintService.budget(1, FlightPlatform.tickNanos(server), config.generationPauseAboveMspt, 0) == 0) {
+            for (UUID id : java.util.List.copyOf(active.keySet())) restore(id);
+            tracks.clear();
+            return;
+        }
         tracks.entrySet().removeIf(e -> {
             if (players.getPlayer(e.getKey()) == e.getValue().player) return false;
             active.remove(e.getKey());
@@ -144,7 +176,8 @@ public final class PlayerFlight {
             Level world = player.level();
             if (!airborne(player) || !(world instanceof ServerLevel level)
                     || level.dimension() != Level.OVERWORLD || level.dimensionType().hasCeiling()) {
-                forget(id);
+                tracks.remove(id);
+                restore(id);
                 continue;
             }
             PlayerRequestState session = registry.get(id);
@@ -156,7 +189,7 @@ public final class PlayerFlight {
             boolean powered = powered(player);
             Track track = tracks.get(id);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
-                forget(id);
+                restore(id);
                 track = new Track(player, level, session, powered);
                 tracks.put(id, track);
             }
@@ -165,7 +198,8 @@ public final class PlayerFlight {
                 next = track.advance(server.getTickCount());
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);
-                forget(id);
+                tracks.remove(id);
+                restore(id);
                 continue;
             }
             if (next == null) restore(id);
@@ -176,7 +210,18 @@ public final class PlayerFlight {
         }
     }
 
-    private static void restore(UUID id) {
+    private static FlightPlatform.Landing landing(UUID id, ServerLevel level) {
+        return landings.computeIfAbsent(id, ignored -> new FlightPlatform.Landing(level, id));
+    }
+
+    private static void release(UUID id) {
+        var old = landings.remove(id);
+        if (old != null) old.release();
+    }
+
+    private static void restore(UUID id) { restore(id, true); }
+
+    private static void restore(UUID id, boolean recover) {
         Window old = active.remove(id);
         if (old == null) return;
         restores++;
@@ -184,18 +229,25 @@ public final class PlayerFlight {
                 && old.level.getServer().getPlayerList().getPlayer(id) == old.player
                 && allowsFlight(old.level, old.player)) {
             old.level.getChunkSource().move(old.player);
-            if (!old.inTransit() && old.player.isAlive() && !old.player.noPhysics && !old.player.isSpectator())
-                FlightPlatform.recover(old.level, old.player);
+            if (recover && !old.inTransit() && old.player.isAlive() && !old.player.noPhysics && !old.player.isSpectator()) {
+                var feet = old.player.chunkPosition();
+                var path = landings.get(id);
+                if (path != null && !path.contains(feet)) release(id);
+                landing(id, old.level).renew(feet, old.level.getServer().getTickCount());
+            }
         }
     }
 
     static void forget(UUID id) {
         tracks.remove(id);
-        restore(id);
+        release(id);
+        restore(id, false);
     }
 
     static void reset() {
-        if (!active.isEmpty()) for (UUID id : java.util.List.copyOf(active.keySet())) restore(id);
+        if (!active.isEmpty()) for (UUID id : java.util.List.copyOf(active.keySet())) restore(id, false);
+        landings.values().forEach(FlightPlatform.Landing::release);
+        landings.clear();
         tracks.clear();
     }
 

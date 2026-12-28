@@ -85,8 +85,16 @@ final class FlightPolicy {
             return Math.max(0, Math.min(20, (int)Math.floor(16.0 * chunks / Math.max(Math.abs(dx), Math.abs(dz)))));
         }
 
+        private static final int CLEARANCE = 112;
+        private double clearance(Scan scan) { return bottom + Math.min(dy, 0) * 40 - scan.top; }
+
         boolean canSkip(Scan scan) {
-            return clear(scan) && dy >= -0.5 && bottom + Math.min(dy, 0) * 40 >= scan.top + 112.0;
+            return clear(scan) && dy >= -0.5 && clearance(scan) >= CLEARANCE;
+        }
+
+        boolean descending() { return dy < -0.25; }
+        boolean low(Scan scan) {
+            return scan != null && scan.top != UNKNOWN && clearance(scan) < CLEARANCE + 48;
         }
 
         boolean clear(Scan scan) {
@@ -108,6 +116,7 @@ final class FlightPolicy {
         private static final int BURST = 4;
         private int count, idle, previousTick, samples;
         private boolean rejected;
+        private int slowing;
 
         Motion(double x, double y, double z) {
             segment = new Course(0, x, y, z, 0, 0, 0, 0);
@@ -117,10 +126,13 @@ final class FlightPolicy {
             Course old = segment;
             if (x == old.x && y == old.bottom && z == old.z) return;
             segment = new Course(old.tick + 1, x, y, z, x - old.x, y - old.bottom, z - old.z, 0);
+            slowing = segment.speed() + 1.0e-6 < old.speed() ? slowing + 1 : 0;
             if (++count > BURST || !segment.steadyPlayer(old, powered)) rejected = true;
         }
 
         int samples() { return samples; }
+        Course latest() { return segment; }
+        boolean braking() { return slowing >= 2; }
 
         Course finish(int now) {
             boolean continuous = now - previousTick == 1;
