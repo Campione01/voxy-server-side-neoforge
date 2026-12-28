@@ -26,6 +26,33 @@ class StructureTemplateServiceTest {
     @BeforeAll static void bootstrap() { WorldgenOptionalSnapshotTest.bootstrap(); }
     @AfterEach void clear() { StructureTemplateService.clear(); WorldgenTemplateCatalog.clear(); }
 
+    @Test void onlyFrozenTemplateReadsLeaveTheServerAndReloadReplacesTheirIdentity() {
+        var serverThread = Thread.currentThread();
+        var id = ResourceLocation.parse("mod:structure/house.nbt");
+        var resources = mock(ResourceManager.class);
+        var readThread = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        when(resources.listResources(eq("structure"), any())).thenAnswer(call -> {
+            assertSame(serverThread, Thread.currentThread());
+            return Map.of(id, new Resource(null, () -> {
+                readThread.set(Thread.currentThread());
+                return new ByteArrayInputStream(new byte[]{1, 2});
+            }));
+        });
+        var prepared = WorldgenTemplateCatalog.prepare(resources).join();
+        assertNotNull(readThread.get());
+        assertNotSame(serverThread, readThread.get());
+        assertNull(WorldgenTemplateCatalog.current(prepared.identity()));
+        WorldgenTemplateCatalog.publish(resources, prepared);
+        assertSame(prepared, WorldgenTemplateCatalog.snapshot(resources));
+        assertNull(WorldgenTemplateCatalog.prepare(resources));
+        WorldgenTemplateCatalog.clear();
+        when(resources.listResources(eq("structure"), any())).thenReturn(Map.of(id,
+                new Resource(null, () -> new ByteArrayInputStream(new byte[]{1, 3}))));
+        var updated = WorldgenTemplateCatalog.prepare(resources).join();
+        assertNotEquals(prepared.identity(), updated.identity());
+        assertEquals(WorldgenTemplateCatalog.snapshot(resources).manifest(), updated.manifest());
+    }
+
     @Test void serverSendsOnlyOneFragmentUntilEncodingCompletesAndHonorsBackpressureAndLogout() throws Exception {
         byte[] data = new byte[2 * StructureTemplateDigest.FRAGMENT_BYTES + 7];
         new java.util.Random(42).nextBytes(data);

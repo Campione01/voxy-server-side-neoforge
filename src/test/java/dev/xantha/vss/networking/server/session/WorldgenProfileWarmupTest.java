@@ -59,6 +59,7 @@ class WorldgenProfileWarmupTest {
         when(player.getUUID()).thenReturn(id);
         when(player.getGameProfile()).thenReturn(new GameProfile(id, "test"));
         when(player.level()).thenReturn(level);
+        when(player.serverLevel()).thenReturn(level);
         when(players.getPlayer(id)).thenReturn(player);
         var state = new PlayerRequestState();
         state.setClientCapabilities(VSSConstants.CAPABILITY_PREDICTIVE_WORLDGEN);
@@ -122,16 +123,19 @@ class WorldgenProfileWarmupTest {
         }
     }
 
-    @Test void coldDimensionsBuildOnSeparateTicks() {
+    @Test void coldDimensionsBuildOnSeparateTicks() throws ReflectiveOperationException {
         try (var cache = mockStatic(WorldgenProfileCache.class); var network = mockStatic(VSSNetworking.class)) {
             cache.when(() -> WorldgenProfileCache.build(server, 1L, Level.OVERWORLD)).thenReturn(profile);
-            cache.when(() -> WorldgenProfileCache.build(server, 1L, Level.NETHER)).thenReturn(profile);
+            var netherProfile = new WorldgenProfileS2CPayload(
+                    WorldgenProfileS2CPayload.FORMAT_VERSION, 43L, 1L, List.of());
+            cache.when(() -> WorldgenProfileCache.build(server, 1L, Level.NETHER)).thenReturn(netherProfile);
             var nether = mock(ServerLevel.class);
             when(nether.dimension()).thenReturn(Level.NETHER);
             when(nether.getServer()).thenReturn(server);
             var first = register();
             var second = register();
             when(second.level()).thenReturn(nether);
+            when(second.serverLevel()).thenReturn(nether);
             sessions.refresh(server);
             cache.verifyNoInteractions();
             sessions.tickWorldgenProfiles(server);
@@ -140,7 +144,18 @@ class WorldgenProfileWarmupTest {
             cache.verify(() -> WorldgenProfileCache.build(server, 1L, Level.OVERWORLD));
             cache.verify(() -> WorldgenProfileCache.build(server, 1L, Level.NETHER));
             network.verify(() -> VSSNetworking.sendToPlayer(first, profile));
-            network.verify(() -> VSSNetworking.sendToPlayer(second, profile));
+            network.verify(() -> VSSNetworking.sendToPlayer(second, netherProfile));
+            network.verify(() -> VSSNetworking.sendToPlayer(first, netherProfile), never());
+
+            var owner = ServerPlayer.class.getField("server");
+            owner.setAccessible(true);
+            owner.set(first, server);
+            when(first.level()).thenReturn(nether);
+            when(first.serverLevel()).thenReturn(nether);
+            sessions.dimensionChanged(first);
+            network.verify(() -> VSSNetworking.sendToPlayer(first, netherProfile));
+            network.verify(() -> VSSNetworking.sendToPlayer(second, netherProfile), times(1));
+            cache.verify(() -> WorldgenProfileCache.build(eq(server), anyLong(), any()), times(2));
         }
     }
 
