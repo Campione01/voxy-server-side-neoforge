@@ -1430,6 +1430,68 @@ class VoxyPredictionNotificationTest {
             finally {workers.shutdownNow();}
         }
     }
+    @Test void frameFlushQueuesWithinOneMillisecondWhileContextIsHeld() throws Exception {
+        usePlainContext();
+        var flush=context.getClass().getDeclaredMethod("flushUpdates");
+        flush.setAccessible(true);
+        var dirty=(Set<Long>)get("dirty");
+        versions().put(pos,new AtomicLong(1));
+        dirty.add(pos);
+        flush.invoke(context);
+        drainUpdates();
+        var scheduled=(AtomicBoolean)get("scheduled");
+        var entered=new CountDownLatch(1);
+        var resume=new CountDownLatch(1);
+        var holder=updates().submit(()->{
+            synchronized(context) {
+                entered.countDown();
+                resume.await(1,TimeUnit.SECONDS);
+            }
+            return null;
+        });
+        try {
+            assertTrue(entered.await(5,TimeUnit.SECONDS));
+            dirty.add(pos);
+            long start=System.nanoTime();
+            flush.invoke(context);
+            long elapsed=System.nanoTime()-start;
+            assertTrue(elapsed<1_000_000L,"frame flush ns: "+elapsed);
+            assertTrue(scheduled.get());
+            assertFalse(holder.isDone());
+        } finally {
+            resume.countDown();
+            holder.get(5,TimeUnit.SECONDS);
+            drainUpdates();
+        }
+        assertFalse(scheduled.get());
+        assertTrue(dirty.isEmpty());
+    }
+
+    @Test void faceProofDoesNotQueueBehindSectionComposition() throws Exception {
+        var proof=new VoxyFaceDependencies(7);
+        versions().put(pos,proof);
+        proof.begin(7);
+        proof.commit(7,1);
+        var entered=new CountDownLatch(1);
+        var resume=new CountDownLatch(1);
+        set("source",(VoxyPredictionBridge.Source)(position,mapper)->{
+            entered.countDown();
+            awaitLatch(resume);
+            return new long[32768];
+        });
+        try(var pool=Executors.newFixedThreadPool(2)) {
+            var mesh=pool.submit(()->(Section)VoxyPredictionBridge.compose(engine,pos,null));
+            try {
+                assertTrue(entered.await(5,TimeUnit.SECONDS));
+                assertTrue(pool.submit(()->proof.canSkip(1)).get(1,TimeUnit.SECONDS));
+                assertFalse(proof.canSkip(0));
+            } finally {
+                resume.countDown();
+                mesh.get(5,TimeUnit.SECONDS).release();
+            }
+        }
+    }
+
     @Test void levelUnloadCancelsAQueuedBatchWithoutRebuildingTheOldScene() throws Exception {
         var level=mock(net.minecraft.client.multiplayer.ClientLevel.class);
         set("level",level);holdWorldReference();
