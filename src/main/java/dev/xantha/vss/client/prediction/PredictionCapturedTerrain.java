@@ -16,6 +16,8 @@ final class PredictionCapturedTerrain {
     static final long MAX_BYTES = 16L * 1024 * 1024;
     static final int MAX_ENTRIES = 4096;
     private final PredictionDiskCache disk;
+    private final boolean floating;
+    private final int islandFloor;
     private final long limit;
     private final Map<PredictionDiskCache.Key, Node> cache = new LinkedHashMap<>(128, .75F, true);
     private final Map<PredictionDiskCache.Key, Boolean> regions = new LinkedHashMap<>(32, .75F, true);
@@ -25,7 +27,10 @@ final class PredictionCapturedTerrain {
     private long updates, reads, evictions, coalescedReads, generation, refusedBatches;
 
     PredictionCapturedTerrain(PredictionDiskCache disk) { this(disk, MAX_BYTES); }
-    PredictionCapturedTerrain(PredictionDiskCache disk, long limit) {
+    PredictionCapturedTerrain(PredictionDiskCache disk, long limit) { this(disk, limit, null); }
+    PredictionCapturedTerrain(PredictionDiskCache disk, long limit, ClientTerrainSampler sampler) {
+        floating = sampler != null && sampler.floatingTerrain();
+        islandFloor = floating || sampler instanceof PredictionLodSampler ? sampler.profile().minY() : Integer.MAX_VALUE;
         this.disk = disk; this.limit = limit; this.available = disk != null && disk.hasCapturedTerrain();
     }
 
@@ -263,10 +268,31 @@ final class PredictionCapturedTerrain {
         return sample(x, z, step, fallback, null);
     }
 
+    private static boolean complete(ClientColumnSample s) {
+        return PredictionExteriorColumns.interiorVolume(s)
+                || s.floating() && (s.flags() & (PredictionWallEvidence.CHECKED | PredictionExteriorColumns.CHECKED)) == 0;
+    }
+
+    // Real captures record the first two spans independently of the local cliff profile.
+    // The profile assumes rock below its probe floor. Never stretch that rock under an island.
+    private ClientColumnSample island(ClientColumnSample s) {
+        if (s == null || (s.flags() & PredictionWallEvidence.CAPTURED_OCCUPANCY) == 0
+                || (s.hasLowerSpan() ? s.lowerBottom() : s.surfaceBottom()) <= islandFloor) return null;
+        // A custom LOD source can also cover solid terrain. Two local ledges alone
+        // cannot rule out a third stratum underneath them.
+        if (!floating && s.hasLowerSpan() && (!PredictionExteriorColumns.profiled(s)
+                || s.spanFloor() != islandFloor || s.volume().size() != 2)) return null;
+        return PredictionExteriorColumns.profiled(s) ? PredictionExteriorColumns.withProfile(s, null, islandFloor) : s;
+    }
+
     ClientColumnSample sample(int x, int z, int step, ClientColumnSample fallback, GridReader reader) {
         if (!available) return fallback;
         if ((fallback.flags() & ClientColumnSample.FLAG_CAPTURE_MIP) != 0) return fallback;
-        if (step <= 1) { var exact = reader == null ? exact(x, z) : reader.exact(x, z); return exact == null ? fallback : exact; }
+        if (step <= 1) {
+            var exact = reader == null ? exact(x, z) : reader.exact(x, z);
+            var detached = island(exact);
+            return detached != null ? detached : exact == null ? fallback : exact;
+        }
         if ((step & (step - 1)) != 0 || step > (16 << LEVELS)) return fallback;
         long area = (long) step * step;
         Summary summary;
@@ -277,6 +303,10 @@ final class PredictionCapturedTerrain {
             int sz = Math.floorMod(Math.floorDiv(z, step) * step, 16);
             long y = 0, water = 0, wet = 0, solid = 0;
             ClientColumnSample material = leaf.columns[sz * 16 + sx];
+            // Height averages close the air under and between islands. Keep the grid anchor's runs.
+            if (complete(material)) return material;
+            var detached = island(material);
+            if (detached != null) return detached;
             ClientColumnSample liquid = null;
             for (int dz = 0; dz < step; dz++) for (int dx = 0; dx < step; dx++) {
                 var s = leaf.columns[(sz + dz) * 16 + sx + dx];
@@ -287,6 +317,8 @@ final class PredictionCapturedTerrain {
             summary = new Summary(area, y, water, wet, solid,
                     Summary.material(material, liquid == null ? material : liquid));
         } else {
+            // Whole-chunk mips have no runs. Leave floating columns to the full-column pass.
+            if (floating || complete(fallback)) return fallback;
             int level = Integer.numberOfTrailingZeros(step) - 4;
             Node node = get(key(Math.floorDiv(x, step), Math.floorDiv(z, step), level));
             summary = node == null ? null : node.summary;
