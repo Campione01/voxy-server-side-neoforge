@@ -169,7 +169,7 @@ final class PredictionTileBuild implements Runnable {
             boolean previewSurface=surface && !cacheOnly && owner.farTemplatePreview(key);
             // Decide at execution time, after queue wait. Keep the existing completion slot
             // and the resident preview until the normal exact publisher accepts the result.
-            boolean templateBuild = surface && !cacheOnly && owner.templatesOnly();
+            boolean templateBuild = surface && !cacheOnly && owner.templateMode(key);
             boolean promote = !templateBuild && !previewSurface && !cacheOnly && buildSlots != null && buildSlots.farCompletion
                     && owner.farCompletion(key) && owner.flight.approaching(owner.cameraBlockX,owner.cameraBlockZ,
                     previousTerrain.baseBlockX(),previousTerrain.baseBlockZ(),previousTerrain.spanBlocks(),
@@ -272,7 +272,7 @@ final class PredictionTileBuild implements Runnable {
                         : previousTerrain.data().voxyTile;
                 var vegetation=approximateSurface ? null : owner.vegetationForBuild(buildSurfaceSettings);
                 java.util.function.BooleanSupplier currentSurface=() ->
-                        (cacheOnly || templateBuild == owner.templatesOnly())
+                        (cacheOnly || templateBuild == owner.templateMode(key))
                                 && owner.buildCurrent(key,captureEpoch,revision,previousTerrain.cellAxis(),true,cacheOnly,null);
                 var cachedPlants=cacheOnly ? vegetation.restoreForRendering(base.baseX(),base.baseZ(),
                         base.span(),1,tileLayout.trees(),owner.editedCells::contains,currentSurface) : null;
@@ -323,7 +323,7 @@ final class PredictionTileBuild implements Runnable {
                 } else {
                     surfaceVoxels = base.withVegetation(plants,cities,complete);
                 }
-                if (!cacheOnly && templateBuild != owner.templatesOnly()) throw new PredictionDemandChanged("template-mode");
+                if (!cacheOnly && templateBuild != owner.templateMode(key)) throw new PredictionDemandChanged("template-mode");
                 if (previewSurface && surfaceVoxels==null) {
                     // No publication, weather pass, coverage update or disk write on a yield.
                     metrics.decorationNanos.add(System.nanoTime()-surfaceStarted);
@@ -579,7 +579,7 @@ final class PredictionTileBuild implements Runnable {
                     : new LostCityHints.Snapshot(null, true);
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cityBuildings = citySnapshot.buildings();
             int[] heights = new int[gridSize * gridSize];
-            boolean hintedTerrain = false, exteriorOnly = false;
+            boolean hintedTerrain = false, sparseTerrain = false, exteriorOnly = false;
             ClientColumnSample[] samples;
             var captureReader = owner.capturedTerrain.new GridReader();
             ClientColumnSample[] capturedOverrides = null;
@@ -764,7 +764,8 @@ final class PredictionTileBuild implements Runnable {
                     // Partial capture mips can blend a fallback and replace its flags.
                     exteriorOnly |= sample.exteriorOnly();
                     hintedTerrain |= sample.terrainHint();
-                    if (!owner.sampler.interiorTerrain())
+                    sparseTerrain |= sample.sparsePreview();
+                    if (!owner.sampler().interiorTerrain())
                         sample = owner.capturedTerrain.sample(blockX, blockZ, stepBlocks, sample, captureReader);
                     samples[sampleIndex] = sample;
                     heights[sampleIndex] = sample.surfaceY();
@@ -831,6 +832,7 @@ final class PredictionTileBuild implements Runnable {
                     && (voxels.approximateDecorations() || voxels.hasVegetation());
             mesh.exteriorOnly = exteriorOnly;
             mesh.hintedTerrain = hintedTerrain || retainedPlants && resident.data().hintedTerrain;
+            mesh.sparseTerrain = sparseTerrain || retainedPlants && resident.data().sparseTerrain;
             mesh.provisional = provisional == null ? null : provisional.look();
             // Retained templates stood on the ground before this one. Without a certificate they are planted again.
             mesh.templatesOnly = retainedPlants && resident.data().templatesOnly;
@@ -888,7 +890,7 @@ final class PredictionTileBuild implements Runnable {
                 owner.persistVoxels(completed,revision,captureEpoch,buildSurfaceSettings,voxelIdentity);
                 // An unusually large feature set can exceed the voxel codec's limit.
                 // Keep terrain recovery for that case without writing every grid twice.
-                if (diskLease != null && !diskHit && derivedParent == null && !mesh.hintedTerrain && !mesh.exteriorOnly
+                if (diskLease != null && !diskHit && derivedParent == null && !mesh.transientTerrain() && !mesh.exteriorOnly
                         && completed.data().voxyTile.features().size() > PredictionVoxelCache.MAX_FEATURES
                         && PredictionVoxelCache.persistable(completed, owner.decorationRange).data().voxyTile.features().size()
                         > PredictionVoxelCache.MAX_FEATURES) {

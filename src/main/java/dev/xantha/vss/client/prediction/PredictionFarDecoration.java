@@ -31,9 +31,11 @@ final class PredictionFarDecoration {
     PredictionVoxySource.Tile plantingTile() { return displayGround; }
     private java.util.function.LongPredicate captured = ignored -> false;
     private boolean isCaptured(int x,int z) { return captured.test((long)Math.floorDiv(x,16)<<32 | Math.floorDiv(z,16)&0xffffffffL); }
+    int[] gpuCandidates;
     private PredictionPreviewGround previewGround;
     private PredictionAnchorGrid anchorGrid;
     void useAnchorGrid(RustTerrainSampler rust, ClientColumnSample[] samples) {
+        if (nether != null) return;
         int stride = displayGround.axis() + 1;
         if (samples.length == stride * stride)
             anchorGrid = new PredictionAnchorGrid(rust, displayGround, samples, this::checkCurrent);
@@ -41,12 +43,12 @@ final class PredictionFarDecoration {
     private int previewChecks;
     void usePreviewGround() { usePreviewGround(null); }
     void usePreviewGround(ClientColumnSample[] grid) {
-        previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid);
+        if (nether == null) previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid);
     }
     // Filtered terrain can synchronously load a whole RTF tile on a point miss.
     // Borrow only completed world anchors, never insert a tile-specific answer.
     void useResidentAnchors(ClientColumnSample[] grid) {
-        previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid, sampler, currentBuild);
+        if (nether == null) previewGround = new PredictionPreviewGround(displayGround, sampler.cacheBiomes(), grid, sampler, currentBuild);
     }
     void checkCurrent() {
         if (Thread.currentThread().isInterrupted() || (previewGround==null || (previewChecks++ & 63)==0) && !currentBuild.getAsBoolean())
@@ -78,7 +80,12 @@ final class PredictionFarDecoration {
     private final PredictionFarPlanting.Catalog plantingCatalog;
     private PredictionFarPlanting planting;
     private boolean gridTrees;
+    private PredictionNetherCanopy nether;
+    private static final GroundCondition END_STONE = new GroundCondition(s -> s.is(Blocks.END_STONE), true);
     final Map<PlacedFeature,List<Choice>> parsed;
+    // A child can also be listed as a biome feature. Only the latter owns a
+    // top-level rule for spatial noise, so keep their density calculations separate.
+    private final Map<PlacedFeature,List<Choice>> nested = new IdentityHashMap<>();
     final Map<PlacementModifier,Double> densities;
     private PlacementContext slopeContext;
     private Map<PlacementModifier, Long2IntOpenHashMap> slopeCounts;
@@ -116,25 +123,48 @@ final class PredictionFarDecoration {
 
         boolean matches(BlockState state) { return predicate.test(state)==expected; }
     }
-    record Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils,boolean terrestrial) {
+    // Only rigid geometry goes through canopy voting. A patch records potential roots,
+    // never the height of the flat world in which the feature was captured.
+    record Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils,boolean terrestrial,
+                    List<Span> roots) {
         Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils) {
-            this(spans,height,woody,soils,spans.stream().anyMatch(s -> s.bottom == 0
-                    && PredictionPlantSupport.needsCheck(s.state,true)));
+            this(spans,height,woody,soils,spans.stream().anyMatch(s -> s.bottom == 0 && PredictionPlantSupport.trunk(s.state)));
+        }
+        Template(List<Span> spans,int height,boolean woody,Set<GroundCondition> soils,boolean terrestrial) {
+            this(spans.stream().filter(s -> !PredictionVegetationTraits.groundCover(s.state)).toList(),
+                    height,woody,soils,terrestrial,
+                    spans.stream().filter(s -> s.bottom == 0 && PredictionVegetationTraits.groundCover(s.state)
+                            && PredictionVegetationTraits.rootY(s.state,0) == 0).toList());
         }
     }
     record Choice(ConfiguredFeature<?,?> feature,double weight,List<Template> models,boolean corner) {
         Choice(ConfiguredFeature<?,?> feature,double weight,List<Template> models) { this(feature,weight,models,false); }
     }
-    record Rule(long salt,double count,List<Choice> choices,boolean woody,boolean tinyOnly,PlacementModifier slope) {
+    record Rule(long salt,double count,List<Choice> choices,boolean woody,boolean tinyOnly,boolean coverOnly,
+                PlacementModifier slope,List<PlacementModifier> noise) {
         Rule(long salt,double count,List<Choice> choices,boolean woody) {
-            this(salt,count,choices,woody,null);
+            this(salt,count,choices,woody,null,List.of());
         }
         Rule(long salt,double count,List<Choice> choices,boolean woody,PlacementModifier slope) {
+            this(salt,count,choices,woody,slope,List.of());
+        }
+        Rule(long salt,double count,List<Choice> choices,boolean woody,boolean tinyOnly,PlacementModifier slope) {
+            this(salt,count,choices,woody,tinyOnly,coverOnly(choices),slope,List.of());
+        }
+        Rule(long salt,double count,List<Choice> choices,boolean woody,PlacementModifier slope,List<PlacementModifier> noise) {
             this(salt,count,choices,woody,choices.stream().allMatch(c -> c.models.stream()
-                    .allMatch(model -> model.height <= 2 && !model.woody)),slope);
+                    .allMatch(model -> model.height <= 2 && !model.woody)),coverOnly(choices),slope,noise);
+        }
+        private static boolean coverOnly(List<Choice> choices) {
+            return choices.stream().allMatch(c -> c.models.stream().allMatch(m -> m.spans.isEmpty()));
+        }
+        boolean omitted(int step) {
+            return step > 1 && coverOnly || step >= 4 && tinyOnly;
         }
     }
-    record Anchor(int x,int y,int z,long id,Template model) {}
+    record Anchor(int x,int y,int z,long id,Template model,int biome) {
+        Anchor(int x,int y,int z,long id,Template model) { this(x,y,z,id,model,-1); }
+    }
     private record SelectionCell(int biome,int selected,List<Anchor> sites) {}
     private record SelectionPage(SelectionCell[] cells,long bytes) {}
     private record RotationKey(Template template,int rotation) {
@@ -370,6 +400,10 @@ final class PredictionFarDecoration {
         // Missing when this client cannot read one of the server's features. Then its biomes list no plants either.
         var registry=context.decorationAccess().registry(Registries.PLACED_FEATURE).orElse(null);
         if (registry == null) return;
+        if (context.profile().dimension().equals(net.minecraft.world.level.Level.NETHER.location())) {
+            nether = new PredictionNetherCanopy(context, this::checkCurrent);
+            return;
+        }
         plantingCatalog.index(context);
         var names=context.cacheBiomes();
         // Let independent features request their templates in parallel. Completed rules
@@ -415,7 +449,7 @@ final class PredictionFarDecoration {
                 double count=choices.stream().mapToDouble(Choice::weight).sum();
                 if(count<=0)continue;
                 boolean woody=choices.stream().anyMatch(c->c.models.stream().anyMatch(Template::woody));
-                var rule = new Rule(stringHash(name),count,choices,woody,chunkSlope(feature));
+                var rule = new Rule(stringHash(name),count,choices,woody,chunkSlope(feature),localNoise(feature));
                 if (woody || forests != null) plantingCatalog.register(rule, feature, forests);
                 boolean planned = plantingCatalog.plans.containsKey(rule);
                 // The grid knows none of the places and conditions of the generator's own forests.
@@ -434,6 +468,7 @@ final class PredictionFarDecoration {
 
     private PredictionFarDecoration(PredictionFarDecoration model) {
         anchorGround=model.anchorGround;
+        nether=model.nether;
         sampler=model.sampler; context=model.context; forests=model.forests; proxyEnvironment=model.proxyEnvironment; environmentStep=model.environmentStep;
         replaced=model.replaced; biomeRules=model.biomeRules; parsed=model.parsed;
         densities=model.densities;
@@ -499,13 +534,44 @@ final class PredictionFarDecoration {
         return count;
     }
 
+    // Two noise counts at the same scattered position form a spatial mask. Multiplying
+    // independent averages would plant both sides of the mask across the whole biome.
+    private static List<PlacementModifier> localNoise(PlacedFeature feature) {
+        var modifiers = feature.placement();
+        boolean scattered = false;
+        for (int i = 0; i < modifiers.size(); i++) {
+            var type = modifiers.get(i).getClass();
+            if (type == InSquarePlacement.class) scattered = true;
+            if (!scattered || type != NoiseBasedCountPlacement.class) continue;
+            int end = i+1;
+            while (end < modifiers.size() && modifiers.get(end).getClass() == NoiseBasedCountPlacement.class) end++;
+            if (end-i >= 2) return List.copyOf(modifiers.subList(i,end));
+        }
+        return List.of();
+    }
+
+    private double localCount(Rule rule,int x,int z) {
+        double count = rule.slope == null ? rule.count : rule.count * slopeCount(rule.slope,x,z);
+        if (count > 0 && !rule.noise.isEmpty()) {
+            if (noiseRandom == null) noiseRandom = RandomSource.create(0L);
+            var position = new BlockPos(x,64,z);
+            for (var gate : rule.noise) {
+                count *= PredictionFarPlacementCount.sample(gate, noiseRandom, position);
+                if (count == 0) break;
+            }
+        }
+        return count;
+    }
+    private RandomSource noiseRandom;
+
     private List<Choice> parsePlaced(PlacedFeature feature,int depth) {
         checkCurrent();
         if(depth>12 || depth>0 && chunkSlope(feature)!=null)return List.of();
-        var cached=parsed.get(feature);
+        if (depth == 0) return parsePlacedNew(feature,depth);
+        var cached=nested.get(feature);
         if(cached!=null)return cached;
         var result=parsePlacedNew(feature,depth);
-        parsed.put(feature,result);
+        nested.put(feature,result);
         return result;
     }
     private List<Choice> parsePlacedNew(PlacedFeature feature,int depth) {
@@ -513,7 +579,13 @@ final class PredictionFarDecoration {
         var slope = chunkSlope(feature);
         boolean moved = false, surface = false;
         PlacementModifier offset = null;
+        var noise = depth == 0 ? localNoise(feature) : List.<PlacementModifier>of();
         for(var modifier:feature.placement()) {
+            if (noise.contains(modifier)) {
+                if (noiseRandom == null) noiseRandom = RandomSource.create(0L);
+                PredictionFarPlacementCount.sample(modifier,noiseRandom,BlockPos.ZERO);
+                continue;
+            }
             if (modifier == slope) {
                 if (context.randomStateContext() == null) return List.of();
                 // Resolve the noise and hook before replacing the feature. A zero here is local.
@@ -580,13 +652,21 @@ final class PredictionFarDecoration {
             }
             moved |= type.equals("in_square");
         }
+        // A nested selector may make many attempts on the very same block. Capture
+        // the sequence on one stamp so roots and branches can see the preceding trunk.
+        // Only a rooted tree qualifies. Independent scattered children keep their rules.
+        if (depth > 0 && count > 1 && !moved && feature.feature().value().config() instanceof SimpleRandomFeatureConfiguration
+                && repeatedAtOrigin(feature)) {
+            var models = capture(feature.feature().value(),feature);
+            if (!models.isEmpty()) plantingCatalog.repeated.put(feature, models);
+            return models.isEmpty() ? List.of() : List.of(new Choice(feature.feature().value(),1,models,true));
+        }
         var result=parseConfigured(feature.feature().value(),depth+1);
         if (offset != null) {
             // Only approximate a patch of ground cover. Offset trees, submerged
             // plants and complex features must keep their original placement.
             if (result.isEmpty() || result.stream().flatMap(c -> c.models.stream())
-                    .anyMatch(model -> model.woody || model.height > 2 || model.spans.stream()
-                            .anyMatch(span -> !PredictionVegetationTraits.groundCover(span.state)))) return List.of();
+                    .anyMatch(model -> model.woody || model.height > 2 || !model.spans.isEmpty() || model.roots.isEmpty())) return List.of();
             double fraction = PredictionFarPlacementCount.groundFraction(feature, offset, this::checkCurrent);
             if (fraction == 0) return List.of();
             count *= fraction;
@@ -669,10 +749,40 @@ final class PredictionFarDecoration {
 
     private static final Template NOTHING = new Template(List.of(),0,true,Set.of());
 
+    private static boolean repeatedAtOrigin(PlacedFeature feature) {
+        int counts = 0;
+        for (var modifier : feature.placement()) {
+            if (modifier.getClass() == CountPlacement.class) counts++;
+            else if (modifier.getClass() != BlockPredicateFilter.class) return false;
+        }
+        return counts == 1 && hasRootTree(feature,0);
+    }
+
+    // Leave ordinary patch selectors and independently scattered trees on their
+    // original paths. Only branches that can put a trunk at this position count.
+    private static boolean hasRootTree(PlacedFeature feature,int depth) {
+        if (depth > 6) return false;
+        for (var modifier : feature.placement()) {
+            var type = modifier.getClass();
+            if (type != CountPlacement.class && type != BlockPredicateFilter.class && type != RarityFilter.class)
+                return false;
+        }
+        var configured = feature.feature().value();
+        if (configured.feature() == Feature.TREE) return true;
+        if (configured.config() instanceof SimpleRandomFeatureConfiguration selector)
+            for (var child : selector.features) if (hasRootTree(child.value(),depth+1)) return true;
+        return false;
+    }
+
     private List<Template> capture(ConfiguredFeature<?,?> feature) {
+        return capture(feature,null);
+    }
+
+    private List<Template> capture(ConfiguredFeature<?,?> feature, PlacedFeature repeated) {
         var featureId = BuiltInRegistries.FEATURE.getKey(feature.feature());
         boolean nbtTree = featureId != null && featureId.getNamespace().equals("ohthetreesyoullgrow");
         var results=new ArrayList<Template>();
+        boolean chorus = feature.feature() == Feature.CHORUS_PLANT;
         // PineTreeFeature starts with nextInt(4) in its overworld. The first four
         // existing template seeds draw 2, 1, 3, 0. Stopping at three loses every
         // special pine. Retain all four without changing the selector or anchors.
@@ -684,6 +794,8 @@ final class PredictionFarDecoration {
         if (feature.feature() == Feature.TREE && feature.config() instanceof TreeConfiguration tree
                 && tree.foliagePlacer instanceof net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer)
             variants = 8;
+        // Branch counts vary widely. Sample more of this inexpensive feature once per world.
+        if (chorus) variants = 16;
         boolean shared = PredictionTreeModels.sharedSpruce(feature);
         if (shared) variants = PredictionTreeModels.VARIANTS;
         var ownModels = forests == null ? null : forests.models(feature);
@@ -697,7 +809,10 @@ final class PredictionFarDecoration {
             templateAttempts++;
             long seed=shared ? PredictionTreeModels.modelSeed(variant) : mix(0x4652415254454d50L+variant);
             var soils=new LinkedHashSet<GroundCondition>();
-            var level=new PredictionTemplateStampLevel(seed,context,Blocks.GRASS_BLOCK.defaultBlockState(),nbtTree || ownModels != null) {
+            // ChorusPlantFeature reads the block directly, bypassing isStateAtPosition.
+            if (chorus) soils.add(END_STONE);
+            var level=new PredictionTemplateStampLevel(seed,context,(chorus ? Blocks.END_STONE : Blocks.GRASS_BLOCK).defaultBlockState(),
+                    nbtTree || ownModels != null) {
                 // The generator would make terrain to say which biome lies at this origin, which is no place of the world.
                 @Override public net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> getBiome(BlockPos p) {
                     return ownModels == null ? super.getBiome(p) : context.cacheBiomeHolder(0);
@@ -719,7 +834,9 @@ final class PredictionFarDecoration {
                 }
             };
             try {
-                boolean success=PredictionConfiguredFeaturePlacement.place(ownModels == null ? captureFeature : ownModels.get(variant),level,
+                boolean success = repeated != null
+                        ? repeated.place(level,context.generatorContext(),RandomSource.create(seed),new BlockPos(0,64,0))
+                        : PredictionConfiguredFeaturePlacement.place(ownModels == null ? captureFeature : ownModels.get(variant),level,
                         context.generatorContext(),RandomSource.create(seed),new BlockPos(0,64,0));
                 if (!success && level.writes==0 && probe.foundSupport()) declined++;
                 var cells=level.placed().entrySet().stream()
@@ -731,7 +848,11 @@ final class PredictionFarDecoration {
                     results.add(NOTHING);
                     continue;
                 }
-                if(!success || cells.isEmpty()) {templateFailures++;continue;}
+                if(!success || cells.isEmpty() || repeated != null && cells.stream().noneMatch(c ->
+                        c.x == 0 && c.y == 0 && c.z == 0 && PredictionPlantSupport.trunk(c.state))) {
+                    templateFailures++;
+                    continue;
+                }
                 var spans=new ArrayList<Span>();
                 for(Cell cell:cells) {
                     if(!spans.isEmpty()) {
@@ -765,6 +886,11 @@ final class PredictionFarDecoration {
         }
         if (declined==variants) plantingCatalog.emptyTrees.add(feature);
         if (shared && results.size()==variants) plantingCatalog.sharedSpruce.add(feature);
+        // A failed flat-world capture must not permanently cache an empty highland.
+        if (results.isEmpty() && chorus) {
+            results.add(new Template(List.of(new Span(0,0,0,4,Blocks.CHORUS_PLANT.defaultBlockState()),
+                    new Span(0,0,4,5,Blocks.CHORUS_FLOWER.defaultBlockState())),5,false,Set.of(END_STONE)));
+        }
         return List.copyOf(results);
     }
 
@@ -813,7 +939,7 @@ final class PredictionFarDecoration {
             checkCurrent();int cx=gx+i%8,cz=gz+i/8;
             long root=anchorGround.root(cx,cz);
             int anchorX=anchorGround.x(cx,root),anchorZ=anchorGround.z(cz,root);
-            int biome=select(cx,cz,root,anchorX,anchorZ,buffer,false,edge == null ? null : edge[i]);
+            int biome=select(cx,cz,root,anchorX,anchorZ,buffer,1,edge == null ? null : edge[i]);
             cells[i]=new SelectionCell(biome,buffer.selected,List.copyOf(buffer.sites));
             bytes+=buffer.sites.size()*64L;
         }
@@ -821,7 +947,7 @@ final class PredictionFarDecoration {
     }
 
     static boolean supportsSoil(Template model,BlockState soil) {
-        if (model.terrestrial && PredictionPlantSupport.unsuitable(soil)) return false;
+        if (model.terrestrial && !PredictionPlantSupport.treeSoil(soil)) return false;
         for(var predicate:model.soils)if(!predicate.matches(soil))return false;
         return true;
     }
@@ -843,7 +969,7 @@ final class PredictionFarDecoration {
         int selected;
     }
 
-    private int select(int cx,int cz,long root,int anchorX,int anchorZ,SelectionBuffer buffer,boolean omitTiny,ClientColumnSample supplied) {
+    private int select(int cx,int cz,long root,int anchorX,int anchorZ,SelectionBuffer buffer,int outputStep,ClientColumnSample supplied) {
         buffer.sites.clear();
         var ground = supplied != null ? supplied : anchorGrid != null ? anchorGrid.get(anchorX,anchorZ)
                 : previewGround==null ? anchorGround.at(cx,cz,this::checkCurrent) : previewGround.sample(anchorX,anchorZ);
@@ -860,15 +986,16 @@ final class PredictionFarDecoration {
         }
         if(ground.hasSurface() && !ground.hasFluid())for(var rule:plantingCatalog.gridRules(biome,biomeRules)) {
             // Each rule owns its random stream. A discarded rule cannot shift another tree.
-            if(omitTiny && rule.tinyOnly)continue;
+            if(rule.omitted(outputStep))continue;
             long cellHash=mix(root^rule.salt);
             // The slope multiplies the whole selector; relative choice weights stay unchanged.
-            double count = rule.slope == null ? rule.count : rule.count * slopeCount(rule.slope, anchorX, anchorZ);
+            double count = localCount(rule,anchorX,anchorZ);
             int candidates=densityPlacements(count*25.0/256.0,cellHash);
             for(int candidate=0;candidate<candidates;candidate++) {
                 checkCurrent();long hash=candidate==0?cellHash:mix(cellHash^candidate*0x632be59bd9b4e019L);
                 int x=candidate==0?anchorX:cx*5+(int)Long.remainderUnsigned(mix(hash^11),5)-2;
                 int z=candidate==0?anchorZ:cz*5+(int)Long.remainderUnsigned(mix(hash^17),5)-2;
+                if (candidate != 0 && !rule.noise.isEmpty() && localCount(rule,x,z) == 0) continue;
                 var support=candidate==0?ground:previewGround==null ? anchorGround.sample(x,z,this::checkCurrent) : previewGround.sample(x,z);
                 if(candidate!=0 && previewGround==null)anchorSamples++;
                 int localBiome = previewGround == null || !previewGround.interpolated(x,z,support) ? support.biomeIndex()
@@ -878,11 +1005,11 @@ final class PredictionFarDecoration {
                 if(!support.hasSurface() || support.hasFluid()
                         || localBiome!=biome && !plantingCatalog.gridRules(localBiome,biomeRules).contains(rule))continue;
                 chosen++;
-                plant(rule,x,z,support,hash,buffer,omitTiny);
+                plant(rule,x,z,support,hash,buffer,outputStep,localBiome);
             }
         }
         if (!plantingCatalog.corners.isEmpty() && holdsChunkCorner(cx,cz))
-            chosen += selectCorner(chunkCorner(cx),chunkCorner(cz),root,buffer,omitTiny);
+            chosen += selectCorner(chunkCorner(cx),chunkCorner(cz),root,buffer,outputStep);
         buffer.selected=chosen;
         return biome;
     }
@@ -894,7 +1021,7 @@ final class PredictionFarDecoration {
         return chunkCorner(cx)>=cx*5-2 && chunkCorner(cz)>=cz*5-2;
     }
 
-    private int selectCorner(int x,int z,long root,SelectionBuffer buffer,boolean omitTiny) {
+    private int selectCorner(int x,int z,long root,SelectionBuffer buffer,int outputStep) {
         var support = previewGround == null ? anchorGround.sample(x,z,this::checkCurrent) : previewGround.sample(x,z);
         if (previewGround == null) anchorSamples++;
         if (!support.hasSurface() || support.hasFluid()) return 0;
@@ -903,26 +1030,27 @@ final class PredictionFarDecoration {
                         ? previewGround.biomeAt(x,z,support.biomeIndex()) : support.biomeIndex();
         int chosen = 0;
         for (var rule : plantingCatalog.corners.getOrDefault(biome,List.of())) {
-            if (omitTiny && rule.tinyOnly) continue;
+            if(rule.omitted(outputStep))continue;
             checkCurrent();
             long hash = mix(root^rule.salt);
-            double count = rule.slope == null ? rule.count : rule.count * slopeCount(rule.slope,x,z);
+            double count = localCount(rule,x,z);
             if (densityPlacements(Math.min(1,count),hash)==0) continue;
             chosen++;
-            plant(rule,x,z,support,hash,buffer,omitTiny);
+            plant(rule,x,z,support,hash,buffer,outputStep,biome);
         }
         return chosen;
     }
 
-    private void plant(Rule rule,int x,int z,ClientColumnSample support,long hash,SelectionBuffer buffer,boolean omitTiny) {
+    private void plant(Rule rule,int x,int z,ClientColumnSample support,long hash,SelectionBuffer buffer,int outputStep,int biome) {
         double value=unit(mix(hash^23))*rule.count;
         Choice choice=rule.choices.getLast();
         for(var c:rule.choices){value-=c.weight;if(value<0){choice=c;break;}}
         var model=choice.models.get((int)Long.remainderUnsigned(mix(hash^31),choice.models.size()));
-        if(omitTiny && model.height<=2 && !model.woody)return;
+        if ((outputStep >= 4 && model.height <= 2 && !model.woody)
+                || (outputStep > 1 && model.spans.isEmpty())) return;
         int y = support.surfaceY();
         if (model.terrestrial && support.ice()) return;
-        if (model.terrestrial || !model.soils.isEmpty()) {
+        if (model.terrestrial || (!model.spans.isEmpty() && !model.soils.isEmpty())) {
             var surface = BuiltInRegistries.BLOCK.byId(support.topBlockIndex()).defaultBlockState();
             var soil = previewGround != null && !previewGround.interpolated(x,z,support)
                     ? surface : previewSoil(x, z, y, surface);
@@ -931,7 +1059,7 @@ final class PredictionFarDecoration {
         }
         if (previewGround != null && model.woody && previewGround.interpolated(x,z,support))
             y = previewGround.anchorY(x, z, y);
-        buffer.sites.add(new Anchor(x,y,z,hash,model));
+        buffer.sites.add(new Anchor(x,y,z,hash,model,biome));
     }
     private static final net.minecraft.world.level.block.Rotation[] ROTATIONS = net.minecraft.world.level.block.Rotation.values();
 
@@ -965,6 +1093,7 @@ final class PredictionFarDecoration {
 
     Result generateRegion(PredictionFarProjection.Regions work) {
         regions = work;
+        gpuCandidates = work.gpuCandidates;
         var result = generateForMesh(displayGround.baseX(), displayGround.baseZ(),
                 displayGround.span(), Math.min(16, displayGround.step()));
         work.woody += woodyCount;
@@ -987,6 +1116,10 @@ final class PredictionFarDecoration {
                             boolean auditSites, boolean meshLevels) {
         reset();
         levels = null;
+        if (nether != null && displayGround != null) {
+            var canopy = nether.generate(displayGround, captured, this::checkCurrent, regions);
+            return canopy == null ? null : new Result(canopy, List.of());
+        }
         if (previewGround != null && forests != null && (regions == null || regions.cursor == 0)) askForRivers(bx, bz, span);
         var previewSites=previewGround!=null && !previewGround.residentOnly() && !auditSites ? new SelectionBuffer() : null;
         var projection = coarse && reuseProjection && PredictionFarProjection.aligned(bx, bz, span, step)
@@ -994,6 +1127,8 @@ final class PredictionFarDecoration {
         var boxes=new PredictionVoxyBoxes.Builder();
         var coarseVoxels=coarse && projection == null?new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Votes>():null;
         var sites=new ArrayList<Anchor>();
+        var cover = step == 1 && displayGround != null && displayGround.step() == 1
+                ? new PredictionGroundCover(displayGround, captured) : null;
         // Fixed 5-block world grid, including template radius on all sides. Coordinates never depend on target LOD.
         int minX=Math.floorDiv(bx-TREE_BORDER_BLOCKS,5),maxX=Math.floorDiv(bx+span+TREE_BORDER_BLOCKS-1,5);
         int minZ=Math.floorDiv(bz-TREE_BORDER_BLOCKS,5),maxZ=Math.floorDiv(bz+span+TREE_BORDER_BLOCKS-1,5);
@@ -1012,18 +1147,33 @@ final class PredictionFarDecoration {
             if (rx+1 < regions.across) right = Math.floorDiv(bx + (rx+1)*size + 1, 5);
             if (rz+1 < regions.across) far = Math.floorDiv(bz + (rz+1)*size + 1, 5);
         }
+        boolean hasCorners = plantingCatalog.hasCornerPlans || !plantingCatalog.corners.isEmpty();
         for(int gz=near;gz<=far;gz++)for(int gx=left;gx<=right;gx++) {
             checkCurrent(); anchors++;
-            long root=anchorGround.root(gx,gz);
-            int anchorX=anchorGround.x(gx,root),anchorZ=anchorGround.z(gz,root);
-            // The cell's representative point can be captured while its chunk corner is still visible.
-            if ((!PredictionDecorationRange.placementPoint(anchorX,anchorZ) || isCaptured(anchorX,anchorZ))
-                    && !((plantingCatalog.hasCornerPlans || !plantingCatalog.corners.isEmpty()) && holdsChunkCorner(gx,gz))) continue;
+            int anchorX,anchorZ;
+            long root;
+            if (gpuCandidates != null && span == GpuPlantQueue.SPAN) {
+                int bits=gpuCandidates[(gz-minZ)*GpuPlantQueue.SIDE+gx-minX];
+                boolean corner=hasCorners && (bits&GpuPlantQueue.CORNER)!=0;
+                if (!corner && (bits&GpuPlantQueue.OUTSIDE)!=0) continue;
+                int offset=bits&31;
+                anchorX=gx*5+offset%5-2;
+                anchorZ=gz*5+offset/5-2;
+                if (!corner && isCaptured(anchorX,anchorZ)) continue;
+                root=anchorGround.root(gx,gz);
+            } else {
+                root=anchorGround.root(gx,gz);
+                anchorX=anchorGround.x(gx,root);
+                anchorZ=anchorGround.z(gz,root);
+                // A chunk corner can lie in another chunk than the anchor of its cell.
+                if ((!PredictionDecorationRange.placementPoint(anchorX,anchorZ) || isCaptured(anchorX,anchorZ))
+                        && !(hasCorners && holdsChunkCorner(gx,gz))) continue;
+            }
             List<Anchor> candidates;
             int biomeIndex;
             if(previewSites!=null) {
                 // Tile-local preview pages cannot be reused. Visit only live cells and reuse one buffer.
-                biomeIndex=select(gx,gz,root,anchorX,anchorZ,previewSites,step>=4,null);
+                biomeIndex=select(gx,gz,root,anchorX,anchorZ,previewSites,step,null);
                 candidates=previewSites.sites;
             } else {
                 int px=Math.floorDiv(gx,8),pz=Math.floorDiv(gz,8);
@@ -1072,6 +1222,13 @@ final class PredictionFarDecoration {
                 }
                 int rotation=(int)mix(site.id^41)&3;
                 if(auditSites)sites.add(site);
+                boolean chorus = displayGround != null && model.soils.contains(END_STONE);
+                if (chorus || cover != null && !model.roots.isEmpty()) {
+                    if (regions != null && regions.across > 1)
+                        regions.sites.add(new PredictionFarProjection.Regions.Site(projection.order, site));
+                    else scatter(boxes, cover, site, rotation, step);
+                }
+                if (model.spans.isEmpty() || chorus) continue;
                 if (projection != null) {
                     projection.add(site, rotation, () -> rotated(model, rotation));
                     continue;
@@ -1107,15 +1264,29 @@ final class PredictionFarDecoration {
             }
         }
         if (regions != null && !projection.closeRegion()) return null;
+        if (regions != null && !regions.sites.isEmpty()) {
+            regions.sites.sort(Comparator.comparingLong(PredictionFarProjection.Regions.Site::order));
+            for (var pending : regions.sites) {
+                checkCurrent();
+                var site = pending.anchor();
+                scatter(boxes, cover, site, (int)mix(site.id^41)&3, step);
+            }
+        }
+        PredictionVoxyBoxes projected;
         if (projection != null && meshLevels) {
             var views = projection.finishLevels(previewGround == null ? null : previewGround.surface());
-            levels = views.levels();
-            emitted = projection.emitted;
-            return new Result(views.fine(), List.of());
-        }
-        var projected = projection != null ? projection.finish()
+            // Packed levels only encode full cells. Thin chorus branches need
+            // the ordinary feature list at every display resolution.
+            if (boxes.size() == 0) levels = views.levels();
+            projected = views.fine();
+        } else projected = projection != null ? projection.finish()
                 : coarse ? packVotes(coarseVoxels, span, step, bx, bz) : boxes.build();
         if (projection != null) emitted = projection.emitted;
+        if (coarse && boxes.size() != 0) {
+            boxes.addAll(projected);
+            projected = boxes.build();
+        }
+        if (cover != null) projected = cover.finish(projected);
         return new Result(projected,List.copyOf(sites));
     }
 
@@ -1139,6 +1310,52 @@ final class PredictionFarDecoration {
                 }
             }
         if (deferred != null) throw deferred;
+    }
+
+    private void scatter(PredictionVoxyBoxes.Builder boxes, PredictionGroundCover cover, Anchor site,
+                         int rotation, int step) {
+        if (site.biome < 0) return;
+        if (cover != null && !site.model.roots.isEmpty())
+            cover.scatter(site, rotation, sampler.cacheBiomes().get(site.biome));
+        if (site.model.soils.contains(END_STONE)) chorus(boxes, site, rotation, step);
+    }
+
+    // Thin branches must not expand into whole 16-block cubes or inherit a clamped halo root.
+    private void chorus(PredictionVoxyBoxes.Builder boxes, Anchor site, int rotation, int step) {
+        var tile = displayGround;
+        int x = site.x - tile.baseX(), z = site.z - tile.baseZ();
+        if (x < 0 || z < 0 || x >= tile.span() || z >= tile.span()) return;
+        var root = tile.columns()[z / tile.step() * tile.axis() + x / tile.step()];
+        if (root.cityGround() || !root.biome().equals(sampler.cacheBiomes().get(site.biome))) return;
+        int y = site.y;
+        boolean supported = false;
+        for (var run : root.runs()) {
+            if (run.top() > y && !run.state().isAir()) return;
+            if (run.top() == y && run.state().is(Blocks.END_STONE)) supported = true;
+        }
+        if (!supported || y + site.model.height > context.profile().minY() + context.profile().height()) return;
+        boolean compact = step >= 8;
+        var spans = compact ? site.model.spans : rotated(site.model, rotation);
+        if (!compact) for (var s : spans) {
+            int dx=x+s.x, dz=z+s.z;
+            if (dx<0 || dz<0 || dx>=tile.span() || dz>=tile.span() || isCaptured(site.x+s.x,site.z+s.z)) {
+                compact = true;
+                break;
+            }
+            var column = tile.columns()[dz / tile.step() * tile.axis() + dx / tile.step()];
+            if (column.cityGround()) { compact=true; break; }
+            for (var run : column.runs())
+                if (!run.state().isAir() && run.bottom()<y+s.top && run.top()>y+s.bottom) { compact=true; break; }
+            if (compact) break;
+        }
+        if (compact) {
+            int top = y + site.model.height;
+            if (top>y+1) boxes.add(x,y,z,x+1,top-1,z+1,Blocks.CHORUS_PLANT.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.UP, true)
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOWN, true));
+            boxes.add(x,top-1,z,x+1,top,z+1,Blocks.CHORUS_FLOWER.defaultBlockState());
+        } else for (var s : spans)
+            boxes.add(x+s.x,y+s.bottom,z+s.z,x+s.x+1,y+s.top,z+s.z+1,s.state);
     }
 
     static int solidTop(PredictionVoxySource.Column column) {
@@ -1257,7 +1474,7 @@ final class PredictionFarDecoration {
                 Map.entry("projectionCache",projections.statistics()));
     }
     Map<String,Object> initialization() {
-        return Map.of("biomes",biomeRules.size(),"replacedFeatures",replaced.size(),"parsedFeatures",parsed.size(),
+        return Map.of("biomes",nether == null ? biomeRules.size() : nether.biomeCount(),"replacedFeatures",replaced.size(),"parsedFeatures",parsed.size(),
                 "templateAttempts",templateAttempts,"templateFailures",templateFailures,
                 "templates",templates.values().stream().mapToInt(List::size).sum(),"features",audit);
     }

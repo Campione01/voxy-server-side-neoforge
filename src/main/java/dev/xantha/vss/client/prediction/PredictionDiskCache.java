@@ -1525,7 +1525,8 @@ final class PredictionDiskCache implements AutoCloseable {
     private int prefixStage(Key key, int axis, byte[] bytes) {
         try (var in = new DataInputStream(new InflaterInputStream(
                 new ByteArrayInputStream(bytes, 0, Math.min(2048, bytes.length))))) {
-            if (in.readInt() != MAGIC || !PredictionVoxelCache.readable(in.readInt()) || in.readLong() != fingerprint
+            int magic = in.readInt(), version = in.readInt();
+            if (magic != MAGIC || !PredictionVoxelCache.readable(version) || in.readLong() != fingerprint
                     || in.readInt() != key.kind || in.readInt() != key.x || in.readInt() != key.z
                     || in.readInt() != key.detail || in.readInt() != axis) return -1;
             // Old previews may lose their placement on decode. Don't rank them
@@ -1535,7 +1536,9 @@ final class PredictionDiskCache implements AutoCloseable {
             if (in.readBoolean()) in.skipNBytes(32);
             if (in.readInt() != VssLodLayout.BASE_TILE_BLOCKS << key.detail) return -1;
             boolean complete = in.readBoolean();
-            return in.readInt() < 0 ? (complete ? 2 : 1) : (complete ? 3 : 0);
+            if (in.readInt() >= 0) return complete ? 3 : 0;
+            if (version == PredictionVoxelCache.LEGACY_DECORATION_VERSION) return 0;
+            return complete ? 2 : 1;
         } catch (IOException ignored) { return -1; }
     }
 

@@ -269,6 +269,13 @@ final class PredictionVoxyWorkPreparation {
         void candidates(java.util.function.Consumer<PredictionTileKey> sink) {
             for (var queue : queues) queue.forEach(sink);
         }
+
+        void candidates(int left, java.util.function.Consumer<PredictionTileKey> sink) {
+            for (var queue : queues) for (var key : queue) {
+                if (left-- == 0) return;
+                sink.accept(key);
+            }
+        }
         void removeIf(java.util.function.Predicate<PredictionTileKey> filter) {
             for (var queue : queues) queue.removeIf(filter);
         }

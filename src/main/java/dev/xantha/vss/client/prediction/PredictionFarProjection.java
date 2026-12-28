@@ -546,6 +546,13 @@ final class PredictionFarProjection {
         private long bytes;
         int cursor;
         long woody;
+        int[] gpuCandidates;
+        PredictionNetherCanopy.Segment[] nether;
+
+        // Patches compete for a column in grid order. A later region can
+        // contain an earlier claim, even across a region boundary.
+        record Site(long order, PredictionFarDecoration.Anchor anchor) {}
+        final ArrayList<Site> sites = new ArrayList<>();
 
         Regions(int span) {
             across = Math.ceilDiv(span, SIDE);
@@ -598,7 +605,16 @@ final class PredictionFarProjection {
 
         // Includes the storage pinned by the continuation, even if some
         // template geometry is also still resident in the world cache.
-        long retainedBytes() { return bytes; }
+        long retainedBytes() {
+            long total = bytes + 40L + 96L * sites.size();
+            if (gpuCandidates != null) total += 16L + 4L * gpuCandidates.length;
+            if (nether != null) {
+                total += 16L + 4L * nether.length;
+                for (var segment : nether) if (segment != null)
+                    total += 40L + segment.boxes().bytes() + 4L * segment.ends().length;
+            }
+            return total;
+        }
 
         private void closeChunks(Build build) {
             var local = new Scratch();

@@ -224,11 +224,14 @@ class PredictionVoxelCacheTest {
 
     @Test void oldTemplateCachesReopenDecorationsButPreserveAllTerrain() throws Exception {
         // The other template layouts are not revisions of this record. Only 13 has a local layout.
-        for (int version = 12; version <= 20; version++)
+        for (int version = 12; version <= 23; version++)
             assertEquals(version == 13, PredictionVoxelCache.readable(version));
+        assertTrue(PredictionVoxelCache.readable(113));
         assertTrue(PredictionVoxelCache.readable(PredictionVoxelCache.VERSION));
         try (var disk = new PredictionDiskCache(directory,77)) {
+            for (var dimension : List.of(Level.OVERWORLD, Level.END, Level.NETHER))
             for (int axis : new int[]{8, 16, 32, 64}) for (int cities : new int[]{0, 1}) {
+                var key = new PredictionTileKey(dimension, 0, 0, 0);
                 var original = tile(key, axis, true);
                 var v = original.data().voxyTile;
                 original.samples()[1] = original.samples()[1].withSnowDepth(4);
@@ -253,21 +256,101 @@ class PredictionVoxelCacheTest {
                 assertEquals(4, current.samples()[1].snowLayers());
                 assertArrayEquals(original.heights(), current.heights());
                 assertNotNull(current.cacheIdentity());
-                // A pre-split 13 has no split marker and uses the original planting revisions.
-                for (int revision : new int[]{0, 1}) {
+                // Revisions 0 and 1 predate the split marker. Version 113 used revisions 3 and 2.
+                for (int revision : new int[]{0, 1, 3, 2}) {
                     byte[] legacy = bytes.toByteArray();
-                    java.nio.ByteBuffer.wrap(legacy).putInt(Integer.BYTES, 3 | (revision << 27));
+                    int flags = revision < 2 ? 0 : PredictionVoxelCache.SPLIT_SAMPLE_FLAGS;
+                    java.nio.ByteBuffer.wrap(legacy).putInt(Integer.BYTES, 3 | flags | (revision << 27));
                     var restored = PredictionVoxelCache.read(new java.io.DataInputStream(
-                            new java.io.ByteArrayInputStream(legacy)),key,3,identity,null,disk,PredictionVoxelCache.AMBIGUOUS_VERSION);
+                            new java.io.ByteArrayInputStream(legacy)),key,3,identity,null,disk,revision < 2 ? 13 : 113);
                     assertFalse(restored.completedTemplates());
                     assertFalse(restored.voxels().surfaceComplete());
+                    assertFalse(restored.voxels().approximateDecorations());
                     assertEquals(v.features().subList(0, cities), restored.voxels().features());
                     assertNull(restored.voxels().levels());
+                    assertArrayEquals(original.samples(), restored.samples());
                     assertArrayEquals(original.heights(), restored.heights());
                     assertArrayEquals(original.groundHeights(), restored.groundHeights());
                     assertArrayEquals(v.columns(), restored.voxels().columns());
                     assertNull(restored.cacheIdentity());
                 }
+            }
+        }
+    }
+
+    @Test void version113KeepsExactPlantsAndLetsNewPreviewsReplaceOldTemplatesAtTheSameProgress() throws Exception {
+        var original = tile(key, 64, true);
+        var v = original.data().voxyTile;
+        var ground = original.samples()[0];
+        // In 113 these bits record verified weather that differs from the terrain sample.
+        var verified = ground.withFlags(ground.flags() | (1 << 17) | (1 << 15));
+        original.samples()[0] = verified;
+        var progress = new ClientColumnSample[66 * 66];
+        Arrays.fill(progress, PredictionSurfaceRefinement.basic(ground));
+        progress[0] = ground;
+        original.data().surfaceRefinement = progress.clone();
+        original.data().surfaceRefinement[0] = verified;
+        try (var disk = new PredictionDiskCache(directory, 77)) {
+            var body = new java.io.ByteArrayOutputStream();
+            PredictionVoxelCache.write(new java.io.DataOutputStream(body), PredictionVoxelCache.Data.snapshot(original),
+                    3, identity, null, disk);
+            var exact = PredictionVoxelCache.read(new java.io.DataInputStream(
+                    new java.io.ByteArrayInputStream(body.toByteArray())), key, 3, identity, null, disk, 113);
+            assertTrue(exact.voxels().surfaceComplete());
+            assertEquals(v.features(), exact.voxels().features());
+            assertEquals(verified, exact.samples()[0]);
+            assertEquals(verified, exact.refinement()[0]);
+            assertNotNull(exact.cacheIdentity());
+
+            var templates = new PredictionVoxySource.Tile(key, v.baseX(), v.baseZ(), v.span(), v.axis(),
+                    v.step(), v.columns(), v.features(), v.terrainBytes(), true, 1, null, true);
+            original.data().voxyTile = templates;
+            original.data().completedTemplates = true;
+            var bytes = new java.io.ByteArrayOutputStream();
+            try (var out = new java.io.DataOutputStream(new java.util.zip.DeflaterOutputStream(bytes))) {
+                out.writeInt(0x56535044);
+                out.writeInt(113);
+                out.writeLong(77);
+                out.writeInt(diskKey().kind());
+                out.writeInt(key.tileX());
+                out.writeInt(key.tileZ());
+                out.writeInt(key.lod());
+                PredictionVoxelCache.write(out, PredictionVoxelCache.Data.snapshot(original), 3, identity, null, disk);
+            }
+            PredictionCacheTestFiles.write(disk, diskKey(), bytes.toByteArray());
+            disk.prime(v.baseX(), v.baseZ());
+            disk.flush();
+            PredictionCacheTestFiles.awaitBackgroundClose();
+            var hint = disk.cachedTerrainHint(PredictionDiskCache.Key.terrain(key.tileX(), key.tileZ(), key.lod()));
+            assertEquals(v.axis(), hint.axis());
+            assertEquals(0, hint.stage());
+            try (var lease = disk.lease(diskKey())) {
+                var saved = disk.readVoxels(lease, key, 3, identity, true);
+                assertNotNull(saved);
+                assertEquals(ground, saved.samples()[0]);
+                assertArrayEquals(progress, saved.refinement());
+                assertEquals(v.features().subList(0, 1), saved.voxels().features());
+                assertEquals(0, PredictionVoxelCache.stage(saved.voxels()));
+                assertNull(saved.cacheIdentity());
+
+                var replacement = saved.restore(2, false);
+                replacement.data().voxyTile = PredictionFarDecorations.asPreview(templates);
+                assertTrue(disk.writeVoxelsLater(lease, replacement, 3, identity).get(5, TimeUnit.SECONDS));
+                var encoded = PredictionCacheTestFiles.read(disk, diskKey());
+                try (var in = new java.io.DataInputStream(new java.util.zip.InflaterInputStream(
+                        new java.io.ByteArrayInputStream(encoded)))) {
+                    assertEquals(0x56535044, in.readInt());
+                    assertEquals(114, in.readInt());
+                    // The preview body is also valid in 113, where it must be reopened like finished templates.
+                    in.skipNBytes(Long.BYTES + 4L * Integer.BYTES);
+                    var preview = PredictionVoxelCache.read(in, key, 3, identity, null, disk, 113);
+                    assertEquals(0, PredictionVoxelCache.stage(preview.voxels()));
+                }
+                var fresh = disk.readVoxels(lease, key, 3, identity, true);
+                assertEquals(1, PredictionVoxelCache.stage(fresh.voxels()));
+                assertEquals(v.features(), fresh.voxels().features());
+                assertArrayEquals(progress, fresh.refinement());
+                assertArrayEquals(replacement.data().cacheContentIdentity, fresh.cacheIdentity());
             }
         }
     }

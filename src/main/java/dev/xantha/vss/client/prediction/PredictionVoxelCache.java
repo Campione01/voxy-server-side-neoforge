@@ -23,12 +23,15 @@ final class PredictionVoxelCache {
         Incompatible(String message, Mismatch mismatch) { super(message); this.mismatch = mismatch; }
     }
 
-    // Negative city counts mark approximate records. Two layouts were written as 13: this one, and
-    // finished templates appended to version 12. The new number lies outside that sequence, so
-    // neither reader accepts the other's records again.
-    static final int VERSION = 113;
+    // Version 113 has the same terrain layout, but its previews and finished templates
+    // predate the new surface selectors and Nether/End canopies.
+    static final int VERSION = 114;
+    static final int LEGACY_DECORATION_VERSION = 113;
+    // Two layouts were written as 13. Only ours marks approximate records with negative city counts.
     static final int AMBIGUOUS_VERSION = 13;
-    static boolean readable(int version) { return version == VERSION || version == AMBIGUOUS_VERSION; }
+    static boolean readable(int version) {
+        return version == VERSION || version == LEGACY_DECORATION_VERSION || version == AMBIGUOUS_VERSION;
+    }
     // Marks behind the template count of an approximate record.
     private static final int MARK_SLOPE = 1, MARK_FINISHED_TEMPLATES = 1 << 1, MARK_NO_LAYERS = 1 << 2;
     static final int STAGES = 4;
@@ -38,8 +41,8 @@ final class PredictionVoxelCache {
     static final int SPLIT_SAMPLE_FLAGS = 1 << 29;
     // Only stage 1/2 records embed preview planting decisions. Revision 1 used bit 27 alone.
     private static final int PLANTING_MASK = 3 << 27;
-    // Structure runs and shoreline placement use the last free planting revision.
-    // All four values have now been used, so the next change needs a new record version.
+    // Version 113 first wrote revision 3, then 2. All four bit patterns have now been used.
+    private static final int INITIAL_113_PLANTING = 3 << 27;
     private static final int PLANTING_VERSION = 2 << 27;
     static final int FEATURE_PAGE_SIZE = 4096, MAX_FEATURES = 2_097_152;
     private static final int MAX_STATES = 262_144, MAX_RUNS = 1_048_576;
@@ -358,6 +361,7 @@ final class PredictionVoxelCache {
         var data = tile.data();
         var payload = PredictionVoxelData.forVoxy(terrain);
         payload.hintedTerrain = data.hintedTerrain;
+        payload.sparseTerrain = data.sparseTerrain;
         payload.surfaceRefinement = data.surfaceRefinement;
         payload.retainedSampleObjects = data.retainedSampleObjects;
         payload.retainedVolumeBytes = data.retainedVolumeBytes;
@@ -771,9 +775,10 @@ final class PredictionVoxelCache {
             mismatch(disk, key, "layout");
             throw new Incompatible("voxel layout changed", Mismatch.LAYOUT);
         }
-        // Only known pre-split previews can be salvaged across planting revisions.
-        // Never pass their former quality to the early terrain callback.
-        boolean terrainOnly = legacyFlags && approximate && planting != PLANTING_VERSION;
+        // Reopen both 113 planting revisions without accepting unknown flags on newer records.
+        boolean oldPlanting = version == LEGACY_DECORATION_VERSION
+                && (planting == INITIAL_113_PLANTING || planting == PLANTING_VERSION);
+        boolean terrainOnly = approximate && (oldPlanting || legacyFlags && planting != PLANTING_VERSION);
         if (!terrainOnly && planting != (approximate ? PLANTING_VERSION : 0)) {
             mismatch(disk, key, "settings");
             throw new Incompatible("voxel settings changed", Mismatch.SETTINGS);
@@ -882,13 +887,11 @@ final class PredictionVoxelCache {
                     slope ? new PredictionPreviewGround.Surface(axis, step, samples) : null);
         }
         if (!in.ended()) throw new IOException("voxel record has trailing data");
-        if (renumbered) {
-            reportRenumbered(disk, key);
+        if (renumbered) reportRenumbered(disk, key);
+        if (terrainOnly) {
             // The plants that decided where snow lies are not kept.
             Arrays.asList(samples).replaceAll(PredictionSnowCover::terrainSample);
             if (refinement != null) Arrays.asList(refinement).replaceAll(PredictionSnowCover::terrainSample);
-        }
-        if (terrainOnly) {
             // Keep the structure prefix, terrain and refinement progress. No staged
             // preview, placement proof or digest of the discarded body may escape.
             var structures = new PredictionVoxyBoxes.Builder();

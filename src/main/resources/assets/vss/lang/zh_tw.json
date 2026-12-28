@@ -1,0 +1,8 @@
+{
+  "vss.voxy_options.prediction_gpu_mode": "遠景運算（實驗性）",
+  "vss.voxy_options.prediction_gpu_mode.tooltip": "預設僅用 CPU。「自動」、「增強」和「最大」依序增加每幀可用的 GPU 時間，分擔主世界的遠景預覽。支援的世界也能用 GPU 細化地形、初篩大範圍植被，再由 Rust 核對地表高度。開啟光影、快速轉向、幀率不足或顯示卡忙碌時，會暫停送出工作。",
+  "vss.voxy_options.gpu_mode_cpu": "僅 CPU",
+  "vss.voxy_options.gpu_mode_auto": "自動",
+  "vss.voxy_options.gpu_mode_gpu": "GPU 增強",
+  "vss.voxy_options.gpu_mode_max": "GPU 最大"
+}

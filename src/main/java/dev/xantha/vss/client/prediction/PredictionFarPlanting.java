@@ -122,6 +122,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         final Set<ConfiguredFeature<?,?>> emptyTrees = Collections.newSetFromMap(new IdentityHashMap<>());
         final Set<ConfiguredFeature<?,?>> sharedSpruce = Collections.newSetFromMap(new IdentityHashMap<>());
         final IdentityHashMap<Template,Roots> roots = new IdentityHashMap<>();
+        final IdentityHashMap<PlacedFeature,List<Template>> repeated = new IdentityHashMap<>();
         final IdentityHashMap<Rule,Plan> plans = new IdentityHashMap<>();
         private final IdentityHashMap<Rule,Plan> covers = new IdentityHashMap<>();
         private final Set<Plan> ownForests = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -160,7 +161,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
                         double count = choices.stream().mapToDouble(Choice::weight).sum();
                         if (count <= 0) continue;
                         boolean woody = choices.stream().anyMatch(c -> c.models().stream().anyMatch(Template::woody));
-                        var split = new Rule(rule.salt(),count,List.copyOf(choices),woody,rule.slope());
+                        var split = new Rule(rule.salt(),count,List.copyOf(choices),woody,rule.slope(),rule.noise());
                         if (part.getKey()) fixed.add(split);
                         else remaining.add(split);
                     }
@@ -402,6 +403,15 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
     }
 
     private void visit(PlacedFeature feature, BlockPos origin) {
+        // Nested attempts at a single root were captured together. The same
+        // feature in a biome slot must still run its own placement modifiers.
+        if (feature != plan.feature && !plan.cover && !catalog.repeated.isEmpty()) {
+            var variants = catalog.repeated.get(feature);
+            if (variants != null) {
+                plantTemplate(feature.feature().value(),origin,variants);
+                return;
+            }
+        }
         if (feature.placement().isEmpty()) {
             select(feature.feature().value(),origin);
             return;
@@ -452,9 +462,12 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
             else if (configured.config() instanceof SimpleBlockConfiguration plant) plantOn(plant,pos);
             return;
         }
+        plantTemplate(configured,pos,session.templates.get(configured));
+    }
+
+    private void plantTemplate(ConfiguredFeature<?,?> configured, BlockPos pos, List<Template> variants) {
         boolean own = catalog.ownTrees.contains(configured);
         int grown = own ? forests.grow(configured,this,random,pos) : -1;
-        var variants = session.templates.get(configured);
         // A cleanly rejected branch still consumes its original selector draw.
         if (variants.isEmpty() || own && (grown<0 || variants.get(grown).spans().isEmpty())) return;
         int x=pos.getX(), z=pos.getZ(), y=pos.getY();
@@ -465,7 +478,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         }
         var soil = getBlockState(pos.below());
         if (trace!=null) trace.observed(soil,"occupied");
-        if (soil.is(BlockTags.LEAVES) || soil.is(BlockTags.LOGS)) return;
+        if (PredictionVegetationTraits.leaves(soil) || soil.is(BlockTags.LOGS)) return;
         if (own && underOwnWater(x,z,ground)) return;
         long id=mix(plan.salt ^ BlockPos.asLong(x,0,z) ^ getSeed() ^ (long)attempt++ * 0x632be59bd9b4e019L);
         int variant = own ? grown : catalog.sharedSpruce.contains(configured)
@@ -486,7 +499,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         if (trace!=null) trace.observed(null,"root-support");
         if (supports!=null && !supports.supported(this,pos,rotation)) return;
         if (trace!=null) trace.observed(null,"placed");
-        var root=new Anchor(x,y,z,id,model);
+        var root=new Anchor(x,y,z,id,model,ground.biomeIndex());
         long key=BlockPos.asLong(Math.floorDiv(x+2,5),0,Math.floorDiv(z+2,5));
         buckets.computeIfAbsent(key,ignored -> new ArrayList<>()).add(root);
         // A tree may extend across chunk boundaries in the output. Only its

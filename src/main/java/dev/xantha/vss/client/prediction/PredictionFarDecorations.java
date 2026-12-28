@@ -28,7 +28,10 @@ final class PredictionFarDecorations {
     private final java.util.concurrent.atomic.LongAdder nanos=new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder previews=new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder previewNanos=new java.util.concurrent.atomic.LongAdder();
-    PredictionFarDecorations(ClientTerrainSampler terrain) {
+    private final GpuPlantQueue gpuPlants;
+    PredictionFarDecorations(ClientTerrainSampler terrain) { this(terrain,null); }
+    PredictionFarDecorations(ClientTerrainSampler terrain,GpuPlantQueue gpuPlants) {
+        this.gpuPlants=gpuPlants;
         this.terrain=terrain;
     }
     private PredictionVegetation vegetation() {
@@ -55,7 +58,8 @@ final class PredictionFarDecorations {
     PredictionVoxySource.Tile build(PredictionVoxySource.Tile base,
             dev.xantha.vss.common.worldgen.LostCityPreview.Tile cities,boolean trees,
             LongPredicate captured,BooleanSupplier current) {
-        return build(base,cities,trees,captured,current,true,null).tile();
+        return build(base,cities,trees,captured,current,true,null,
+                base.key().dimension().equals(net.minecraft.world.level.Level.NETHER)).tile();
     }
 
     // The exact fallback also ran weather. Pass that proof to the mesh samples
@@ -130,8 +134,10 @@ final class PredictionFarDecorations {
                 try { fallback = structures().tile(base, captured, current); }
                 catch (PredictionWorkDeferred waiting) { deferred = PredictionTileBuild.holdStructures(waiting); }
             }
-            if (trees && regenerate && (templatesOnly || !complete || unbatchedJavaTerrain()))
+            if (trees && regenerate && (templatesOnly || !complete || unbatchedJavaTerrain() || terrain.floatingTerrain()))
                 previewGround(session, base, ground);
+            if (gpuPlants != null && trees && regenerate && base.span() == GpuPlantQueue.SPAN)
+                session.gpuCandidates = gpuPlants.consume(base, session.anchorGround);
             var scattered=trees && regenerate ? session.generateForMesh(base.baseX(),base.baseZ(),base.span(),Math.min(16,base.step())) : null;
             var levels = complete && !templatesOnly ? session.levels : refreshable(base, exclusions, session.levels);
             var result = assemble(base,cities,current,complete,regenerate,fallback,scattered,session.woodyCount,levels,
@@ -151,7 +157,7 @@ final class PredictionFarDecorations {
     private void previewGround(PredictionFarDecoration session, PredictionVoxySource.Tile base,
                                ClientColumnSample[] ground) {
         // Completion policy must not change the ground or seed of a preview root.
-        if (base.step() > 16 || unbatchedJavaTerrain()) session.usePreviewGround(ground);
+        if (base.step() > 16 || terrain.floatingTerrain() || unbatchedJavaTerrain()) session.usePreviewGround(ground);
         else if (base.step() < 4 && ground != null && terrain instanceof RustTerrainSampler rust)
             session.useAnchorGrid(rust, ground);
         else if (terrain.supportsLodGrid() && !(terrain instanceof RustTerrainSampler))
@@ -356,7 +362,11 @@ final class PredictionFarDecorations {
             boolean placeStructures = templatesOnly && work.cursor + 1 == work.across * work.across
                     && PredictionTemplateStructures.eligible(base.span(), base.step());
             if (trees && regenerate || placeStructures) {
-                if (session == null) session = models(current).session();
+                if (session == null) {
+                    session = models(current).session();
+                    if (gpuPlants != null && work.cursor == 0 && trees && regenerate && base.span() == GpuPlantQueue.SPAN)
+                        work.gpuCandidates = gpuPlants.consume(base, session.anchorGround);
+                }
                 try (var scope = session.enter(current, exclusions, base)) {
                     if (placeStructures) {
                         try {

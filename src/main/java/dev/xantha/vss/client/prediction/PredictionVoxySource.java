@@ -388,8 +388,9 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if (f.city() ? owner!=t : f.template() ? templates!=t : plants!=t && !fallback) continue;
                 if (wx>=t.baseX()+b.minX() && wx<t.baseX()+b.maxX()
                         && wz>=t.baseZ()+b.minZ() && wz<t.baseZ()+b.maxZ()) {
+                    // Map pixels use the original runs, without the finer mesh's slope offset.
                     if (!f.city() && PredictionPlantSupport.needsCheck(b.state(),f.template())
-                            && PredictionPlantSupport.blocked(column)) continue;
+                            && PredictionPlantSupport.rejects(owner,t,wx,wz,b.state(),b.minY(),f.template(),owner.step())) continue;
                     if(runs==null) runs=new ArrayList<>(base.runs());
                     runs.add(new XaeroPredictionBridge.Run(b.minY(),b.maxY(),b.state()));
                 }
@@ -937,7 +938,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 || PredictionWorkOrder.scoped(key,input.layout(),input.focus()) || PredictionVisualQuality.control(key)
                 || PredictionVisualQuality.near(key,input.layout(),input.x(),input.z(),PredictionNearPreload.OFF)) return false;
         var data = parent.data();
-        if (data.visualEvidence == null || !data.visualEvidence.visualSafe() || data.hintedTerrain
+        if (data.visualEvidence == null || !data.visualEvidence.visualSafe() || data.transientTerrain()
                 || data.voxyTile.cityFeatures()!=0 || data.visualEvidence.coast() || data.visualEvidence.needsRefinement()) return false;
         double scale = PredictionVisualQuality.scale(input.view(),key,input.layout(),input.minY(),input.maxY()+64,0);
         return scale > 0 && scale * parent.spacingBlocks() <= input.layout().pixelThreshold()/VssLodLayout.TILE_QUADS;
@@ -1406,6 +1407,13 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     break;
                 }
                 terrainChange.compare(previous,next);
+                // Dirt and bare rock both allow trunks, but only one can support
+                // a two-block plant in the section above this one.
+                var oldCap = previous.exposed();
+                var newCap = next.exposed();
+                if (oldCap != null && newCap != null && oldCap.top() == newCap.top() && oldCap.state() == newCap.state()) continue;
+                if (oldCap != null) terrainChange.include(oldCap.top(),oldCap.top()+2);
+                if (newCap != null) terrainChange.include(newCap.top(),newCap.top()+2);
             }
             if (terrainChange != null) includeSnowCells(terrainChange,observed,tile,affected);
         }
@@ -1436,7 +1444,11 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                     && (terrainChange.bottom()>height[0] || terrainChange.top()<height[1]);
             if(terrainChange!=null && lastMapper!=null && lastMapper.hasSkyLight())
                 height=new int[]{terrainChange.bottom(),terrainChange.top()};
-            if(featureChanges!=null && featureChanges[0]<featureChanges[3])height=new int[]{featureChanges[1],featureChanges[4]};
+            if(featureChanges!=null && featureChanges[0]<featureChanges[3]) {
+                // Exact placements can supply the soil below an otherwise unchanged plant.
+                int extra = PredictionPlantSupport.canReplaceSoil(tile) ? 2 : 0;
+                height=new int[]{featureChanges[1],featureChanges[4]+extra};
+            }
             input=changeInput(tile,affected,height);
         }
         var change=publicationChange(observed,tile,!sameTerrain,input);
@@ -2482,14 +2494,16 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                         int index=outputIndex(width,face,x,y,z);
                         if (result[index]!=air && !scratch.nativeTargets.get(index)) continue;
                         long word=page.values()[n];
+                        BlockState state=mip.state(word);
                         if ((at & PredictionFarProjection.NativeMip.STRUCTURE_LOG) == 0
-                                && PredictionPlantSupport.needsCheck(mip.state(word), true)
-                                && PredictionPlantSupport.blocked(scratch.owners[i],bx+x*step+step/2,bz+z*step+step/2)) continue;
+                                && PredictionPlantSupport.trunk(state)
+                                && PredictionPlantSupport.rejects(scratch.owners[i],tile,bx+x*step+step/2,bz+z*step+step/2,
+                                        state,by+y*step,true,step)) continue;
                         result[index]=word;
-                        if (lighting!=null) lighting.opacity[index]=lighting.opacity(mip.state(word));
+                        if (lighting!=null) lighting.opacity[index]=lighting.opacity(state);
                         if (trace!=null) {
                             trace.winner(i,y,tile);
-                            trace.write(i,y,mip.state(word),word);
+                            trace.write(i,y,state,word);
                         }
                     }
                 }
@@ -2568,8 +2582,10 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             int tx = Math.max(0, Math.min(tile.axis() - 1, Math.floorDiv(boxes.coordinate(f, 0), tile.step())));
             int tz = Math.max(0, Math.min(tile.axis() - 1, Math.floorDiv(boxes.coordinate(f, 2), tile.step())));
             BlockState state = boxes.state(f);
+            if (!city && step > 1 && PredictionVegetationTraits.groundCover(state)) continue;
             if (!city && PredictionPlantSupport.needsCheck(state,tile.template(f))
-                    && PredictionPlantSupport.blocked(owners[column],bx+x*step+step/2,bz+z*step+step/2)) continue;
+                    && PredictionPlantSupport.rejects(owners[column],tile,bx+x*step+step/2,bz+z*step+step/2,
+                            state,boxes.coordinate(f,1),tile.template(f),step)) continue;
             long value = scratch.materials.map(state, tile.columns()[tz * tile.axis() + tx].biome());
             long cell = dev.xantha.vss.compat.VoxyFluidSurface.body(value, state, step);
             int top = boxes.coordinate(f, 4);
@@ -2884,6 +2900,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             }
             int fy=features.coordinate(featureIndex,1),ey=features.coordinate(featureIndex,4);
             boolean template = projected || tile.template(featureIndex);
+            if (!city && step > 1 && (template ? PredictionVegetationTraits.groundCover(state)
+                    : PredictionVegetationTraits.omitGroundCover(state,fy,step))) continue;
             boolean checkSoil = !city && PredictionPlantSupport.needsCheck(state,template);
             boolean compactPreview = template && !tile.templateFits(step);
             if (compactPreview) {
@@ -2921,10 +2939,12 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 Tile selectedOwner=selectedOwners[columnIndex];
                 if(city || template ? selectedOwner!=tile : !vegetationVisible(tile,selectedOwner,
                         bx+x*step+step/2,bz+z*step+step/2))continue;
-                if (checkSoil && PredictionPlantSupport.blocked(owners[columnIndex],
-                        bx+x*step+step/2,bz+z*step+step/2)) continue;
-                int qx=0,qz=0;
-                if (probed) {
+                if (checkSoil && PredictionPlantSupport.rejects(owners[columnIndex],tile,
+                        bx+x*step+step/2,bz+z*step+step/2,state,fy,template,step)) continue;
+                // An aligned exact plant has already passed the whole 2x2 support check.
+                // Keep its original anchor for biome lookup and the usual solid-cell veto.
+                int qx=fx,qz=fz;
+                if (probed && !(step == 2 && checkSoil && !template)) {
                     // Only boxes containing the column's probe draw it: a sparse crown keeps its share of the area.
                     int probe=scratch.probes[columnIndex];
                     qx=bx+x*step+(probe&0xffff)-tile.baseX();qz=bz+z*step+(probe>>>16)-tile.baseZ();
