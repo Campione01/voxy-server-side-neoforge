@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import dev.xantha.vss.api.VoxelColumnData;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
@@ -25,6 +26,82 @@ class PredictionEditedTerrainTest {
             "noise", "minecraft:overworld", 77L);
     @BeforeAll static void bootstrap() { ClientTerrainSamplerTest.bootstrapMinecraft(); }
     @AfterEach void drain() throws Exception { PredictionCacheTestFiles.awaitBackgroundClose(); }
+
+    @Test void floatingAnchorsKeepAirBetweenRunsAndBelowTheIsland(@TempDir Path root) throws Exception {
+        int stone = BuiltInRegistries.BLOCK.getId(Blocks.STONE);
+        int water = BuiltInRegistries.BLOCK.getId(Blocks.WATER);
+        int none = ClientColumnSample.NO_SPAN;
+        try (var disk = new PredictionDiskCache(root, 42)) {
+            for (int[] runs : new int[][] {
+                    {206, 216, stone, 0},
+                    {180, 190, stone, 0, 206, 216, stone, 0},
+                    {206, 216, stone, 0, 216, 220, water, 1}}) {
+                boolean wet = runs[runs.length - 1] == 1;
+                var predicted = new ClientColumnSample(216, wet ? 220 : 216, 0, stone, 0, 0, 0, 0,
+                        wet ? 1 : 0, 0, 0, stone, stone, none, none, none, none, PredictionColumnVolume.ofRuns(runs));
+                var columns = craterSamples();
+                columns[8 * 16 + 8] = predicted.withFlags(ClientColumnSample.FLAG_CAPTURED);
+                assertTrue(new PredictionCapturedTerrain(disk).put(-1, 0, columns));
+                var store = new PredictionCapturedTerrain(disk);
+                var reader = store.new GridReader();
+                for (int step : new int[]{1, 2, 4, 8, 16, 32, 128}) {
+                    var result = store.sample(-8, 8, step, predicted, reader);
+                    if (step < 16) assertEquals(columns[136], result);
+                    else assertSame(predicted, result);
+                    var actual = new ArrayList<PredictionVoxySource.Run>();
+                    PredictionVoxySource.terrain(actual, result, step, 0);
+                    for (int y = 0; y < 220; y++) {
+                        int at = y;
+                        int expected = predicted.volume().blockAt(y);
+                        int block = actual.stream().filter(r -> r.bottom() <= at && at < r.top())
+                                .mapToInt(r -> BuiltInRegistries.BLOCK.getId(r.state().getBlock()))
+                                .findFirst().orElse(ClientColumnSample.NO_BLOCK);
+                        assertEquals(expected, block, "step=" + step + " y=" + y);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test void localCliffSpansCannotProveAnIslandAboveAThirdStratum() {
+        var sampler = org.mockito.Mockito.mock(PredictionLodSampler.class);
+        org.mockito.Mockito.when(sampler.profile()).thenReturn(PROFILE);
+        var captures = new PredictionCapturedTerrain(null, PredictionCapturedTerrain.MAX_BYTES, sampler);
+        java.util.function.IntPredicate occupied = y -> y >= 90 || y >= 76 && y < 80 || y <= 64;
+        var ledges = PredictionWallEvidence.inspectCaptured(sample(96), PROFILE.minY(), occupied);
+        var columns = craterSamples();
+        columns[0] = PredictionExteriorColumns.capture(ledges, PROFILE.minY(), 47, occupied);
+        captures.put(0, 0, columns);
+        assertSame(columns[0], captures.sample(0, 0, 1, sample(64)));
+        assertEquals(72, captures.sample(0, 0, 2, sample(64)).surfaceY());
+    }
+
+    @Test void floatingHeightPreviewCanStillAcquireItsFullColumn() {
+        var sampler = new ClientTerrainSampler(42, PROFILE) {
+            @Override boolean floatingTerrain() { return true; }
+            @Override public ClientColumnSample sample(int x, int z) { return PredictionEditedTerrainTest.sample(64); }
+        };
+        var captures = new PredictionCapturedTerrain(null, PredictionCapturedTerrain.MAX_BYTES, sampler);
+        captures.put(0, 0, craterSamples());
+        var preview = sample(72).withFlags(ClientColumnSample.FLAG_SURFACE_ONLY);
+        assertSame(preview, captures.sample(0, 0, 16, preview));
+
+        var section = ClientCaptureExtractorTest.section();
+        for (int y : new int[]{1, 2, 10, 11}) section.setBlockState(0, y, 0, Blocks.GRAVEL.defaultBlockState());
+        var data = new VoxelColumnData(new VoxelColumnData.SectionData[]{
+                new VoxelColumnData.SectionData(12, section, null, null)}, 1L, true);
+        var real = ClientCaptureExtractor.extractAll(0, 0, data, sampler);
+        assertTrue(PredictionExteriorColumns.profiled(real[0]));
+        captures.put(0, 0, real);
+        for (int step : new int[]{1, 2, 4, 8}) {
+            var result = captures.sample(0, 0, step, real[0]);
+            var runs = new ArrayList<PredictionVoxySource.Run>();
+            PredictionVoxySource.terrain(runs, result, step, PROFILE.minY());
+            assertEquals(193, runs.stream().mapToInt(PredictionVoxySource.Run::bottom).min().orElseThrow());
+            assertTrue(runs.stream().anyMatch(r -> r.top() == 204));
+            assertTrue(runs.stream().noneMatch(r -> r.bottom() < 202 && r.top() > 195));
+        }
+    }
 
     @Test void gridReadsFollowNewCapturesAndReplacementsAcrossNegativeChunkEdges() {
         var store = new PredictionCapturedTerrain(null);
