@@ -679,7 +679,9 @@ public final class ChunkGenerationService {
             GenerationCallback callback = generation.callbacks.get(i);
             if (backgroundOwners.contains(callback.playerUuid())) continue;
             ServerPlayer player = server.getPlayerList().getPlayer(callback.playerUuid());
-            if (player != null && config.generationRadiusChunks(server, player) == 0) continue;
+            if (player != null && config.generationRadiusChunks(server, player) == 0
+                    && !PlayerFlight.outside(callback.playerUuid(), generation.level)
+                    && !FlightCruise.outside(callback.playerUuid(), generation.level, generation.pos.x, generation.pos.z)) continue;
             changed |= cancelIndexedRequestAsStale(
                     new RequestKey(callback.playerUuid(), callback.requestId()), player, results);
         }

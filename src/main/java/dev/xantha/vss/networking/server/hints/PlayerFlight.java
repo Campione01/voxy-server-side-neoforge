@@ -36,20 +36,24 @@ public final class PlayerFlight {
     private static final Map<UUID, Window> active = new ConcurrentHashMap<>();
     private static long entries, restores, failures;
 
-    private record Window(ServerPlayer player, ServerLevel level, Course course, boolean powered) {}
+    private record Window(ServerPlayer player, ServerLevel level, Course course, boolean powered) {
+        boolean inTransit() {
+            return level.getServer().isSameThread() && FlightTransit.blocksMove(player);
+        }
+    }
 
     // Async generation only reads the immutable window, never the live entity.
     public static boolean outside(UUID id, Level level) {
         if (active.isEmpty()) return false;
         Window window = active.get(id);
-        return window != null && window.level == level;
+        return window != null && window.level == level && !window.inTransit();
     }
 
     public static boolean skipping(ServerPlayer player) {
         if (active.isEmpty()) return false;
         Window window = active.get(player.getUUID());
         return window != null && window.player == player && window.level == player.level()
-                && airborne(player) && window.powered == powered(player)
+                && !window.inTransit() && airborne(player) && window.powered == powered(player)
                 && window.course.near(player.getX(), player.getY(), player.getZ());
     }
 
@@ -115,8 +119,10 @@ public final class PlayerFlight {
     public static void moved(ServerPlayer player) {
         if (tracks.isEmpty()) return;
         Track track = tracks.get(player.getUUID());
-        if (track != null && track.player == player && track.level == player.level())
-            track.motion.record(player.getX(), player.getY(), player.getZ(), track.powered);
+        if (track != null && track.player == player && track.level == player.level()) {
+            if (FlightTransit.blocksMove(player)) forget(player.getUUID());
+            else track.motion.record(player.getX(), player.getY(), player.getZ(), track.powered);
+        }
     }
 
     static void tick(MinecraftServer server, PlayerRequestRegistry registry) {
@@ -142,7 +148,8 @@ public final class PlayerFlight {
                 continue;
             }
             PlayerRequestState session = registry.get(id);
-            if (session == null || !session.supportsPredictiveWorldgen() || !allowsFlight(level, player)) {
+            if (session == null || !session.supportsPredictiveWorldgen()
+                    || FlightTransit.blocksMove(player) || !allowsFlight(level, player)) {
                 forget(id);
                 continue;
             }
@@ -177,7 +184,8 @@ public final class PlayerFlight {
                 && old.level.getServer().getPlayerList().getPlayer(id) == old.player
                 && allowsFlight(old.level, old.player)) {
             old.level.getChunkSource().move(old.player);
-            if (old.player.isAlive() && !old.player.noPhysics && !old.player.isSpectator()) FlightPlatform.recover(old.level, old.player);
+            if (!old.inTransit() && old.player.isAlive() && !old.player.noPhysics && !old.player.isSpectator())
+                FlightPlatform.recover(old.level, old.player);
         }
     }
 

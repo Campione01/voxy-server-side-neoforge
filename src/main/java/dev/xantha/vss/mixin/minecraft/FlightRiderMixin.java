@@ -16,7 +16,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class FlightRiderMixin {
     @Inject(method = "getInBlockState", at = @At("HEAD"), cancellable = true)
     private void vss$feet(CallbackInfoReturnable<BlockState> result) {
-        if ((Object)this instanceof ServerPlayer player && FlightCruise.overGap(player))
+        // Return before vanilla stores inBlockState and Lithium observes the cache write.
+        if ((Object)this instanceof ServerPlayer player && (FlightCruise.overGap(player)
+                || PlayerFlight.skipping(player) && !player.level().hasChunkAt(player.blockPosition())))
             result.setReturnValue(Blocks.AIR.defaultBlockState());
     }
 

@@ -345,6 +345,26 @@ class GenerationBudgetIntegrationTest {
     }
 
     @Test
+    void flightBeforePromotionStopsEvenAnUnrestrictedHost() throws Exception {
+        try (Fixture f = new Fixture();
+             var flight = mockStatic(dev.xantha.vss.networking.server.hints.PlayerFlight.class)) {
+            ServerPlayer player = f.queueLivePlayer();
+            when(player.level()).thenReturn(f.level);
+            when(f.server.isDedicatedServer()).thenReturn(false);
+            assertEquals(0, f.config.generationRadiusChunks(f.server, player));
+            f.config.generationConcurrencyLimitGlobal = 0;
+            assertTrue(f.service.tick(f.server).isEmpty());
+            flight.when(() -> dev.xantha.vss.networking.server.hints.PlayerFlight.outside(f.regular, f.level))
+                    .thenReturn(true);
+            f.config.generationConcurrencyLimitGlobal = 1;
+            var results = f.service.tick(f.server);
+            assertEquals(1, results.size());
+            assertTrue(results.getFirst().radiusLimited());
+            f.assertNoRequests();
+        }
+    }
+
+    @Test
     void shrinkingTheRadiusPrunesAStationaryPlayersQueueButKeepsStartedTickets() throws Exception {
         try (Fixture f = new Fixture()) {
             f.queueLivePlayer();

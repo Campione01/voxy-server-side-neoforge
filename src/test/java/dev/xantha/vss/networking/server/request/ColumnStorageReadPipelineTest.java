@@ -33,6 +33,21 @@ import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.Test;
 
 class ColumnStorageReadPipelineTest {
+    @Test void flightLimitsGenerationButNotDiskReadsBeforeCheckingTheHostsRadius() {
+        dev.xantha.vss.testutil.MinecraftTestBootstrap.initialize();
+        var player = org.mockito.Mockito.mock(ServerPlayer.class);
+        var level = org.mockito.Mockito.mock(ServerLevel.class);
+        var id = UUID.randomUUID();
+        org.mockito.Mockito.when(player.getUUID()).thenReturn(id);
+        org.mockito.Mockito.when(player.level()).thenReturn(level);
+        org.mockito.Mockito.when(player.serverLevel()).thenReturn(level);
+        try (var flight = org.mockito.Mockito.mockStatic(dev.xantha.vss.networking.server.hints.PlayerFlight.class)) {
+            flight.when(() -> dev.xantha.vss.networking.server.hints.PlayerFlight.outside(id,level)).thenReturn(true);
+            assertEquals(LiveColumnMode.RADIUS_LIMITED, LiveColumnMode.GENERATE.limit(player,0,0));
+            assertEquals(LiveColumnMode.READ_ONLY, LiveColumnMode.READ_ONLY.limit(player,0,0));
+        }
+    }
+
 
     @Test
     void untrustedChunkCoordinatesCannotWrapIntoTheReadWindow() {
