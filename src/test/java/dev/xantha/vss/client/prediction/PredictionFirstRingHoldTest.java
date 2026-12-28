@@ -752,16 +752,75 @@ class PredictionFirstRingHoldTest {
 
     /** What the planner makes of these renderer targets once they have waited longer than a small turn asks for. */
     private void plan(PredictionTileKey... targets) throws Exception {
+        planAt(8,80,8,targets);
+    }
+
+    private void planAt(double x, double y, double z, PredictionTileKey... targets) throws Exception {
         var pipeline=new PredictionPlanningPipeline(Runnable::run,(dimension,now)->null);
         set(manager,"planning",pipeline);
         var since=new HashMap<PredictionTileKey,Long>();
         for (var key:targets) since.put(key,System.nanoTime()-TimeUnit.SECONDS.toNanos(3));
         assertTrue(pipeline.details.request(new PredictionVoxyWorkPreparation.Input(manager.layout(),null,
-                (PredictionWorkView)get(manager,"workView"),8,80,8,1000,-64,384,768,0,0,Set.of(targets),Set.of(),Set.of(),Set.of(),
+                (PredictionWorkView)get(manager,"workView"),x,y,z,1000,-64,384,768,0,0,Set.of(targets),Set.of(),Set.of(),Set.of(),
                 new RenderSnapshot(Level.OVERWORLD,manager.layout(),Map.copyOf(residents(manager)),Map.of()),Map.of(),1024,true,
                 Map.of(),Map.of(),Set.of(),(PredictionDecorationRange)get(manager,"decorationRange"),Set.of(),Set.of(),since,
                 PredictionNearPreload.OFF)));
         invoke(manager,"publishVoxyWork");
+    }
+
+    @Test void flightEndFinishesNearbyGridsBeforeTheLake() throws Exception {
+        open();
+        double x=-15499.5, y=420, z=-12107, pitch=Math.toRadians(18);
+        set(manager,"cameraBlockX",x);
+        set(manager,"cameraBlockY",y);
+        set(manager,"cameraBlockZ",z);
+        set(manager,"workView",PredictionWorkView.of(x,y,z,0,-Math.sin(pitch),-Math.cos(pitch),77,1.6));
+        set(manager,"decorationRange",new PredictionDecorationRange(true,8192,(int)Math.floor(x),(int)z));
+        var local=List.of(planted(at(-31,-24,3)),planted(at(-31,-25,3)),planted(at(-31,-26,3)));
+        var lake=planted(at(-31,-27,3));
+        var parent=planted(at(-16,-14,4));
+        planAt(x,y,z,local.get(0),local.get(1),local.get(2),lake,parent);
+        // The next ordinary turn is the expansion turn. Count one time unit per 128x128 source tile.
+        set(manager,"nearGenerationAdmissions",1);
+        var finished=new LinkedHashMap<PredictionTileKey,Integer>();
+        int elapsed=0;
+        while (elapsed<128 && finished.size()<5) {
+            nextPass();
+            if (!(boolean)invoke(manager,"serviceGenerationTurn",(int)Math.floor(x/16),(int)Math.floor(z/16),Long.MAX_VALUE)) {
+                elapsed++;
+                continue;
+            }
+            var task=(PredictionTask)pool.getQueue().element();
+            var key=(PredictionTileKey)get(task,"key");
+            assertFalse((boolean)get(task,"surface"));
+            assertEquals(64,invoke(manager,"terrainCellAxis",key,residents(manager).get(key),invoke(manager,"targetCellAxis",key)));
+            drop(key);
+            planted(key,64);
+            int side=manager.layout().tileBlocks(key.lod())/128;
+            elapsed+=side*side;
+            assertNull(finished.put(key,elapsed));
+        }
+        System.out.println("Flight end completion times " + finished);
+        assertEquals(5,finished.size());
+        assertTrue(elapsed<=128);
+        int ring=local.stream().mapToInt(finished::get).max().orElseThrow();
+        assertTrue(ring<Math.min(finished.get(lake),finished.get(parent)),finished.toString());
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void waitingForNearbyInputLeavesTheWorkerFreeForCoarseCoverage() throws Exception {
+        open();
+        var waiting=planted(at(0,1,3));
+        var far=planted(at(0,2,4));
+        var coarse=want(at(0,3,4));
+        var retries=(Map<PredictionTileKey,Long>)get(manager,"deferredUntil");
+        retries.put(waiting,System.nanoTime()+TimeUnit.MINUTES.toNanos(1));
+        queue(far,waiting,coarse);
+        assertEquals("QUEUED",rendererLane());
+        drop(coarse);
+        assertEquals("DEFERRED",offer(far));
+        retries.remove(waiting);
+        fullGridsFollow(List.of(waiting,far));
     }
 
     /** Only the plants of this tile are missing. Its own full grid would be an aged turn too, or go before a distant one. */
