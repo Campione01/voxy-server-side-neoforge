@@ -1,5 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
+import dev.xantha.vss.common.worldgen.LegacyRtfClimate;
 import net.minecraft.world.level.biome.Climate;
 
 /** Exact climate roots used by Java biome routing, including native terrain's compatibility context. */
@@ -18,7 +19,7 @@ final class PredictionClimateSampler implements AutoCloseable {
         for (int i = 0; i < roots.length; i++) roots[i] = compiledClimate.wrap(original[i], roots[i]);
         sampler = new Climate.Sampler(roots[0], roots[1], roots[2], roots[3], roots[4], roots[5], source.spawnTarget());
         FreeTerraForgedCompat.copyClimateContext(source, sampler);
-        RtfTerraBlenderRegions.carry(source, sampler);
+        if (!LegacyRtfClimate.carry(source, sampler)) RtfTerraBlenderRegions.carry(source, sampler);
         FabricBiomeCompat.copyClimateContext(source, sampler);
     }
 

@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
+import dev.xantha.vss.common.worldgen.LegacyRtfClimate;
 import dev.xantha.vss.common.processing.LodByteCompression;
 import dev.xantha.vss.common.worldgen.BlueprintSnapshotEncoding;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
@@ -415,6 +416,7 @@ final class ClientWorldgenProfileDecoder {
                             ? generatorRoot.get("vss_rtf_overworld_settings").getAsBoolean()
                             : profile.levelKey().equals(Level.OVERWORLD),
                     () -> RandomState.create(settings, registries.noiseLookup(), profile.seed()));
+            LegacyRtfClimate.restore(generatorRoot, randomState, registries.access());
             dev.xantha.vss.common.worldgen.LithostitchedBiomeSnapshot.restore(generatorRoot, generator.getBiomeSource(),
                     registries.ops(), registries.access(), settings, randomState, profile.seed());
             String featureNumbering = WorldgenFeatureSteps.restore(generatorRoot, generator, registries.access());

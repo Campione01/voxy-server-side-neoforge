@@ -12,6 +12,7 @@ import dev.xantha.vss.common.worldgen.DensityFunctionSnapshot;
 import dev.xantha.vss.common.worldgen.DensityFunctionReferences;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedVariant;
 import dev.xantha.vss.common.worldgen.FreeTerraForgedRuntime;
+import dev.xantha.vss.common.worldgen.LegacyRtfClimate;
 import dev.xantha.vss.common.worldgen.LegacyRtfHydrology;
 import dev.xantha.vss.common.worldgen.ModFileDigest;
 import dev.xantha.vss.common.worldgen.WorldgenFeatureSteps;
@@ -698,17 +699,31 @@ final class WorldgenCodecSnapshot {
 
     /** keptOut: ReTerraForged generates this level without the Overworld's REALISTIC rivers, which only the server can tell. */
     static Encoded withLegacyRtfHydrology(Encoded generator, boolean keptOut) {
-        if (!keptOut || generator.bytes().length == 0) return generator;
+        return withLegacyRtf(generator, keptOut, null);
+    }
+
+    static Encoded withLegacyRtf(Encoded generator, boolean keptOut, net.minecraft.world.level.levelgen.RandomState state) {
+        if (generator.bytes().length == 0) return generator;
+        JsonElement climate;
+        try {
+            climate = state == null ? null : LegacyRtfClimate.capture(state);
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            return unavailableSnapshot("Cannot capture ReTerraForged biome rules: " + failure);
+        }
+        if (!keptOut && climate == null) return generator;
         try {
             byte[] raw = LodByteCompression.decompress(generator.bytes(), generator.compression(), generator.rawSize(),
                     dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
             JsonObject root = com.google.gson.JsonParser.parseString(new String(raw,
                     java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
-            root.addProperty(LegacyRtfHydrology.FIELD, true);
+            if (keptOut) root.addProperty(LegacyRtfHydrology.FIELD, true);
+            if (climate != null) root.add(LegacyRtfClimate.FIELD, climate);
             Encoded encoded = withinBudget(root, compress(root));
-            return exceedsHeadroom(encoded) ? unavailableSnapshot("ReTerraForged hydrology metadata exceeds snapshot budget") : encoded;
+            return exceedsHeadroom(encoded) ? unavailableSnapshot("ReTerraForged metadata exceeds snapshot budget") : encoded;
         } catch (java.io.IOException failure) {
-            throw new IllegalStateException("Cannot append ReTerraForged's hydrology", failure);
+            throw new IllegalStateException("Cannot append ReTerraForged metadata", failure);
         }
     }
 

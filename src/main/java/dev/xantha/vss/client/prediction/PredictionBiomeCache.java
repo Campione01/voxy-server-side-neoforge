@@ -1,5 +1,6 @@
 package dev.xantha.vss.client.prediction;
 
+import dev.xantha.vss.common.worldgen.LegacyRtfClimate;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeSource;
@@ -56,7 +57,10 @@ final class PredictionBiomeCache {
         return h ^ h >>> 16;
     }
     static Holder<Biome> sample(BiomeSource source, Climate.Sampler climate, int x, int y, int z) {
-        try { return source.getNoiseBiome(x, y, z, climate); }
+        try {
+            Object managed = LegacyRtfClimate.managed(climate);
+            return managed == null ? source.getNoiseBiome(x, y, z, climate) : LegacyRtfClimate.biome(managed, x, y, z, source);
+        }
         catch (PredictionWorkDeferred | java.util.concurrent.CancellationException deferred) { throw deferred; }
         catch (RuntimeException failure) { throw new LookupFailure(x, y, z, failure); }
     }

@@ -32,11 +32,11 @@ public final class WorldgenProfileBuilder {
         for (ServerLevel level : server.getAllLevels()) {
             if (dimension != null && !dimension.equals(level.dimension())) continue;
             if (generators.size() >= WorldgenProfileS2CPayload.MAX_DIMENSIONS) break;
-            generators.put(level, WorldgenCodecSnapshot.withDimensionType(WorldgenCodecSnapshot.withLegacyRtfHydrology(
+            generators.put(level, WorldgenCodecSnapshot.withDimensionType(WorldgenCodecSnapshot.withLegacyRtf(
                     WorldgenCodecSnapshot.withRuntimeBiomeSource(WorldgenCodecSnapshot.encodeGenerator(
                     level.getChunkSource().getGenerator(), server.registryAccess(), references, dependencies,
                     TerraBlenderRegionSnapshot.regionTypeFor(level)), level.getChunkSource().getGenerator().getBiomeSource(), level.getSeed()),
-                    dev.xantha.vss.common.worldgen.LegacyRtfHydrology.keptOut(level)), level.dimensionType()));
+                    dev.xantha.vss.common.worldgen.LegacyRtfHydrology.keptOut(level), level.getChunkSource().randomState()), level.dimensionType()));
         }
         Encoded registries = WorldgenCodecSnapshot.encodeRegistries(server.registryAccess(), server.getResourceManager(), references, dependencies);
         long registryFingerprint = fingerprintBytes(registries.bytes());

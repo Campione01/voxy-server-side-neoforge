@@ -78,7 +78,7 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
             forests = context == null ? null : LegacyRtfForests.of(this, context);
             previewRules = context != null && api.variant == dev.xantha.vss.common.worldgen.FreeTerraForgedVariant.ULTRA
                     ? new FreeTerraForgedSurfaceRules(context) : null;
-            ownIce = context == null ? null : LegacyRtfIce.of(context, water);
+            ownIce = context == null ? null : LegacyRtfIce.of(context, water, previewCells);
             if (context != null) api.biomeSource(randomState, new StoredBiomes());
             dev.xantha.vss.common.VSSLogger.info("VSS FreeTerraForged adapter ready: dimension="
                     + profile.dimension() + ", filteredTerrain=" + (cells != null)
@@ -229,7 +229,13 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override int previewSurfaceY(int x, int z) {
         // Normal previews retain filtered geometry. Only the gated sparse grid bypasses this method.
         return FreeTerraForgedDensity.coarse(false, () -> {
-            prepare(x, z);
+            Object cell = prepare(x, z);
+            if (cell != null) try {
+                int bed = water.rillGroundY(cell);
+                if (bed > seaLevel() && water.surfaceY(cell) == Integer.MIN_VALUE) return bed;
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("FreeTerraForged preview gully sampling failed", failure);
+            }
             return super.previewSurfaceY(x, z);
         });
     }
@@ -285,11 +291,13 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
 
     /**
      * A column whose density ends at groundY and whose sea, if any, ends at fluidY, with the generator's own water up to waterY;
-     * null where that water does not show. A narrow rill replaces both. Its neighbours, and the slope its surface rules read
+     * null where that water does not show. A narrow rill replaces both. A dry cut has two equal faces at the bed.
+     * Its neighbours, and the slope its surface rules read
      * through the terrain function, keep the density's ground: in RTF's chunk the rill's water stands there, not its bed.
      */
     private WaterColumn waterColumn(Object cell, int waterY, int groundY, int fluidY) throws ReflectiveOperationException {
         int rillY = water.rillGroundY(cell);
+        if (waterY == Integer.MIN_VALUE) return rillY > seaLevel() ? new WaterColumn(rillY, rillY) : null;
         if (rillY != Integer.MIN_VALUE) return new WaterColumn(rillY, waterY);
         return waterY > groundY && waterY > fluidY ? new WaterColumn(groundY, waterY) : null;
     }
@@ -298,7 +306,10 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
         Object cell = previewCells == null ? null : previewCells.cellAt(x, z);
         if (cell == null) return null;
         try {
-            return waterColumn(cell, Math.min(profile().minY() + profile().height(), water.surfaceY(cell)), groundY, fluidY);
+            int waterY = water.surfaceY(cell);
+            // The preview has already read the dry floor. A non-null answer here would always add water.
+            return waterY == Integer.MIN_VALUE ? null
+                    : waterColumn(cell, Math.min(profile().minY() + profile().height(), waterY), groundY, fluidY);
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("FreeTerraForged preview water sampling failed", failure);
         }
@@ -365,12 +376,14 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
                 var column = cell == null ? null : waterColumn(cell, waterY, sample.surfaceY(), sample.fluidY());
                 if (column != null) {
                     int flags = sample.flags() & ~(ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE);
-                    if (noiseBiome(x >> 2, (waterY - 1) >> 2, z >> 2).value().coldEnoughToSnow(
-                            new net.minecraft.core.BlockPos(x, waterY - 1, z))) {
+                    // A dry gully has a bed but no water. Never subtract one from the no-water sentinel.
+                    boolean wet = waterY != Integer.MIN_VALUE;
+                    if (wet && noiseBiome(x >> 2, (waterY - 1) >> 2, z >> 2).value().coldEnoughToSnow(
+                            new BlockPos(x, waterY - 1, z))) {
                         flags |= ClientColumnSample.FLAG_SNOW | ClientColumnSample.FLAG_ICE;
                     }
-                    sample = new ClientColumnSample(column.groundY(), waterY, sample.biomeIndex(), sample.topBlockIndex(),
-                            sample.structureIndex(), sample.treeKind(), sample.treeDensity(), sample.treeHeight(), 1, flags,
+                    sample = new ClientColumnSample(column.groundY(), column.waterY(), sample.biomeIndex(), sample.topBlockIndex(),
+                            sample.structureIndex(), sample.treeKind(), sample.treeDensity(), sample.treeHeight(), wet ? 1 : 0, flags,
                             sample.groundFeatureKind(), sample.underBlockIndex(), sample.deepBlockIndex(),
                             sample.surfaceBottom(), sample.lowerTop(), sample.lowerBottom(), sample.spanFloor());
                 }

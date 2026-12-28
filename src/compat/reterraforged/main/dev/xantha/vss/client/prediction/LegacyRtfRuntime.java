@@ -9,6 +9,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderGetter;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.RegistrationInfo;
@@ -129,10 +130,10 @@ final class LegacyRtfRuntime {
                 boolean queue = (int) invoke(load(loader, "concurrent.ThreadPools"), null, "availableProcessors") > 4;
                 Class<?> type = load(loader, "world.worldgen.GeneratorContext");
                 boolean dry = Boolean.TRUE.equals(WITHOUT_HYDROLOGY.get());
-                Object context = dry ? dryContext(type, preset, noises, (int) seed, tileSize, batchCount, queue)
-                        : generatorContext(type, preset, noises, (int) seed, tileSize, batchCount, queue);
+                Object context = dry ? dryContext(type, preset, noises, seed, tileSize, batchCount, queue)
+                        : generatorContext(type, preset, noises, seed, tileSize, batchCount, queue);
                 String hydrology = dry ? "left out" : hydrology(context, preset);
-                VSSLogger.info("Legacy RTF prediction context: seedInt=" + (int) seed + ", tileSize=" + tileSize
+                VSSLogger.info("Legacy RTF prediction context: seed=" + seed + ", tileSize=" + tileSize
                         + ", batchCount=" + batchCount + ", queue=" + queue + ", hydrology=" + hydrology);
                 if (hydrology.equals(HYDROLOGY_WITHOUT_OVERLAY)) VSSLogger.warn("This world has RTF's REALISTIC hydrology, but no level of this game "
                         + "process holds it (a remote server keeps it to itself): predicted terrain shows none of its rivers and lakes");
@@ -162,34 +163,40 @@ final class LegacyRtfRuntime {
             VSSLogger.warnOnce("RTF's RandomState has no biomeSource field any more: the edge of ice on predicted rivers and lakes may differ");
     }
 
-    /**
-     * GeneratorContext's static six-argument factory: makeBackground where RTF has it (0.0.7), else makeCached, which
-     * takes the same arguments and builds the same context on RTF's shared pool. Null when neither can be read.
-     */
-    private static final ClassValue<Method> CONTEXT_FACTORY = new ClassValue<>() {
-        @Override protected Method computeValue(Class<?> type) {
-            Method cached = null;
-            try {
-                for (Method method : type.getMethods()) {
-                    if (!Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 6) continue;
-                    if (method.getName().equals("makeBackground")) return method;
-                    if (method.getName().equals("makeCached")) cached = method;
-                }
-            } catch (LinkageError unreadable) {
-                return null;
+    /** The registry needs the full world seed even though terrain noise uses its low word. */
+    private static Method contextFactory(Class<?> context, Object preset, Class<?> overlay) {
+        Method selected = null;
+        int best = 0;
+        for (Method method : context.getMethods()) {
+            boolean background = method.getName().equals("makeBackground");
+            if (!background && (overlay != null || !method.getName().equals("makeCached"))) continue;
+            if (!Modifier.isStatic(method.getModifiers())) continue;
+            Class<?>[] p = method.getParameterTypes();
+            if (p.length != (overlay == null ? 6 : 7) || !p[0].isInstance(preset) || p[1] != HolderGetter.class
+                    || (p[2] != long.class && p[2] != int.class) || p[3] != int.class || p[4] != int.class
+                    || p[5] != boolean.class || (overlay != null && p[6] != overlay)) continue;
+            int rank = (p[2] == long.class ? 4 : 0) + (background ? 2 : 0) + (p[0] == preset.getClass() ? 1 : 0);
+            if (selected == null || rank > best) {
+                selected = method;
+                best = rank;
             }
-            return cached;
         }
-    };
+        if (selected == null) throw LegacyRtfInitialization.failure("RTF GeneratorContext.makeBackground and makeCached are unavailable");
+        return selected;
+    }
+
+    private static Object seedArgument(Method factory, long seed) {
+        if (factory.getParameterTypes()[2] == long.class) return seed;
+        return (int) seed;
+    }
     private static final java.util.concurrent.atomic.AtomicBoolean CACHED_FALLBACK_LOGGED = new java.util.concurrent.atomic.AtomicBoolean();
 
-    static Object generatorContext(Class<?> context, Object preset, Object noises, int seed, int tileSize, int batchCount, boolean queue) {
-        Method factory = CONTEXT_FACTORY.get(context);
-        if (factory == null) throw LegacyRtfInitialization.failure("RTF GeneratorContext.makeBackground and makeCached are unavailable");
+    static Object generatorContext(Class<?> context, Object preset, Object noises, long seed, int tileSize, int batchCount, boolean queue) {
+        Method factory = contextFactory(context, preset, null);
         if (!factory.getName().equals("makeBackground") && CACHED_FALLBACK_LOGGED.compareAndSet(false, true))
             VSSLogger.info("RTF GeneratorContext.makeBackground is absent in this ReTerraForged build; prediction builds its context with makeCached");
         try {
-            return factory.invoke(null, preset, noises, seed, tileSize, batchCount, queue);
+            return factory.invoke(null, preset, noises, seedArgument(factory, seed), tileSize, batchCount, queue);
         } catch (ReflectiveOperationException failure) {
             throw LegacyRtfInitialization.failure("RTF generator context could not be built: " + cause(failure));
         }
@@ -200,9 +207,16 @@ final class LegacyRtfRuntime {
      * Its previews read single columns and no tile, so RTF's store for 256 tiles is closed at once. It still answers then, holds on
      * to one tile at most, and may be closed again with the context.
      */
-    private static Object dryContext(Class<?> context, Object preset, Object noises, int seed, int tileSize, int batchCount, boolean queue) {
-        Object overlay = LegacyRtfDryOverlay.create(load(context.getClassLoader(), "world.worldgen.cell.fluvial.FluvialOverlay"));
-        Object dry = invoke(context, null, "makeBackground", preset, noises, seed, tileSize, batchCount, queue, overlay);
+    private static Object dryContext(Class<?> context, Object preset, Object noises, long seed, int tileSize, int batchCount, boolean queue) {
+        Class<?> overlayType = load(context.getClassLoader(), "world.worldgen.cell.fluvial.FluvialOverlay");
+        Object overlay = LegacyRtfDryOverlay.create(overlayType);
+        Method factory = contextFactory(context, preset, overlayType);
+        Object dry;
+        try {
+            dry = factory.invoke(null, preset, noises, seedArgument(factory, seed), tileSize, batchCount, queue, overlay);
+        } catch (ReflectiveOperationException failure) {
+            throw LegacyRtfInitialization.failure("RTF dry context could not be built: " + cause(failure));
+        }
         try {
             Object tiles = context.getField("cache").get(dry);
             tiles.getClass().getMethod("close").invoke(tiles);
