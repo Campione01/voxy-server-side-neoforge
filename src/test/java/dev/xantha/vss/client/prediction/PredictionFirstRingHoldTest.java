@@ -142,8 +142,7 @@ class PredictionFirstRingHoldTest {
     }
     private void hint(PredictionTileKey key) throws Exception { invoke(manager,"queueSurfaceCompletion",key); }
 
-    /** This full grid gave its seat back to wait for a tile of the terrain mod, and the tile has come. */
-    private LegacyGridWait.Ticket pause(PredictionTileKey key) throws Exception {
+    private LegacyGridWait.Ticket waitForInput(PredictionTileKey key) throws Exception {
         // Here the producer is only told to forget a ticket.
         var waits=new LegacyGridWait((LegacyGridWait.Producer)Proxy.newProxyInstance(LegacyGridWait.class.getClassLoader(),
                 new Class<?>[]{LegacyGridWait.Producer.class},(proxy,method,args)->null));
@@ -159,9 +158,21 @@ class PredictionFirstRingHoldTest {
         var ticket=new LegacyGridWait.Ticket(stamp,0,0,true,0,null,samples,hold,mailbox);
         ticket.subscription=new LegacyGridWait.Notice(null,"PENDING",mailbox.id,1,1,1);
         invoke(manager,"releaseGrid",ticket);
-        mailbox.accept(new LegacyGridWait.Notice(null,"READY",mailbox.id,1,1,1));
+        assertFalse(ticket.ready);
+        assertSame(ticket,waits.parked.get(key));
+        return ticket;
+    }
+
+    private void inputArrived(LegacyGridWait.Ticket ticket) throws Exception {
+        ticket.mailbox.accept(new LegacyGridWait.Notice(null,"READY",ticket.mailbox.id,1,1,1));
         invoke(manager,"drainGrids",Long.MAX_VALUE);
         assertTrue(ticket.ready);
+    }
+
+    /** This full grid gave its seat back to wait for a tile of the terrain mod, and the tile has come. */
+    private LegacyGridWait.Ticket pause(PredictionTileKey key) throws Exception {
+        var ticket=waitForInput(key);
+        inputArrived(ticket);
         return ticket;
     }
 
@@ -823,11 +834,75 @@ class PredictionFirstRingHoldTest {
         assertEquals("DEFERRED",offer(far));
         keys(manager,"pending").remove(active);
         planted(active,64);
-        assertEquals("QUEUED",offer(far),"only the tile in backoff is left");
-        drop(far);
+        assertEquals("DEFERRED",offer(far),"the tile in backoff still needs its grid");
+        var since=get(manager,"nearGridProgressNanos");
         retries.remove(waiting);
-        assertEquals("DEFERRED",offer(far),"newly eligible work gets its first turn");
+        assertEquals("DEFERRED",offer(far));
+        assertEquals(since,get(manager,"nearGridProgressNanos"),"leaving backoff is not progress");
         fullGridsFollow(List.of(waiting,far));
+    }
+
+    @Test void nearbyTicketKeepsItsTurnWhileCoarseCoverageContinues() throws Exception {
+        open();
+        var near=planted(at(0,1,3));
+        var ticket=waitForInput(near);
+        var far=planted(at(0,3,4));
+        var coarse=want(at(0,4,4));
+        assertEquals("DEFERRED",offer(far),"an unready ticket still counts on first sight");
+        queue(far,coarse);
+        assertEquals("QUEUED",rendererLane());
+        assertEquals(Set.of(coarse),keys(manager,"pending"));
+        drop(coarse);
+
+        long since=System.nanoTime()-TimeUnit.SECONDS.toNanos(10);
+        set(manager,"nearGridProgressNanos",since);
+        assertFalse(ticket.ready);
+        assertEquals("DEFERRED",offer(far));
+        assertTrue(pool.getQueue().isEmpty());
+        inputArrived(ticket);
+        assertEquals("QUEUED",rendererLane());
+        assertEquals(Set.of(near),keys(manager,"pending"));
+        assertEquals(since,get(manager,"nearGridProgressNanos"),"notification alone is not completion");
+        assertSame(ticket,((LegacyGridWait)get(manager,"gridWait")).take(ticket.stamp));
+        assertEquals("DEFERRED",offer(far),"the near grid has not published yet");
+        drop(near);
+        publishTerrain(PredictionVoxelCacheTest.tile(near,64,true));
+        assertEquals("QUEUED",rendererLane());
+        drop(far);
+    }
+
+    @Test void stalledTicketReleasesTheDistantGridWithoutASecondRequest() throws Exception {
+        open();
+        var ticket=waitForInput(planted(at(0,1,3)));
+        var far=planted(at(0,3,4));
+        assertEquals("DEFERRED",offer(far));
+        long since=System.nanoTime()-PredictionTileManager.NEAR_GRID_STALL_NANOS;
+        set(manager,"nearGridProgressNanos",since);
+        assertEquals("QUEUED",rendererLane());
+        assertFalse(ticket.ready);
+        assertEquals(since,get(manager,"nearGridProgressNanos"));
+        drop(far);
+        publishTerrain(PredictionVoxelCacheTest.tile(far,64,true));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void missingFirstRingGridKeepsItsLongHoldWhileInputIsUnavailable() throws Exception {
+        open();
+        var missing=want(at(0,2,3));
+        var retries=(Map<PredictionTileKey,Long>)get(manager,"deferredUntil");
+        retries.put(missing,System.nanoTime()+TimeUnit.MINUTES.toNanos(3));
+        var far=planted(at(0,3,4));
+        assertEquals("DEFERRED",offer(far));
+        long minute=TimeUnit.MINUTES.toNanos(1);
+        quietFor(minute);
+        set(manager,"nearGridProgressNanos",System.nanoTime()-minute);
+        assertEquals("DEFERRED",offer(far));
+        assertFalse((boolean)get(manager,"nearGridPending"));
+        assertTrue((boolean)invoke(manager,"ringWaits"));
+        assertTrue(pool.getQueue().isEmpty());
+        quietFor(PredictionTileManager.COVERAGE_STALL_NANOS);
+        assertEquals("QUEUED",offer(far));
+        drop(far);
     }
 
     private void publishTerrain(PredictionTile tile) throws Exception {
@@ -846,7 +921,7 @@ class PredictionFirstRingHoldTest {
         var build=terrain.new Build((ClientTerrainSampler)get(manager,"sampler"),waiting,tile,
                 residents(manager),manager.layout(),64,false,()->true);
         set(build,"columns",1);
-        set(build,"nextNanos",System.nanoTime());
+        set(build,"nextNanos",System.nanoTime()+TimeUnit.MINUTES.toNanos(1));
         tile.data().provisional=build.look();
         var far=List.of(planted(at(0,3,4)),planted(at(-1,3,4)),planted(at(0,4,4)),planted(at(-1,4,4)));
         var first=offer(far.getFirst());
@@ -876,6 +951,9 @@ class PredictionFirstRingHoldTest {
         var far=planted(at(0,3,4));
         assertEquals("DEFERRED",offer(far));
         set(manager,"nearGridProgressNanos",System.nanoTime()-PredictionTileManager.NEAR_GRID_STALL_NANOS);
+        nextPass();
+        assertEquals(last,invoke(manager,"firstOuter"),"the stalled near tile still heads the ordinary queue");
+        assertEquals(true,invoke(manager,"canStart",last));
         assertEquals("QUEUED",offer(far));
         drop(far);
         var first=planted(at(0,1,3));
