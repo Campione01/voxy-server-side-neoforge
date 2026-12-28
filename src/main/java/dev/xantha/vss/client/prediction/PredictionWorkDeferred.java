@@ -1,5 +1,9 @@
 package dev.xantha.vss.client.prediction;
 
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+
 /**
  * Yield a worker while shared chunk data or a native workspace is being built, or while terrain input is not decided yet.
  * The tile manager puts the tile back and offers it again after {@link #retryNanos}; the tile does not count as failed.
@@ -26,6 +30,19 @@ public final class PredictionWorkDeferred extends RuntimeException {
     final PredictionInputWait wait;
 
     PredictionWorkDeferred() { this(CONTENTION_RETRY_NANOS, false, -1, null); }
+
+    /** A shared terrain lookup can deliver the producer's signal through join, get, or both. */
+    public static RuntimeException signal(Throwable failure) {
+        while ((failure instanceof CompletionException || failure instanceof ExecutionException) && failure.getCause() != null)
+            failure = failure.getCause();
+        return failure instanceof PredictionWorkDeferred || failure instanceof CancellationException
+                ? (RuntimeException) failure : null;
+    }
+
+    static void rethrowSignal(Throwable failure) {
+        var signal = signal(failure);
+        if (signal != null) throw signal;
+    }
 
     private PredictionWorkDeferred(long retryNanos, boolean input, long waitedNanos, PredictionInputWait wait) {
         super(null, null, false, false);

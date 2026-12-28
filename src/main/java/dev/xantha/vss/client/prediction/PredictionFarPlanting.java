@@ -323,6 +323,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure passed) {
             throw passed;
         } catch (RuntimeException | LinkageError failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
             // The chunk's other rules seed themselves. What this one planted before it failed is the same every time.
             if (catalog.failed.add(rule.feature)) {
                 var id = session.context.decorationAccess().registryOrThrow(net.minecraft.core.registries.Registries.PLACED_FEATURE).getKey(rule.feature);
@@ -338,6 +339,7 @@ final class PredictionFarPlanting extends PredictionTemplateStampLevel {
         } catch (java.util.concurrent.CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure stop) {
             throw stop;
         } catch (RuntimeException | LinkageError unsupported) {
+            PredictionWorkDeferred.rethrowSignal(unsupported);
             // A plant whose survival test needs a real world cannot thin the forest. The trees do not depend on it otherwise.
             if (catalog.unusableCovers.add(rule)) dev.xantha.vss.common.VSSLogger.warn("Distant forests ignore the plants of "
                     + session.context.decorationAccess().registryOrThrow(net.minecraft.core.registries.Registries.PLACED_FEATURE)

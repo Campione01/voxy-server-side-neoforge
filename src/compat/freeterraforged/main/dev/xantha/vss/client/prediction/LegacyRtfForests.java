@@ -196,6 +196,7 @@ final class LegacyRtfForests implements PredictionOwnForests {
     }
 
     static RuntimeException failed(String what, Throwable failure) {
+        PredictionWorkDeferred.rethrowSignal(failure);
         if (failure instanceof RuntimeException unchecked) return unchecked;
         if (failure instanceof Error error) throw error;
         return new IllegalStateException("ReTerraForged's " + what + " failed", failure);

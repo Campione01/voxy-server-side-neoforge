@@ -51,6 +51,7 @@ final class PredictionStagedColumns {
         } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | CancellationException stop) {
             throw stop;
         } catch (RuntimeException | LinkageError incompatible) {
+            PredictionWorkDeferred.rethrowSignal(incompatible);
             // No optional rule or mapping failure may change the completed chunk.
             errors.increment();
             disabled = true;

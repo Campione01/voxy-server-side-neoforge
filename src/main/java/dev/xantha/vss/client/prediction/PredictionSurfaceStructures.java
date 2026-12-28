@@ -173,6 +173,7 @@ final class PredictionSurfaceStructures {
             } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | java.util.concurrent.CancellationException deferred) {
                 throw deferred;
             } catch (RuntimeException failure) {
+                PredictionWorkDeferred.rethrowSignal(failure);
                 recordFailure(start.getStructure(), "placeInChunk", failure);
             } finally {
                 level.endFeature(success);
@@ -223,6 +224,7 @@ final class PredictionSurfaceStructures {
                 } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | java.util.concurrent.CancellationException deferred) {
                     throw deferred;
                 } catch (RuntimeException failure) {
+                    PredictionWorkDeferred.rethrowSignal(failure);
                     // Missing templates cannot produce half a village; abandon this start.
                     recordFailure(entry.structure().value(), "generateStart", failure);
                     result = StructureStart.INVALID_START;

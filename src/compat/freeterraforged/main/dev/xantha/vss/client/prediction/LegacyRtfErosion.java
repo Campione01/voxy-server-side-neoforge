@@ -175,6 +175,7 @@ final class LegacyRtfErosion {
         } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | CancellationException waiting) {
             throw waiting;
         } catch (RuntimeException | LinkageError failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
             // Losing the erosion must not cost the chunk its surface.
             failed = true;
             VSSLogger.warn("Predicted slopes keep their soil: ReTerraForged's erosion failed in chunk " + pos, failure);

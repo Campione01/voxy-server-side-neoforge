@@ -69,11 +69,13 @@ final class PredictionBiomeCache {
             Object managed = LegacyRtfClimate.managed(climate);
             return managed == null ? source.getNoiseBiome(x, y, z, climate) : LegacyRtfClimate.biome(managed, x, y, z, source);
         }
-        catch (PredictionWorkDeferred | java.util.concurrent.CancellationException deferred) { throw deferred; }
-        catch (RuntimeException failure) { throw new LookupFailure(x, y, z, failure); }
+        catch (Exception failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
+            throw new LookupFailure(x, y, z, failure);
+        }
     }
     static final class LookupFailure extends IllegalStateException {
-        LookupFailure(int x, int y, int z, RuntimeException cause) {
+        LookupFailure(int x, int y, int z, Throwable cause) {
             super("Prediction biome lookup failed at quart " + x + "," + y + "," + z, cause);
         }
     }

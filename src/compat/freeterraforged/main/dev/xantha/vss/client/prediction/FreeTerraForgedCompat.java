@@ -76,6 +76,10 @@ final class FreeTerraForgedCompat {
         Boolean previous = context.get();
         context.set(overworld);
         try { return action.get(); }
+        catch (java.util.concurrent.CompletionException failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
+            throw failure;
+        }
         finally {
             if (previous == null) context.remove();
             else context.set(previous);

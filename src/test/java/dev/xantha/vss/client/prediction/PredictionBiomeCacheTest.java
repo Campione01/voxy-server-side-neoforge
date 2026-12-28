@@ -2,6 +2,7 @@ package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import java.util.concurrent.*;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeSource;
@@ -101,6 +102,40 @@ class PredictionBiomeCacheTest {
         assertSame(biome, cache.get(-7, 20, 31));
         assertSame(biome, cache.get(-7, 20, 31));
         verify(source, times(2)).getNoiseBiome(-7, 20, 31, climate);
+    }
+
+    @Test void sharedBankGridKeepsTheProducersSignalAndReportsRealFailures() throws Exception {
+        var source = mock(BiomeSource.class);
+        var climate = mock(Climate.Sampler.class);
+        var cache = new PredictionBiomeCache(source, climate);
+        var grid = new CompletableFuture<Holder<Biome>>();
+        var producer = new CountDownLatch(1);
+        var reader = new CountDownLatch(1);
+        var wait = mock(PredictionInputWait.class);
+        var deferred = PredictionWorkDeferred.awaiting(730_000_000L, wait);
+        var cancelled = new CancellationException();
+        var fault = new CompletionException(new IllegalStateException("bank grid"));
+        when(source.getNoiseBiome(1, 2, 3, climate)).thenAnswer(call -> {
+            producer.countDown();
+            assertTrue(reader.await(5, TimeUnit.SECONDS));
+            grid.completeExceptionally(deferred);
+            throw deferred;
+        }).thenAnswer(call -> {
+            reader.countDown();
+            return grid.join();
+        }).thenThrow(new CompletionException(new ExecutionException(cancelled))).thenThrow(fault);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> assertThrows(PredictionWorkDeferred.class, () -> cache.get(1, 2, 3)));
+            assertTrue(producer.await(5, TimeUnit.SECONDS));
+            var second = pool.submit(() -> assertThrows(PredictionWorkDeferred.class, () -> cache.get(1, 2, 3)));
+            assertSame(deferred, first.get(5, TimeUnit.SECONDS));
+            var delivered = second.get(5, TimeUnit.SECONDS);
+            assertSame(deferred, delivered);
+            assertSame(wait, delivered.wait);
+            assertEquals(730_000_000L, delivered.retryNanos);
+        }
+        assertSame(cancelled, assertThrows(CancellationException.class, () -> cache.get(1, 2, 3)));
+        assertSame(fault, assertThrows(PredictionBiomeCache.LookupFailure.class, () -> cache.get(1, 2, 3)).getCause());
     }
 
     @Test void cancellationAndDeferredResourcesKeepTheirControlFlow() {

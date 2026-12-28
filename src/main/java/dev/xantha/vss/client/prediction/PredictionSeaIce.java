@@ -198,6 +198,7 @@ final class PredictionSeaIce {
         } catch (CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure passed) {
             throw passed;
         } catch (RuntimeException | LinkageError failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
             VSSLogger.warn("VSS leaves distant water open where " + name(context, feature) + " would ice it, because its placement fails", failure);
             return Optional.empty();
         }

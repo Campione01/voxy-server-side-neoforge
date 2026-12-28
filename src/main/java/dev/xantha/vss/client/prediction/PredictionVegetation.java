@@ -513,6 +513,7 @@ final class PredictionVegetation {
             } catch (PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | java.util.concurrent.CancellationException cancelled) {
                 throw cancelled;
             } catch (RuntimeException failure) {
+                PredictionWorkDeferred.rethrowSignal(failure);
                 if (VSSClientConfig.CONFIG.debugLogging) VSSLogger.debug("VSS cached snow upgrade skipped: " + failure);
             } finally { level.endFeature(success); }
         }
@@ -608,6 +609,7 @@ final class PredictionVegetation {
                         if (trace != null) trace.failure = cancelled;
                         throw cancelled;
                     } catch (RuntimeException failure) {
+                        PredictionWorkDeferred.rethrowSignal(failure);
                         if (trace != null) trace.failure = failure;
                         if (failure instanceof PredictionDecorationLevel.LocalPlacementFailure) localFailures.increment();
                         else if (PredictionMissingRegistry.permanent(failure, access)) missingRegistryFailures.add(feature);

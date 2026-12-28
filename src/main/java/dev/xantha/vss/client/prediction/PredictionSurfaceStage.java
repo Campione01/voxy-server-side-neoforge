@@ -187,6 +187,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new CancellationException("Surface wait interrupted");
         } catch (ExecutionException failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
             if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
             if (failure.getCause() instanceof Error error) throw error;
             throw new IllegalStateException(failure.getCause());
@@ -375,6 +376,7 @@ final class PredictionSurfaceStage implements AutoCloseable {
         try { applyTimed(chunk); }
         catch(PredictionWorkDeferred | PredictionBiomeCache.LookupFailure | CancellationException cancelled){throw cancelled;}
         catch(RuntimeException failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
             failures.increment();
             if(warned.compareAndSet(false,true))dev.xantha.vss.common.VSSLogger.warn(
                     "VSS isolated surface hook requires additional world state; retaining native terrain and Java rules for affected chunks",failure);

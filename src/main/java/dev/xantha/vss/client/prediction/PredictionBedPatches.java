@@ -90,7 +90,10 @@ final class PredictionBedPatches {
                     if (patch != null) patches.add(patch);
                 } catch (CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure passed) {
                     throw passed;
-                } catch (RuntimeException | LinkageError failure) { warn(placed, failure); }
+                } catch (RuntimeException | LinkageError failure) {
+                    PredictionWorkDeferred.rethrowSignal(failure);
+                    warn(placed, failure);
+                }
             }
         }
     }
@@ -317,7 +320,10 @@ final class PredictionBedPatches {
                             Optional.of(patch.feature)), random, origin, pos -> lay(patch, pos));
                 } catch (CancellationException | PredictionWorkDeferred | PredictionBiomeCache.LookupFailure passed) {
                     throw passed;
-                } catch (RuntimeException | LinkageError failure) { if (failed.add(patch)) warn(patch.feature, failure); }
+                } catch (RuntimeException | LinkageError failure) {
+                    PredictionWorkDeferred.rethrowSignal(failure);
+                    if (failed.add(patch)) warn(patch.feature, failure);
+                }
             }
         }
 

@@ -27,6 +27,14 @@ final class FreeTerraForgedCells implements AutoCloseable {
     }
 
     private Object readStorage(int x, int z) throws Throwable {
+        try { return provideStorage(x, z); }
+        catch (Throwable failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
+            throw failure;
+        }
+    }
+
+    private Object provideStorage(int x, int z) throws Throwable {
         boolean timed = PredictionPerformanceMonitor.active();
         long started = timed ? System.nanoTime() : 0L;
         // At this point the filtered read is mandatory. A handoff exits before

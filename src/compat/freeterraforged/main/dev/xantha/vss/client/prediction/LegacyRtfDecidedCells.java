@@ -64,8 +64,7 @@ final class LegacyRtfDecidedCells {
     boolean decided(int minX, int minZ, int maxX, int maxZ) {
         try (var lease = (AutoCloseable) retain.invokeExact(minX, minZ, maxX, maxZ)) {
             return (boolean) ready.invokeExact(minX, minZ, maxX, maxZ);
-        } catch (RuntimeException | Error failure) { throw failure; }
-        catch (Throwable failure) { throw new IllegalStateException("RTF hydrology query failed", failure); }
+        } catch (Throwable failure) { throw hydrologyFailure("RTF hydrology query failed", failure); }
     }
 
     /**
@@ -80,7 +79,13 @@ final class LegacyRtfDecidedCells {
             Object column = (Object) cell.invokeExact();
             read.invokeExact(column, x, z);
             return column;
-        } catch (RuntimeException | Error failure) { throw failure; }
-        catch (Throwable failure) { throw new IllegalStateException("RTF hydrology cell query failed", failure); }
+        } catch (Throwable failure) { throw hydrologyFailure("RTF hydrology cell query failed", failure); }
+    }
+
+    private static RuntimeException hydrologyFailure(String message, Throwable failure) {
+        PredictionWorkDeferred.rethrowSignal(failure);
+        if (failure instanceof RuntimeException runtime) return runtime;
+        if (failure instanceof Error error) throw error;
+        return new IllegalStateException(message, failure);
     }
 }

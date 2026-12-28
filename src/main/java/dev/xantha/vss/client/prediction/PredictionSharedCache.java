@@ -51,6 +51,7 @@ final class PredictionSharedCache<K,V> {
                 } catch (RuntimeException | Error failure) {
                     synchronized (this) { pending.remove(key, flight); }
                     flight.completeExceptionally(failure);
+                    PredictionWorkDeferred.rethrowSignal(failure);
                     throw failure;
                 }
             }
@@ -65,8 +66,7 @@ final class PredictionSharedCache<K,V> {
                     // A cancelled producer belongs to another tile/view. Retry this key
                     // under our own cancellation scope; never cache a failed result.
                     Throwable cause = failed.getCause();
-                    if (cause instanceof java.util.concurrent.CancellationException || cause instanceof PredictionWorkDeferred)
-                        continue retry;
+                    if (PredictionWorkDeferred.signal(cause) != null) continue retry;
                     if (cause instanceof RuntimeException failure) throw failure;
                     if (cause instanceof Error failure) throw failure;
                     throw new IllegalStateException(cause);

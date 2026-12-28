@@ -93,17 +93,13 @@ final class PredictionOriginalStages extends ClientTerrainSampler {
                 }
             } else {
                 Object result = invoke(noise, terrain);
-                Object generated;
-                try { generated = ((CompletableFuture<?>) result).join(); }
-                catch (java.util.concurrent.CompletionException failure) {
-                    if (failure.getCause() instanceof CancellationException cancelled) throw cancelled;
-                    throw failure;
-                }
+                Object generated = ((CompletableFuture<?>) result).join();
                 if (generated != terrain) throw new IllegalStateException("Generator returned a different chunk context");
             }
             active();
         } catch (CancellationException cancelled) { throw cancelled; }
         catch (RuntimeException failure) {
+            PredictionWorkDeferred.rethrowSignal(failure);
             terrainFailure = failure;
             VSSLogger.warn("VSS original terrain stage unavailable for " + profile().dimension()
                     + "; requires additional initialization/world state", failure);
@@ -126,6 +122,7 @@ final class PredictionOriginalStages extends ClientTerrainSampler {
             try { invoke(surface, candidate); active(); completed = candidate; }
             catch (CancellationException cancelled) { throw cancelled; }
             catch (RuntimeException failure) {
+                PredictionWorkDeferred.rethrowSignal(failure);
                 surfaceFailed = true;
                 VSSLogger.warn("VSS original surface stage unavailable for " + profile().dimension()
                         + "; keeping completed terrain until authoritative LOD arrives", failure);
