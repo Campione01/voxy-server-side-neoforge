@@ -15,6 +15,19 @@ class PredictionBackendSelectionTest {
         return ClientTerrainSampler.custom(42, new DimensionProfile(ResourceLocation.withDefaultNamespace("overworld"),
                 42, -64, 384, "noise", "minecraft:overworld", 0), (x, z) -> 64);
     }
+    @Test void onlyManagedClimateChangesTheNamespace() {
+        var generator = new JsonObject();
+        generator.addProperty("vss_freeterraforged", true);
+        var current = sampler();
+        PredictionBackendSelection.bind(current, generator, new JsonObject());
+        String original = "aquifer-material-r1:density-preview-height-r1:terrain-surface-context-r2:legacy";
+        assertEquals("session-block-mappings-r1:" + original, current.predictionCacheNamespace());
+        generator.addProperty("vss_rtf_managed_climate", "caves");
+        var managed = sampler();
+        PredictionBackendSelection.bind(managed, generator, new JsonObject());
+        assertEquals("session-block-mappings-r1:rtf-climate-r1:" + original, managed.predictionCacheNamespace());
+    }
+
     @Test void correctedTerrainSurfaceRejectsOldRecordsAndEarlyDisplaySharesItsIdentity() {
         var generator = new JsonObject();
         var old = sampler(); PredictionBackendSelection.bind(old, generator, new JsonObject());

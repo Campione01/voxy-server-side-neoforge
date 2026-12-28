@@ -11,6 +11,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.function.IntSupplier;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.RegistryAccess;
@@ -18,6 +19,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.RandomState;
 
 /** RTF chooses land on the server from the placements of all mods. Its own snapshot preserves that choice for prediction. */
@@ -41,7 +43,8 @@ public final class LegacyRtfClimate {
     /** After the prediction state has its own cells, random factory and TerraBlender uniqueness, before its sampler is copied. */
     public static void restore(JsonObject root, RandomState state, RegistryAccess registries) throws ReflectiveOperationException {
         JsonElement data = root.get(FIELD);
-        if (data == null || API == null) return;
+        if (data == null) return;
+        if (API == null) throw new IllegalStateException("The server uses RTF managed biomes but the client lacks their API");
         if (data.isJsonPrimitive() && CAVES.equals(data.getAsString())) {
             API.bindCaves.invoke(null, state);
         } else {
@@ -87,7 +90,25 @@ public final class LegacyRtfClimate {
         }
     }
 
-    private record Api(MethodHandle of, MethodHandle biome, Method surfaceOf, Method snapshot, Method fromSnapshot,
+    /** Resolve the same cell sampler that ManagedClimate uses, once per cache. */
+    public static IntSupplier tileChanges(Climate.Sampler sampler) {
+        Object climate = managed(sampler);
+        if (climate == null) return null;
+        try {
+            Object cells = API.cells.invoke(climate);
+            if (cells == null) return null;
+            MethodHandle changes = API.changes.bindTo(cells);
+            return () -> {
+                try { return (int) changes.invokeExact(); }
+                catch (RuntimeException | Error failure) { throw failure; }
+                catch (Throwable failure) { throw new IllegalStateException("Cannot read RTF tile changes", failure); }
+            };
+        } catch (RuntimeException | Error failure) { throw failure; }
+        catch (Throwable failure) { throw new IllegalStateException("Cannot find RTF climate cells", failure); }
+    }
+
+    private record Api(MethodHandle of, MethodHandle biome, MethodHandle cells, MethodHandle changes,
+                       Method surfaceOf, Method snapshot, Method fromSnapshot,
                        Method bindCaves, Method bind, Method carry, Codec<Object> codec) {
         private static Method method(Class<?> owner, String name, boolean isStatic, Class<?> result, Class<?>... args)
                 throws ReflectiveOperationException {
@@ -132,10 +153,20 @@ public final class LegacyRtfClimate {
                 Method carry = method(surface, "carry", true, void.class, Climate.Sampler.class, Climate.Sampler.class);
                 target = climate.getName();
                 Method bindCaves = method(climate, "bindCaves", true, void.class, RandomState.class);
+                target = climate.getName() + "$Place";
+                Class<?> place = Class.forName(target, false, loader);
+                target = "raccoonman.reterraforged.world.worldgen.densityfunction.CellSampler";
+                Class<?> cell = Class.forName(target, false, loader);
+                var changes = lookup.findVirtual(cell, "tileChanges", MethodType.methodType(int.class));
+                var cells = lookup.findStatic(cell, "of", MethodType.methodType(cell, DensityFunction.class));
+                target = climate.getName() + "#place";
+                var territory = MethodHandles.filterReturnValue(lookup.findVirtual(climate, "place", MethodType.methodType(place)),
+                        lookup.findVirtual(place, "territory", MethodType.methodType(DensityFunction.class)));
                 target = snapshot.getName() + "#CODEC";
                 var codec = (Codec<Object>) field.get(null);
                 if (codec == null) throw new NoSuchFieldException(target);
-                return new Api(owner, resolve, surfaceOf, save, restore, bindCaves, bind, carry, codec);
+                return new Api(owner, resolve, MethodHandles.filterReturnValue(territory, cells), changes,
+                        surfaceOf, save, restore, bindCaves, bind, carry, codec);
             } catch (ReflectiveOperationException | LinkageError | SecurityException failure) {
                 VSSLogger.warnOnce("[vss] hook unavailable: rtf-managed-climate -> " + target.replace('.', '/')
                         + " (" + failure + ")");

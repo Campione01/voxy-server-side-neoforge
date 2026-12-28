@@ -229,15 +229,20 @@ final class FreeTerraForgedTerrainSampler extends ClientTerrainSampler implement
     @Override int previewSurfaceY(int x, int z) {
         // Normal previews retain filtered geometry. Only the gated sparse grid bypasses this method.
         return FreeTerraForgedDensity.coarse(false, () -> {
-            Object cell = prepare(x, z);
-            if (cell != null) try {
-                int bed = water.rillGroundY(cell);
-                if (bed > seaLevel() && water.surfaceY(cell) == Integer.MIN_VALUE) return bed;
-            } catch (ReflectiveOperationException failure) {
-                throw new IllegalStateException("FreeTerraForged preview gully sampling failed", failure);
-            }
-            return super.previewSurfaceY(x, z);
+            int bed = previewGullyY(prepare(x, z));
+            return bed == Integer.MIN_VALUE ? super.previewSurfaceY(x, z) : bed;
         });
+    }
+
+    /** The dry cut in a cell already read for this column, or no override for the density height. */
+    int previewGullyY(Object cell) {
+        if (cell == null) return Integer.MIN_VALUE;
+        try {
+            int bed = water.rillGroundY(cell);
+            return bed > seaLevel() && water.surfaceY(cell) == Integer.MIN_VALUE ? bed : Integer.MIN_VALUE;
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("FreeTerraForged preview gully sampling failed", failure);
+        }
     }
 
     @Override public ClientColumnSample samplePreview(int x, int z) {

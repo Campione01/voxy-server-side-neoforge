@@ -1,6 +1,8 @@
 package dev.xantha.vss.client.prediction;
 
 import dev.xantha.vss.common.worldgen.LegacyRtfClimate;
+import java.util.Arrays;
+import java.util.function.IntSupplier;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeSource;
@@ -10,6 +12,7 @@ import net.minecraft.world.level.biome.Climate;
 final class PredictionBiomeCache {
     private final BiomeSource source;
     private final Climate.Sampler climate;
+    private final IntSupplier tileChanges;
     // Store answers, not mostly empty spatial pages. Dispersed surface queries
     // and dense cave neighborhoods share the same bounded 65536-answer budget.
     private static final int STRIPES = 16, BUCKETS = 256, WAYS = 16;
@@ -24,17 +27,21 @@ final class PredictionBiomeCache {
 
     PredictionBiomeCache(BiomeSource source, Climate.Sampler climate) {
         this.source = source; this.climate = climate;
-        java.util.Arrays.setAll(stripes, i -> new Stripe());
+        tileChanges = LegacyRtfClimate.tileChanges(climate);
+        Arrays.setAll(stripes, i -> new Stripe());
     }
     Holder<Biome> get(int x, int y, int z) {
         int hash = hash(x, y, z);
         Local local = workers.get(); int slot = hash & (Local.SETS - 1);
+        int changes = tileChanges == null ? 0 : tileChanges.getAsInt();
+        if (tileChanges != null) local.refresh(changes);
         Holder<Biome> answer = local.get(slot, x, y, z);
         if (answer != null) { localHits.increment(); return answer; }
         Stripe stripe = stripes[hash & (STRIPES - 1)];
         int bucket = (hash >>> 4 & (BUCKETS - 1)) * WAYS;
         long clock;
         synchronized (stripe) {
+            if (tileChanges != null) stripe.refresh(changes);
             answer = stripe.get(bucket, x, y, z);
             clock = stripe.clock[bucket / WAYS];
         }
@@ -44,10 +51,10 @@ final class PredictionBiomeCache {
             // Concurrent misses may duplicate evaluation; failures are not cached.
             loads.increment(); answer = sample(source, climate, x, y, z);
             if (answer != null) synchronized (stripe) {
-                if (stripe.put(bucket, clock, x, y, z, answer)) evictions.increment();
+                if (stripe.changes == changes && stripe.put(bucket, clock, x, y, z, answer)) evictions.increment();
             }
         }
-        if (answer != null) local.put(slot, x, y, z, answer);
+        if (answer != null && local.changes == changes) local.put(slot, x, y, z, answer);
         return answer;
     }
     private static int hash(int x, int y, int z) {
@@ -75,11 +82,18 @@ final class PredictionBiomeCache {
                 + ",pageEvictions=0,answerCapacity=" + STRIPES * BUCKETS * WAYS + "," + crowns.diagnostics();
     }
     private static class Points {
+        int changes;
         final int[] xs, ys, zs;
         final Holder<Biome>[] values;
         @SuppressWarnings("unchecked") Points(int size) {
             xs = new int[size]; ys = new int[size]; zs = new int[size];
             values = (Holder<Biome>[]) new Holder<?>[size];
+        }
+        // Each worker and shared stripe discards old answers on its first access after a tile change.
+        void refresh(int current) {
+            if (changes == current) return;
+            changes = current;
+            Arrays.fill(values, null);
         }
         Holder<Biome> get(int at, int x, int y, int z) {
             return values[at] != null && xs[at] == x && ys[at] == y && zs[at] == z ? values[at] : null;
@@ -110,6 +124,12 @@ final class PredictionBiomeCache {
         final boolean[] referenced = new boolean[BUCKETS * WAYS];
         final long[] clock = new long[BUCKETS];
         Stripe() { super(BUCKETS * WAYS); }
+        @Override void refresh(int current) {
+            if (changes == current) return;
+            super.refresh(current);
+            Arrays.fill(clock, 0L);
+            Arrays.fill(referenced, false);
+        }
         @Override Holder<Biome> get(int bucket, int x, int y, int z) {
             for (int at = bucket; at < bucket + WAYS; at++) {
                 // Clock insertion fills a contiguous prefix and never removes entries.

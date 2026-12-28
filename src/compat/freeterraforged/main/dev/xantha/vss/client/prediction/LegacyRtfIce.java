@@ -75,7 +75,9 @@ final class LegacyRtfIce {
             if (surface == Integer.MIN_VALUE || surface != top.getY() + 1) return false;
             if (kind == rillLandform || rivers != null && kind == rivers.steppedCreek) {
                 Object column = rill.get(cell);
-                return column == null || role.invoke(column) == creek;
+                if (column == null) return true;
+                Object flow = role.invoke(column);
+                return flow == creek || rivers != null && rivers.flowingRill(flow, top.getX(), top.getZ(), surface);
             }
             if (rivers != null && (boolean) rivers.mouth.invoke(cell)) return true;
             if (!(boolean) canFreeze.invoke(null, kind, exposed, lakeLand.get(cell), top)) return true;
@@ -91,7 +93,8 @@ final class LegacyRtfIce {
         private final LegacyRtfDecidedCells cells;
         private final Method mouth, surface, place;
         private final Field columnClass, reach;
-        private final byte channel, sea, steppedCreek;
+        private final byte channel, sea, steppedCreek, lake;
+        private final Object tarnCreek, spring;
         private final int seaTop, pool, broad;
 
         Rivers(Object context, Class<?> cell, Class<?> forms, Method mouth, LegacyRtfDecidedCells cells)
@@ -104,6 +107,9 @@ final class LegacyRtfIce {
             channel = forms.getField("CHANNEL").getByte(null);
             sea = forms.getField("SEA").getByte(null);
             steppedCreek = forms.getField("CREEK").getByte(null);
+            lake = forms.getField("LAKE").getByte(null);
+            tarnCreek = role.getReturnType().getField("TARN_CREEK").get(null);
+            spring = role.getReturnType().getField("SPRING").get(null);
             Object levels = context.getClass().getField("levels").get(context);
             seaTop = levels.getClass().getField("waterY").getInt(levels);
             ClassLoader loader = cell.getClassLoader();
@@ -131,6 +137,21 @@ final class LegacyRtfIce {
 
         private boolean step(int neighbour, int top) {
             return neighbour != Integer.MIN_VALUE && neighbour != top;
+        }
+
+        // The settler seeds a source unless there is a drop. A level lake still feeds the lip of a drop.
+        boolean flowingRill(Object flow, int x, int z, int top) throws ReflectiveOperationException {
+            if (cells == null || flow != tarnCreek && flow != spring) return false;
+            boolean drop = false;
+            for (int side = 0; side < 4; side++) {
+                Object neighbour = cells.cellAt(x + (side == 0 ? -1 : side == 1 ? 1 : 0),
+                        z + (side == 2 ? -1 : side == 3 ? 1 : 0));
+                if (neighbour == null) continue;
+                int height = water.surfaceY(neighbour);
+                if (height == top && landform.getByte(neighbour) == lake) return false;
+                if (height != Integer.MIN_VALUE && height < top) drop = true;
+            }
+            return drop;
         }
 
         // The centre cell can be recycled on the next lookup. Read all of its marks before asking for neighbours.

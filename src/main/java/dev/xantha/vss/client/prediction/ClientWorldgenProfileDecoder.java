@@ -406,8 +406,9 @@ final class ClientWorldgenProfileDecoder {
             throw new IllegalStateException("FreeTerraForged runtime generator unavailable", failure);
         }
         AutoCloseable owner = (Object) generator instanceof AutoCloseable closeable ? closeable : null;
+        RandomState randomState = null;
         try {
-            RandomState randomState = FreeTerraForgedCompat.create(freeTerraForged && !epochBased,
+            randomState = FreeTerraForgedCompat.create(freeTerraForged && !epochBased,
                     profile.levelKey().equals(Level.OVERWORLD),
                     LegacyRtfRuntime.registries(generatorRoot, registries.access(), profile.dimension()),
                     generatorRoot.has("vss_freeterraforged_variant")
@@ -442,6 +443,7 @@ final class ClientWorldgenProfileDecoder {
                     profile, generator, randomState, heights, registries, clientRegistries, owner) : new ClientTerrainSampler(
                     profile.seed(), profile, generator, randomState, heights, settings.seaLevel(),
                     registries, clientRegistries);
+            randomState = null; // The sampler now owns the context.
             sampler.bindFeatureNumbering(featureNumbering);
             sampler.bindDimensionType(generatorRoot);
             // Epic Terrain uses height-dependent cache_2d nodes. Its surface needs
@@ -455,6 +457,9 @@ final class ClientWorldgenProfileDecoder {
                         decodeJavaSampler(profile, generatorRoot, registries, clientRegistries, unbound)));
             return result;
         } catch (ReflectiveOperationException | RuntimeException | Error failure) {
+            if (randomState != null && freeTerraForged && !epochBased) try {
+                randomState.getClass().getMethod("closeGeneratorContext").invoke(randomState);
+            } catch (ReflectiveOperationException cleanup) { failure.addSuppressed(cleanup); }
             if (owner != null) try { owner.close(); }
             catch (Exception cleanup) { failure.addSuppressed(cleanup); }
             if (failure instanceof RuntimeException runtime) throw runtime;

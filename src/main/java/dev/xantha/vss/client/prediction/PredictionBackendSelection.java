@@ -13,7 +13,7 @@ final class PredictionBackendSelection {
     private PredictionBackendSelection() { }
     static void bind(ClientTerrainSampler sampler, JsonObject generator, JsonObject registries) {
         if (sampler instanceof PredictionLodSampler) {
-            sampler.bindPredictionBackend(sampler.predictionBackendDiagnostics(), cacheIdentity(sampler.predictionCacheNamespace()));
+            sampler.bindPredictionBackend(sampler.predictionBackendDiagnostics(), cacheIdentity(climate(generator, sampler.predictionCacheNamespace())));
             return;
         }
         // The generator and registries take 100 to 700 ms per digest, and an adapter that hooks the
@@ -73,8 +73,13 @@ final class PredictionBackendSelection {
                     + ",revision=" + plan.revision() + ",executor=" + executor
                     + (cellTerrain ? ",terrain=rust-cell,surface=original-java,decoration=per-feature"
                             : execution == null ? "" : "," + execution.diagnostics())
-                    + (plan.reason().isEmpty() ? "" : ",reason=" + plan.reason()), cacheIdentity(identity));
+                    + (plan.reason().isEmpty() ? "" : ",reason=" + plan.reason()), cacheIdentity(climate(generator, identity)));
         }
+    }
+
+    private static String climate(JsonObject generator, String identity) {
+        return generator != null && generator.has(dev.xantha.vss.common.worldgen.LegacyRtfClimate.FIELD)
+                ? "rtf-climate-r1:" + (identity == null ? "legacy" : identity) : identity;
     }
 
     private static String cacheIdentity(String backend) {
