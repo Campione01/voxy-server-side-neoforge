@@ -19,7 +19,7 @@ final class PredictionBiomeCache {
     private final Stripe[] stripes = new Stripe[STRIPES];
     private final ThreadLocal<Local> workers = ThreadLocal.withInitial(Local::new);
     /** Answers for crown snow, which repeats more of them than fit here. Both follow this source. */
-    final PredictionCrownBiomes crowns = new PredictionCrownBiomes();
+    final PredictionCrownBiomes crowns;
     private final java.util.concurrent.atomic.LongAdder localHits = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder sharedHits = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder loads = new java.util.concurrent.atomic.LongAdder();
@@ -28,6 +28,7 @@ final class PredictionBiomeCache {
     PredictionBiomeCache(BiomeSource source, Climate.Sampler climate) {
         this.source = source; this.climate = climate;
         tileChanges = LegacyRtfClimate.tileChanges(climate);
+        crowns = new PredictionCrownBiomes(tileChanges);
         Arrays.setAll(stripes, i -> new Stripe());
     }
     Holder<Biome> get(int x, int y, int z) {

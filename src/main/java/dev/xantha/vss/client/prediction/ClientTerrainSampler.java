@@ -861,11 +861,14 @@ public class ClientTerrainSampler implements AutoCloseable {
         if (cached != Integer.MIN_VALUE) return cached;
         // Sparse vertical probes can skip an upper terrain layer and keep a cave floor.
         // Reuse the initial-density guided solver; preview still skips full surface/decoration work.
-        int floor = densitySurfaceY(x, z);
+        int floor = previewFloorY(x, z, densitySurfaceY(x, z));
         cache.putAndMoveToLast(key, floor);
         if (cache.size() > 4096) cache.removeFirstInt();
         return floor;
     }
+
+    /** Resolve the preview floor while the cell used by the density march is still available. */
+    int previewFloorY(int x, int z, int densityY) { return densityY; }
 
     /** The biome a preview column reads at a block, from cells that need not belong to a filtered tile. */
     Holder<Biome> previewBiome(int x,int y,int z) {

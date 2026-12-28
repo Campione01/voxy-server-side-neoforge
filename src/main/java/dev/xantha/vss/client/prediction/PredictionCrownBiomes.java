@@ -5,6 +5,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.IntSupplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
@@ -25,6 +26,9 @@ final class PredictionCrownBiomes {
     @SuppressWarnings("unchecked") private volatile Holder<Biome>[] biomes = (Holder<Biome>[]) new Holder<?>[0];
     private long bytes;
     private final LongAdder hits = new LongAdder(), loads = new LongAdder();
+    private final IntSupplier tileChanges;
+
+    PredictionCrownBiomes(IntSupplier tileChanges) { this.tileChanges = tileChanges; }
 
     /** One tile's lookups on one thread. Closing it keeps the new answers, also when the tile expired half way. */
     static Pass open(ClientTerrainSampler sampler) {
@@ -36,7 +40,10 @@ final class PredictionCrownBiomes {
     /** Lookups that never ask the source: every crown has the biome of the ground column it stands over. */
     static Pass ofColumns() { return new Pass(null, null); }
 
-    private synchronized Answers region(long key) { return regions.get(key); }
+    private synchronized Answers region(long key, int changes) {
+        var answers = regions.get(key);
+        return answers != null && answers.changes == changes ? answers : null;
+    }
 
     /** Number of a biome in this store, or -1 when there is no room for another one. */
     private synchronized int number(Holder<Biome> biome) {
@@ -52,9 +59,10 @@ final class PredictionCrownBiomes {
     }
 
     private synchronized void keep(long key, Answers origin, Answers answers) {
+        if (tileChanges != null && answers.changes != tileChanges.getAsInt()) return;
         var now = regions.get(key);
         // Another worker published this ground meanwhile. Both asked the same source.
-        if (now != null && now != origin) answers.addAll(now);
+        if (now != null && now != origin && now.changes == answers.changes) answers.addAll(now);
         regions.put(key, answers);
         bytes += answers.bytes() - (now == null ? 0 : now.bytes());
         for (var oldest = regions.entrySet().iterator(); bytes > CAPACITY_BYTES && oldest.hasNext();) {
@@ -76,6 +84,7 @@ final class PredictionCrownBiomes {
         private final Long2ObjectOpenHashMap<Region> touched = new Long2ObjectOpenHashMap<>();
         private final IdentityHashMap<Holder<Biome>, Integer> indices = new IdentityHashMap<>();
         private Region region;
+        private int changes;
         private Holder<Biome> last;
         private Integer lastIndex;
         private long hits, loads;
@@ -109,11 +118,19 @@ final class PredictionCrownBiomes {
         @Override public Holder<Biome> getNoiseBiome(int x, int y, int z) {
             int level = y - lowest;
             if (store == null || level < 0 || level >= 1 << LEVEL_BITS) return ask(x, y, z);
+            if (store.tileChanges != null) {
+                int current = store.tileChanges.getAsInt();
+                if (current != changes) {
+                    changes = current;
+                    touched.clear();
+                    region = null;
+                }
+            }
             long key = (long) (x >> REGION_BITS) << 32 | (z >> REGION_BITS) & 0xffffffffL;
             var here = region;
             if (here == null || here.key != key) {
                 here = touched.get(key);
-                if (here == null) touched.put(key, here = new Region(key, store.region(key)));
+                if (here == null) touched.put(key, here = new Region(key, store.region(key, changes)));
                 region = here;
             }
             int cell = (level << REGION_BITS | z & SIDE_MASK) << REGION_BITS | x & SIDE_MASK;
@@ -121,7 +138,7 @@ final class PredictionCrownBiomes {
             if (known >= 0) { hits++; return store.biomes[known]; }
             var biome = ask(x, y, z);
             int number = biome == null ? -1 : store.number(biome);
-            if (number >= 0) here.put(cell, number);
+            if (number >= 0) here.put(cell, number, changes);
             return biome;
         }
 
@@ -155,19 +172,20 @@ final class PredictionCrownBiomes {
             answers = origin;
         }
 
-        void put(int cell, int number) {
-            if (answers == origin) answers = origin == null ? new Answers() : new Answers(origin);
+        void put(int cell, int number, int changes) {
+            if (answers == origin) answers = origin == null ? new Answers(changes) : new Answers(origin);
             answers.put(cell, number);
         }
     }
 
     /** Open table of answers, never written once published. The sign bit marks a used slot. */
     private static final class Answers {
+        final int changes;
         private int[] slots;
         private int size;
 
-        Answers() { slots = new int[192]; }
-        Answers(Answers from) { slots = from.slots.clone(); size = from.size; }
+        Answers(int changes) { this.changes = changes; slots = new int[192]; }
+        Answers(Answers from) { changes = from.changes; slots = from.slots.clone(); size = from.size; }
 
         long bytes() { return 144L + 4L * slots.length; }
 

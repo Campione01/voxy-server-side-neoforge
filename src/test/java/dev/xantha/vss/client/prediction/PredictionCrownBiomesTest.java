@@ -94,6 +94,35 @@ class PredictionCrownBiomesTest {
         }
     }
 
+    @Test void aFinishedTileReplacesCrownAnswersAcrossAndWithinPasses() {
+        var changes = new AtomicInteger();
+        var store = new PredictionCrownBiomes(changes::get);
+        var cold = vanilla(Biomes.SNOWY_PLAINS);
+        var warm = vanilla(Biomes.PLAINS);
+        var profile = new DimensionProfile(Level.OVERWORLD.location(), 42, -64, 384, "noise", "minecraft:overworld", 1);
+        try (var sampler = new ClientTerrainSampler(42L, profile) {
+            @Override BiomeSource biomeSourceContext() { return new FixedBiomeSource(warm); }
+            @Override PredictionCrownBiomes crownBiomes() { return store; }
+            @Override Holder<Biome> noiseBiome(int x, int y, int z) {
+                asked.incrementAndGet();
+                return changes.get() == 0 ? warm : cold;
+            }
+        }) {
+            try (var first = PredictionCrownBiomes.open(sampler)) {
+                assertSame(warm, first.getNoiseBiome(4, 17, 6));
+            }
+            try (var active = PredictionCrownBiomes.open(sampler)) {
+                assertSame(warm, active.getNoiseBiome(4, 17, 6));
+                changes.incrementAndGet();
+                assertSame(cold, active.getNoiseBiome(4, 17, 6));
+            }
+            try (var next = PredictionCrownBiomes.open(sampler)) {
+                assertSame(cold, next.getNoiseBiome(4, 17, 6));
+            }
+            assertEquals(2, asked.get());
+        }
+    }
+
     @Test void anExpiredTileKeepsWhatItAlreadyAsked() {
         int whole;
         try (var sampler = sampler()) {
