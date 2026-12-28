@@ -5,9 +5,12 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.JsonOps;
+import dev.xantha.vss.common.VSSLogger;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.RegistryAccess;
@@ -29,24 +32,22 @@ public final class LegacyRtfClimate {
     /** Absent on older hosts and unmanaged dimensions. RTF also marks samplers where it controls only cave humidity. */
     public static JsonElement capture(RandomState state) throws ReflectiveOperationException {
         if (API == null || managed(state.sampler()) == null) return null;
-        Object surface = API.surface.getMethod("of", RandomState.class).invoke(null, state);
+        Object surface = API.surfaceOf.invoke(null, state);
         if (surface == null) return new JsonPrimitive(CAVES);
-        Object snapshot = API.surface.getMethod("snapshot").invoke(surface);
-        return API.codec().encodeStart(JsonOps.INSTANCE, snapshot).getOrThrow();
+        Object snapshot = API.snapshot.invoke(surface);
+        return API.codec.encodeStart(JsonOps.INSTANCE, snapshot).getOrThrow();
     }
 
     /** After the prediction state has its own cells, random factory and TerraBlender uniqueness, before its sampler is copied. */
     public static void restore(JsonObject root, RandomState state, RegistryAccess registries) throws ReflectiveOperationException {
         JsonElement data = root.get(FIELD);
-        if (data == null) return;
-        if (API == null) throw new IllegalStateException("The server uses RTF managed biomes but the client lacks their API");
+        if (data == null || API == null) return;
         if (data.isJsonPrimitive() && CAVES.equals(data.getAsString())) {
-            API.climate.getMethod("bindCaves", RandomState.class).invoke(null, state);
+            API.bindCaves.invoke(null, state);
         } else {
-            Object snapshot = API.codec().parse(JsonOps.INSTANCE, data).getOrThrow();
-            Object surface = API.surface.getMethod("of", API.snapshot, HolderGetter.class)
-                    .invoke(null, snapshot, registries.lookupOrThrow(Registries.BIOME));
-            API.surface.getMethod("bind", RandomState.class).invoke(surface, state);
+            Object snapshot = API.codec.parse(JsonOps.INSTANCE, data).getOrThrow();
+            Object surface = API.fromSnapshot.invoke(null, snapshot, registries.lookupOrThrow(Registries.BIOME));
+            API.bind.invoke(surface, state);
         }
         if (managed(state.sampler()) == null) throw new IllegalStateException("RTF did not bind the prediction climate");
     }
@@ -55,7 +56,7 @@ public final class LegacyRtfClimate {
     public static boolean carry(Climate.Sampler source, Climate.Sampler target) {
         if (managed(source) == null) return false;
         try {
-            API.surface.getMethod("carry", Climate.Sampler.class, Climate.Sampler.class).invoke(null, source, target);
+            API.carry.invoke(null, source, target);
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("Cannot carry the RTF climate to prediction", failure);
         }
@@ -86,31 +87,59 @@ public final class LegacyRtfClimate {
         }
     }
 
-    private record Api(Class<?> climate, Class<?> surface, Class<?> snapshot, MethodHandle of, MethodHandle biome) {
-        @SuppressWarnings("unchecked")
-        Codec<Object> codec() throws ReflectiveOperationException {
-            return (Codec<Object>) snapshot.getField("CODEC").get(null);
+    private record Api(MethodHandle of, MethodHandle biome, Method surfaceOf, Method snapshot, Method fromSnapshot,
+                       Method bindCaves, Method bind, Method carry, Codec<Object> codec) {
+        private static Method method(Class<?> owner, String name, boolean isStatic, Class<?> result, Class<?>... args)
+                throws ReflectiveOperationException {
+            Method method = owner.getMethod(name, args);
+            if (Modifier.isStatic(method.getModifiers()) != isStatic || method.getReturnType() != result)
+                throw new NoSuchMethodException(owner.getName() + "#" + name + MethodType.methodType(result, args).descriptorString());
+            MethodHandles.publicLookup().unreflect(method);
+            return method;
         }
 
+        @SuppressWarnings("unchecked")
         static Api find() {
             var loader = LegacyRtfClimate.class.getClassLoader();
-            Class<?> climate;
+            String target = PACKAGE + "ManagedClimate";
             try {
-                climate = Class.forName(PACKAGE + "ManagedClimate", false, loader);
-            } catch (ClassNotFoundException absent) {
-                return null;
-            }
-            try {
-                Class<?> surface = Class.forName(PACKAGE + "SurfaceBiomes", false, loader);
-                Class<?> snapshot = Class.forName(surface.getName() + "$Snapshot", false, loader);
+                Class<?> climate;
+                try {
+                    climate = Class.forName(target, false, loader);
+                } catch (ClassNotFoundException absent) {
+                    return null; // RTF absent or predating managed climate.
+                }
+                target = PACKAGE + "SurfaceBiomes";
+                Class<?> surface = Class.forName(target, false, loader);
+                target = surface.getName() + "$Snapshot";
+                Class<?> snapshot = Class.forName(target, false, loader);
                 var lookup = MethodHandles.publicLookup();
                 var of = MethodType.methodType(climate, Climate.Sampler.class);
                 var biome = MethodType.methodType(Holder.class, int.class, int.class, int.class, BiomeResolver.class);
-                return new Api(climate, surface, snapshot,
-                        lookup.findStatic(climate, "of", of).asType(of.changeReturnType(Object.class)),
-                        lookup.findVirtual(climate, "biome", biome).asType(biome.insertParameterTypes(0, Object.class)));
-            } catch (ReflectiveOperationException failure) {
-                throw new IllegalStateException("RTF managed climate API is incomplete", failure);
+                target = snapshot.getName() + "#CODEC";
+                var field = snapshot.getField("CODEC");
+                if (!Modifier.isStatic(field.getModifiers()) || field.getType() != Codec.class)
+                    throw new NoSuchFieldException(target);
+                target = climate.getName() + "#of" + of.descriptorString();
+                MethodHandle owner = lookup.findStatic(climate, "of", of).asType(of.changeReturnType(Object.class));
+                target = climate.getName() + "#biome" + biome.descriptorString();
+                MethodHandle resolve = lookup.findVirtual(climate, "biome", biome).asType(biome.insertParameterTypes(0, Object.class));
+                target = surface.getName();
+                Method surfaceOf = method(surface, "of", true, surface, RandomState.class);
+                Method save = method(surface, "snapshot", false, snapshot);
+                Method restore = method(surface, "of", true, surface, snapshot, HolderGetter.class);
+                Method bind = method(surface, "bind", false, void.class, RandomState.class);
+                Method carry = method(surface, "carry", true, void.class, Climate.Sampler.class, Climate.Sampler.class);
+                target = climate.getName();
+                Method bindCaves = method(climate, "bindCaves", true, void.class, RandomState.class);
+                target = snapshot.getName() + "#CODEC";
+                var codec = (Codec<Object>) field.get(null);
+                if (codec == null) throw new NoSuchFieldException(target);
+                return new Api(owner, resolve, surfaceOf, save, restore, bindCaves, bind, carry, codec);
+            } catch (ReflectiveOperationException | LinkageError | SecurityException failure) {
+                VSSLogger.warnOnce("[vss] hook unavailable: rtf-managed-climate -> " + target.replace('.', '/')
+                        + " (" + failure + ")");
+                return null;
             }
         }
     }
