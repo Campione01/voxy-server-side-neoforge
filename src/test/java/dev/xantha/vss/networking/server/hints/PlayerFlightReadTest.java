@@ -336,13 +336,34 @@ class PlayerFlightReadTest {
         assertEquals(1, waits);
     }
 
-    @Test void savedChestIsReadFromTheRealChunk() throws Exception {
+    private void blockEntityReads() throws ReflectiveOperationException {
         coldStorage();
-        persisted();
         var thread = Level.class.getDeclaredField("thread");
         thread.setAccessible(true);
         thread.set(level, Thread.currentThread());
         doCallRealMethod().when(level).getBlockEntity(pos);
+    }
+
+    @Test void immediateLookupLeavesTheSentinelEmptyAndRespectsPromotion() throws Exception {
+        blockEntityReads();
+        regions.prefetch(region, course);
+        assertNull(level.getBlockEntity(pos));
+        assertEquals(0, waits);
+        var air = regions.air(level);
+        assertNull(air.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE));
+        assertTrue(air.getBlockEntitiesPos().isEmpty());
+        verify(level, never()).addFreshBlockEntities(any());
+        regions.visit(new ChunkPos(pos).toLong());
+        var chest = mock(ChestBlockEntity.class);
+        when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
+        assertSame(chest, level.getBlockEntity(pos));
+        assertEquals(1, waits);
+        assertTrue(air.getBlockEntitiesPos().isEmpty());
+    }
+
+    @Test void savedChestIsReadFromTheRealChunk() throws Exception {
+        blockEntityReads();
+        persisted();
         var chest = mock(ChestBlockEntity.class);
         when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
         assertSame(chest, level.getBlockEntity(pos));

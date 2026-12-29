@@ -40,7 +40,8 @@ final class FlightReads {
     // These queries only project block or fluid values. Never unwrap a ray or a chunk accessor.
     private static boolean forwards(Class<?> type, String method) {
         if (type == BlockGetter.class)
-            return method.equals("getBlockStates") || method.startsWith("lambda$getBlockStates$");
+            return method.equals("getBlockStates") || method.startsWith("lambda$getBlockStates$")
+                    || method.equals("getBlockEntity");
         return type == LevelReader.class && (method.equals("getBlockStatesIfLoaded")
                 || method.startsWith("lambda$getBlockStatesIfLoaded$") || method.equals("isEmptyBlock")
                 || method.equals("isWaterAt") || method.equals("containsAnyLiquid"));
@@ -78,7 +79,7 @@ final class FlightReads {
             if (name.startsWith("getBlockState$mixinextras$wrapped$")
                     || name.startsWith("mixinextras$bridge$getBlockState$mixinextras$wrapped$")
                     || name.startsWith("wrapMethod$") && name.endsWith("$confluence$wrap")) continue;
-            if (!(name.equals("getBlockState") || name.equals("getFluidState")))
+            if (!(name.equals("getBlockState") || name.equals("getFluidState") || name.equals("getBlockEntity")))
                 return PlayerFlight.refused(frame, frame, "ENTRY");
             StackFrame reader;
             Class<?> type;
