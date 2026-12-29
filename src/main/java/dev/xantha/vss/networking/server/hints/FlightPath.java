@@ -54,16 +54,6 @@ final class FlightPath {
         return position(now) >= LENGTH / 2 || stopped && last * ROW_STEPS < LENGTH;
     }
 
-    int crossedTop(Course before, Course after) {
-        double from = position(before), to = position(after);
-        if (!(from >= 0 && from <= to && to <= last * ROW_STEPS - FlightPolicy.END_MARGIN_STEPS))
-            return FlightPolicy.UNKNOWN;
-        int top = Integer.MIN_VALUE;
-        int through = (int)Math.ceil(to / ROW_STEPS);
-        for (int i = (int)Math.floor(from / ROW_STEPS); i <= through; i++) top = Math.max(top, tops[i]);
-        return top;
-    }
-
     Scan view(Course now) {
         double at = position(now);
         int from = Math.max(0, (int)Math.floor(at / ROW_STEPS));

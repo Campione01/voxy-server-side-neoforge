@@ -8,7 +8,6 @@ final class FlightPolicy {
     static final int UNKNOWN = Integer.MAX_VALUE;
     static final int REFRESH = 5, MAX_AGE = 9, STABLE = 6;
     static final long NANOS_PER_TICK = 50_000_000L;
-    static final double MAX_DROP_PER_TICK = 5;
     private static final int ABOVE_CEILING_MARGIN_BLOCKS = 16;
     record Hull(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         // Union of the present hull, rider position and translated hull one tick ahead.
@@ -76,7 +75,7 @@ final class FlightPolicy {
             // position. Its transient fall can approach four blocks even in level flight
             // driven by equipment. Keep this tolerance inside the eight-block scan pad.
             // Actual descent is checked separately on every accepted motion segment.
-            return Math.abs(px - x) <= 18 && Math.abs(pz - z) <= 18 && Math.abs(py - bottom) <= MAX_DROP_PER_TICK;
+            return Math.abs(px - x) <= 18 && Math.abs(pz - z) <= 18 && Math.abs(py - bottom) <= 5;
         }
 
         boolean steadyPlayer(Course old, boolean powered) {
@@ -139,37 +138,7 @@ final class FlightPolicy {
         // Only skip normal tickets above the full margin. Over a ridge keep loading
         // terrain, and stop bypassing even untouched cells below the lower margin.
         private static final int SKIP_CLEARANCE_BLOCKS = 112, RIDGE_CLEARANCE_BLOCKS = 48;
-        private static final double DESCENT_CLEARANCE = SKIP_CLEARANCE_BLOCKS + 2 * MAX_DROP_PER_TICK;
         private double clearance(Scan scan) { return bottom + Math.min(dy, 0) * 40 - scan.top; }
-
-        boolean leavesCruise(Course prior, Scan scan, boolean powered) {
-            var rejection = playerRejection(prior, powered, true);
-            if (rejection == Motion.Rejection.VERTICAL && dy < 0) return true;
-            return speed() < prior.speed() && (rejection == Motion.Rejection.SPEED
-                    || rejection == Motion.Rejection.NONE && scan != null
-                    && speed() < scan.origin.speed() * (1 - SPEED_TOLERANCE));
-        }
-
-        // The landing leg may shorten the old strip, never rotate it or extend its ends.
-        boolean descentClear(Course prior, Course heading, Scan scan, int now, long ageNanos, int ceiling) {
-            if (scan == null || scan.top == UNKNOWN || dy > 0 || speed() > prior.speed() + 1.0e-6) return false;
-            if (speed() > 0 && (dx * heading.dx + dz * heading.dz <= 0
-                    || Math.abs(dx * heading.dz - dz * heading.dx) > 1.0e-6 * heading.speed() * speed())) return false;
-            Course origin = scan.origin;
-            double along = (x - origin.x) * origin.dx + (z - origin.z) * origin.dz;
-            double side = (x - origin.x) * origin.dz - (z - origin.z) * origin.dx;
-            if (!(along >= 0 && Math.abs(side) < 16 * origin.speed())) return false;
-            int top;
-            if (scan.line != null) {
-                top = scan.line.crossedTop(prior, this);
-            } else {
-                int age = now - origin.tick;
-                if (age < 0 || age > MAX_AGE && ageNanos > MAX_AGE * NANOS_PER_TICK
-                        || along > AHEAD_STEPS * origin.speed() * origin.speed()) return false;
-                top = scan.top == Integer.MIN_VALUE ? ceiling : scan.top;
-            }
-            return top != UNKNOWN && Math.min(prior.bottom, bottom) - top >= DESCENT_CLEARANCE;
-        }
 
         boolean canSkip(Scan scan) {
             return clear(scan) && highEnough(scan);
@@ -234,7 +203,6 @@ final class FlightPolicy {
         private boolean hasPosition, timed, lastBurst, vertical;
         private long lastPositionNanos;
         private long lastFinishNanos, extra, carry;
-        private double dropped;
         private int consistent;
         private Course heading;
         private int slowing;
@@ -261,7 +229,7 @@ final class FlightPolicy {
             count++;
             // A delayed server tick earns one additional position per missed client tick.
             // finish() consumes the interval, including time spent handling its packets.
-            extra = catchUpTicks(nowNanos);
+            if (timed) extra = carry + missed(nowNanos);
             Rejection current = segment.playerRejection(old, powered, holding);
             if (current == Rejection.VERTICAL) vertical = true;
             if (!holding && count > BURST + extra) current = Rejection.BURST;
@@ -288,17 +256,6 @@ final class FlightPolicy {
         }
         void restart() { consistent = 0; }
         private long missed(long now) { return Math.max(0, (now - lastFinishNanos) / NANOS_PER_TICK - 1); }
-        private long catchUpTicks(long now) { return timed ? carry + missed(now) : 0; }
-
-        // The packet about to collide has not yet reached record().
-        boolean allowDrop(double dy, long now) {
-            if (dy < -MAX_DROP_PER_TICK) return false;
-            double total = dropped + Math.max(0, -dy);
-            if (!(total <= MAX_DROP_PER_TICK * (1 + catchUpTicks(now)))) return false;
-            dropped = total;
-            return true;
-        }
-
         Rejection rejection() { return count == 0 ? last : pending; }
         int idleTicks() { return count == 0 ? idle : 0; }
         long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }
@@ -317,10 +274,7 @@ final class FlightPolicy {
             // A stall after packet processing can strand its packets until the next tick.
             // Carry only the unused part of this tick; a previous carry cannot roll over again.
             long earned = timed ? missed(nowNanos) : 0;
-            // The same elapsed tick pays for both the position and its descent.
-            long used = Math.max(count - BURST, (long)Math.ceil(dropped / MAX_DROP_PER_TICK) - 1);
-            carry = Math.max(0, earned - Math.max(0, used - carry));
-            dropped = 0;
+            carry = Math.max(0, earned - Math.max(0, count - BURST - carry));
             lastFinishNanos = nowNanos;
             timed = true;
             if (count == 0) extra = 0;

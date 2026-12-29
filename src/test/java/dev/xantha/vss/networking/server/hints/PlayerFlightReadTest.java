@@ -3,7 +3,6 @@ package dev.xantha.vss.networking.server.hints;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import dev.xantha.vss.common.VSSConstants;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
 import dev.xantha.vss.networking.server.state.PlayerRequestState;
@@ -22,19 +21,17 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.commands.PlaceCommand;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.MoverType;
-import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -43,7 +40,6 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.BlockGetter;
-import net.minecraft.world.level.CollisionGetter;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.FixedBiomeSource;
@@ -62,7 +58,6 @@ import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -300,13 +295,16 @@ class PlayerFlightReadTest {
         var field = mixin.getDeclaredField("level");
         field.setAccessible(true);
         field.set(receiver, level);
+        var visible = mock(ChunkHolder.class);
         var read = mixin.getDeclaredMethod("vss$flightRead", int.class, int.class, ChunkStatus.class, boolean.class,
-                org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class);
+                org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class, ChunkHolder.class);
         read.setAccessible(true);
         when(chunks.getChunk(1, -1, ChunkStatus.BIOMES, false)).thenAnswer(call -> {
             var result = new org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<LevelChunk>("getChunk", true);
-            read.invoke(receiver, 1, -1, ChunkStatus.BIOMES, false, result);
+            read.invoke(receiver, 1, -1, ChunkStatus.BIOMES, false, result, visible);
             if (result.isCancelled()) return result.getReturnValue();
+            var ready = visible.getChunkIfPresentUnchecked(ChunkStatus.BIOMES);
+            if (ready != null) return ready;
             waits++;
             return chunk;
         });
@@ -317,6 +315,13 @@ class PlayerFlightReadTest {
         assertEquals(0, waits);
         assertSame(chunk, level.getChunk(1, -1, ChunkStatus.BIOMES, false));
         assertEquals(1, waits);
+        var proto = mock(ProtoChunk.class);
+        var completed = Holder.direct(mock(Biome.class));
+        when(proto.getNoiseBiome(4, 140, -1)).thenReturn(completed);
+        when(visible.getChunkIfPresentUnchecked(ChunkStatus.BIOMES)).thenReturn(proto);
+        assertSame(completed, level.getNoiseBiome(4, 140, -1));
+        assertEquals(1, waits);
+        when(visible.getChunkIfPresentUnchecked(ChunkStatus.BIOMES)).thenReturn(null);
         regions.visit(ChunkPos.asLong(1, -1));
         assertSame(saved, level.getNoiseBiome(4, 140, -1));
         assertEquals(2, waits);
@@ -664,224 +669,6 @@ class PlayerFlightReadTest {
         frames.remove(2);
         frames.set(frames.size()-2, frame(net.minecraft.world.level.BlockGetter.class, "lambda$clip$0"));
         assertNull(FlightReads.caller(frames.iterator()));
-    }
-
-    enum Landing { FALL, SIX, FULL, BRAKE, CRUISE_BURST, DESCENT_BURST, NO_STALL }
-
-    @Test void landingDamageMatchesVanilla() throws Exception { descentBeforeCollision(Landing.FALL); }
-    @Test void excessiveDropWaitsBeforeCollision() throws Exception { descentBeforeCollision(Landing.SIX); }
-    @Test void completedChunkStopsDescent() throws Exception { descentBeforeCollision(Landing.FULL); }
-    @Test void brakingOnlyHoldsUntilFull() throws Exception { descentBeforeCollision(Landing.BRAKE); }
-    @Test void delayedCruiseKeepsSkipping() throws Exception { descentBeforeCollision(Landing.CRUISE_BURST); }
-    @Test void delayedDescentStopsAtClearanceLimit() throws Exception { descentBeforeCollision(Landing.DESCENT_BURST); }
-    @Test void twoDropsWithoutAStallMustWait() throws Exception { descentBeforeCollision(Landing.NO_STALL); }
-
-    private void descentBeforeCollision(Landing test) throws Exception {
-        PlayerFlight.forget(id);
-        coldStorage(frame(ServerPlayer.class, "doCheckFallDamage"), frame(ServerGamePacketListenerImpl.class, "handleMovePlayer"));
-        regions.prefetch(region, course);
-        var pos = new Vec3[]{new Vec3(8, 560, -8)};
-        var floor = new int[]{339};
-        var entry = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightPacketMixin");
-        var receiver = mock(entry, CALLS_REAL_METHODS);
-        var wrapper = java.util.Arrays.stream(entry.getDeclaredMethods())
-                .filter(m -> m.getName().equals("vss$beforeCollision")).findFirst().orElse(null);
-        if (wrapper != null) wrapper.setAccessible(true);
-        var packet = mock(ServerboundMovePlayerPacket.class);
-        when(packet.hasPosition()).thenReturn(true);
-        var collisions = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightCollisionMixin");
-        var visitor = mock(collisions, CALLS_REAL_METHODS);
-        var flyer = collisions.getDeclaredField("vss$flyer");
-        flyer.setAccessible(true);
-        flyer.set(visitor, player);
-        var read = collisions.getDeclaredMethod("vss$flightChunk", CollisionGetter.class, int.class, int.class, Operation.class);
-        read.setAccessible(true);
-        Operation<BlockGetter> storage = args -> {
-            if (!loaded) {
-                waits++;
-                loaded = true;
-            }
-            return chunk;
-        };
-        when(level.getChunkForCollisions(anyInt(), anyInt())).thenAnswer(call ->
-                read.invoke(visitor, level, call.getArgument(0), call.getArgument(1), storage));
-        when(level.getWorldBorder()).thenReturn(mock(net.minecraft.world.level.border.WorldBorder.class));
-        doCallRealMethod().when(level).getBlockCollisions(eq(player), any());
-        when(chunks.hasChunk(anyInt(), anyInt())).thenReturn(true);
-        when(chunk.getBlockState(any())).thenAnswer(call -> call.<BlockPos>getArgument(0).getY() < floor[0]
-                ? Blocks.STONE.defaultBlockState() : Blocks.AIR.defaultBlockState());
-        when(player.getX()).thenAnswer(a -> pos[0].x);
-        when(player.getY()).thenAnswer(a -> pos[0].y);
-        when(player.getZ()).thenAnswer(a -> pos[0].z);
-        when(player.getBoundingBox()).thenAnswer(a -> new AABB(pos[0].x - .3, pos[0].y, -8.3, pos[0].x + .3, pos[0].y + 1.8, -7.7));
-        when(player.blockPosition()).thenAnswer(a -> BlockPos.containing(pos[0]));
-        when(player.getOnPosLegacy()).thenAnswer(a -> BlockPos.containing(pos[0].x, pos[0].y - 0.2, pos[0].z));
-        when(player.isFallFlying()).thenReturn(test == Landing.CRUISE_BURST);
-        when(player.getAbilities()).thenReturn(new net.minecraft.world.entity.player.Abilities());
-        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
-             var terrain = mockStatic(FlightTerrain.class)) {
-            policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
-            long[] delay = {0};
-            policy.when(PlayerFlight::nanoTime).thenAnswer(a -> server.getTickCount() * 50_000_000L + delay[0]);
-            terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
-            terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(a -> {
-                FlightPolicy.Course start = a.getArgument(1);
-                var line = new FlightPath(start);
-                int[] tops = new int[line.points(FlightPath.LENGTH).length];
-                java.util.Arrays.fill(tops, floor[0]);
-                line.append(tops);
-                return CompletableFuture.completedFuture(line.view(start));
-            });
-            for (int i = 1; i <= 19; i++) {
-                when(server.getTickCount()).thenReturn(i);
-                pos[0] = new Vec3(8 * (i - 18), 560, -8);
-                PlayerFlight.tick(server, registry);
-            }
-            assertTrue(PlayerFlight.skipping(player));
-            clearInvocations(chunks);
-            class Movement {
-                boolean grounded;
-                void packet(Vec3 delta) throws Exception {
-                    Operation<Void> move = args -> {
-                        assertSame(delta, args[2]);
-                        Vec3 actual = Entity.collideBoundingBox(player, delta, player.getBoundingBox(), level, List.of());
-                        grounded = actual.y > delta.y;
-                        pos[0] = pos[0].add(actual);
-                        when(player.onGround()).thenReturn(grounded);
-                        return null;
-                    };
-                    // Without a packet wrapper (the previous release), vanilla moves first.
-                    if (wrapper == null) move.call(player, MoverType.PLAYER, delta);
-                    else wrapper.invoke(receiver, player, MoverType.PLAYER, delta, move, packet);
-                    PlayerFlight.moved(player);
-                }
-            }
-            var step = new Movement();
-            when(server.getTickCount()).thenReturn(20);
-            if (test == Landing.CRUISE_BURST) {
-                delay[0] = 1_250_000_000L; // One regular tick plus 25 missed ticks.
-                for (int i = 0; i < 26; i++) {
-                    step.packet(new Vec3(8, -0.2, 0));
-                    assertTrue(PlayerFlight.skipping(player), "packet " + (i + 1));
-                }
-                PlayerFlight.tick(server, registry);
-                assertTrue(PlayerFlight.skipping(player));
-                assertEquals(0, waits);
-                return;
-            }
-            if (test == Landing.DESCENT_BURST || test == Landing.NO_STALL) {
-                Vec3 drop = new Vec3(0, -3, 0);
-                step.packet(drop);
-                assertTrue(PlayerFlight.ridge(player));
-                assertEquals(0, waits);
-                if (test == Landing.DESCENT_BURST) {
-                    PlayerFlight.tick(server, registry);
-                    delay[0] = 1_250_000_000L;
-                    when(server.getTickCount()).thenReturn(21);
-                    for (int i = 0; i < 26; i++) {
-                        step.packet(drop);
-                        assertTrue(PlayerFlight.ridge(player), "packet " + (i + 1));
-                    }
-                    for (int tick = 22; tick <= 27; tick++) {
-                        PlayerFlight.tick(server, registry);
-                        when(server.getTickCount()).thenReturn(tick);
-                        step.packet(drop);
-                    }
-                    PlayerFlight.tick(server, registry);
-                    assertEquals(122, pos[0].y - floor[0]);
-                    assertTrue(PlayerFlight.ridge(player));
-                    assertEquals(0, waits);
-                    when(server.getTickCount()).thenReturn(28);
-                }
-                step.packet(drop);
-                assertFalse(PlayerFlight.ridge(player));
-                assertEquals(1, waits);
-                return;
-            }
-            if (test == Landing.SIX) {
-                step.packet(new Vec3(0, -6, 0));
-                assertEquals(1, waits);
-                assertFalse(PlayerFlight.ridge(player));
-                return;
-            }
-            if (test == Landing.BRAKE) {
-                step.packet(new Vec3(3, 0, 0));
-                assertTrue(PlayerFlight.ridge(player));
-                step.packet(Vec3.ZERO);
-                assertTrue(PlayerFlight.ridge(player));
-                assertEquals(0, waits);
-                loaded = true;
-                PlayerFlight.tick(server, registry);
-                assertFalse(PlayerFlight.ridge(player));
-                return;
-            }
-            if (test == Landing.FULL) {
-                step.packet(new Vec3(0, -3, 0));
-                assertTrue(PlayerFlight.ridge(player));
-                loaded = true;
-                floor[0] = 556;
-                step.packet(new Vec3(0, -2, 0));
-                assertTrue(step.grounded);
-                assertEquals(556, pos[0].y);
-                assertFalse(PlayerFlight.ridge(player));
-                assertEquals(0, waits);
-                return;
-            }
-            var damage = fallDamage(pos);
-            for (int i = 1; i <= 74; i++) {
-                when(server.getTickCount()).thenReturn(19 + i);
-                double y = pos[0].y;
-                step.packet(new Vec3(0, -3, 0));
-                if (i == 1) {
-                    verify(chunks).move(player);
-                    verify(chunks).addRegionTicket(any(), eq(new ChunkPos(0, -1)), eq(0), eq(id));
-                }
-                assertEquals(i <= 33, PlayerFlight.ridge(player));
-                assertFalse(PlayerFlight.skipping(player));
-                assertEquals(i <= 33 ? 0 : 1, waits);
-                player.doCheckFallDamage(0, pos[0].y - y, 0, step.grounded);
-                PlayerFlight.tick(server, registry);
-            }
-            assertTrue(step.grounded);
-            assertEquals(339, pos[0].y);
-            assertTrue(damage[0] > 0);
-            int landed = damage[0];
-            // Repeat the same vanilla fall over the already loaded floor with no flight window.
-            PlayerFlight.forget(id);
-            damage[0] = 0;
-            pos[0] = new Vec3(8, 560, -8);
-            for (int i = 1; i <= 74; i++) {
-                double y = pos[0].y;
-                step.packet(new Vec3(0, -3, 0));
-                player.doCheckFallDamage(0, pos[0].y - y, 0, step.grounded);
-            }
-            assertEquals(landed, damage[0]);
-        }
-    }
-
-    private int[] fallDamage(Vec3[] pos) throws Exception {
-        int[] damage = {0};
-        player.mainSupportingBlockPos = java.util.Optional.empty();
-        doCallRealMethod().when(player).touchingUnloadedChunk();
-        doCallRealMethod().when(level).hasChunksAt(anyInt(), anyInt(), anyInt(), anyInt());
-        doCallRealMethod().when(level).hasChunk(anyInt(), anyInt());
-        doCallRealMethod().when(player).doCheckFallDamage(anyDouble(), anyDouble(), anyDouble(), anyBoolean());
-        doCallRealMethod().when(player).resetFallDistance();
-        doReturn(net.minecraft.world.entity.EntityType.PLAYER).when(player).getType();
-        when(player.getAttributeValue(Attributes.SAFE_FALL_DISTANCE)).thenReturn(3.0);
-        when(player.getAttributeValue(Attributes.FALL_DAMAGE_MULTIPLIER)).thenReturn(1.0);
-        var sources = mock(net.minecraft.world.damagesource.DamageSources.class);
-        when(player.damageSources()).thenReturn(sources);
-        when(level.damageSources()).thenReturn(sources);
-        var calculate = LivingEntity.class.getDeclaredMethod("calculateFallDamage", float.class, float.class);
-        calculate.setAccessible(true);
-        calculate.invoke(doCallRealMethod().when(player), anyFloat(), anyFloat());
-        when(player.causeFallDamage(anyFloat(), anyFloat(), any())).thenAnswer(call -> {
-            assertEquals(339, pos[0].y);
-            damage[0] = (int)calculate.invoke(player, call.getArgument(0), call.getArgument(1));
-            return true;
-        });
-        return damage;
     }
 
     @Test void ridgeKeepsTicketsAndOnlyBypassesProvenEmptyCollisionCells() {
