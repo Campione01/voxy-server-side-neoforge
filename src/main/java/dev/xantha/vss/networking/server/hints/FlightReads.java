@@ -14,6 +14,7 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
@@ -31,8 +32,31 @@ final class FlightReads {
         return STACK.walk(frames -> caller(frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class).iterator()));
     }
 
+    private static boolean jdk(Class<?> type) {
+        var loader = type.getClassLoader();
+        return loader == null || loader == ClassLoader.getPlatformClassLoader();
+    }
+
+    // These queries only project block or fluid values. Never unwrap a ray or a chunk accessor.
+    private static boolean forwards(Class<?> type, String method) {
+        if (type == BlockGetter.class)
+            return method.equals("getBlockStates") || method.startsWith("lambda$getBlockStates$");
+        return type == LevelReader.class && (method.equals("getBlockStatesIfLoaded")
+                || method.startsWith("lambda$getBlockStatesIfLoaded$") || method.equals("isEmptyBlock")
+                || method.equals("isWaterAt") || method.equals("containsAnyLiquid"));
+    }
+
+    static String context(StackFrame reader) {
+        return STACK.walk(frames -> frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class)
+                .dropWhile(f -> reader == null ? f.getDeclaringClass() == ServerChunkCache.class
+                        : f.getDeclaringClass() != reader.getDeclaringClass() || !f.getMethodName().equals(reader.getMethodName()))
+                .skip(reader == null ? 0 : 1).filter(f -> !jdk(f.getDeclaringClass())).limit(3)
+                .map(f -> f.getClassName() + "#" + f.getMethodName()).collect(java.util.stream.Collectors.joining(" < ")));
+    }
+
     // Match the actual getChunk chain up to the public getter. Its wrapper is not its caller.
     static StackFrame caller(Iterator<StackFrame> frames) {
+        StackFrame accessor = null;
         while (frames.hasNext()) {
             var frame = frames.next();
             Class<?> owner = frame.getDeclaringClass();
@@ -43,33 +67,42 @@ final class FlightReads {
                         || name.startsWith("handler$") && name.endsWith("$vss$flightRead")
                         || name.startsWith("wrapMethod$") && (name.endsWith("$c2me_base$instrumentGetChunk")
                         || name.endsWith("$reterraforged$publishWarmRoadWeaverStarts"))) continue;
-                return null;
+                return PlayerFlight.refused(frame, frame, "UNKNOWN_FRAME");
             }
-            if (owner == LevelReader.class && name.equals("getChunk")) continue;
-            if (owner != Level.class) return null;
-            if (name.equals("getChunk") || name.equals("getChunkAt")
-                    || name.startsWith("getBlockState$mixinextras$wrapped$")
+            if (owner == LevelReader.class && name.equals("getChunk")
+                    || owner == Level.class && (name.equals("getChunk") || name.equals("getChunkAt"))) {
+                accessor = frame;
+                continue;
+            }
+            if (owner != Level.class) return PlayerFlight.refused(frame, accessor == null ? frame : accessor, "UNKNOWN_FRAME");
+            if (name.startsWith("getBlockState$mixinextras$wrapped$")
                     || name.startsWith("mixinextras$bridge$getBlockState$mixinextras$wrapped$")
                     || name.startsWith("wrapMethod$") && name.endsWith("$confluence$wrap")) continue;
-            if (!(name.equals("getBlockState") || name.equals("getFluidState")) || !frames.hasNext()) return null;
-            StackFrame reader = frames.next();
-            Class<?> type = reader.getDeclaringClass();
-            if (type.getClassLoader() == null || (type.getName().startsWith("net.minecraft.")
-                    && type != Entity.class && type != LivingEntity.class && type != Player.class && type != ServerPlayer.class))
-                return PlayerFlight.refused(reader, reader);
+            if (!(name.equals("getBlockState") || name.equals("getFluidState")))
+                return PlayerFlight.refused(frame, frame, "ENTRY");
+            StackFrame reader;
+            Class<?> type;
+            do {
+                if (!frames.hasNext()) return PlayerFlight.refused(frame, null, "NO_READER");
+                reader = frames.next();
+                type = reader.getDeclaringClass();
+            } while (jdk(type) || forwards(type, reader.getMethodName()));
+            if (type.getName().startsWith("net.minecraft.")
+                    && type != Entity.class && type != LivingEntity.class && type != Player.class && type != ServerPlayer.class)
+                return PlayerFlight.refused(reader, reader, "VANILLA_READER");
             boolean movement = false;
             for (var current = reader; ; current = frames.next()) {
                 Class<?> source = current.getDeclaringClass();
                 String method = current.getMethodName();
-                if (writes(source, method)) return PlayerFlight.refused(reader, current);
+                if (writes(source, method)) return PlayerFlight.refused(reader, current, "WRITE_PATH");
                 if (source == ServerGamePacketListenerImpl.class && method.equals("handleMovePlayer")
                         || source == ServerPlayer.class && (method.equals("tick") || method.equals("doTick"))
                         || source == EventHooks.class && (method.startsWith("firePlayerTick")
                         || method.startsWith("fireServerTick") || method.startsWith("fireLevelTick"))) movement = true;
-                if (!frames.hasNext()) return movement ? reader : PlayerFlight.refused(reader, null);
+                if (!frames.hasNext()) return movement ? reader : PlayerFlight.refused(reader, null, "NO_MOVE_OR_TICK");
             }
         }
-        return null;
+        return PlayerFlight.refused(accessor, null, "NO_ENTRY");
     }
 
     private static final String[] WRITE_PATHS = {

@@ -2,6 +2,7 @@ package dev.xantha.vss.networking.server.hints;
 
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Course;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
+import java.nio.file.Path;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
@@ -37,6 +38,23 @@ final class FlightTerrain {
         return true;
     }
 
+    private static Path folder(ServerLevel level, Course course) {
+        return course.radius() == 0 && level.dimension() == Level.OVERWORLD
+                ? level.getServer().getWorldPath(LevelResource.ROOT).resolve("region") : null;
+    }
+
+    // Above build height Lithium still requests a chunk before checking the block Y.
+    static void prefetch(ServerLevel level, Course course) {
+        Path folder = folder(level, course);
+        if (folder == null) return;
+        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+        try {
+            WORKER.execute(() -> regions.prefetch(folder, course));
+        } catch (RejectedExecutionException busy) {
+            // Unconfirmed cells take the normal path until the next refresh.
+        }
+    }
+
     static CompletableFuture<Scan> predict(ServerLevel level, Course course) {
         var generator = TerrainHintService.noiseGenerator(level.getChunkSource().getGenerator());
         if (generator == null) return null;
@@ -45,8 +63,7 @@ final class FlightTerrain {
         long deadline = System.nanoTime() + 200_000_000L;
         try {
             var scan = new CompletableFuture<Scan>();
-            var folder = course.radius() == 0 && level.dimension() == Level.OVERWORLD
-                    ? level.getServer().getWorldPath(LevelResource.ROOT).resolve("region") : null;
+            var folder = folder(level, course);
             WORKER.execute(() -> {
                 Scan result;
                 try {

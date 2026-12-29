@@ -35,6 +35,8 @@ import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelReader;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
@@ -258,6 +260,55 @@ class PlayerFlightReadTest {
                     chain.addAll(outer);
                     return FlightReads.caller(chain.iterator());
                 }));
+    }
+
+    @Test void aboveWorldFlightWarmsHeadersBeforeTheFirstColdRead() throws Exception {
+        PlayerFlight.forget(id);
+        when(server.getWorldPath(LevelResource.ROOT)).thenReturn(region);
+        when(player.getY()).thenReturn(1300.0);
+        when(player.getBoundingBox()).thenReturn(new AABB(16, 1300, -1, 17, 1302, 0));
+        coldStorage(frame(LivingEntity.class, "localvar$bbja000$winteroverhaul$changeFriction"),
+                frame(ServerPlayer.class, "doTick"));
+        var worker = FlightTerrain.class.getDeclaredField("WORKER");
+        worker.setAccessible(true);
+        var queue = (java.util.concurrent.ExecutorService) worker.get(null);
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS)) {
+            policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
+            for (int i = 1; i <= 9; i++) {
+                when(server.getTickCount()).thenReturn(i);
+                when(player.getX()).thenReturn(8.0 * i - 56);
+                PlayerFlight.moved(player);
+                PlayerFlight.tick(server, registry);
+                if (i == 5) {
+                    queue.submit(() -> {}).get();
+                    assertFalse(PlayerFlight.skipping(player));
+                    assertEquals(FlightRegions.Status.EMPTY, regions.status(1, -1), "header during warmup");
+                }
+            }
+            queue.submit(() -> {}).get();
+            assertTrue(PlayerFlight.skipping(player));
+            // Reproduce Lithium's chunk lookup before its height check with the real Level getter.
+            BlockPos high = pos.atY(1300);
+            when(level.isOutsideBuildHeight(high)).thenReturn(false);
+            assertTrue(level.getBlockState(high).isAir());
+            assertEquals(0, waits);
+            assertEquals(0, tickets);
+            verify(chunks, never()).getGenerator();
+        }
+    }
+
+    @Test void streamForwardsOnlyAReadAndStillChecksTheEntireStack() {
+        var read = frame(Level.class, "getBlockState");
+        var stream = frame(java.util.stream.Stream.class, "noneMatch");
+        var states = frame(BlockGetter.class, "lambda$getBlockStates$0");
+        var loaded = frame(LevelReader.class, "getBlockStatesIfLoaded");
+        var move = frame(net.minecraft.world.entity.Entity.class, "move");
+        var tick = frame(ServerPlayer.class, "doTick");
+        assertSame(move, FlightReads.caller(List.of(read, stream, states, loaded, move, tick).iterator()));
+        assertNull(FlightReads.caller(List.of(read, stream, states, loaded, move, tick,
+                frame(PlaceCommand.class, "placeFeature")).iterator()));
+        assertNull(FlightReads.caller(List.of(read, stream, frame(BlockGetter.class, "lambda$clip$1"), move, tick).iterator()));
+        assertNull(FlightReads.caller(List.of(read, stream).iterator()));
     }
 
     @Test void removeWaterloggedSlabKeepsWater() throws IOException {

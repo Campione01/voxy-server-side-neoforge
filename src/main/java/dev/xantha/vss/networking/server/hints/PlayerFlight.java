@@ -58,6 +58,7 @@ public final class PlayerFlight {
     private static final Map<UUID, ArrayDeque<RescanWait>> rescanWaits = new HashMap<>();
     private static long rescans, rescanNanos, rescanSuccesses;
     private static final int MAX_READERS = 16;
+    private static final int MAX_REFUSED_READERS = 64;
     private static final HashSet<String> readers = new HashSet<>();
     private static final HashSet<String> refusedReaders = new HashSet<>();
 
@@ -97,14 +98,18 @@ public final class PlayerFlight {
     }
 
     public static LevelChunk coldRead(ServerLevel level, int x, int z) {
-        if (active.isEmpty() || !level.getServer().isSameThread() || Epitaph.inRoom()) return null;
+        if (active.isEmpty()) return denied("INACTIVE");
+        if (!level.getServer().isSameThread()) return denied("OFF_THREAD");
+        if (Epitaph.inRoom()) return denied("EPITAPH");
         for (var window : active.values()) {
             var player = window.player;
             if (level != window.level || !FlightRegions.near(player.getX(), player.getZ(), x, z)
                     || !flying(player, window.ridge)) continue;
-            if (level.getChunkSource().getChunkNow(x, z) != null) return null;
+            if (level.getChunkSource().getChunkNow(x, z) != null) return denied("LOADED");
             var regions = ((FlightRegions.Owner) level).vss$flightRegions();
-            if (regions.status(x, z) != FlightRegions.Status.EMPTY || FlightReads.previewing(level, x, z)) return null;
+            var status = regions.status(x, z);
+            if (status != FlightRegions.Status.EMPTY) return denied(status.name());
+            if (FlightReads.previewing(level, x, z)) return denied("ROAD_PREVIEW");
             var reader = FlightReads.caller();
             if (reader == null) return null;
             if (VSSServerConfig.CONFIG.debugLogging) {
@@ -117,14 +122,20 @@ public final class PlayerFlight {
             }
             return regions.air(level);
         }
+        return denied("NO_NEARBY_FLIGHT");
+    }
+
+    private static LevelChunk denied(String reason) {
+        if (VSSServerConfig.CONFIG.debugLogging) refused(null, null, reason);
         return null;
     }
 
-    static StackWalker.StackFrame refused(StackWalker.StackFrame reader, StackWalker.StackFrame cause) {
-        if (VSSServerConfig.CONFIG.debugLogging && refusedReaders.size() < MAX_READERS) {
-            String name = reader.getClassName() + "#" + reader.getMethodName();
-            if (refusedReaders.add(name)) VSSLogger.debug("Player flight refused reader=" + name + " by="
-                    + (cause == null ? "NO_MOVE_OR_TICK" : cause.getClassName() + "#" + cause.getMethodName()));
+    static StackWalker.StackFrame refused(StackWalker.StackFrame reader, StackWalker.StackFrame cause, String reason) {
+        if (VSSServerConfig.CONFIG.debugLogging && refusedReaders.size() < MAX_REFUSED_READERS) {
+            String name = reader == null ? "-" : reader.getClassName() + "#" + reader.getMethodName();
+            String by = cause == null ? reason : reason + ":" + cause.getClassName() + "#" + cause.getMethodName();
+            if (refusedReaders.add(name + " " + by))
+                VSSLogger.debug("Player flight refused reader=" + name + " by=" + by + " above=" + FlightReads.context(reader));
         }
         return null;
     }
@@ -415,14 +426,19 @@ public final class PlayerFlight {
             return FlightTerrain.clearLoaded(level, hull, last);
         }
 
+        void skyScan(Course origin) {
+            scan = new Scan(origin, ABOVE_WORLD);
+            FlightTerrain.prefetch(level, origin);
+        }
+
         Reason evaluate(Course last, int now, boolean holding, boolean tick, long nanos) {
             boolean sky = above();
             if (sky) {
                 pending = null;
                 if (!holding || scan == null) {
-                    scan = new Scan(last.atTick(now), ABOVE_WORLD);
+                    skyScan(last.atTick(now));
                     scanNanos = nanos;
-                } else if (scan.top() != ABOVE_WORLD) scan = new Scan(scan.origin(), ABOVE_WORLD);
+                } else if (scan.top() != ABOVE_WORLD) skyScan(scan.origin());
             } else {
                 if (scan != null && scan.top() == ABOVE_WORLD) scan = null;
                 if (pending != null && pending.isDone()) {
@@ -455,7 +471,7 @@ public final class PlayerFlight {
             if (holding && pending == null && (last.halfway(scan)
                     || sky && now - scan.origin().tick() >= FlightPolicy.REFRESH)) {
                 if (sky) {
-                    scan = new Scan(last.atTick(now), ABOVE_WORLD);
+                    skyScan(last.atTick(now));
                     scanNanos = nanos;
                 } else if (!request(last, now, nanos)) requested = scan.origin().tick();
             }
@@ -486,6 +502,7 @@ public final class PlayerFlight {
                 return null;
             }
             int required = FlightPolicy.playerWarmup(powered);
+            if (stable == 0 && motion.samples() > 0 && above()) FlightTerrain.prefetch(level, last);
             stable = Math.min(required, stable + motion.samples());
             if ((resume == null && stable < required) || (motion.samples() == 0 && !holding)) {
                 reason = Reason.WARMUP;
