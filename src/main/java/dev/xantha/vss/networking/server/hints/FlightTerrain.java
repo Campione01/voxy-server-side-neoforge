@@ -56,6 +56,10 @@ final class FlightTerrain {
     }
 
     static CompletableFuture<Scan> predict(ServerLevel level, Course course) {
+        return predict(level, course, false);
+    }
+
+    static CompletableFuture<Scan> predict(ServerLevel level, Course course, boolean turn) {
         var generator = TerrainHintService.noiseGenerator(level.getChunkSource().getGenerator());
         if (generator == null) return null;
         var random = level.getChunkSource().randomState();
@@ -67,11 +71,17 @@ final class FlightTerrain {
             WORKER.execute(() -> {
                 Scan result;
                 try {
-                    result = FlightPolicy.scan(course, (x, z) -> {
-                        if (scan.isCancelled() || System.nanoTime() - deadline >= 0) return FlightPolicy.UNKNOWN;
+                    FlightPolicy.Height sample = (x, z) -> {
                         var point = TerrainHintSampler.estimatePoint(x, z, generator, random, heights);
                         return point == null ? FlightPolicy.UNKNOWN : Math.max(point.floor(), point.liquidY());
-                    });
+                    };
+                    var regions = turn && course.speed() >= FlightPolicy.MIN_GRID_SPEED_BLOCKS_PER_TICK
+                            ? ((FlightRegions.Owner) level).vss$flightRegions() : null;
+                    FlightPolicy.Height bounded = (x, z) -> {
+                        if (scan.isCancelled() || System.nanoTime() - deadline >= 0) return FlightPolicy.UNKNOWN;
+                        return regions == null ? sample.at(x, z) : regions.turnHeight(x, z, sample);
+                    };
+                    result = turn ? FlightPolicy.turnScan(course, bounded) : FlightPolicy.scan(course, bounded);
                 } catch (Throwable failure) {
                     scan.completeExceptionally(failure);
                     return;

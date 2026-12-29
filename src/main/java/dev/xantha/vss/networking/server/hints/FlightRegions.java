@@ -1,5 +1,6 @@
 package dev.xantha.vss.networking.server.hints;
 
+import it.unimi.dsi.fastutil.longs.Long2IntLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
@@ -34,6 +35,20 @@ public final class FlightRegions {
     private static final int SECTOR_BYTES = 4096;
     private final LongOpenHashSet visited = new LongOpenHashSet();
     private final Long2ObjectOpenHashMap<BitSet> empty = new Long2ObjectOpenHashMap<>();
+    // Only FlightTerrain's single worker accesses these world-local estimates.
+    private static final int MAX_TURN_POINTS = 512;
+    private final Long2IntLinkedOpenHashMap heights = new Long2IntLinkedOpenHashMap();
+
+    int turnHeight(int x, int z, FlightPolicy.Height sample) {
+        long key = ChunkPos.asLong(x, z);
+        if (heights.containsKey(key)) return heights.getAndMoveToLast(key);
+        int top = sample.at(x, z);
+        if (top != FlightPolicy.UNKNOWN) {
+            heights.putAndMoveToLast(key, top);
+            if (heights.size() > MAX_TURN_POINTS) heights.removeFirstInt();
+        }
+        return top;
+    }
 
     // C2ME can construct chunks on several threads. Never hold this lock across file I/O.
     public synchronized void visit(long pos) {

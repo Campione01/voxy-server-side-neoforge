@@ -266,7 +266,8 @@ public final class PlayerFlight {
         boolean wasSkipping;
         Course resume;
         long lostNanos, scanNanos, requestedNanos;
-        Scan scan;
+        Scan scan, turnScan;
+        String turnRefused;
         CompletableFuture<Scan> pending;
 
         Track(ServerPlayer player, ServerLevel level, PlayerRequestState session, boolean powered) {
@@ -359,17 +360,29 @@ public final class PlayerFlight {
                 result = rescan(last, now, result, previous);
             // Count accepted positions since the turn, not earlier packets in this batch.
             if (result == Reason.SKIP && turnSample != 0) {
-                if (motion.latest().tick() - turnSample < FlightPolicy.playerWarmup(powered)) return Reason.RIDGE;
+                if (scan == turnScan || motion.latest().tick() - turnSample < FlightPolicy.playerWarmup(powered))
+                    return Reason.RIDGE;
+                turnScan = null;
                 turnSample = 0;
             }
             return result;
         }
 
+        Reason refused(boolean turn, String cause, Reason result) {
+            if (turn) turnRefused = cause;
+            return result;
+        }
+
         Reason rescan(Course last, int now, Reason result, CompletableFuture<Scan> previous) {
             boolean turn = result == Reason.COURSE || result == Reason.LATERAL;
-            if (turn && (last.dy() < 0 || motion.slowing() || player.hurtTime > 0 || teleported)) return result;
-            if (!(skipping(player) || ridge(player))) return result;
-            if (!clearLoaded(last)) return Reason.CLEARANCE;
+            if (!(skipping(player) || ridge(player))) return refused(turn, "WINDOW", result);
+            if (turn) {
+                if (last.dy() < 0) return refused(true, "DESCENT", result);
+                if (!last.turnSpeed(active.get(player.getUUID()).course)) return refused(true, "SPEED", result);
+                if (player.hurtTime > 0) return refused(true, "HURT", result);
+                if (teleported) return refused(true, "TELEPORT", result);
+            }
+            if (!clearLoaded(last)) return refused(turn, "OBSTACLE", Reason.CLEARANCE);
 
             long start = nanoTime();
             rescanWaits.values().removeIf(history -> history.getLast().expired(start));
@@ -377,39 +390,41 @@ public final class PlayerFlight {
             while (!waits.isEmpty() && waits.getFirst().expired(start)) waits.removeFirst();
             long remaining = RESCAN_WAIT_NANOS;
             for (var wait : waits) remaining -= wait.charge(start);
-            if (remaining <= 0) return result;
+            if (remaining <= 0) return refused(turn, "BUDGET", result);
             boolean success = false;
             rescans++;
             try {
                 // A regular refresh submitted by this very check already starts at the current position.
-                if (pending != null && pending == previous) {
+                if (pending != null && (turn || pending == previous)) {
                     pending.cancel(false);
                     pending = null;
                 }
-                if (pending == null && !request(last, now, start)) return result;
+                if (pending == null && !request(last, now, start, turn)) return refused(turn, "QUEUE", result);
                 long left = remaining - (nanoTime() - start);
-                if (left <= 0) return result;
+                if (left <= 0) return refused(turn, "TIMEOUT", result);
                 Scan fresh = pending.get(left, TimeUnit.NANOSECONDS);
-                if (fresh.top() == FlightPolicy.UNKNOWN) return result;
+                if (fresh.top() == FlightPolicy.UNKNOWN) return refused(turn, "UNKNOWN", result);
                 scan = fresh;
                 scanNanos = requestedNanos;
-                if (!last.overRidge(scan)) return turn ? result : Reason.CLEARANCE;
+                if (!last.overRidge(scan)) return turn ? refused(true, "CLEARANCE", result) : Reason.CLEARANCE;
                 Reason path = last.path(scan, now, nanoTime() - scanNanos);
                 success = path == Reason.SKIP;
                 if (success) rescanSuccesses++;
                 if (success && turn) {
+                    turnScan = fresh;
                     turnSample = motion.latest().tick();
                     return Reason.RIDGE;
                 }
+                if (!success && turn) return refused(true, path.name(), path);
                 return success && !last.highEnough(scan) ? Reason.RIDGE : path;
             } catch (TimeoutException | CancellationException unavailable) {
-                return result;
+                return refused(turn, unavailable instanceof TimeoutException ? "TIMEOUT" : "CANCELLED", result);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                return result;
+                return refused(turn, "INTERRUPTED", result);
             } catch (ExecutionException failed) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight rescan failure: " + failed.getCause());
-                return result;
+                return refused(turn, "FAILED", result);
             } finally {
                 long end = nanoTime();
                 rescanNanos += end - start;
@@ -479,10 +494,14 @@ public final class PlayerFlight {
         }
 
         boolean request(Course last, int now, long nanos) {
+            return request(last, now, nanos, false);
+        }
+
+        boolean request(Course last, int now, long nanos, boolean turn) {
             // Movement segments are numbered per packet, but scan age uses server ticks.
             requested = now;
             requestedNanos = nanos;
-            pending = FlightTerrain.predict(level, last.atTick(now));
+            pending = turn ? FlightTerrain.predict(level, last.atTick(now), true) : FlightTerrain.predict(level, last.atTick(now));
             return pending != null;
         }
 
@@ -634,8 +653,10 @@ public final class PlayerFlight {
                 + " visited=" + (track == null ? 0 : track.visited)
                 + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + " resumes=" + resumes
                 + " rescans=" + rescans + " rescanMillis=" + TimeUnit.NANOSECONDS.toMillis(rescanNanos)
-                + " rescanSuccesses=" + rescanSuccesses + details);
+                + " rescanSuccesses=" + rescanSuccesses + details
+                + (track != null && track.turnRefused != null ? " turnRefused=" + track.turnRefused : ""));
         if (track != null) {
+            track.turnRefused = null;
             track.wasSkipping = reason == Reason.SKIP || reason == Reason.RIDGE;
             track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = track.cold = 0;
         }

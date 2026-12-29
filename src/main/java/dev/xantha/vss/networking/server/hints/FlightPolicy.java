@@ -110,11 +110,17 @@ final class FlightPolicy {
             return followRejection(old, holding) == Motion.Rejection.NONE;
         }
 
+        private static final double SPEED_TOLERANCE = 0.25;
+
+        boolean turnSpeed(Course window) {
+            return eligible() && speed() >= window.speed() * (1 - SPEED_TOLERANCE);
+        }
+
         private Motion.Rejection followRejection(Course old, boolean holding) {
             if (old == null || !old.eligible()) return Motion.Rejection.SPEED;
             double speed = speed(), prior = old.speed();
             if (!(dx * old.dx + dz * old.dz >= 0.985 * speed * prior)) return Motion.Rejection.DIRECTION;
-            return (holding && speed >= prior) || Math.abs(prior - speed) <= prior * 0.25
+            return (holding && speed >= prior) || Math.abs(prior - speed) <= prior * SPEED_TOLERANCE
                     ? Motion.Rejection.NONE : Motion.Rejection.SPEED;
         }
 
@@ -223,7 +229,6 @@ final class FlightPolicy {
         int samples() { return samples; }
         boolean rejected() { return pending != Rejection.NONE; }
         void acceptTurn() { pending = Rejection.NONE; }
-        boolean slowing() { return slowing > 0; }
         boolean burst() { return (count == 0 ? samples : count) > BURST; }
         Rejection rejection() { return count == 0 ? last : pending; }
         int idleTicks() { return count == 0 ? idle : 0; }
@@ -266,9 +271,40 @@ final class FlightPolicy {
     // Checks run after movement. Reserve two steps for the next packet at the usual +25% speed.
     // Held flight can accelerate faster, so this is a margin, not a hard speed bound.
     private static final int AHEAD_STEPS = HORIZON - 2;
+    private static final double PLAYER_SIDE_BLOCKS = 4.0;
+    static final double MIN_GRID_SPEED_BLOCKS_PER_TICK = 2.3;
+
+    // Visit the fixed grid cells intersecting the entire swept strip. The bounding
+    // box tests X/Z, then the two course axes separate the corners of the boxes.
+    // Half a cell diagonal must fit inside half the five-step line spacing at any heading.
+    static Scan turnScan(Course c, Height height) {
+        double speed = c.speed();
+        if (speed < MIN_GRID_SPEED_BLOCKS_PER_TICK) return scan(c, height);
+        int spacing = speed < 3.4 ? 8 : 12;
+        double half = spacing * 0.5, length = speed * HORIZON;
+        double ux = c.dx / speed, uz = c.dz / speed;
+        double endX = c.x + HORIZON * c.dx, endZ = c.z + HORIZON * c.dz;
+        double padX = half + PLAYER_SIDE_BLOCKS * Math.abs(uz);
+        double padZ = half + PLAYER_SIDE_BLOCKS * Math.abs(ux);
+        double reach = half * (Math.abs(ux) + Math.abs(uz));
+        int x0 = spacing * (int)Math.ceil((Math.min(c.x, endX) - padX) / spacing);
+        int z0 = spacing * (int)Math.ceil((Math.min(c.z, endZ) - padZ) / spacing);
+        int top = Integer.MIN_VALUE;
+        for (int x = x0; x <= Math.max(c.x, endX) + padX; x += spacing) {
+            for (int z = z0; z <= Math.max(c.z, endZ) + padZ; z += spacing) {
+                double along = (x - c.x) * ux + (z - c.z) * uz;
+                double side = (x - c.x) * uz - (z - c.z) * ux;
+                if (along < -reach || along > length + reach || Math.abs(side) > PLAYER_SIDE_BLOCKS + reach) continue;
+                top = Math.max(top, height.at(x, z));
+                if (top == UNKNOWN) return new Scan(c, UNKNOWN);
+            }
+        }
+        return new Scan(c, top);
+    }
+
     static Scan scan(Course c, Height height) {
         int top = Integer.MIN_VALUE;
-        double side = (c.radius == 0 ? 4.0 : 16.0 * c.radius) / c.speed();
+        double side = (c.radius == 0 ? PLAYER_SIDE_BLOCKS : 16.0 * c.radius) / c.speed();
         for (int ahead = 0; ahead <= HORIZON; ahead += 5) {
             for (int lane = -1; lane <= 1; lane++) {
                 int x = (int)Math.floor(c.x + c.dx * ahead - lane * c.dz * side);

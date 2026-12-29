@@ -137,6 +137,8 @@ public class PlayerFlightTransitTest {
             policy.when(PlayerFlight::nanoTime).thenAnswer(call -> server.getTickCount() * 50_000_000L);
             terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
                     CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 80)));
+            terrain.when(() -> FlightTerrain.predict(eq(level), any(), eq(true))).thenAnswer(call ->
+                    CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 80)));
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
             if (approach == Approach.COLD) when(server.getAverageTickTimeNanos()).thenReturn(40_000_000L);
             for (int tick = 1; tick <= 9; tick++) {
@@ -277,7 +279,7 @@ public class PlayerFlightTransitTest {
                     assertEquals(degrees == 6, PlayerFlight.skipping(player));
                 }
                 assertTrue(PlayerFlight.ridge(player));
-                terrain.verify(() -> FlightTerrain.predict(eq(level), any()));
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any(), eq(true)));
                 assertTrue(held.isEmpty());
                 return;
             }
@@ -426,7 +428,7 @@ public class PlayerFlightTransitTest {
                 return;
             }
             if (approach == Approach.TURN_UNPROVEN) {
-                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
+                terrain.when(() -> FlightTerrain.predict(eq(level), any(), eq(true))).thenAnswer(call ->
                         CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), FlightPolicy.UNKNOWN)));
                 when(player.getZ()).thenReturn(8.0);
                 PlayerFlight.moved(player);
