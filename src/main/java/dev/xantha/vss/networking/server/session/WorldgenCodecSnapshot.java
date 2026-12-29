@@ -306,7 +306,7 @@ final class WorldgenCodecSnapshot {
         root.add(TerrainPredictionPlan.FIELD, plan.encode());
         if (!root.has("vss_unsupported_reason")) WorldgenFeatureSteps.write(root, generator, access);
         if (generator.getClass() != NoiseBasedChunkGenerator.class) snapshotActualGenerator(root, generator, access, dependencies);
-        Encoded encoded = withinBudget(root, compress(root));
+        Encoded encoded = withinBudget(root, defer(root));
         if (unwrappedRegions && root.get("vss_terrablender") instanceof JsonObject regions
                 && regions.has(TerraBlenderRegionSource.SOURCE_MARKER) && exceedsHeadroom(encoded)) {
             // The unwrapped region section is the optional part: without it the snapshot is what it was before.
@@ -326,9 +326,7 @@ final class WorldgenCodecSnapshot {
         // no longer fits with headroom, give up the optional section and keep
         // the core snapshot intact, but reject prediction: the wrapper codec
         // alone silently discards Blueprint and nested TerraBlender routing.
-        if (root.has("vss_blueprint")
-                && (encoded.bytes().length > GENERATOR_BYTES_HEADROOM
-                || encoded.rawSize() > GENERATOR_RAW_BYTES_HEADROOM)) {
+        if (root.has("vss_blueprint") && exceedsHeadroom(encoded)) {
             root.remove("vss_blueprint");
             root.addProperty("vss_unsupported_reason", "Blueprint biome slice snapshot exceeds payload budget");
             root.add(TerrainPredictionPlan.FIELD, TerrainPredictionPlan.unavailable(
@@ -382,7 +380,7 @@ final class WorldgenCodecSnapshot {
         if (plan.kind() == TerrainPredictionPlan.Kind.UNAVAILABLE) root.addProperty("vss_unsupported_reason", plan.reason());
         if (plan.kind() == TerrainPredictionPlan.Kind.NOISE_GRAPH) WorldgenFeatureSteps.write(root, generator, access);
         snapshotActualGenerator(root, generator, access, dependencies);
-        var encoded = withinBudget(root, compress(root));
+        var encoded = withinBudget(root, defer(root));
         if (root.has("vss_generator") && exceedsHeadroom(encoded)) {
             root.remove("vss_generator");
             root.addProperty("vss_generator_error", "Optional generator codec exceeds snapshot budget");
@@ -432,6 +430,9 @@ final class WorldgenCodecSnapshot {
         return compress(root);
     }
     private static boolean exceedsHeadroom(Encoded encoded) {
+        return !Budget.assume(encoded) && overLimit(encoded);
+    }
+    private static boolean overLimit(Encoded encoded) {
         return encoded.bytes().length > GENERATOR_BYTES_HEADROOM || encoded.rawSize() > GENERATOR_RAW_BYTES_HEADROOM;
     }
     private static Encoded unavailableSnapshot(String reason) {
@@ -683,15 +684,12 @@ final class WorldgenCodecSnapshot {
 
     /** Optional JSON metadata keeps the wire format compatible with older clients. */
     static Encoded withDimensionType(Encoded generator, net.minecraft.world.level.dimension.DimensionType type) {
-        if (generator.bytes().length == 0) return generator;
+        if (generator.isEmpty()) return generator;
         try {
-            byte[] raw = LodByteCompression.decompress(generator.bytes(), generator.compression(), generator.rawSize(),
-                    dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
-            JsonObject root = com.google.gson.JsonParser.parseString(new String(raw,
-                    java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+            JsonObject root = document(generator);
             root.add("vss_dimension_type", net.minecraft.world.level.dimension.DimensionType.DIRECT_CODEC
                     .encodeStart(JsonOps.INSTANCE, type).getOrThrow());
-            Encoded encoded = withinBudget(root, compress(root));
+            Encoded encoded = withinBudget(root, defer(root));
             return exceedsHeadroom(encoded) ? unavailableSnapshot("Dimension type metadata exceeds snapshot budget") : encoded;
         } catch (java.io.IOException failure) {
             throw new IllegalStateException("Cannot append prediction dimension type", failure);
@@ -700,12 +698,9 @@ final class WorldgenCodecSnapshot {
 
     /** Capture hidden server biome routing after the ordinary codec snapshot, before publication. */
     static Encoded withRuntimeBiomeSource(Encoded generator, BiomeSource source, long seed) {
-        if (generator.bytes().length == 0) return generator;
+        if (generator.isEmpty()) return generator;
         try {
-            byte[] raw = LodByteCompression.decompress(generator.bytes(), generator.compression(), generator.rawSize(),
-                    dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
-            JsonObject root = com.google.gson.JsonParser.parseString(new String(raw,
-                    java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+            JsonObject root = document(generator);
             TerrainPredictionPlan plan = TerrainPredictionPlan.read(root);
             if (plan.kind() != TerrainPredictionPlan.Kind.NOISE_GRAPH || !plan.backend().equals("vss:noise_graph")) return generator;
             try {
@@ -719,7 +714,7 @@ final class WorldgenCodecSnapshot {
                 root.add(TerrainPredictionPlan.FIELD, TerrainPredictionPlan.unavailable(reason).encode());
                 VSSLogger.warn(reason);
             }
-            Encoded encoded = withinBudget(root, compress(root));
+            Encoded encoded = withinBudget(root, defer(root));
             return exceedsHeadroom(encoded) ? unavailableSnapshot("TerraBlender End routing exceeds snapshot budget") : encoded;
         } catch (java.io.IOException failure) {
             throw new IllegalStateException("Cannot append server biome routing", failure);
@@ -732,7 +727,7 @@ final class WorldgenCodecSnapshot {
     }
 
     static Encoded withLegacyRtf(Encoded generator, boolean keptOut, net.minecraft.world.level.levelgen.RandomState state) {
-        if (generator.bytes().length == 0) return generator;
+        if (generator.isEmpty()) return generator;
         JsonElement climate;
         try {
             climate = state == null ? null : LegacyRtfClimate.capture(state);
@@ -743,22 +738,120 @@ final class WorldgenCodecSnapshot {
         }
         if (!keptOut && climate == null) return generator;
         try {
-            byte[] raw = LodByteCompression.decompress(generator.bytes(), generator.compression(), generator.rawSize(),
-                    dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
-            JsonObject root = com.google.gson.JsonParser.parseString(new String(raw,
-                    java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+            JsonObject root = document(generator);
             if (keptOut) root.addProperty(LegacyRtfHydrology.FIELD, true);
             if (climate != null) root.add(LegacyRtfClimate.FIELD, climate);
-            Encoded encoded = withinBudget(root, compress(root));
+            Encoded encoded = withinBudget(root, defer(root));
             return exceedsHeadroom(encoded) ? unavailableSnapshot("ReTerraForged metadata exceeds snapshot budget") : encoded;
         } catch (java.io.IOException failure) {
             throw new IllegalStateException("Cannot append ReTerraForged metadata", failure);
         }
     }
 
-    record Encoded(int compression, int rawSize, byte[] bytes) {
+    /** Generator stages replace top-level members. Only the root needs copying between stages. */
+    static Encoded defer(JsonObject root) {
+        return new Encoded(copy(root));
+    }
+
+    private static JsonObject copy(JsonObject root) {
+        JsonObject result = new JsonObject();
+        for (var entry : root.entrySet()) result.add(entry.getKey(), entry.getValue());
+        return result;
+    }
+
+    static JsonObject document(Encoded generator) throws java.io.IOException {
+        if (generator.document != null) return copy(generator.document);
+        byte[] raw = LodByteCompression.decompress(generator.bytes(), generator.compression(), generator.rawSize(),
+                dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.MAX_GENERATOR_RAW_BYTES);
+        return com.google.gson.JsonParser.parseString(new String(raw, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+    }
+
+    /** The building thread owns the document until publication. Byte-backed snapshots keep the old constructor. */
+    static final class Encoded {
+        private JsonObject document;
+        private LodByteCompression.Result packed;
+
+        Encoded(int compression, int rawSize, byte[] bytes) {
+            packed = new LodByteCompression.Result(bytes, compression, rawSize);
+        }
+
+        private Encoded(JsonObject document) { this.document = document; }
+
         static Encoded empty() {
             return new Encoded(LodByteCompression.METHOD_NONE, 0, new byte[0]);
+        }
+
+        boolean isEmpty() { return packed != null && packed.bytes().length == 0; }
+        public int compression() { return materialize().method(); }
+        public int rawSize() { return materialize().originalLength(); }
+        public byte[] bytes() { return materialize().bytes(); }
+
+        private LodByteCompression.Result materialize() {
+            if (packed == null) packed = LodByteCompression.compressForNetwork(WorldgenJson.bytes(document), false);
+            return packed;
+        }
+
+        void publish() {
+            materialize();
+            document = null;
+        }
+    }
+
+    /** Only a profile build can defer checks. Outside it, and for the cache reference build, each stage is exact. */
+    static final class Budget implements AutoCloseable {
+        private static final int MARGIN = 512 * 1024;
+        private static final ThreadLocal<Budget> CURRENT = new ThreadLocal<>();
+        private final Budget previous = CURRENT.get();
+        private final boolean exact;
+        private final java.util.List<Encoded> assumed = new java.util.ArrayList<>(4);
+
+        private Budget(boolean exact) {
+            this.exact = exact;
+            CURRENT.set(this);
+        }
+
+        static Budget open(boolean exact) { return new Budget(exact); }
+
+        static boolean exactOnly() {
+            Budget budget = CURRENT.get();
+            return budget != null && budget.exact;
+        }
+
+        static <T> T exactly(java.util.function.Supplier<T> action) {
+            try (var ignored = open(true)) { return action.get(); }
+        }
+
+        @Override public void close() {
+            if (previous == null) CURRENT.remove();
+            else CURRENT.set(previous);
+        }
+
+        private static boolean assume(Encoded encoded) {
+            Budget budget = CURRENT.get();
+            if (budget == null || budget.exact || encoded.packed != null) return false;
+            if (budget.assumed.isEmpty() || budget.assumed.getLast() != encoded) budget.assumed.add(encoded);
+            return true;
+        }
+
+        boolean settle(Encoded finished) {
+            if (assumed.isEmpty()) return true;
+            if (finished.document == null) return false;
+            for (var stage : assumed) {
+                for (var member : stage.document.entrySet())
+                    if (finished.document.get(member.getKey()) != member.getValue()) return false;
+            }
+            return finished.rawSize() <= GENERATOR_RAW_BYTES_HEADROOM - MARGIN
+                    && finished.bytes().length <= GENERATOR_BYTES_HEADROOM - MARGIN;
+        }
+
+        boolean accepts(Encoded result) {
+            // An add-on may read the final VSS bytes and return its own already budgeted byte payload.
+            // Check the snapshots we actually deferred, never infer their size from the replacement.
+            if (assumed.isEmpty()) return true;
+            if (settle(result.document == null ? assumed.getLast() : result)) return true;
+            // Near a cap or after member replacement, replay the build only if a stage needed trimming.
+            for (var stage : assumed) if (overLimit(stage)) return false;
+            return true;
         }
     }
 }
