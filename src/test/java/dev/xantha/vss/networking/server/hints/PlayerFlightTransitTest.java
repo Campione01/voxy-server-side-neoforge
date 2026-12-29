@@ -113,7 +113,8 @@ public class PlayerFlightTransitTest {
                 approach == Approach.EDGE ? 1217.0 : 340.0;
         when(player.getY()).thenReturn(height);
         when(player.getBoundingBox()).thenReturn(new AABB(0, height, 0, 1, height + 2, 1));
-        when(player.chunkPosition()).thenAnswer(call -> new ChunkPos((int) Math.floor(player.getX() / 16), 0));
+        when(player.chunkPosition()).thenAnswer(call -> new ChunkPos(
+                (int) Math.floor(player.getX() / 16), (int) Math.floor(player.getZ() / 16)));
         var held = new java.util.HashMap<ChunkPos,Integer>();
         doAnswer(call -> {
             held.merge(call.getArgument(1), 1, Integer::sum);
