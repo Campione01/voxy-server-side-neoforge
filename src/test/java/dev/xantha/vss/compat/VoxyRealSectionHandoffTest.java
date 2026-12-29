@@ -2,6 +2,8 @@ package dev.xantha.vss.compat;
 
 import static org.junit.jupiter.api.Assertions.*;
 import java.util.Arrays;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.*;
 
 class VoxyRealSectionHandoffTest {
@@ -12,6 +14,31 @@ class VoxyRealSectionHandoffTest {
         Voxels(int x,int y,int z) { this.x=x;this.y=y;this.z=z; }
     }
     @BeforeEach void reset() { VoxyIngestTracker.resetWorld(); }
+
+    @Test void nativePublicationCompletesWhileAnotherThreadHoldsTheCommitLock() throws Exception {
+        var lock=VoxyIngestTracker.class.getDeclaredField("LOCK");
+        lock.setAccessible(true);
+        Object task=new Object();
+        try(var publisher=Executors.newSingleThreadExecutor()) {
+            synchronized(lock.get(null)) {
+                publisher.submit(()->VoxyIngestTracker.published(task)).get(5,TimeUnit.SECONDS);
+            }
+        }
+        commitPublished(engine,task,new Voxels(1,2,3));
+        assertTrue(VoxyRealCoverage.of(engine).containsSection(1,2,3));
+    }
+
+    @Test void onlyTheNewPublicationCanClaimCoverageWhenBothWorkersStartAfterWorldReset() {
+        Object oldTask=new Object(),newTask=new Object();
+        Voxels section=new Voxels(-1,2,-3);
+        VoxyIngestTracker.published(oldTask);
+        VoxyIngestTracker.resetWorld();
+        VoxyIngestTracker.published(newTask);
+        commitPublished(engine,oldTask,section);
+        assertFalse(VoxyRealCoverage.of(engine).containsSection(-1,2,-3));
+        commitPublished(engine,newTask,section);
+        assertTrue(VoxyRealCoverage.of(engine).containsSection(-1,2,-3));
+    }
 
     @Test void localRealAirReplacesPredictionAtEveryLodWithoutClaimingOtherHeightsOrNeighbors() {
         for(int lod=0;lod<=4;lod++) {
@@ -95,6 +122,10 @@ class VoxyRealSectionHandoffTest {
 
     static void commit(Object engine,Voxels v) {
         Object task=new Object();VoxyIngestTracker.published(task);
+        commitPublished(engine,task,v);
+    }
+
+    private static void commitPublished(Object engine,Object task,Voxels v) {
         Object worker=VoxyIngestTracker.enterWorker();VoxyIngestTracker.workerTask(task);
         try { VoxyIngestTracker.committed(engine,v); }
         finally { VoxyIngestTracker.finishWorker(worker); }

@@ -19,6 +19,7 @@ public final class VoxyIngestTracker {
     private static final IdentityHashMap<Object, Ticket> TASKS = new IdentityHashMap<>();
     /** A job that slips into a closing queue is never done or reported. One older than this no longer counts as waiting. */
     private static final long DROPPED_JOB_AGE_NANOS = 30_000_000_000L;
+    // Native publication takes only this map's monitor. When both are needed, take LOCK first.
     private static final IdentityHashMap<Object, Publication> PUBLICATIONS = new IdentityHashMap<>();
     private static final IdentityHashMap<Ticket, Boolean> ACTIVE_TICKETS = new IdentityHashMap<>();
     private static final IdentityHashMap<Object, Integer> SECTIONS = new IdentityHashMap<>();
@@ -35,7 +36,9 @@ public final class VoxyIngestTracker {
     static volatile LongSupplier nanoClock = System::nanoTime;
     private static volatile Consumer<long[]> unsettledListener;
     private static volatile long generation;
-    private static long authorityGeneration, evictions;
+    // Read under either monitor and advanced under both.
+    private static long authorityGeneration;
+    private static long evictions;
     private static Scope scope = new Scope();
 
     private VoxyIngestTracker() { }
@@ -208,7 +211,7 @@ public final class VoxyIngestTracker {
         Ticket ticket;
         synchronized (LOCK) {
             ticket = TASKS.get(task);
-            PUBLICATIONS.remove(task);
+            synchronized (PUBLICATIONS) { PUBLICATIONS.remove(task); }
             if (!replaced && ticket != null) lost(ticket);
         }
         complete(ticket, false);
@@ -235,9 +238,11 @@ public final class VoxyIngestTracker {
      */
     public static long[] evictedColumnsOnceIdle() {
         synchronized (LOCK) {
-            long now = nanoClock.getAsLong();
-            for (Publication job : PUBLICATIONS.values()) if (now - job.nanos < DROPPED_JOB_AGE_NANOS) return new long[0];
-            return EVICTED.keySet().stream().mapToLong(Long::longValue).toArray();
+            synchronized (PUBLICATIONS) {
+                long now = nanoClock.getAsLong();
+                for (Publication job : PUBLICATIONS.values()) if (now - job.nanos < DROPPED_JOB_AGE_NANOS) return new long[0];
+                return EVICTED.keySet().stream().mapToLong(Long::longValue).toArray();
+            }
         }
     }
 
@@ -343,7 +348,7 @@ public final class VoxyIngestTracker {
 
     /** Native local and VSS submissions share the same world-session lifetime. */
     public static void published(Object task) {
-        if (task != null) synchronized (LOCK) {
+        if (task != null) synchronized (PUBLICATIONS) {
             PUBLICATIONS.put(task, new Publication(authorityGeneration, nanoClock.getAsLong()));
         }
     }
@@ -359,7 +364,7 @@ public final class VoxyIngestTracker {
         if (scope != null) {
             scope.task = task;
             Publication job;
-            synchronized (LOCK) { job = PUBLICATIONS.get(task); }
+            synchronized (PUBLICATIONS) { job = PUBLICATIONS.get(task); }
             scope.generation = job == null ? -1L : job.generation;
         }
     }
@@ -410,7 +415,7 @@ public final class VoxyIngestTracker {
                 if (!successful && ticket != null) lost(ticket);
             }
             complete(ticket, successful && scope.committed);
-            synchronized (LOCK) { PUBLICATIONS.remove(scope.task); }
+            synchronized (PUBLICATIONS) { PUBLICATIONS.remove(scope.task); }
         } finally {
             scope.task = null;
             if (WORKER.get() == scope) {
@@ -470,8 +475,10 @@ public final class VoxyIngestTracker {
     /** Renderer resets retire queue readiness only; a world disconnect retires real ownership too. */
     static void resetWorld() {
         synchronized (LOCK) {
-            authorityGeneration++;
-            PUBLICATIONS.clear();
+            synchronized (PUBLICATIONS) {
+                authorityGeneration++;
+                PUBLICATIONS.clear();
+            }
             VoxyRealCoverage.reset();
             VoxyRealCoveragePersistence.reset();
         }
