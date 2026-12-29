@@ -20,7 +20,7 @@ import net.neoforged.fml.loading.FMLPaths;
 /** Locally available templates are used only after matching the server's exact resource digest. */
 final class PredictionStructureTemplates extends StructureTemplateManager {
     static final long MAX_NBT_BYTES = 512L * 1024 * 1024;
-    private static PredictionStructureTemplates shared;
+    private static volatile PredictionStructureTemplates shared;
     private final JsonObject encoded;
     private final PredictionTemplateRepository repository;
     private final Map<ResourceLocation, StructureTemplate> decoded = new LinkedHashMap<>(32, .75F, true);
@@ -51,10 +51,20 @@ final class PredictionStructureTemplates extends StructureTemplateManager {
 
     static synchronized void clearShared() { shared = null; }
 
-    @Override public synchronized Optional<StructureTemplate> get(ResourceLocation id) {
-        if (repository != null) repository.checkOpen();
-        StructureTemplate template = decoded.get(id);
-        if (template != null) return Optional.of(template);
+    // Both reads touch the access-ordered map. A reset can retire this manager while a miss is being decoded.
+    private StructureTemplate cached(ResourceLocation id) {
+        if (repository != null) {
+            repository.checkOpen();
+            if (shared != this) throw PredictionTemplateRepository.expiredCatalog();
+        }
+        return decoded.get(id);
+    }
+
+    @Override public Optional<StructureTemplate> get(ResourceLocation id) {
+        synchronized (this) {
+            var template = cached(id);
+            if (template != null) return Optional.of(template);
+        }
         if (!encoded.has(id.toString())) return Optional.empty();
         try {
             byte[] bytes = repository == null
@@ -66,20 +76,24 @@ final class PredictionStructureTemplates extends StructureTemplateManager {
             tag.remove("entities");
             stripEndCityEntityMarkers(id, tag);
             stripOceanRuinEntityMarkers(id, tag);
-            template = readStructure(tag);
-            long weight = accounting.getUsage();
-            while (!decoded.isEmpty() && (decoded.size() >= 256 || decodedBytes + weight > 64L * 1024 * 1024)) {
-                var oldest = decoded.keySet().iterator().next();
-                decoded.remove(oldest);
-                decodedBytes -= decodedWeights.remove(oldest);
-            }
-            decoded.put(id, template);
-            decodedWeights.put(id, weight);
-            decodedBytes += weight;
-            return Optional.of(template);
+            return Optional.of(publish(id, readStructure(tag), accounting.getUsage()));
         } catch (IOException | IllegalArgumentException failure) {
             throw new IllegalStateException("Invalid synced structure template: " + id, failure);
         }
+    }
+
+    private synchronized StructureTemplate publish(ResourceLocation id, StructureTemplate template, long weight) {
+        var existing = cached(id);
+        if (existing != null) return existing;
+        while (!decoded.isEmpty() && (decoded.size() >= 256 || decodedBytes + weight > 64L * 1024 * 1024)) {
+            var oldest = decoded.keySet().iterator().next();
+            decoded.remove(oldest);
+            decodedBytes -= decodedWeights.remove(oldest);
+        }
+        decoded.put(id, template);
+        decodedWeights.put(id, weight);
+        decodedBytes += weight;
+        return template;
     }
 
     @Override public StructureTemplate getOrCreate(ResourceLocation id) {

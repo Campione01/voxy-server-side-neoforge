@@ -72,7 +72,7 @@ public final class PredictionTemplateRepository {
     static PredictionTemplateRepository forCatalog(JsonObject manifest) {
         PredictionTemplateRepository active = current;
         if (active == null || active.closed || !active.identity.equals(manifest.get("_vss_catalog").getAsString()))
-            throw new java.util.concurrent.CancellationException("Expired template catalog");
+            throw expiredCatalog();
         return active;
     }
 
@@ -133,8 +133,10 @@ public final class PredictionTemplateRepository {
     }
 
     void checkOpen() {
-        if (closed) throw new CancellationException("Expired template catalog");
+        if (closed) throw expiredCatalog();
     }
+
+    static CancellationException expiredCatalog() { return new CancellationException("Expired template catalog"); }
 
     private void lookup(ResourceLocation id, StructureTemplateDigest digest, Pending state) {
         if (closed) return;
