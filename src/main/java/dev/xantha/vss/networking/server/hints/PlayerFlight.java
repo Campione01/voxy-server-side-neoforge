@@ -44,7 +44,7 @@ public final class PlayerFlight {
     private static final Map<UUID, Track> tracks = new HashMap<>();
     private static final Map<UUID, FlightPlatform.Landing> landings = new HashMap<>();
     private static final Map<UUID, Window> active = new ConcurrentHashMap<>();
-    private static long entries, restores, failures;
+    private static long entries, restores, resumes, failures;
 
     // Like getChunk(FULL, false), except that an outstanding FULL request must
     // still visit air shapes without blocking the movement packet.
@@ -66,6 +66,11 @@ public final class PlayerFlight {
 
     public static FluidState collisionFluid(Level level, BlockPos pos, Entity entity) {
         return empty(entity, level, pos, true) ? Fluids.EMPTY.defaultFluidState() : level.getFluidState(pos);
+    }
+
+    public static BlockState frictionBlock(Level level, BlockPos pos, Entity entity) {
+        BlockState air = movementAir(entity, level, pos);
+        return air != null ? air : level.getBlockState(pos);
     }
 
     private static boolean empty(Entity entity, Level world, BlockPos pos, boolean fluid) {
@@ -145,10 +150,13 @@ public final class PlayerFlight {
                 && !player.isInWater() && !player.isInLava();
     }
 
-    private enum Reason { WARMUP, BUDGET, MOTION, WAIT, UNKNOWN, STALE_OR_OFF_COURSE, CLEARANCE, TRANSIT, SKIP }
+    enum Reason { WARMUP, BUDGET, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP }
+
+    static long nanoTime() { return System.nanoTime(); }
 
     private static final class Track {
         private static final int ABOVE_WORLD = Integer.MIN_VALUE;
+        private static final long RESUME_NANOS = 10_000_000_000L;
         final ServerPlayer player;
         final ServerLevel level;
         final PlayerRequestState session;
@@ -158,6 +166,8 @@ public final class PlayerFlight {
         int outsideMoves, blocks, fluids, visited, unconfirmed;
         Reason reason, interrupted;
         boolean wasSkipping;
+        Course resume;
+        long lostNanos, scanNanos, requestedNanos;
         Scan scan;
         CompletableFuture<Scan> pending;
 
@@ -169,11 +179,37 @@ public final class PlayerFlight {
             this.motion = new FlightPolicy.Motion(player.getX(), player.getY(), player.getZ());
         }
 
+        boolean recovering(long nanos) {
+            if (resume != null && nanos - lostNanos >= RESUME_NANOS) cancelRecovery();
+            return resume != null;
+        }
+
+        void cancelRecovery() {
+            resume = null;
+            stable = 0;
+            scan = null;
+            pending = null;
+        }
+
+        void lost(Reason cause, Course step, long nanos) {
+            Window window = active.get(player.getUUID());
+            // Held movement already accepts bursts. Only attribute an overrun to backlog
+            // when this very batch exceeded the ordinary packet limit.
+            if (window == null || !(cause == Reason.STALE || cause == Reason.UNKNOWN
+                    || cause == Reason.AHEAD && motion.burst())
+                    || !step.sameFlight(window.course)) return;
+            // Never resume on a scan that was in flight when the player lost the window.
+            cancelRecovery();
+            resume = window.course;
+            lostNanos = nanos;
+        }
+
         void record(long nanos) {
             Course before = motion.latest();
             Window window = active.get(player.getUUID());
-            motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null, nanos);
+            motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
             Course step = motion.latest();
+            if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before || (window == null && interrupted == null)) return;
             if (window != null && VSSServerConfig.CONFIG.debugLogging && !window.course.near(step.x(), step.bottom(), step.z()))
                 outsideMoves++;
@@ -185,16 +221,18 @@ public final class PlayerFlight {
         // Validate each accepted segment against the existing course before renewing it.
         void moved() {
             Course before = motion.latest();
-            record(System.nanoTime());
+            long nanos = nanoTime();
+            record(nanos);
             Course step = motion.latest();
             UUID id = player.getUUID();
             if (step == before || !active.containsKey(id)) return;
             int now = level.getServer().getTickCount();
-            Reason result = motion.rejected() ? Reason.MOTION : check(step, now, true, false);
+            Reason result = motion.rejected() ? Reason.MOTION : check(step, now, true, false, nanos);
             if (result == Reason.SKIP) active.put(id, new Window(player, level, step, powered));
             else {
                 interrupted = result;
                 if (step.low(scan)) landing(id, level).approach(step, now);
+                lost(result, step, nanos);
                 restore(id);
             }
         }
@@ -203,47 +241,69 @@ public final class PlayerFlight {
             return FlightPolicy.aboveBuildHeight(player.getBoundingBox().minY, level.getMaxBuildHeight());
         }
 
-        Reason check(Course last, int now, boolean holding, boolean tick) {
+        Reason check(Course last, int now, boolean holding, boolean tick, long nanos) {
             boolean sky = above();
             if (sky) {
                 pending = null;
-                if (!holding || scan == null) scan = new Scan(last.atTick(now), ABOVE_WORLD);
-                else if (scan.top() != ABOVE_WORLD) scan = new Scan(scan.origin(), ABOVE_WORLD);
+                if (!holding || scan == null) {
+                    scan = new Scan(last.atTick(now), ABOVE_WORLD);
+                    scanNanos = nanos;
+                } else if (scan.top() != ABOVE_WORLD) scan = new Scan(scan.origin(), ABOVE_WORLD);
             } else {
                 if (scan != null && scan.top() == ABOVE_WORLD) scan = null;
                 if (pending != null && pending.isDone()) {
-                    scan = pending.getNow(null);
+                    Scan next = pending.getNow(null);
                     pending = null;
+                    // An inconclusive refresh cannot extend the lifetime or reach of the last good scan.
+                    if (next.top() == FlightPolicy.UNKNOWN && holding && scan != null) {
+                        if (!last.highEnough(scan)) return Reason.CLEARANCE;
+                        Reason prior = last.path(scan, now, nanos - scanNanos);
+                        if (prior == Reason.COURSE || prior == Reason.LATERAL) return prior;
+                        if (prior != Reason.SKIP) return Reason.UNKNOWN;
+                    } else {
+                        scan = next;
+                        scanNanos = requestedNanos;
+                    }
                 }
                 if (tick && pending == null && (scan == null || now - requested >= FlightPolicy.REFRESH)
-                        && !request(last, now)) return Reason.WAIT;
+                        && !request(last, now, nanos)) return Reason.WAIT;
             }
             if (scan == null) return Reason.WAIT;
             if (scan.top() == FlightPolicy.UNKNOWN) return Reason.UNKNOWN;
             if (!last.highEnough(scan)) return Reason.CLEARANCE;
-            if (!(holding ? last.onPath(scan, now) : last.clear(scan))) return Reason.STALE_OR_OFF_COURSE;
+            if (holding || resume != null) {
+                Reason path = last.path(scan, now, holding ? nanos - scanNanos : Long.MAX_VALUE);
+                if (path != Reason.SKIP) return path;
+            } else if (!last.clear(scan)) {
+                Reason path = last.path(scan, now, Long.MAX_VALUE);
+                return path == Reason.SKIP ? Reason.COURSE : path;
+            }
             if (holding && pending == null && (last.halfway(scan)
                     || sky && now - scan.origin().tick() >= FlightPolicy.REFRESH)) {
-                if (sky) scan = new Scan(last.atTick(now), ABOVE_WORLD);
-                else if (!request(last, now)) requested = scan.origin().tick();
+                if (sky) {
+                    scan = new Scan(last.atTick(now), ABOVE_WORLD);
+                    scanNanos = nanos;
+                } else if (!request(last, now, nanos)) requested = scan.origin().tick();
             }
             return Reason.SKIP;
         }
 
-        boolean request(Course last, int now) {
+        boolean request(Course last, int now, long nanos) {
             // Movement segments are numbered per packet, but scan age uses server ticks.
             requested = now;
+            requestedNanos = nanos;
             pending = FlightTerrain.predict(level, last.atTick(now));
             return pending != null;
         }
 
         Window advance(int now) {
             // Some equipment moves the player directly on the server.
-            long nanos = System.nanoTime();
+            long nanos = nanoTime();
             record(nanos);
             boolean holding = active.containsKey(player.getUUID());
-            Course last = motion.finish(now, holding, nanos);
+            Course last = motion.finish(now, holding || resume != null, nanos);
             if (last == null || interrupted != null) {
+                if (last == null && resume != null) cancelRecovery();
                 reason = interrupted == null ? Reason.MOTION : interrupted;
                 interrupted = null;
                 stable = 0;
@@ -253,23 +313,34 @@ public final class PlayerFlight {
             }
             int required = FlightPolicy.playerWarmup(powered);
             stable = Math.min(required, stable + motion.samples());
-            if (stable < required || (motion.samples() == 0 && !holding)) {
+            if ((resume == null && stable < required) || (motion.samples() == 0 && !holding)) {
                 reason = Reason.WARMUP;
                 return null;
             }
-            reason = check(last, now, holding, true);
+            reason = check(last, now, holding, true, nanos);
             if (reason != Reason.SKIP) {
                 if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
+                if (holding) lost(reason, last, nanos);
+                else if (resume != null && (reason == Reason.CLEARANCE || reason == Reason.LATERAL || reason == Reason.COURSE))
+                    cancelRecovery();
                 return null;
             }
             var box = player.getBoundingBox();
             var hull = new FlightPolicy.Hull(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
             reason = Reason.CLEARANCE;
             if (box.getXsize() > 4 || box.getZsize() > 4 || box.getYsize() > 6
-                    || !FlightTerrain.clearLoaded(level, hull, last)) return null;
+                    || !FlightTerrain.clearLoaded(level, hull, last)) {
+                if (resume != null) cancelRecovery();
+                return null;
+            }
             if (last.descending() || last.low(scan) || motion.braking())
                 landing(player.getUUID(), level).approach(last, now);
             else release(player.getUUID());
+            if (resume != null) {
+                resume = null;
+                stable = required;
+                resumes++;
+            }
             reason = Reason.SKIP;
             return new Window(player, level, last, powered);
         }
@@ -282,6 +353,12 @@ public final class PlayerFlight {
             if (FlightTransit.blocksMove(player)) forget(player.getUUID());
             else track.moved();
         }
+    }
+
+    // A short teleport along the same heading can look just like another accepted step.
+    public static void teleported(ServerPlayer player) {
+        Track track = tracks.get(player.getUUID());
+        if (track != null && track.player == player && track.resume != null) track.cancelRecovery();
     }
 
     static void tick(MinecraftServer server, PlayerRequestRegistry registry) {
@@ -317,7 +394,8 @@ public final class PlayerFlight {
                 restore(id);
                 continue;
             }
-            if (paused && !active.containsKey(id)) {
+            Track track = tracks.get(id);
+            if (paused && !active.containsKey(id) && (track == null || !track.recovering(nanoTime()))) {
                 Track stopped = tracks.remove(id);
                 debug(player, stopped != null && stopped.interrupted != null ? stopped.interrupted : Reason.BUDGET, stopped);
                 continue;
@@ -330,7 +408,6 @@ public final class PlayerFlight {
                 continue;
             }
             boolean powered = powered(player);
-            Track track = tracks.get(id);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
                 restore(id);
                 if (paused) {
@@ -374,7 +451,7 @@ public final class PlayerFlight {
                 + " skipBlocks=" + (track == null ? 0 : track.blocks)
                 + " skipFluids=" + (track == null ? 0 : track.fluids)
                 + " visited=" + (track == null ? 0 : track.visited)
-                + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + details);
+                + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + " resumes=" + resumes + details);
         if (track != null) {
             track.wasSkipping = reason == Reason.SKIP;
             track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = 0;
@@ -424,6 +501,6 @@ public final class PlayerFlight {
 
     static String diagnostics() {
         return " playerFlight=" + active.size() + " playerFlightEntries=" + entries
-                + " playerFlightRestores=" + restores + " playerFlightFailures=" + failures;
+                + " playerFlightRestores=" + restores + " playerFlightResumes=" + resumes + " playerFlightFailures=" + failures;
     }
 }

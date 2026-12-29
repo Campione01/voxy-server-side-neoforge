@@ -14,6 +14,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class PlayerFlightPacketMixin {
     @Shadow public ServerPlayer player;
 
+    @Inject(method = "teleport(DDDFFLjava/util/Set;)V", at = @At("HEAD"))
+    private void vss$cancelRecovery(CallbackInfo ci) {
+        PlayerFlight.teleported(player);
+    }
+
     // Read the authoritative position only after vanilla movement and collision checks.
     @Inject(method = "handleMovePlayer", at = @At("RETURN"))
     private void vss$afterPosition(ServerboundMovePlayerPacket packet, CallbackInfo ci) {

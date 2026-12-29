@@ -21,7 +21,7 @@ abstract class PlayerFlightChunkMixin {
             + "Lnet/minecraft/world/level/levelgen/blending/BlendingData;)V", at = @At("RETURN"))
     private void vss$visitChunk(CallbackInfo ci, @Local(argsOnly = true) Level level,
                                 @Local(argsOnly = true) ChunkPos pos) {
-        if (level instanceof ServerLevel server)
+        if (level instanceof ServerLevel server && server.dimension() == Level.OVERWORLD)
             ((FlightRegions.Owner) server).vss$flightRegions().visit(pos.toLong());
     }
 }

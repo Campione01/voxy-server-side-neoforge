@@ -32,7 +32,8 @@ public final class FlightRegions {
                 ? Status.EMPTY : Status.UNCONFIRMED;
     }
 
-    private static int region(double coordinate) { return (int)Math.floor(coordinate) >> 9; }
+    private static final int REGION_BLOCKS = 512;
+    private static int region(double coordinate) { return Math.floorDiv((int)Math.floor(coordinate), REGION_BLOCKS); }
 
     void prefetch(Path folder, FlightPolicy.Course course) {
         double endX = course.x() + course.dx() * FlightPolicy.HORIZON;
@@ -42,18 +43,35 @@ public final class FlightRegions {
         int x1 = region(Math.max(course.x(), endX) + HORIZONTAL_BLOCKS);
         int z1 = region(Math.max(course.z(), endZ) + HORIZONTAL_BLOCKS);
         for (int x = x0; x <= x1; x++) for (int z = z0; z <= z1; z++) {
-            long key = ChunkPos.asLong(x, z);
-            synchronized (this) { if (empty.containsKey(key)) continue; }
-            BitSet bits = readHeader(folder.resolve("r." + x + "." + z + ".mca"));
-            if (bits != null) synchronized (this) { empty.put(key, bits); }
+            prefetch(folder, x, z);
         }
+        // Load only the next region across the first boundary ahead, not an extra ring.
+        double tx = course.dx() == 0 ? Double.POSITIVE_INFINITY
+                : ((course.dx() > 0 ? x1 + 1 : x0) * REGION_BLOCKS - endX) / course.dx();
+        double tz = course.dz() == 0 ? Double.POSITIVE_INFINITY
+                : ((course.dz() > 0 ? z1 + 1 : z0) * REGION_BLOCKS - endZ) / course.dz();
+        int x = tx <= tz ? (course.dx() > 0 ? x1 + 1 : x0 - 1) : region(endX + course.dx() * tz);
+        int z = tz <= tx ? (course.dz() > 0 ? z1 + 1 : z0 - 1) : region(endZ + course.dz() * tx);
+        prefetch(folder, x, z);
+    }
+
+    private void prefetch(Path folder, int x, int z) {
+        long key = ChunkPos.asLong(x, z);
+        synchronized (this) { if (empty.containsKey(key)) return; }
+        BitSet bits = readHeader(folder.resolve("r." + x + "." + z + ".mca"));
+        if (bits != null) synchronized (this) { empty.put(key, bits); }
     }
 
     private static BitSet readHeader(Path file) {
         var locations = new BitSet(1024);
         try (var channel = FileChannel.open(file, StandardOpenOption.READ)) {
             long size = channel.size();
-            if (size < 2 * SECTOR_BYTES || size % SECTOR_BYTES != 0) return null;
+            // RegionFile pads the final sector on close. Its location table is usable before then.
+            if (size == 0) {
+                locations.set(0, 1024);
+                return locations;
+            }
+            if (size < 2 * SECTOR_BYTES) return null;
             var header = ByteBuffer.allocate(SECTOR_BYTES);
             while (header.hasRemaining()) if (channel.read(header) <= 0) return null;
             for (int i = 0; i < 1024; i++) if (header.getInt(i * 4) == 0) locations.set(i);

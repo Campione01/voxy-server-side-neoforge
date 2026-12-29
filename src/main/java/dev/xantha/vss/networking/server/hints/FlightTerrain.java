@@ -61,7 +61,7 @@ final class FlightTerrain {
                 }
                 // Publish height before I/O and never consume another scan queue slot.
                 scan.complete(result);
-                if (folder != null && result.top() != FlightPolicy.UNKNOWN)
+                if (folder != null)
                     ((FlightRegions.Owner) level).vss$flightRegions().prefetch(folder, course);
             });
             return scan;

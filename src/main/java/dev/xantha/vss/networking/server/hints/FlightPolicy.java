@@ -1,9 +1,12 @@
 package dev.xantha.vss.networking.server.hints;
 
+import dev.xantha.vss.networking.server.hints.PlayerFlight.Reason;
+
 /** All speeds are measured from server positions, in blocks per game tick. */
 final class FlightPolicy {
     static final int UNKNOWN = Integer.MAX_VALUE;
     static final int REFRESH = 5, MAX_AGE = 9, STABLE = 6;
+    static final long NANOS_PER_TICK = 50_000_000L;
     private static final int ABOVE_CEILING_MARGIN_BLOCKS = 16;
     record Hull(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         // Union of the present hull, rider position and translated hull one tick ahead.
@@ -130,14 +133,22 @@ final class FlightPolicy {
 
         // A burst advances along the sampled line faster than the server clock. Never
         // extrapolate beyond the last sampled point or shift the line to follow a turn.
-        boolean onPath(Scan scan, int now) {
+        Reason path(Scan scan, int now, long elapsedNanos) {
             Course start = scan.origin;
             int age = now - start.tick;
-            if (age < 0 || age > MAX_AGE || !follows(start, true)) return false;
+            if (!follows(start, true)) return Reason.COURSE;
             double offsetX = x - start.x, offsetZ = z - start.z;
             double along = (offsetX * start.dx + offsetZ * start.dz) / start.speed();
             double lateral = (offsetX * start.dz - offsetZ * start.dx) / start.speed();
-            return along >= 0 && along <= HORIZON * start.speed() && Math.abs(lateral) <= 16;
+            if (!(along >= 0)) return Reason.COURSE;
+            if (along > HORIZON * start.speed()) return Reason.AHEAD;
+            if (!(Math.abs(lateral) <= 16)) return Reason.LATERAL;
+            return age < 0 || (age > MAX_AGE && elapsedNanos > MAX_AGE * NANOS_PER_TICK)
+                    ? Reason.STALE : Reason.SKIP;
+        }
+
+        boolean sameFlight(Course before) {
+            return bottom == before.bottom && dy == before.dy && dy >= 0 && eligible() && follows(before, true);
         }
 
         boolean highEnough(Scan scan) {
@@ -168,7 +179,6 @@ final class FlightPolicy {
         // Client input can arrive in four-position bursts. A gap can preserve a
         // confirmed course briefly, but never contributes evidence for entering it.
         private static final int BURST = 4;
-        private static final long NANOS_PER_TICK = 50_000_000L;
         private int count, idle, previousTick, samples, idleLimit = BURST;
         private Rejection pending = Rejection.NONE, last = Rejection.NONE;
         private boolean hasPosition;
@@ -202,6 +212,7 @@ final class FlightPolicy {
 
         int samples() { return samples; }
         boolean rejected() { return pending != Rejection.NONE; }
+        boolean burst() { return (count == 0 ? samples : count) > BURST; }
         Rejection rejection() { return count == 0 ? last : pending; }
         int idleTicks() { return count == 0 ? idle : 0; }
         long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }

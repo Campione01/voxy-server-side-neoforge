@@ -33,6 +33,8 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.storage.RegionFile;
+import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
@@ -167,6 +169,7 @@ class PlayerFlightReadTest {
             boolean skip = test == Case.NO_TICKET || test == Case.PENDING || test == Case.ABOVE;
             BlockState expected = !skip ? stored : (test == Case.ABOVE ? Blocks.VOID_AIR : Blocks.AIR).defaultBlockState();
             assertSame(expected, movementBlock(world, target));
+            assertSame(expected, PlayerFlight.frictionBlock(world, target, player));
             assertSame(expected.getFluidState(), PlayerFlight.collisionFluid(world, target, player));
             if (test == Case.TOWER) assertSame(stored, movementBlock(world, pos.west()));
             int count = skip || test == Case.TOWER ? 0 : 1;
@@ -180,6 +183,24 @@ class PlayerFlightReadTest {
         };
         if (test == Case.WORKER) CompletableFuture.runAsync(check).join();
         else check.run();
+    }
+
+    @Test void openRegionUsesItsLocationTableBeforePadding() throws IOException {
+        Path file = region.resolve("r.0.-1.mca");
+        var info = new RegionStorageInfo("flight", Level.OVERWORLD, "chunk");
+        try (var open = new RegionFile(info, file, region, false)) {
+            var blank = new FlightRegions();
+            blank.prefetch(region, course);
+            assertEquals(FlightRegions.Status.EMPTY, blank.status(1, -1));
+            try (var out = open.getChunkDataOutputStream(new ChunkPos(1, -1))) {
+                out.writeInt(42);
+            }
+            assertNotEquals(0, Files.size(file) % 4096);
+            regions.prefetch(region, course);
+            assertEquals(FlightRegions.Status.UNCONFIRMED, regions.status(1, -1));
+            assertEquals(FlightRegions.Status.EMPTY, regions.status(2, -1));
+            assertEquals(FlightRegions.Status.EMPTY, regions.status(32, -1));
+        }
     }
 
     private void persisted() throws IOException {

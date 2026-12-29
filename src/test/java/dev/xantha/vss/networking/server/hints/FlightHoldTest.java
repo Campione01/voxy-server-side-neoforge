@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Course;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
+import dev.xantha.vss.networking.server.hints.PlayerFlight.Reason;
 import dev.xantha.vss.testutil.MinecraftTestBootstrap;
 import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
@@ -46,12 +47,14 @@ class FlightHoldTest {
         var faster = new Course(11, 5, 300, 0, 5, 0, 0, 0);
         assertFalse(faster.steadyPlayer(start, true));
         assertTrue(faster.steadyPlayer(start, true, true));
-        assertTrue(faster.onPath(scan, 19));
-        assertFalse(faster.onPath(scan, 20));
+        assertEquals(Reason.SKIP, faster.path(scan, 19, 900_000_000L));
+        assertEquals(Reason.SKIP, faster.path(scan, 20, 450_000_000L));
+        assertEquals(Reason.STALE, faster.path(scan, 20, 450_000_001L));
         assertTrue(faster.highEnough(scan));
         assertFalse(faster.highEnough(new Scan(start, 189)));
-        assertFalse(new Course(12, 10, 300, 17, 5, 0, 0, 0).onPath(scan, 12));
-        assertFalse(new Course(12, 61, 300, 0, 5, 0, 0, 0).onPath(scan, 12));
+        assertEquals(Reason.LATERAL, new Course(12, 10, 300, 17, 5, 0, 0, 0).path(scan, 20, 1));
+        assertEquals(Reason.AHEAD, new Course(12, 61, 300, 0, 5, 0, 0, 0).path(scan, 20, 1));
+        assertEquals(Reason.COURSE, new Course(12, 10, 300, 0, 0, 0, 5, 0).path(scan, 20, 1));
         assertFalse(new Course(11, 17, 300, 0, 17, 0, 0, 0).steadyPlayer(start, true, true));
     }
 
