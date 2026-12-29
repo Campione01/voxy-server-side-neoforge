@@ -149,7 +149,7 @@ public final class PlayerFlight {
                 else if (scan.top() != ABOVE_WORLD) scan = new Scan(scan.origin(), ABOVE_WORLD);
             } else {
                 if (scan != null && scan.top() == ABOVE_WORLD) scan = null;
-                if (tick && pending != null && pending.isDone()) {
+                if (pending != null && pending.isDone()) {
                     scan = pending.getNow(null);
                     pending = null;
                 }
@@ -163,7 +163,7 @@ public final class PlayerFlight {
             if (holding && pending == null && (last.halfway(scan)
                     || sky && now - scan.origin().tick() >= FlightPolicy.REFRESH)) {
                 if (sky) scan = new Scan(last.atTick(now), ABOVE_WORLD);
-                else if (!request(last, now)) return Reason.WAIT;
+                else if (!request(last, now)) requested = scan.origin().tick();
             }
             return Reason.SKIP;
         }

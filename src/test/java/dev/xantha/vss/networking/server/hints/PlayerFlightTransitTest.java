@@ -79,7 +79,7 @@ public class PlayerFlightTransitTest {
     }
 
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
-        HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS }
+        HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -187,6 +187,46 @@ public class PlayerFlightTransitTest {
                     assertEquals(degrees == 6, PlayerFlight.skipping(player));
                 }
                 terrain.verify(() -> FlightTerrain.predict(eq(level), any()), never());
+                assertFalse(held.isEmpty());
+                return;
+            }
+            if (approach == Approach.BUSY) {
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenReturn(null);
+                double x = 72;
+                for (int tick = 10; tick <= 13; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    for (int i = 0; i < 3; i++) {
+                        x += 8;
+                        when(player.getX()).thenReturn(x);
+                        PlayerFlight.moved(player);
+                        assertTrue(PlayerFlight.skipping(player));
+                    }
+                    PlayerFlight.tick(server, registry);
+                    // Rejection at halfway must not postpone the regular five-tick refresh.
+                    assertEquals(tick < 13, PlayerFlight.skipping(player));
+                }
+                terrain.verify(() -> FlightTerrain.predict(eq(level), argThat(c -> c.x() == 144)), times(2));
+                assertFalse(held.isEmpty());
+                return;
+            }
+            if (approach == Approach.SAME_TICK) {
+                when(server.getTickCount()).thenReturn(10);
+                var next = new CompletableFuture<FlightPolicy.Scan>();
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
+                    FlightPolicy.Course start = call.getArgument(1);
+                    return start.x() == 144 ? CompletableFuture.completedFuture(new FlightPolicy.Scan(start, 80)) : next;
+                });
+                for (int x = 80; x <= 232; x += 8) {
+                    when(player.getX()).thenReturn((double)x);
+                    PlayerFlight.moved(player);
+                    assertTrue(PlayerFlight.skipping(player));
+                }
+                var origin = new FlightPolicy.Course(10, 224, height, 0, 8, 0, 0, 0);
+                terrain.verify(() -> FlightTerrain.predict(level, origin));
+                next.complete(new FlightPolicy.Scan(origin, FlightPolicy.UNKNOWN));
+                when(player.getX()).thenReturn(240.0);
+                PlayerFlight.moved(player);
+                assertFalse(PlayerFlight.skipping(player));
                 assertFalse(held.isEmpty());
                 return;
             }
