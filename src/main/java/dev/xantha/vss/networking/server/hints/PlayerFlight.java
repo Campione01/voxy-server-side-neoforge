@@ -325,10 +325,16 @@ public final class PlayerFlight {
         void discard() {
             if (scan != null) scan.stop();
             scan = null;
-            if (pending != null) pending.cancel(false);
-            pending = null;
+            discardPending();
             turnScan = null;
             turnSample = 0;
+        }
+
+        void discardPending() {
+            // A published first section can already have a running extension.
+            if (pending != null && !pending.cancel(false) && !pending.isCompletedExceptionally())
+                pending.getNow(null).stop();
+            pending = null;
         }
 
         void lost(Reason cause, Course step) {
@@ -428,10 +434,16 @@ public final class PlayerFlight {
 
         boolean missingAhead(Course last) {
             var chunks = level.getChunkSource();
-            for (int i = 0; i <= FlightPolicy.HORIZON; i++) {
-                int x = (int)Math.floor(last.x() + i * last.dx()) >> 4;
-                int z = (int)Math.floor(last.z() + i * last.dz()) >> 4;
-                if (chunks.getChunkNow(x, z) == null) return true;
+            var box = player.getBoundingBox();
+            double halfX = box.getXsize() / 2, halfZ = box.getZsize() / 2;
+            for (int i = 0; i < FlightPolicy.HORIZON; i++) {
+                double x = last.x() + i * last.dx(), z = last.z() + i * last.dz();
+                int minX = (int)Math.floor(x + Math.min(0, last.dx()) - halfX) >> 4;
+                int minZ = (int)Math.floor(z + Math.min(0, last.dz()) - halfZ) >> 4;
+                int maxX = ((int)Math.ceil(x + Math.max(0, last.dx()) + halfX) - 1) >> 4;
+                int maxZ = ((int)Math.ceil(z + Math.max(0, last.dz()) + halfZ) - 1) >> 4;
+                for (int cx = minX; cx <= maxX; cx++) for (int cz = minZ; cz <= maxZ; cz++)
+                    if (chunks.getChunkNow(cx, cz) == null) return true;
             }
             return false;
         }
@@ -489,10 +501,7 @@ public final class PlayerFlight {
             rescans++;
             try {
                 // A regular refresh submitted by this very check already starts at the current position.
-                if (pending != null && (turn || pending == previous || limit > 0)) {
-                    pending.cancel(false);
-                    pending = null;
-                }
+                if (pending != null && (turn || pending == previous || limit > 0)) discardPending();
                 if (pending == null && !request(last, now, start, turn, limit > 0 ? deadline : 0))
                     return refused(turn, "QUEUE", result);
                 long left = deadline - nanoTime();
@@ -502,6 +511,7 @@ public final class PlayerFlight {
                 if (fresh.top() == FlightPolicy.UNKNOWN) return refused(turn, "UNKNOWN", result);
                 if (scan != null) scan.stop();
                 scan = fresh;
+                pending = null;
                 scanNanos = requestedNanos;
                 if (!last.overRidge(scan)) return turn ? refused(true, "CLEARANCE", result) : Reason.CLEARANCE;
                 Reason path = last.path(scan, now, nanoTime() - scanNanos);
@@ -526,8 +536,7 @@ public final class PlayerFlight {
                 long end = nanoTime();
                 rescanNanos += end - start;
                 if (limit > 0 && end > start) waits.addLast(new RescanWait(end, end - start));
-                if (pending != null && !pending.isDone()) pending.cancel(false);
-                pending = null;
+                discardPending();
             }
         }
 
@@ -547,7 +556,7 @@ public final class PlayerFlight {
         Reason evaluate(Course last, int now, boolean holding, boolean tick, long nanos) {
             boolean sky = above();
             if (sky) {
-                pending = null;
+                discardPending();
                 if (!holding || scan == null) {
                     skyScan(last.atTick(now));
                     scanNanos = nanos;
@@ -700,19 +709,22 @@ public final class PlayerFlight {
         }
         tracks.entrySet().removeIf(e -> {
             if (players.getPlayer(e.getKey()) == e.getValue().player) return false;
+            e.getValue().discard();
             active.remove(e.getKey());
             return true;
         });
         for (var player : players.getPlayers()) {
             UUID id = player.getUUID();
             Level world = player.level();
+            Track track = tracks.get(id);
             if (!airborne(player) || !(world instanceof ServerLevel level)
                     || level.dimension() != Level.OVERWORLD || level.dimensionType().hasCeiling()) {
-                debug(player, Reason.MOTION, tracks.remove(id));
+                if (track != null) track.discard();
+                tracks.remove(id);
+                debug(player, Reason.MOTION, track);
                 restore(id);
                 continue;
             }
-            Track track = tracks.get(id);
             PlayerRequestState session = registry.get(id);
             if (session == null || !session.supportsPredictiveWorldgen()
                     || FlightTransit.blocksMove(player) || !allowsFlight(level, player)) {
@@ -722,6 +734,7 @@ public final class PlayerFlight {
             }
             boolean powered = powered(player);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
+                if (track != null) track.discard();
                 restore(id);
                 track = new Track(player, level, session, powered);
                 tracks.put(id, track);
@@ -735,6 +748,7 @@ public final class PlayerFlight {
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);
                 debug(player, Reason.UNKNOWN, track);
+                track.discard();
                 tracks.remove(id);
                 restore(id);
                 continue;
@@ -800,6 +814,8 @@ public final class PlayerFlight {
     }
 
     static void forget(UUID id) {
+        Track track = tracks.get(id);
+        if (track != null) track.discard();
         tracks.remove(id);
         release(id);
         restore(id, false);
@@ -810,6 +826,7 @@ public final class PlayerFlight {
     }
 
     static void reset() {
+        tracks.values().forEach(Track::discard);
         if (!active.isEmpty()) for (UUID id : java.util.List.copyOf(active.keySet())) restore(id, false);
         landings.values().forEach(FlightPlatform.Landing::release);
         landings.clear();

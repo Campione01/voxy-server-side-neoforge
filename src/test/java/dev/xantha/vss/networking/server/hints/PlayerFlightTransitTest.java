@@ -9,11 +9,17 @@ import dev.xantha.vss.config.VSSServerConfig;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
 import dev.xantha.vss.networking.server.state.PlayerRequestState;
 import dev.xantha.vss.testutil.MinecraftTestBootstrap;
+import java.lang.ref.WeakReference;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -21,6 +27,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.phys.AABB;
@@ -28,6 +35,7 @@ import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLPaths;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -79,12 +87,122 @@ public class PlayerFlightTransitTest {
         exercise(packet, null);
     }
 
+    @Test void retiringAFlightDropsTheLevelEvenDuringColdLookahead(@TempDir Path root) throws Exception {
+        for (boolean shutdown : new boolean[]{false, true}) {
+            var release = new CountDownLatch(1);
+            var calls = new AtomicInteger();
+            int stopped;
+            try {
+                var old = retireDuringExtension(shutdown, root, release, calls);
+                stopped = calls.get();
+                for (int i = 0; i < 100 && old.get() != null; i++) {
+                    System.gc();
+                    Thread.sleep(10);
+                }
+                assertNull(old.get(), "level retained while workers blocked, shutdown=" + shutdown);
+            } finally {
+                release.countDown();
+                PlayerFlight.reset();
+            }
+            FlightSamples.submit(FlightSamples.Priority.FAR, 1, n -> {}).get(3, TimeUnit.SECONDS);
+            assertEquals(stopped, calls.get(), "no more heights after retirement");
+        }
+    }
+
+    private static WeakReference<ServerLevel> retireDuringExtension(boolean shutdown, Path root,
+            CountDownLatch release, AtomicInteger calls) throws Exception {
+        var level = mock(ServerLevel.class, withSettings().extraInterfaces(FlightRegions.Owner.class));
+        var regions = new FlightRegions();
+        when(((FlightRegions.Owner)level).vss$flightRegions()).thenReturn(regions);
+        var access = mock(RegistryAccess.class);
+        @SuppressWarnings("unchecked") Registry<Biome> biomes = mock(Registry.class);
+        when(level.registryAccess()).thenReturn(access);
+        when(access.registryOrThrow(Registries.BIOME)).thenReturn(biomes);
+        when(level.getHeight()).thenReturn(1296);
+        when(level.getSectionsCount()).thenReturn(81);
+        when(level.getMaxBuildHeight()).thenReturn(1216);
+        when(level.dimension()).thenReturn(Level.OVERWORLD);
+        when(level.dimensionType()).thenReturn(mock(DimensionType.class));
+        var chunks = mock(ServerChunkCache.class);
+        when(level.getChunkSource()).thenReturn(chunks);
+        assertSame(level, regions.air(level).getLevel());
+        var server = mock(MinecraftServer.class);
+        var players = mock(PlayerList.class);
+        var player = mock(ServerPlayer.class);
+        var id = UUID.randomUUID();
+        when(level.getServer()).thenReturn(server);
+        when(server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT)).thenReturn(root);
+        when(server.getPlayerList()).thenReturn(players);
+        when(players.getPlayer(id)).thenReturn(player);
+        when(players.getPlayers()).thenReturn(List.of(player));
+        when(player.getUUID()).thenReturn(id);
+        when(player.level()).thenReturn(level);
+        when(player.isAlive()).thenReturn(true);
+        when(player.isFallFlying()).thenReturn(true);
+        when(player.getY()).thenReturn(560.0);
+        when(player.getBoundingBox()).thenReturn(new AABB(0, 560, 0, 1, 562, 1));
+        var registry = new PlayerRequestRegistry();
+        var session = new PlayerRequestState();
+        session.setClientCapabilities(VSSConstants.CAPABILITY_PREDICTIVE_WORLDGEN);
+        registry.put(id, session);
+        var busy = new CountDownLatch(2);
+        FlightPolicy.Height sample = (x, z) -> {
+            calls.incrementAndGet();
+            if (x > 64 + 8 * FlightPath.nextEnd(0, false)) {
+                busy.countDown();
+                try { release.await(); }
+                catch (InterruptedException ex) { throw new AssertionError(ex); }
+            }
+            return 80;
+        };
+        var first = new CompletableFuture<FlightPolicy.Scan>();
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var transit = mockStatic(FlightTransit.class);
+             var terrain = mockStatic(FlightTerrain.class, call -> {
+                 if (call.getMethod().getName().equals("sampler")) return sample;
+                 if (call.getMethod().getName().equals("clearLoaded")) return true;
+                 Object answer = call.callRealMethod();
+                 if (call.getMethod().getName().equals("predict") && call.getArguments().length == 2)
+                     ((CompletableFuture<?>)answer).thenAccept(value -> first.complete((FlightPolicy.Scan)value));
+                 return answer;
+             })) {
+            policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
+            for (int i = 1; i <= 8; i++) {
+                when(server.getTickCount()).thenReturn(i);
+                when(player.getX()).thenReturn(8.0 * i);
+                PlayerFlight.tick(server, registry);
+            }
+            var line = first.get(3, TimeUnit.SECONDS).line();
+            assertTrue(busy.await(3, TimeUnit.SECONDS));
+            assertFalse(line.stopped);
+            if (shutdown) {
+                PlayerFlight.reset(); // Completed but not yet collected by the next server tick.
+            } else {
+                when(server.getTickCount()).thenReturn(9);
+                when(player.getX()).thenReturn(72.0);
+                PlayerFlight.tick(server, registry);
+                assertTrue(PlayerFlight.skipping(player));
+                PlayerFlight.forget(id);
+            }
+            assertTrue(line.stopped);
+            assertFalse(PlayerFlight.outside(id, level));
+            policy.clearInvocations();
+            terrain.clearInvocations();
+            transit.clearInvocations();
+        }
+        // Mockito records player.level() and chunks.move(player) outside the level's object graph.
+        // Drop just this fixture's handlers. Keep the actual sentinel and both worker stacks intact.
+        for (Object fixture : List.of(chunks, players, player, server, level))
+            org.mockito.Mockito.framework().clearInlineMock(fixture);
+        return new WeakReference<>(level);
+    }
+
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
         HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK,
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
         RESCAN_PAIR, RESCAN_FAILED_CHARGED, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
         TICK_TURN_HURT, LONG_DIVE, BACKLOG, EARLY_FAN, NO_STALL, HURT_BATCH, NO_BUDGET,
-        LINE_ENTRY, TELEPORT_BATCH }
+        LINE_ENTRY, TELEPORT_BATCH, DESCENDING_BATCH, DIVE_BATCH, MISSING_EDGE }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -145,6 +263,32 @@ public class PlayerFlightTransitTest {
                 return (boolean)call.getArgument(2) ? FlightTerrain.predict(level, start, true) : FlightTerrain.predict(level, start);
             });
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+            if (approach == Approach.DESCENDING_BATCH) {
+                // The warmup completes on tick 8, before the first proof is picked up.
+                for (int tick = 1; tick <= 8; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(8.0 * tick);
+                    PlayerFlight.tick(server, registry);
+                }
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any()));
+                when(server.getTickCount()).thenReturn(9);
+                policy.when(PlayerFlight::nanoTime).thenReturn(500_000_000L);
+                for (int n = 1; n <= 5; n++) {
+                    when(player.getX()).thenReturn(64.0 + 8 * n);
+                    when(player.getY()).thenReturn(height - 0.4 * n);
+                    PlayerFlight.moved(player);
+                }
+                PlayerFlight.tick(server, registry);
+                assertFalse(PlayerFlight.outside(id, level));
+                verify(chunks, never()).move(player);
+                return;
+            }
+            if (approach == Approach.MISSING_EDGE) {
+                when(player.getZ()).thenReturn(15.9);
+                when(player.getBoundingBox()).thenAnswer(call -> new AABB(player.getX() - 0.3, height, 15.6,
+                        player.getX() + 0.3, height + 1.8, 16.2));
+                when(chunks.getChunkNow(anyInt(), eq(0))).thenReturn(mock(LevelChunk.class));
+            }
             if (approach == Approach.LINE_ENTRY) {
                 int[] origin = {0};
                 terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
@@ -200,6 +344,47 @@ public class PlayerFlightTransitTest {
             assertTrue(PlayerFlight.outside(id, level));
             verify(chunks).move(player);
             if (approach == Approach.COLD) return;
+
+            if (approach == Approach.DIVE_BATCH) {
+                when(player.getY()).thenReturn(height - 3);
+                for (int batch = 1; batch <= 2; batch++) {
+                    when(server.getTickCount()).thenReturn(9 + batch);
+                    policy.when(PlayerFlight::nanoTime).thenReturn(450_000_000L + batch * 400_000_000L);
+                    for (int n = 1; n <= 8; n++) {
+                        when(player.getX()).thenReturn(72.0 + 8 * (8 * (batch - 1) + n));
+                        PlayerFlight.moved(player);
+                        assertEquals(batch == 2 && n >= FlightPolicy.playerWarmup(true), PlayerFlight.skipping(player));
+                    }
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(batch == 2, PlayerFlight.outside(id, level));
+                }
+                verify(chunks, times(3)).move(player);
+                return;
+            }
+            if (approach == Approach.MISSING_EDGE) {
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> new CompletableFuture<>());
+                var waited = new java.util.concurrent.atomic.AtomicBoolean();
+                terrain.when(() -> FlightTerrain.predict(eq(level), any(), eq(false), anyLong())).thenAnswer(call -> {
+                    FlightPolicy.Course start = call.getArgument(1);
+                    return new CompletableFuture<FlightPolicy.Scan>() {
+                        @Override public FlightPolicy.Scan get(long timeout, TimeUnit unit) {
+                            waited.set(timeout > 0);
+                            complete(new FlightPolicy.Scan(start, 80));
+                            return join();
+                        }
+                    };
+                });
+                for (int tick = 10; tick <= 18; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(8.0 * tick);
+                    PlayerFlight.tick(server, registry);
+                    assertTrue(PlayerFlight.skipping(player));
+                }
+                verify(chunks, atLeastOnce()).getChunkNow(anyInt(), eq(1));
+                assertTrue(waited.get());
+                verify(chunks).move(player);
+                return;
+            }
 
             if (approach == Approach.EARLY_FAN) {
                 when(player.getX()).thenReturn(80.0);

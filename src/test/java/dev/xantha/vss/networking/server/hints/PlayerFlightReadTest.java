@@ -273,12 +273,14 @@ class PlayerFlightReadTest {
         coldStorage(frame(LivingEntity.class, "localvar$bbja000$winteroverhaul$changeFriction"),
                 frame(ServerPlayer.class, "doTick"));
         var headers = spy(regions);
+        var cache = spy(headers.cache());
+        doReturn(cache).when(headers).cache();
         var ready = new java.util.concurrent.CountDownLatch(1);
         doAnswer(call -> {
             call.callRealMethod();
             ready.countDown();
             return null;
-        }).when(headers).prefetch(any(), any());
+        }).when(cache).prefetch(any(), any());
         when(((FlightRegions.Owner) level).vss$flightRegions()).thenReturn(headers);
         try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS)) {
             policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
@@ -316,6 +318,30 @@ class PlayerFlightReadTest {
                 frame(PlaceCommand.class, "placeFeature")).iterator()));
         assertNull(FlightReads.caller(List.of(read, stream, frame(BlockGetter.class, "lambda$clip$1"), move, tick).iterator()));
         assertNull(FlightReads.caller(List.of(read, stream).iterator()));
+    }
+
+    @Test void queuedLookaheadLeavesRoomForRegionHeaders() throws Exception {
+        when(server.getWorldPath(LevelResource.ROOT)).thenReturn(region);
+        var busy = new java.util.concurrent.CountDownLatch(2);
+        var release = new java.util.concurrent.Semaphore(0);
+        var workers = FlightSamples.submit(FlightSamples.Priority.FAR, 2, i -> {
+            busy.countDown();
+            try { release.acquire(); }
+            catch (InterruptedException ex) { throw new AssertionError(ex); }
+        });
+        try {
+            assertTrue(busy.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            var waiting = new ArrayList<CompletableFuture<Void>>();
+            for (int i = 0; i < 4; i++) waiting.add(FlightSamples.submit(FlightSamples.Priority.FAR, 1, n -> {}));
+            assertNull(FlightSamples.submit(FlightSamples.Priority.TURN, 1, n -> {}));
+            FlightTerrain.prefetch(level, course);
+            release.release();
+            CompletableFuture.allOf(waiting.toArray(CompletableFuture[]::new)).get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(FlightRegions.Status.EMPTY, regions.status(1, -1));
+        } finally {
+            release.release(2);
+            workers.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        }
     }
 
     @Test void placementAndTeleportPredicatesDoNotBorrowTheOuterTick() {

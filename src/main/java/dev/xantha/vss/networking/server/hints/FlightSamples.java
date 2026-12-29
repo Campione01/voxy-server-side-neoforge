@@ -11,7 +11,7 @@ import java.util.function.IntConsumer;
 /** Pick the next point, not the next full route. A cold RTF lookup already in flight cannot be preempted. */
 final class FlightSamples {
     enum Priority { URGENT, NEAR, TURN, FAR }
-    private static final int WORKERS = 2, QUEUED = 4;
+    private static final int WORKERS = 2, QUEUED = 4, NEAR_RESERVE = 1;
     private static final ThreadPoolExecutor POOL = new ThreadPoolExecutor(WORKERS, WORKERS, 10, TimeUnit.SECONDS,
             new LinkedBlockingQueue<>(), task -> {
                 var thread = new Thread(task, "vss-flight-height");
@@ -24,6 +24,7 @@ final class FlightSamples {
     private static final ArrayList<FlightSamples> queue = new ArrayList<>();
     private static int runners;
     private final Priority priority;
+    private final FlightPath line;
     private final IntConsumer sample;
     private final Runnable finish;
     private final CompletableFuture<Void> done = new CompletableFuture<>();
@@ -31,7 +32,8 @@ final class FlightSamples {
     private final AtomicInteger remaining;
     private int next;
 
-    private FlightSamples(Priority priority, int size, IntConsumer sample, Runnable finish) {
+    private FlightSamples(FlightPath line, Priority priority, int size, IntConsumer sample, Runnable finish) {
+        this.line = line;
         this.priority = priority;
         this.size = size;
         this.sample = sample;
@@ -44,10 +46,27 @@ final class FlightSamples {
     }
 
     static CompletableFuture<Void> submit(Priority priority, int size, IntConsumer sample, Runnable finish) {
-        var job = new FlightSamples(priority, size, sample, finish);
+        return submit(null, priority, size, sample, finish);
+    }
+
+    static void stop(FlightPath line) {
         synchronized (queue) {
+            line.stopped = true;
+            queue.removeIf(job -> job.line == line);
+        }
+    }
+
+    static CompletableFuture<Void> submit(FlightPath line, Priority priority, int size, IntConsumer sample, Runnable finish) {
+        var job = new FlightSamples(line, priority, size, sample, finish);
+        synchronized (queue) {
+            if (line != null && line.stopped) return null;
             // Reserve room for immediate work even if speculative strips are queued.
-            if (queue.size() >= QUEUED + (priority == Priority.URGENT ? WORKERS : 0)) return null;
+            int limit = switch (priority) {
+                case URGENT -> QUEUED + NEAR_RESERVE + WORKERS;
+                case NEAR -> QUEUED + NEAR_RESERVE;
+                case TURN, FAR -> QUEUED;
+            };
+            if (queue.size() >= limit) return null;
             int i = 0;
             while (i < queue.size() && queue.get(i).priority.compareTo(priority) <= 0) i++;
             queue.add(i, job);

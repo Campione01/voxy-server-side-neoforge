@@ -42,7 +42,7 @@ final class FlightTerrain {
     static void prefetch(ServerLevel level, Course course) {
         Path folder = folder(level, course);
         if (folder == null) return;
-        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+        var regions = ((FlightRegions.Owner) level).vss$flightRegions().cache();
         FlightSamples.submit(Priority.NEAR, 1, ignored -> regions.prefetch(folder, course));
     }
 
@@ -78,12 +78,15 @@ final class FlightTerrain {
             vehicle.whenComplete((v, failure) -> { if (failure != null) result.completeExceptionally(failure); });
             return result;
         }
-        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+        var regions = ((FlightRegions.Owner) level).vss$flightRegions().cache();
         var folder = folder(level, course);
         Priority priority = urgent ? Priority.URGENT : Priority.NEAR;
         long until = urgent ? deadline : System.nanoTime() + WORK_NANOS;
         if (!turn) {
             var line = new FlightPath(course);
+            result.whenComplete((scan, failure) -> {
+                if (result.isCancelled()) FlightSamples.stop(line);
+            });
             return extend(course, line, 0, regions, folder, sample, result, priority, until) ? result : null;
         }
         // The fan is only a prefetch. Require every point of the actual strip at its actual speed.
@@ -112,12 +115,12 @@ final class FlightTerrain {
         return result;
     }
 
-    private static boolean extend(Course start, FlightPath line, int offset, FlightRegions regions, Path folder,
+    private static boolean extend(Course start, FlightPath line, int offset, FlightRegionCache regions, Path folder,
                                   FlightPolicy.Height sample, CompletableFuture<Scan> result, Priority priority, long until) {
         int end = FlightPath.nextEnd(offset, priority == Priority.URGENT);
         long[] points = line.points(end);
         int[] heights = new int[points.length];
-        var work = FlightSamples.submit(priority, points.length, i -> {
+        var work = FlightSamples.submit(line, priority, points.length, i -> {
             if (line.stopped || result.isCancelled() || System.nanoTime() - until >= 0) {
                 heights[i] = FlightPolicy.UNKNOWN;
                 return;
@@ -126,10 +129,11 @@ final class FlightTerrain {
         }, () -> {
             if (line.stopped || result.isCancelled()) return;
             if (folder != null) {
-                for (int ahead = offset / FlightPolicy.HORIZON * FlightPolicy.HORIZON; ahead < end; ahead += FlightPolicy.HORIZON)
+                for (int ahead = offset / FlightPolicy.HORIZON * FlightPolicy.HORIZON; ahead < end && !line.stopped; ahead += FlightPolicy.HORIZON)
                     regions.prefetch(folder, new Course(start.tick(), start.x() + ahead * start.dx(),
                             start.bottom(), start.z() + ahead * start.dz(), start.dx(), start.dy(), start.dz(), 0));
             }
+            if (line.stopped) return;
             line.append(heights);
             if (offset == 0) {
                 Scan first = line.view(start);
@@ -153,7 +157,7 @@ final class FlightTerrain {
     static void anticipate(ServerLevel level, Course step, double angle) {
         var sample = sampler(level);
         if (sample == null) return;
-        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+        var regions = ((FlightRegions.Owner) level).vss$flightRegions().cache();
         Path folder = folder(level, step);
         var points = turnPoints(step, angle);
         long until = System.nanoTime() + WORK_NANOS;

@@ -32,8 +32,26 @@ public final class FlightRegions {
         return px >= (x << 4) - HORIZONTAL_BLOCKS && px <= (x << 4) + 15 + HORIZONTAL_BLOCKS
                 && pz >= (z << 4) - HORIZONTAL_BLOCKS && pz <= (z << 4) + 15 + HORIZONTAL_BLOCKS;
     }
-    private static final int SECTOR_BYTES = 4096;
+    private final FlightRegionCache cache = new FlightRegionCache();
     private final LongOpenHashSet visited = new LongOpenHashSet();
+
+    FlightRegionCache cache() { return cache; }
+
+    public synchronized void visit(long pos) {
+        if (pos != SENTINEL.toLong()) visited.add(pos);
+    }
+
+    synchronized Status status(int x, int z) {
+        if (visited.contains(ChunkPos.asLong(x, z))) return Status.VISITED;
+        return cache.empty(x, z) ? Status.EMPTY : Status.UNCONFIRMED;
+    }
+
+    void prefetch(Path folder, FlightPolicy.Course course) { cache.prefetch(folder, course); }
+}
+
+// Background jobs must not retain the level through the sentinel chunk or the visit history.
+final class FlightRegionCache {
+    private static final int SECTOR_BYTES = 4096;
     private final Long2ObjectOpenHashMap<BitSet> empty = new Long2ObjectOpenHashMap<>();
     // The two height workers share completed points. Never keep the cache lock across RTF.
     private static final int MAX_TURN_POINTS = 512;
@@ -57,16 +75,9 @@ public final class FlightRegions {
         return top;
     }
 
-    // C2ME can construct chunks on several threads. Never hold this lock across file I/O.
-    public synchronized void visit(long pos) {
-        if (pos != SENTINEL.toLong()) visited.add(pos);
-    }
-
-    synchronized Status status(int x, int z) {
-        if (visited.contains(ChunkPos.asLong(x, z))) return Status.VISITED;
+    synchronized boolean empty(int x, int z) {
         var locations = empty.get(ChunkPos.asLong(x >> 5, z >> 5));
-        return locations != null && locations.get((x & 31) + (z & 31) * 32)
-                ? Status.EMPTY : Status.UNCONFIRMED;
+        return locations != null && locations.get((x & 31) + (z & 31) * 32);
     }
 
     private static final int REGION_BLOCKS = 512;
@@ -75,10 +86,10 @@ public final class FlightRegions {
     void prefetch(Path folder, FlightPolicy.Course course) {
         double endX = course.x() + course.dx() * FlightPolicy.HORIZON;
         double endZ = course.z() + course.dz() * FlightPolicy.HORIZON;
-        int x0 = region(Math.min(course.x(), endX) - HORIZONTAL_BLOCKS);
-        int z0 = region(Math.min(course.z(), endZ) - HORIZONTAL_BLOCKS);
-        int x1 = region(Math.max(course.x(), endX) + HORIZONTAL_BLOCKS);
-        int z1 = region(Math.max(course.z(), endZ) + HORIZONTAL_BLOCKS);
+        int x0 = region(Math.min(course.x(), endX) - FlightRegions.HORIZONTAL_BLOCKS);
+        int z0 = region(Math.min(course.z(), endZ) - FlightRegions.HORIZONTAL_BLOCKS);
+        int x1 = region(Math.max(course.x(), endX) + FlightRegions.HORIZONTAL_BLOCKS);
+        int z1 = region(Math.max(course.z(), endZ) + FlightRegions.HORIZONTAL_BLOCKS);
         for (int x = x0; x <= x1; x++) for (int z = z0; z <= z1; z++) {
             prefetch(folder, x, z);
         }

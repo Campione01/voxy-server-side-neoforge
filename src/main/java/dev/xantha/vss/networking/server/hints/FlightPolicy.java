@@ -199,7 +199,7 @@ final class FlightPolicy {
         private static final int BURST = 4;
         private int count, idle, previousTick, samples, idleLimit = BURST;
         private Rejection pending = Rejection.NONE, last = Rejection.NONE;
-        private boolean hasPosition, timed;
+        private boolean hasPosition, timed, lastBurst, vertical;
         private long lastPositionNanos;
         private long lastFinishNanos, extra, carry;
         private int consistent;
@@ -229,8 +229,9 @@ final class FlightPolicy {
             // A delayed server tick earns one additional position per missed client tick.
             // finish() consumes the interval, including time spent handling its packets.
             if (timed) extra = carry + missed(nowNanos);
-            Rejection current = !holding && count > BURST + extra ? Rejection.BURST
-                    : segment.playerRejection(old, powered, holding);
+            Rejection current = segment.playerRejection(old, powered, holding);
+            if (current == Rejection.VERTICAL) vertical = true;
+            if (!holding && count > BURST + extra) current = Rejection.BURST;
             if (current != Rejection.NONE || segment.dy < 0) restart();
             else {
                 if (consistent == 0 || !segment.follows(heading)) {
@@ -245,9 +246,12 @@ final class FlightPolicy {
 
         int samples() { return samples; }
         boolean rejected() { return pending != Rejection.NONE; }
-        void acceptTurn() { pending = Rejection.NONE; }
-        boolean burst() { return (count == 0 ? samples : count) > BURST; }
-        boolean warmed(int required) { return count > BURST && count <= BURST + extra && consistent >= required; }
+        void acceptTurn() { if (pending == Rejection.DIRECTION && !vertical) pending = Rejection.NONE; }
+        boolean burst() { return count == 0 ? lastBurst : count > BURST; }
+        boolean warmed(int required) {
+            return !vertical && (pending == Rejection.NONE || pending == Rejection.DIRECTION)
+                    && count > BURST && count <= BURST + extra && consistent >= required;
+        }
         void restart() { consistent = 0; }
         private long missed(long now) { return Math.max(0, (now - lastFinishNanos) / NANOS_PER_TICK - 1); }
         Rejection rejection() { return count == 0 ? last : pending; }
@@ -268,7 +272,6 @@ final class FlightPolicy {
             lastFinishNanos = nowNanos;
             timed = true;
             if (count == 0) extra = 0;
-            consistent = 0;
             boolean continuous = now - previousTick == 1;
             previousTick = now;
             if (count != 0) idle = 0;
@@ -283,7 +286,10 @@ final class FlightPolicy {
             }
             boolean ready = last == Rejection.NONE;
             if (!ready) idleLimit = BURST;
-            samples = ready ? count : 0;
+            lastBurst = count > BURST;
+            samples = !ready ? 0 : lastBurst ? consistent : count;
+            consistent = 0;
+            vertical = false;
             pending = Rejection.NONE;
             count = 0;
             if (!ready) return null;
@@ -294,7 +300,7 @@ final class FlightPolicy {
     record Scan(Course origin, int top, FlightPath line) {
         Scan(Course origin, int top) { this(origin, top, null); }
         Scan at(Course step) { return line == null ? this : line.view(step); }
-        void stop() { if (line != null) line.stopped = true; }
+        void stop() { if (line != null) FlightSamples.stop(line); }
     }
     @FunctionalInterface interface Height { int at(int x, int z); }
 
