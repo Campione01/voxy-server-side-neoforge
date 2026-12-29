@@ -44,6 +44,10 @@ final class FlightPolicy {
     // Equipment which does not set a flight flag needs sustained level motion, well beyond a jump.
     static int playerWarmup(boolean powered) { return powered ? STABLE : 16; }
 
+    static boolean aboveBuildHeight(double minY, int ceiling) {
+        return Math.floor(minY - 1.0E-7) - 1 >= ceiling;
+    }
+
     // A zero radius represents an unmounted player. A vehicle always has positive radius.
     record Course(int tick, double x, double bottom, double z, double dx, double dy, double dz, int radius) {
         double speed() { return Math.hypot(dx, dz); }
@@ -62,17 +66,25 @@ final class FlightPolicy {
         }
 
         boolean steadyPlayer(Course old, boolean powered) {
+            return steadyPlayer(old, powered, false);
+        }
+
+        boolean steadyPlayer(Course old, boolean powered, boolean holding) {
             if (radius != 0 || old == null || old.radius != 0 || tick - old.tick != 1
-                    || !eligible() || !follows(old) || dy < -0.5 || dy > 1) return false;
+                    || !eligible() || !follows(old, holding) || dy < -0.5 || dy > 1) return false;
             // Avoid treating knockback, falling or a short ballistic arc as sustained thrust.
             return powered || speed() >= 2.4 && Math.abs(dy) <= 0.25 && Math.abs(dy - old.dy) <= 0.08;
         }
 
         boolean follows(Course old) {
+            return follows(old, false);
+        }
+
+        private boolean follows(Course old, boolean holding) {
             if (old == null || !old.eligible()) return false;
             double speed = speed(), prior = old.speed();
             return dx * old.dx + dz * old.dz >= 0.985 * speed * prior
-                    && Math.abs(prior - speed) <= prior * 0.25;
+                    && ((holding && speed >= prior) || Math.abs(prior - speed) <= prior * 0.25);
         }
 
         // FULL is two ticket levels outside ENTITY_TICKING. Keep a real margin around the hull.
@@ -89,7 +101,23 @@ final class FlightPolicy {
         private double clearance(Scan scan) { return bottom + Math.min(dy, 0) * 40 - scan.top; }
 
         boolean canSkip(Scan scan) {
-            return clear(scan) && dy >= -0.5 && clearance(scan) >= CLEARANCE;
+            return clear(scan) && highEnough(scan);
+        }
+
+        // A burst advances along the sampled line faster than the server clock. Never
+        // extrapolate beyond the last sampled point or shift the line to follow a turn.
+        boolean onPath(Scan scan, int now) {
+            Course start = scan.origin;
+            int age = now - start.tick;
+            if (age < 0 || age > MAX_AGE || !follows(start, true)) return false;
+            double offsetX = x - start.x, offsetZ = z - start.z;
+            double along = (offsetX * start.dx + offsetZ * start.dz) / start.speed();
+            double lateral = (offsetX * start.dz - offsetZ * start.dx) / start.speed();
+            return along >= 0 && along <= HORIZON * start.speed() && Math.abs(lateral) <= 16;
+        }
+
+        boolean highEnough(Scan scan) {
+            return dy >= -0.5 && clearance(scan) >= CLEARANCE;
         }
 
         boolean descending() { return dy < -0.25; }
@@ -114,7 +142,7 @@ final class FlightPolicy {
         // Client input can arrive in four-position bursts. A gap can preserve a
         // confirmed course briefly, but never contributes evidence for entering it.
         private static final int BURST = 4;
-        private int count, idle, previousTick, samples;
+        private int count, idle, previousTick, samples, idleLimit = BURST;
         private boolean rejected;
         private int slowing;
 
@@ -123,22 +151,30 @@ final class FlightPolicy {
         }
 
         void record(double x, double y, double z, boolean powered) {
+            record(x, y, z, powered, false);
+        }
+
+        void record(double x, double y, double z, boolean powered, boolean holding) {
             Course old = segment;
             if (x == old.x && y == old.bottom && z == old.z) return;
             segment = new Course(old.tick + 1, x, y, z, x - old.x, y - old.bottom, z - old.z, 0);
             slowing = segment.speed() + 1.0e-6 < old.speed() ? slowing + 1 : 0;
-            if (++count > BURST || !segment.steadyPlayer(old, powered)) rejected = true;
+            count++;
+            if ((!holding && count > BURST) || !segment.steadyPlayer(old, powered, holding)) rejected = true;
+            idleLimit = holding ? Math.clamp(count, BURST, MAX_AGE) : BURST;
         }
 
         int samples() { return samples; }
+        boolean rejected() { return rejected; }
         Course latest() { return segment; }
         boolean braking() { return slowing >= 2; }
 
         Course finish(int now) {
             boolean continuous = now - previousTick == 1;
             previousTick = now;
-            idle = count == 0 ? Math.min(BURST, idle + 1) : 0;
-            boolean ready = continuous && !rejected && idle < BURST && segment.eligible();
+            idle = count == 0 ? Math.min(idleLimit, idle + 1) : 0;
+            boolean ready = continuous && !rejected && idle < idleLimit && segment.eligible();
+            if (!ready) idleLimit = BURST;
             samples = ready ? count : 0;
             rejected = false;
             count = 0;
@@ -151,10 +187,11 @@ final class FlightPolicy {
     @FunctionalInterface interface Height { int at(int x, int z); }
 
     // A sparse forward estimate can veto cruise. It never supplies collision data.
+    private static final int HORIZON = 20;
     static Scan scan(Course c, Height height) {
         int top = Integer.MIN_VALUE;
         double side = (c.radius == 0 ? 4.0 : 16.0 * c.radius) / c.speed();
-        for (int ahead = 0; ahead <= 20; ahead += 5) {
+        for (int ahead = 0; ahead <= HORIZON; ahead += 5) {
             for (int lane = -1; lane <= 1; lane++) {
                 int x = (int)Math.floor(c.x + c.dx * ahead - lane * c.dz * side);
                 int z = (int)Math.floor(c.z + c.dz * ahead + lane * c.dx * side);

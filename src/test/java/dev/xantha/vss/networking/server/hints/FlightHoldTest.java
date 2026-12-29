@@ -1,0 +1,91 @@
+package dev.xantha.vss.networking.server.hints;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import dev.xantha.vss.networking.server.hints.FlightPolicy.Course;
+import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
+import dev.xantha.vss.testutil.MinecraftTestBootstrap;
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.world.level.BlockCollisions;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.CollisionGetter;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.Shapes;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+class FlightHoldTest {
+    @BeforeAll static void bootstrap() { MinecraftTestBootstrap.initialize(); }
+
+    @Test void keepOriginalCorridorAndDeadlineWhileAccelerating() {
+        var start = new Course(10, 0, 300, 0, 3, 0, 0, 0);
+        var scan = new Scan(start, 188);
+        var faster = new Course(11, 5, 300, 0, 5, 0, 0, 0);
+        assertFalse(faster.steadyPlayer(start, true));
+        assertTrue(faster.steadyPlayer(start, true, true));
+        assertTrue(faster.onPath(scan, 19));
+        assertFalse(faster.onPath(scan, 20));
+        assertTrue(faster.highEnough(scan));
+        assertFalse(faster.highEnough(new Scan(start, 189)));
+        assertFalse(new Course(12, 10, 300, 17, 5, 0, 0, 0).onPath(scan, 12));
+        assertFalse(new Course(12, 61, 300, 0, 5, 0, 0, 0).onPath(scan, 12));
+        assertFalse(new Course(11, 17, 300, 0, 17, 0, 0, 0).steadyPlayer(start, true, true));
+    }
+
+    @Test void expandedBottomMustClearTheLastBlock() {
+        assertFalse(FlightPolicy.aboveBuildHeight(1217, 1216));
+        assertTrue(FlightPolicy.aboveBuildHeight(1217.01, 1216));
+    }
+
+    @Test void pendingChunkVisitsAirShapesInOrderWithoutWaiting() {
+        var chunks = mock(ServerChunkCache.class);
+        when(chunks.hasChunk(0, 0)).thenReturn(true);
+        var pending = PlayerFlight.collisionChunk(chunks, 0, 0);
+        assertSame(EmptyBlockGetter.INSTANCE, pending);
+        var loaded = mock(LevelChunk.class);
+        when(loaded.getBlockState(any())).thenReturn(Blocks.AIR.defaultBlockState());
+        when(chunks.getChunkNow(0, 0)).thenReturn(loaded);
+        var ready = PlayerFlight.collisionChunk(chunks, 0, 0);
+        assertSame(loaded, ready);
+        var absent = PlayerFlight.collisionChunk(chunks, 1, 0);
+        assertNull(absent);
+        var visits = walk(ready);
+        assertEquals(List.of(2, 3, 2, 3), visits);
+        assertEquals(visits, walk(pending));
+        assertTrue(walk(absent).isEmpty());
+        verify(chunks, never()).getChunk(anyInt(), anyInt(), any(), anyBoolean());
+    }
+
+    // Observe shape callbacks on both traversals, including the first air hit.
+    private static List<Integer> walk(BlockGetter chunk) {
+        var world = mock(CollisionGetter.class);
+        var visits = new ArrayList<Integer>();
+        if (chunk != null) {
+            var view = mock(BlockGetter.class);
+            var air = mock(BlockState.class);
+            when(view.getBlockState(any())).thenAnswer(call -> {
+                assertSame(Blocks.AIR.defaultBlockState(), chunk.getBlockState(call.getArgument(0)));
+                return air;
+            });
+            when(air.getCollisionShape(eq(world), any(), any())).thenAnswer(call -> {
+                visits.add(call.<BlockPos>getArgument(1).getX());
+                return Shapes.empty();
+            });
+            when(world.getChunkForCollisions(0, 0)).thenReturn(view);
+        }
+        var box = new AABB(2.1, 1215.2, 2.1, 3.9, 1215.9, 2.9);
+        for (int pass = 0; pass < 2; pass++) {
+            var collisions = new BlockCollisions<>(world, null, box, false, (pos, shape) -> shape);
+            assertFalse(collisions.hasNext());
+        }
+        return visits;
+    }
+}

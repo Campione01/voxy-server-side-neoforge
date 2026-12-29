@@ -12,9 +12,12 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.EmptyBlockGetter;
 
 /** On-foot flight only. Mounted physics and its terrain tickets belong to the vehicle integration. */
 public final class PlayerFlight {
@@ -36,6 +39,14 @@ public final class PlayerFlight {
     private static final Map<UUID, FlightPlatform.Landing> landings = new HashMap<>();
     private static final Map<UUID, Window> active = new ConcurrentHashMap<>();
     private static long entries, restores, failures;
+
+    // Like getChunk(FULL, false), except that an outstanding FULL request must
+    // still visit air shapes without blocking the movement packet.
+    public static BlockGetter collisionChunk(ServerChunkCache chunks, int x, int z) {
+        var loaded = chunks.getChunkNow(x, z);
+        if (loaded != null) return loaded;
+        return chunks.hasChunk(x, z) ? EmptyBlockGetter.INSTANCE : null;
+    }
 
     private record Window(ServerPlayer player, ServerLevel level, Course course, boolean powered) {
         boolean inTransit() {
@@ -68,6 +79,8 @@ public final class PlayerFlight {
                 && !player.isInWater() && !player.isInLava();
     }
 
+    private enum Reason { WARMUP, BUDGET, MOTION, WAIT, UNKNOWN, STALE_OR_OFF_COURSE, CLEARANCE, TRANSIT, SKIP }
+
     private static final class Track {
         final ServerPlayer player;
         final ServerLevel level;
@@ -75,6 +88,8 @@ public final class PlayerFlight {
         final boolean powered;
         final FlightPolicy.Motion motion;
         int stable, requested;
+        int outsideMoves;
+        Reason reason, interrupted;
         Scan scan;
         CompletableFuture<Scan> pending;
 
@@ -88,19 +103,53 @@ public final class PlayerFlight {
 
         void record() {
             Course before = motion.latest();
-            motion.record(player.getX(), player.getY(), player.getZ(), powered);
+            Window window = active.get(player.getUUID());
+            motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null);
             Course step = motion.latest();
+            if (step == before || window == null) return;
+            if (VSSServerConfig.CONFIG.debugLogging && !window.course.near(step.x(), step.bottom(), step.z()))
+                outsideMoves++;
             // A dive can invalidate the course before the next tick's scan is evaluated.
-            if (step != before && (step.descending() || motion.braking()) && step.speed() <= 16
-                    && active.containsKey(player.getUUID()))
+            if ((step.descending() || motion.braking()) && step.speed() <= 16)
                 landing(player.getUUID(), level).approach(step, level.getServer().getTickCount());
+        }
+
+        // Recenter only after vanilla has accepted the segment. Keep the scan's
+        // original position, heading and tick even across a whole batch.
+        void moved() {
+            Course before = motion.latest();
+            record();
+            Course step = motion.latest();
+            UUID id = player.getUUID();
+            if (step == before || !active.containsKey(id)) return;
+            Reason result = motion.rejected() ? Reason.MOTION :
+                    above() ? Reason.SKIP : check(step, level.getServer().getTickCount(), true);
+            if (result == Reason.SKIP) active.put(id, new Window(player, level, step, powered));
+            else {
+                interrupted = result;
+                if (step.low(scan)) landing(id, level).approach(step, level.getServer().getTickCount());
+                restore(id);
+            }
+        }
+
+        boolean above() {
+            return FlightPolicy.aboveBuildHeight(player.getBoundingBox().minY, level.getMaxBuildHeight());
+        }
+
+        Reason check(Course last, int now, boolean holding) {
+            if (scan == null) return Reason.WAIT;
+            if (scan.top() == FlightPolicy.UNKNOWN) return Reason.UNKNOWN;
+            if (!last.highEnough(scan)) return Reason.CLEARANCE;
+            return (holding ? last.onPath(scan, now) : last.clear(scan)) ? Reason.SKIP : Reason.STALE_OR_OFF_COURSE;
         }
 
         Window advance(int now) {
             // Some equipment moves the player directly on the server.
             record();
             Course last = motion.finish(now);
-            if (last == null) {
+            if (last == null || interrupted != null) {
+                reason = interrupted == null ? Reason.MOTION : interrupted;
+                interrupted = null;
                 stable = 0;
                 scan = null;
                 pending = null;
@@ -108,28 +157,42 @@ public final class PlayerFlight {
             }
             int required = FlightPolicy.playerWarmup(powered);
             stable = Math.min(required, stable + motion.samples());
-            if (stable < required || (motion.samples() == 0 && !active.containsKey(player.getUUID()))) return null;
-            if (pending != null && pending.isDone()) {
-                scan = pending.getNow(null);
-                pending = null;
-            }
-            if (pending == null && (scan == null || now - requested >= FlightPolicy.REFRESH)) {
-                requested = now;
-                pending = FlightTerrain.predict(level, last);
-                if (pending == null) return null;
-            }
-            if (!last.canSkip(scan)) {
-                if (active.containsKey(player.getUUID()) && last.low(scan))
-                    landing(player.getUUID(), level).approach(last, now);
+            boolean holding = active.containsKey(player.getUUID());
+            if (stable < required || (motion.samples() == 0 && !holding)) {
+                reason = Reason.WARMUP;
                 return null;
+            }
+            if (above()) {
+                scan = null;
+                pending = null;
+            } else {
+                if (pending != null && pending.isDone()) {
+                    scan = pending.getNow(null);
+                    pending = null;
+                }
+                if (pending == null && (scan == null || now - requested >= FlightPolicy.REFRESH)) {
+                    requested = now;
+                    pending = FlightTerrain.predict(level, last);
+                    if (pending == null) {
+                        reason = Reason.WAIT;
+                        return null;
+                    }
+                }
+                reason = check(last, now, holding);
+                if (reason != Reason.SKIP) {
+                    if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
+                    return null;
+                }
             }
             var box = player.getBoundingBox();
             var hull = new FlightPolicy.Hull(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+            reason = Reason.CLEARANCE;
             if (box.getXsize() > 4 || box.getZsize() > 4 || box.getYsize() > 6
                     || !FlightTerrain.clearLoaded(level, hull, last)) return null;
             if (last.descending() || last.low(scan) || motion.braking())
                 landing(player.getUUID(), level).approach(last, now);
             else release(player.getUUID());
+            reason = Reason.SKIP;
             return new Window(player, level, last, powered);
         }
     }
@@ -139,7 +202,7 @@ public final class PlayerFlight {
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player && track.level == player.level()) {
             if (FlightTransit.blocksMove(player)) forget(player.getUUID());
-            else track.record();
+            else track.moved();
         }
     }
 
@@ -161,11 +224,7 @@ public final class PlayerFlight {
             reset();
             return;
         }
-        if (TerrainHintService.budget(1, FlightPlatform.tickNanos(server), config.generationPauseAboveMspt, 0) == 0) {
-            for (UUID id : java.util.List.copyOf(active.keySet())) restore(id);
-            tracks.clear();
-            return;
-        }
+        boolean paused = TerrainHintService.budget(1, FlightPlatform.tickNanos(server), config.generationPauseAboveMspt, 0) == 0;
         tracks.entrySet().removeIf(e -> {
             if (players.getPlayer(e.getKey()) == e.getValue().player) return false;
             active.remove(e.getKey());
@@ -176,13 +235,19 @@ public final class PlayerFlight {
             Level world = player.level();
             if (!airborne(player) || !(world instanceof ServerLevel level)
                     || level.dimension() != Level.OVERWORLD || level.dimensionType().hasCeiling()) {
-                tracks.remove(id);
+                debug(player, Reason.MOTION, tracks.remove(id));
                 restore(id);
+                continue;
+            }
+            if (paused && !active.containsKey(id)) {
+                Track stopped = tracks.remove(id);
+                debug(player, stopped != null && stopped.interrupted != null ? stopped.interrupted : Reason.BUDGET, stopped);
                 continue;
             }
             PlayerRequestState session = registry.get(id);
             if (session == null || !session.supportsPredictiveWorldgen()
                     || FlightTransit.blocksMove(player) || !allowsFlight(level, player)) {
+                debug(player, Reason.TRANSIT, tracks.get(id));
                 forget(id);
                 continue;
             }
@@ -190,14 +255,20 @@ public final class PlayerFlight {
             Track track = tracks.get(id);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
                 restore(id);
+                if (paused) {
+                    debug(player, Reason.BUDGET, tracks.remove(id));
+                    continue;
+                }
                 track = new Track(player, level, session, powered);
                 tracks.put(id, track);
             }
             Window next;
             try {
                 next = track.advance(server.getTickCount());
+                debug(player, track.reason, track);
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);
+                debug(player, Reason.UNKNOWN, track);
                 tracks.remove(id);
                 restore(id);
                 continue;
@@ -208,6 +279,14 @@ public final class PlayerFlight {
                 level.getChunkSource().move(player);
             }
         }
+    }
+
+    private static void debug(ServerPlayer player, Reason reason, Track track) {
+        if (!VSSServerConfig.CONFIG.debugLogging) return;
+        VSSLogger.debug("Player flight tick=" + player.serverLevel().getServer().getTickCount()
+                + " player=" + player.getId() + " reason=" + reason
+                + " outsideMoves=" + (track == null ? 0 : track.outsideMoves));
+        if (track != null) track.outsideMoves = 0;
     }
 
     private static FlightPlatform.Landing landing(UUID id, ServerLevel level) {

@@ -78,7 +78,8 @@ public class PlayerFlightTransitTest {
         exercise(packet, null);
     }
 
-    enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT }
+    enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
+        HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -96,6 +97,7 @@ public class PlayerFlightTransitTest {
         when(players.getPlayers()).thenReturn(List.of(player));
         when(players.getPlayer(id)).thenReturn(player);
         when(level.getServer()).thenReturn(server);
+        when(level.getMaxBuildHeight()).thenReturn(1216);
         when(level.getChunkSource()).thenReturn(chunks);
         when(level.dimension()).thenReturn(Level.OVERWORLD);
         when(level.dimensionType()).thenReturn(mock(DimensionType.class));
@@ -103,7 +105,8 @@ public class PlayerFlightTransitTest {
         when(player.level()).thenReturn(level);
         when(player.isAlive()).thenReturn(true);
         when(player.isFallFlying()).thenReturn(true);
-        double height = approach == Approach.LOW ? 239.0 : 340.0;
+        double height = approach == Approach.LOW ? 239.0 : approach == Approach.ABOVE ? 1300.0 :
+                approach == Approach.EDGE ? 1217.0 : 340.0;
         when(player.getY()).thenReturn(height);
         when(player.getBoundingBox()).thenReturn(new AABB(0, height, 0, 1, height + 2, 1));
         when(player.chunkPosition()).thenAnswer(call -> new ChunkPos((int) Math.floor(player.getX() / 16), 0));
@@ -128,14 +131,62 @@ public class PlayerFlightTransitTest {
             terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
                     CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 80)));
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+            if (approach == Approach.COLD) when(server.getAverageTickTimeNanos()).thenReturn(40_000_000L);
             for (int tick = 1; tick <= 9; tick++) {
                 when(server.getTickCount()).thenReturn(tick);
                 when(player.getX()).thenReturn(8.0 * tick);
                 PlayerFlight.tick(server, registry);
             }
+            if (approach == Approach.COLD) {
+                assertFalse(PlayerFlight.skipping(player));
+                verify(chunks, never()).move(player);
+                return;
+            }
             assertTrue(PlayerFlight.skipping(player));
             assertTrue(PlayerFlight.outside(id, level));
             verify(chunks).move(player);
+
+            if (approach == Approach.ABOVE || approach == Approach.EDGE || approach == Approach.HOLD) {
+                when(server.getAverageTickTimeNanos()).thenReturn(45_000_000L);
+                for (int i = 1; i <= 5; i++) {
+                    when(player.getX()).thenReturn(72.0 + 12 * i);
+                    assertTrue(PlayerFlight.skipping(player));
+                    PlayerFlight.moved(player);
+                }
+                for (int tick = 10; tick <= 14; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    PlayerFlight.tick(server, registry);
+                    assertTrue(PlayerFlight.skipping(player));
+                }
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any()),
+                        approach == Approach.ABOVE ? never() : atLeastOnce());
+                verify(chunks, times(1)).move(player);
+                return;
+            }
+            if (approach == Approach.TURN) {
+                when(player.getZ()).thenReturn(8.0);
+                PlayerFlight.moved(player);
+                when(player.getX()).thenReturn(80.0);
+                PlayerFlight.moved(player);
+                assertFalse(PlayerFlight.skipping(player));
+                assertFalse(held.isEmpty());
+                return;
+            }
+            if (approach == Approach.STALE || approach == Approach.UNKNOWN) {
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
+                        approach == Approach.STALE ? new CompletableFuture<FlightPolicy.Scan>()
+                        : CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), FlightPolicy.UNKNOWN)));
+                int end = approach == Approach.STALE ? 18 : 14;
+                for (int tick = 10; tick <= end; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(8.0 * tick);
+                    PlayerFlight.moved(player);
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(tick < end, PlayerFlight.skipping(player));
+                }
+                assertFalse(held.isEmpty());
+                return;
+            }
 
             if (approach == Approach.LOW) {
                 assertTrue(held.containsKey(new ChunkPos(14,0)));
