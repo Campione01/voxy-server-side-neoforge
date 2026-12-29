@@ -10,7 +10,11 @@ import java.util.function.IntConsumer;
 
 /** Pick the next point, not the next full route. A cold RTF lookup already in flight cannot be preempted. */
 final class FlightSamples {
-    enum Priority { URGENT, NEAR, TURN, FAR }
+    enum Priority {
+        URGENT, NEAR, TURN, FAR;
+
+        Priority group() { return this == FAR ? TURN : this; }
+    }
     private static final int WORKERS = 2, QUEUED = 4, NEAR_RESERVE = 1;
     private static final ThreadPoolExecutor POOL = new ThreadPoolExecutor(WORKERS, WORKERS, 10, TimeUnit.SECONDS,
             new LinkedBlockingQueue<>(), task -> {
@@ -56,17 +60,25 @@ final class FlightSamples {
         }
     }
 
+    static void cancel(CompletableFuture<Void> work) {
+        synchronized (queue) {
+            queue.removeIf(job -> job.done == work);
+        }
+        work.cancel(false);
+    }
+
     static CompletableFuture<Void> submit(FlightPath line, Priority priority, int size, IntConsumer sample, Runnable finish) {
         var job = new FlightSamples(line, priority, size, sample, finish);
         synchronized (queue) {
             if (line != null && line.stopped) return null;
-            // Reserve room for immediate work even if speculative strips are queued.
+            // TURN and FAR share capacity but retain their distinct dispatch priorities.
             int limit = switch (priority) {
-                case URGENT -> QUEUED + NEAR_RESERVE + WORKERS;
-                case NEAR -> QUEUED + NEAR_RESERVE;
+                case URGENT -> WORKERS;
+                case NEAR -> NEAR_RESERVE;
                 case TURN, FAR -> QUEUED;
             };
-            if (queue.size() >= limit) return null;
+            for (var queued : queue)
+                if (queued.priority.group() == priority.group() && --limit == 0) return null;
             int i = 0;
             while (i < queue.size() && queue.get(i).priority.compareTo(priority) <= 0) i++;
             queue.add(i, job);

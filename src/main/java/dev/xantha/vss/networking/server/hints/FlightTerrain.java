@@ -111,6 +111,9 @@ final class FlightTerrain {
                     : FlightPolicy.turnScan(course, regions::knownHeight));
         });
         if (work == null) return null;
+        if (urgent) result.whenComplete((scan, failure) -> {
+            if (result.isCancelled()) FlightSamples.cancel(work);
+        });
         work.exceptionally(failure -> { result.completeExceptionally(failure); return null; });
         return result;
     }

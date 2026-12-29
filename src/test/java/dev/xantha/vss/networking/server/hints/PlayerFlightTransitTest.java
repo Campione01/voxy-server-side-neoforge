@@ -202,12 +202,21 @@ public class PlayerFlightTransitTest {
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
         RESCAN_PAIR, RESCAN_FAILED_CHARGED, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
         TICK_TURN_HURT, LONG_DIVE, BACKLOG, EARLY_FAN, NO_STALL, HURT_BATCH, NO_BUDGET,
-        LINE_ENTRY, TELEPORT_BATCH, DESCENDING_BATCH, DIVE_BATCH, MISSING_EDGE }
+        LINE_ENTRY, TELEPORT_BATCH, DIVE_BATCH, MISSING_EDGE }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
 
+    @ParameterizedTest @ValueSource(ints = {5, 4})
+    void interruptedBurstNeedsFreshWarmup(int descendingPackets) {
+        exercise(false, null, descendingPackets);
+    }
+
     private void exercise(boolean packet, Approach approach) {
+        exercise(packet, approach, 0);
+    }
+
+    private void exercise(boolean packet, Approach approach, int descendingPackets) {
         assertTrue(new VSSServerConfig().playerFlightSkip);
         var server = mock(MinecraftServer.class);
         var players = mock(PlayerList.class);
@@ -263,24 +272,42 @@ public class PlayerFlightTransitTest {
                 return (boolean)call.getArgument(2) ? FlightTerrain.predict(level, start, true) : FlightTerrain.predict(level, start);
             });
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
-            if (approach == Approach.DESCENDING_BATCH) {
+            if (descendingPackets != 0) {
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
+                    FlightPolicy.Course start = call.getArgument(1);
+                    var line = new FlightPath(start);
+                    int[] tops = new int[line.points(FlightPath.LENGTH).length];
+                    java.util.Arrays.fill(tops, 80);
+                    line.append(tops);
+                    return CompletableFuture.completedFuture(line.view(start));
+                });
                 // The warmup completes on tick 8, before the first proof is picked up.
                 for (int tick = 1; tick <= 8; tick++) {
                     when(server.getTickCount()).thenReturn(tick);
                     when(player.getX()).thenReturn(8.0 * tick);
                     PlayerFlight.tick(server, registry);
                 }
-                terrain.verify(() -> FlightTerrain.predict(eq(level), any()));
+                terrain.verify(() -> FlightTerrain.predict(eq(level), argThat(c -> c.tick() == 8)));
                 when(server.getTickCount()).thenReturn(9);
-                policy.when(PlayerFlight::nanoTime).thenReturn(500_000_000L);
+                policy.when(PlayerFlight::nanoTime).thenAnswer(call -> (server.getTickCount() + 1L) * 50_000_000L);
                 for (int n = 1; n <= 5; n++) {
                     when(player.getX()).thenReturn(64.0 + 8 * n);
-                    when(player.getY()).thenReturn(height - 0.4 * n);
+                    when(player.getY()).thenReturn(height - 0.4 * Math.min(n, descendingPackets));
                     PlayerFlight.moved(player);
                 }
                 PlayerFlight.tick(server, registry);
-                assertFalse(PlayerFlight.outside(id, level));
+                assertFalse(PlayerFlight.outside(id, level), "borrowed warmup at burst end");
                 verify(chunks, never()).move(player);
+                int needed = FlightPolicy.playerWarmup(true) - (5 - descendingPackets);
+                for (int flat = 1; flat <= needed; flat++) {
+                    when(server.getTickCount()).thenReturn(9 + flat);
+                    when(player.getX()).thenReturn(104.0 + 8 * flat);
+                    PlayerFlight.moved(player);
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(flat == needed, PlayerFlight.skipping(player), "flat step " + flat);
+                }
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any()), times(1));
+                verify(chunks).move(player);
                 return;
             }
             if (approach == Approach.MISSING_EDGE) {

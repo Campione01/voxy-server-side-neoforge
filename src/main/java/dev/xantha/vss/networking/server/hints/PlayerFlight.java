@@ -625,6 +625,7 @@ public final class PlayerFlight {
             long nanos = nanoTime();
             record(nanos);
             boolean holding = active.containsKey(player.getUUID());
+            boolean restartWarmup = motion.interruptedBurst();
             Course last = motion.finish(now, holding || resume != null, nanos);
             if (!holding && motion.burst() && (player.hurtTime > 0 || teleportOrigin != null || triedBatch)) last = null;
             triedBatch = false;
@@ -637,9 +638,10 @@ public final class PlayerFlight {
                 return null;
             }
             int required = FlightPolicy.playerWarmup(powered);
-            if (stable == 0 && motion.samples() > 0 && above()) FlightTerrain.prefetch(level, last);
-            stable = Math.min(required, stable + motion.samples());
-            if ((resume == null && stable < required) || (motion.samples() == 0 && !holding)) {
+            if (!holding && stable == 0 && motion.samples() > 0 && above()) FlightTerrain.prefetch(level, last);
+            stable = Math.min(required, (restartWarmup ? 0 : stable) + motion.samples());
+            // A held flight already checks each movement packet. Warmup gates entry only.
+            if (!holding && ((resume == null && stable < required) || motion.samples() == 0)) {
                 reason = Reason.WARMUP;
                 return null;
             }

@@ -57,6 +57,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Type;
@@ -320,7 +321,8 @@ class PlayerFlightReadTest {
         assertNull(FlightReads.caller(List.of(read, stream).iterator()));
     }
 
-    @Test void queuedLookaheadLeavesRoomForRegionHeaders() throws Exception {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void queuedLookaheadLeavesRoomForRegionHeaders(boolean urgentFirst) throws Exception {
         when(server.getWorldPath(LevelResource.ROOT)).thenReturn(region);
         var busy = new java.util.concurrent.CountDownLatch(2);
         var release = new java.util.concurrent.Semaphore(0);
@@ -332,9 +334,30 @@ class PlayerFlightReadTest {
         try {
             assertTrue(busy.await(3, java.util.concurrent.TimeUnit.SECONDS));
             var waiting = new ArrayList<CompletableFuture<Void>>();
-            for (int i = 0; i < 4; i++) waiting.add(FlightSamples.submit(FlightSamples.Priority.FAR, 1, n -> {}));
+            for (int i = 0; i < 4; i++) {
+                var priority = urgentFirst && i % 2 == 0 ? FlightSamples.Priority.TURN : FlightSamples.Priority.FAR;
+                waiting.add(FlightSamples.submit(priority, 1, n -> {}));
+            }
             assertNull(FlightSamples.submit(FlightSamples.Priority.TURN, 1, n -> {}));
-            FlightTerrain.prefetch(level, course);
+            if (urgentFirst) {
+                FlightPolicy.Height height = (x, z) -> 80;
+                try (var terrain = mockStatic(FlightTerrain.class, call ->
+                        call.getMethod().getName().equals("sampler") ? height : call.callRealMethod())) {
+                    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(10);
+                    var turn = FlightTerrain.predict(level, course, true, deadline);
+                    assertNotNull(turn);
+                    FlightTerrain.prefetch(level, course);
+                    assertNull(FlightSamples.submit(FlightSamples.Priority.NEAR, 1, n -> {}));
+                    waiting.add(FlightSamples.submit(FlightSamples.Priority.URGENT, 1, n -> {}));
+                    assertNull(FlightSamples.submit(FlightSamples.Priority.URGENT, 1, n -> {}));
+                    assertThrows(java.util.concurrent.TimeoutException.class,
+                            () -> turn.get(deadline - System.nanoTime(), java.util.concurrent.TimeUnit.NANOSECONDS));
+                    assertTrue(turn.cancel(false)); // Same cancellation as discardPending after a timeout.
+                    var replacement = FlightSamples.submit(FlightSamples.Priority.URGENT, 1, n -> {});
+                    assertNotNull(replacement);
+                    waiting.add(replacement);
+                }
+            } else FlightTerrain.prefetch(level, course);
             release.release();
             CompletableFuture.allOf(waiting.toArray(CompletableFuture[]::new)).get(3, java.util.concurrent.TimeUnit.SECONDS);
             assertEquals(FlightRegions.Status.EMPTY, regions.status(1, -1));
