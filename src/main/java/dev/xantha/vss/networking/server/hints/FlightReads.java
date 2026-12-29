@@ -40,8 +40,7 @@ final class FlightReads {
     // These queries only project block or fluid values. Never unwrap a ray or a chunk accessor.
     private static boolean forwards(Class<?> type, String method) {
         if (type == BlockGetter.class)
-            return method.equals("getBlockStates") || method.startsWith("lambda$getBlockStates$")
-                    || method.equals("getBlockEntity");
+            return method.equals("getBlockStates") || method.startsWith("lambda$getBlockStates$");
         // Occupancy and liquid predicates also select targets for placement or teleportation.
         return type == LevelReader.class && (method.equals("getBlockStatesIfLoaded")
                 || method.startsWith("lambda$getBlockStatesIfLoaded$"));
@@ -79,7 +78,7 @@ final class FlightReads {
             if (name.startsWith("getBlockState$mixinextras$wrapped$")
                     || name.startsWith("mixinextras$bridge$getBlockState$mixinextras$wrapped$")
                     || name.startsWith("wrapMethod$") && name.endsWith("$confluence$wrap")) continue;
-            if (!(name.equals("getBlockState") || name.equals("getFluidState") || name.equals("getBlockEntity")))
+            if (!(name.equals("getBlockState") || name.equals("getFluidState")))
                 return PlayerFlight.refused(frame, frame, "ENTRY");
             boolean forwarded = false;
             StackFrame reader;
@@ -96,21 +95,17 @@ final class FlightReads {
                 if (type.getName().startsWith("net.minecraft."))
                     return PlayerFlight.refused(reader, reader, "VANILLA_READER");
             }
-            boolean player = false, worldTick = false;
+            boolean movement = false;
             for (var current = reader; ; current = frames.next()) {
                 Class<?> source = current.getDeclaringClass();
                 String method = current.getMethodName();
                 if (writes(source, method)) return PlayerFlight.refused(reader, current, "WRITE_PATH");
                 if (source == ServerGamePacketListenerImpl.class && method.equals("handleMovePlayer")
                         || source == ServerPlayer.class && (method.equals("tick") || method.equals("doTick"))
-                        || source == EventHooks.class && method.startsWith("firePlayerTick")) player = true;
-                if (source == EventHooks.class && (method.startsWith("fireServerTick") || method.startsWith("fireLevelTick")))
-                    worldTick = true;
-                if (!frames.hasNext()) break;
+                        || source == EventHooks.class && (method.startsWith("firePlayerTick")
+                        || method.startsWith("fireServerTick") || method.startsWith("fireLevelTick"))) movement = true;
+                if (!frames.hasNext()) return movement ? reader : PlayerFlight.refused(reader, null, "NO_MOVE_OR_TICK");
             }
-            if (player) return reader;
-            if (!worldTick) return PlayerFlight.refused(reader, null, "NO_MOVE_OR_TICK");
-            return name.equals("getBlockEntity") ? PlayerFlight.refused(reader, frame, "PLAYER_ONLY") : reader;
         }
         return PlayerFlight.refused(accessor, null, "NO_ENTRY");
     }

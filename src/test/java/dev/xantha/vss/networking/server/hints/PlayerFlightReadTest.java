@@ -355,22 +355,28 @@ class PlayerFlightReadTest {
         doCallRealMethod().when(level).getBlockEntity(pos);
     }
 
-    @Test void showerCoreReadsAtPlayerTickWithoutLoading() throws Exception {
+    private void assertRealBlockEntityRead() {
+        var air = regions.air(level);
+        var chest = mock(ChestBlockEntity.class);
+        when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
+        assertSame(chest, level.getBlockEntity(pos));
+        assertEquals(1, waits);
+        assertSame(chunk, level.getChunkAt(pos));
+        assertTrue(air.getBlockEntitiesPos().isEmpty());
+        verify(level, never()).addFreshBlockEntities(any());
+    }
+
+    @Test void showerCoreGetsTheRealBlockEntityAtPlayerTick() throws Exception {
         blockEntityReads(frame(getClass(), "bathAt"), frame(getClass(), "tick"), frame(EventHooks.class, "firePlayerTickPost"));
         regions.prefetch(region, course);
-        assertNull(level.getBlockEntity(pos));
-        assertEquals(0, waits);
-        assertFalse(loaded);
+        assertRealBlockEntityRead();
     }
 
     @Test void worldRotationGetsTheRealBlockEntityAtServerTick() throws Exception {
         blockEntityReads(frame(getClass(), "tick"), frame(EventHooks.class, "fireServerTickPost"));
         regions.prefetch(region, course);
         when(chunks.hasChunk(1, -1)).thenReturn(true);
-        var chest = mock(ChestBlockEntity.class);
-        when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
-        var result = level.getBlockEntity(pos);
-        assertAll(() -> assertSame(chest, result), () -> assertEquals(1, waits));
+        assertRealBlockEntityRead();
     }
 
     // Use the real lazy BlockGetter mapping and JDK terminal operation, substituting only the outer consumer.
@@ -402,30 +408,10 @@ class PlayerFlightReadTest {
         assertAll(() -> assertTrue(found), () -> assertEquals(1, waits));
     }
 
-    @Test void immediateLookupLeavesTheSentinelEmptyAndRespectsPromotion() throws Exception {
-        blockEntityReads(frame(getClass(), "read"), frame(ServerPlayer.class, "tick"));
-        regions.prefetch(region, course);
-        assertNull(level.getBlockEntity(pos));
-        assertEquals(0, waits);
-        var air = regions.air(level);
-        assertNull(air.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE));
-        assertTrue(air.getBlockEntitiesPos().isEmpty());
-        verify(level, never()).addFreshBlockEntities(any());
-        regions.visit(new ChunkPos(pos).toLong());
-        var chest = mock(ChestBlockEntity.class);
-        when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
-        assertSame(chest, level.getBlockEntity(pos));
-        assertEquals(1, waits);
-        assertTrue(air.getBlockEntitiesPos().isEmpty());
-    }
-
     @Test void savedChestIsReadFromTheRealChunk() throws Exception {
         blockEntityReads(frame(getClass(), "read"), frame(ServerPlayer.class, "doTick"));
         persisted();
-        var chest = mock(ChestBlockEntity.class);
-        when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
-        assertSame(chest, level.getBlockEntity(pos));
-        assertEquals(1, waits);
+        assertRealBlockEntityRead();
     }
 
     @Test void setSavedBlockDirectlyUsesStorage() throws IOException {
