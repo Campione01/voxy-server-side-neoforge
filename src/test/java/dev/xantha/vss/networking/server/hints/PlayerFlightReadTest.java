@@ -666,12 +666,15 @@ class PlayerFlightReadTest {
         assertNull(FlightReads.caller(frames.iterator()));
     }
 
-    enum Landing { FALL, SIX, FULL, BRAKE }
+    enum Landing { FALL, SIX, FULL, BRAKE, CRUISE_BURST, DESCENT_BURST, NO_STALL }
 
     @Test void landingDamageMatchesVanilla() throws Exception { descentBeforeCollision(Landing.FALL); }
     @Test void excessiveDropWaitsBeforeCollision() throws Exception { descentBeforeCollision(Landing.SIX); }
     @Test void completedChunkStopsDescent() throws Exception { descentBeforeCollision(Landing.FULL); }
     @Test void brakingOnlyHoldsUntilFull() throws Exception { descentBeforeCollision(Landing.BRAKE); }
+    @Test void delayedCruiseKeepsSkipping() throws Exception { descentBeforeCollision(Landing.CRUISE_BURST); }
+    @Test void delayedDescentStopsAtClearanceLimit() throws Exception { descentBeforeCollision(Landing.DESCENT_BURST); }
+    @Test void twoDropsWithoutAStallMustWait() throws Exception { descentBeforeCollision(Landing.NO_STALL); }
 
     private void descentBeforeCollision(Landing test) throws Exception {
         PlayerFlight.forget(id);
@@ -713,12 +716,13 @@ class PlayerFlightReadTest {
         when(player.getBoundingBox()).thenAnswer(a -> new AABB(pos[0].x - .3, pos[0].y, -8.3, pos[0].x + .3, pos[0].y + 1.8, -7.7));
         when(player.blockPosition()).thenAnswer(a -> BlockPos.containing(pos[0]));
         when(player.getOnPosLegacy()).thenAnswer(a -> BlockPos.containing(pos[0].x, pos[0].y - 0.2, pos[0].z));
-        when(player.isFallFlying()).thenReturn(false);
+        when(player.isFallFlying()).thenReturn(test == Landing.CRUISE_BURST);
         when(player.getAbilities()).thenReturn(new net.minecraft.world.entity.player.Abilities());
         try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
              var terrain = mockStatic(FlightTerrain.class)) {
             policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
-            policy.when(PlayerFlight::nanoTime).thenAnswer(a -> server.getTickCount() * 50_000_000L);
+            long[] delay = {0};
+            policy.when(PlayerFlight::nanoTime).thenAnswer(a -> server.getTickCount() * 50_000_000L + delay[0]);
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
             terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(a -> {
                 FlightPolicy.Course start = a.getArgument(1);
@@ -754,6 +758,46 @@ class PlayerFlightReadTest {
             }
             var step = new Movement();
             when(server.getTickCount()).thenReturn(20);
+            if (test == Landing.CRUISE_BURST) {
+                delay[0] = 1_250_000_000L; // One regular tick plus 25 missed ticks.
+                for (int i = 0; i < 26; i++) {
+                    step.packet(new Vec3(8, -0.2, 0));
+                    assertTrue(PlayerFlight.skipping(player), "packet " + (i + 1));
+                }
+                PlayerFlight.tick(server, registry);
+                assertTrue(PlayerFlight.skipping(player));
+                assertEquals(0, waits);
+                return;
+            }
+            if (test == Landing.DESCENT_BURST || test == Landing.NO_STALL) {
+                Vec3 drop = new Vec3(0, -3, 0);
+                step.packet(drop);
+                assertTrue(PlayerFlight.ridge(player));
+                assertEquals(0, waits);
+                if (test == Landing.DESCENT_BURST) {
+                    PlayerFlight.tick(server, registry);
+                    delay[0] = 1_250_000_000L;
+                    when(server.getTickCount()).thenReturn(21);
+                    for (int i = 0; i < 26; i++) {
+                        step.packet(drop);
+                        assertTrue(PlayerFlight.ridge(player), "packet " + (i + 1));
+                    }
+                    for (int tick = 22; tick <= 27; tick++) {
+                        PlayerFlight.tick(server, registry);
+                        when(server.getTickCount()).thenReturn(tick);
+                        step.packet(drop);
+                    }
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(122, pos[0].y - floor[0]);
+                    assertTrue(PlayerFlight.ridge(player));
+                    assertEquals(0, waits);
+                    when(server.getTickCount()).thenReturn(28);
+                }
+                step.packet(drop);
+                assertFalse(PlayerFlight.ridge(player));
+                assertEquals(1, waits);
+                return;
+            }
             if (test == Landing.SIX) {
                 step.packet(new Vec3(0, -6, 0));
                 assertEquals(1, waits);

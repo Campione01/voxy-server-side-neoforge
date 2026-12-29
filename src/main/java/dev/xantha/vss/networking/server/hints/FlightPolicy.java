@@ -234,6 +234,7 @@ final class FlightPolicy {
         private boolean hasPosition, timed, lastBurst, vertical;
         private long lastPositionNanos;
         private long lastFinishNanos, extra, carry;
+        private double dropped;
         private int consistent;
         private Course heading;
         private int slowing;
@@ -260,7 +261,7 @@ final class FlightPolicy {
             count++;
             // A delayed server tick earns one additional position per missed client tick.
             // finish() consumes the interval, including time spent handling its packets.
-            if (timed) extra = carry + missed(nowNanos);
+            extra = catchUpTicks(nowNanos);
             Rejection current = segment.playerRejection(old, powered, holding);
             if (current == Rejection.VERTICAL) vertical = true;
             if (!holding && count > BURST + extra) current = Rejection.BURST;
@@ -287,6 +288,17 @@ final class FlightPolicy {
         }
         void restart() { consistent = 0; }
         private long missed(long now) { return Math.max(0, (now - lastFinishNanos) / NANOS_PER_TICK - 1); }
+        private long catchUpTicks(long now) { return timed ? carry + missed(now) : 0; }
+
+        // The packet about to collide has not yet reached record().
+        boolean allowDrop(double dy, long now) {
+            if (dy < -MAX_DROP_PER_TICK) return false;
+            double total = dropped + Math.max(0, -dy);
+            if (!(total <= MAX_DROP_PER_TICK * (1 + catchUpTicks(now)))) return false;
+            dropped = total;
+            return true;
+        }
+
         Rejection rejection() { return count == 0 ? last : pending; }
         int idleTicks() { return count == 0 ? idle : 0; }
         long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }
@@ -305,7 +317,10 @@ final class FlightPolicy {
             // A stall after packet processing can strand its packets until the next tick.
             // Carry only the unused part of this tick; a previous carry cannot roll over again.
             long earned = timed ? missed(nowNanos) : 0;
-            carry = Math.max(0, earned - Math.max(0, count - BURST - carry));
+            // The same elapsed tick pays for both the position and its descent.
+            long used = Math.max(count - BURST, (long)Math.ceil(dropped / MAX_DROP_PER_TICK) - 1);
+            carry = Math.max(0, earned - Math.max(0, used - carry));
+            dropped = 0;
             lastFinishNanos = nowNanos;
             timed = true;
             if (count == 0) extra = 0;

@@ -322,8 +322,6 @@ public final class PlayerFlight {
         Course resume;
         Course descentHeading, descentStep;
         long descentStart;
-        int dropTick;
-        double dropped;
         long lostNanos, scanNanos, requestedNanos;
         Scan scan, turnScan;
         String turnRefused;
@@ -414,17 +412,13 @@ public final class PlayerFlight {
         // Check the actual displacement passed to vanilla, before it asks for collision shapes.
         void beforeMove(Window window, Vec3 delta) {
             int now = level.getServer().getTickCount();
-            if (dropTick != now) {
-                dropTick = now;
-                dropped = 0;
-            }
-            dropped += Math.max(0, -delta.y);
+            long nanos = nanoTime();
+            boolean withinBudget = motion.allowDrop(delta.y, nanos);
             Course prior = window.course;
             Course next = new Course(prior.tick() + 1, player.getX() + delta.x, player.getY() + delta.y,
                     player.getZ() + delta.z, delta.x, delta.y, delta.z, 0);
             boolean first = descentHeading == null;
-            if (first && dropped <= FlightPolicy.MAX_DROP_PER_TICK && !next.leavesCruise(prior, scan, powered)) return;
-            long nanos = nanoTime();
+            if (first && withinBudget && !next.leavesCruise(prior, scan, powered)) return;
             if (first) {
                 descentHeading = prior;
                 descentStart = nanos;
@@ -432,7 +426,7 @@ public final class PlayerFlight {
             }
             // Cover both sides of the first boundary before the player crosses it.
             var from = new Course(now, prior.x(), prior.bottom(), prior.z(), delta.x, delta.y, delta.z, 0);
-            if (!canDescend(prior, next, now, nanos)) {
+            if (!withinBudget || !canDescend(prior, next, now, nanos)) {
                 if (next.descending() && next.speed() <= 16) landing(player.getUUID(), level).approach(from, now);
                 endDescent();
                 return;
@@ -446,7 +440,7 @@ public final class PlayerFlight {
         }
 
         boolean canDescend(Course prior, Course next, int now, long nanos) {
-            if (nanos - descentStart >= DESCENT_NANOS || dropped > FlightPolicy.MAX_DROP_PER_TICK
+            if (nanos - descentStart >= DESCENT_NANOS
                     || teleportOrigin != null || player.hurtTime > 0 || !airborne(player) || powered != powered(player)
                     || FlightTransit.blocksMove(player) || !allowsFlight(level, player)
                     || !next.descentClear(prior, descentHeading, scan, now, nanos - scanNanos, level.getMaxBuildHeight())) return false;
