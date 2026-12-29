@@ -15,6 +15,9 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -22,10 +25,13 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.Fluids;
@@ -35,6 +41,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.MockedStatic;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.util.Annotations;
 
 class PlayerFlightReadTest {
     @BeforeAll static void bootstrap() { MinecraftTestBootstrap.initialize(); }
@@ -198,6 +210,43 @@ class PlayerFlightReadTest {
         if (level.getBlockState(pos).isAir()) level.setBlock(pos, Blocks.DIRT.defaultBlockState(), 3);
         assertTrue(stored.is(Blocks.OAK_SLAB));
         assertEquals(1, waits);
+    }
+
+    @Test void fullChunkLeavesEightDependenciesEmptyUntilPromotion() throws Exception {
+        // The unit JVM does not weave Minecraft. Check the declared target, then invoke
+        // the compiled callback with the same two constructor arguments as the real weave.
+        var mixin = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightChunkMixin");
+        var node = new ClassNode();
+        try (var in = mixin.getResourceAsStream("PlayerFlightChunkMixin.class")) {
+            new ClassReader(in).accept(node, ClassReader.SKIP_CODE);
+        }
+        List<Type> targets = Annotations.getValue(Annotations.getInvisible(node, Mixin.class), "value");
+        assertEquals(List.of(Type.getType(LevelChunk.class)), targets);
+        var receiver = mock(mixin);
+        var visit = mixin.getDeclaredMethod("vss$visitChunk", CallbackInfo.class, Level.class, ChunkPos.class);
+        visit.setAccessible(true);
+
+        var access = mock(RegistryAccess.class);
+        @SuppressWarnings("unchecked") Registry<Biome> biomes = mock(Registry.class);
+        when(level.registryAccess()).thenReturn(access);
+        when(access.registryOrThrow(Registries.BIOME)).thenReturn(biomes);
+        when(level.getHeight()).thenReturn(568);
+        regions.prefetch(region, course);
+        var row = new ProtoChunk[9];
+        for (int i = 0; i < row.length; i++)
+            row[i] = new ProtoChunk(new ChunkPos(i, -1), UpgradeData.EMPTY, level, biomes, null);
+        var center = new LevelChunk(level, row[0], null);
+        visit.invoke(receiver, null, level, center.getPos());
+        assertEquals(FlightRegions.Status.VISITED, regions.status(0, -1));
+        for (int i = 1; i <= 8; i++) assertEquals(FlightRegions.Status.EMPTY, regions.status(i, -1));
+
+        // A later proto-only disk write does not invalidate this session's empty header.
+        persisted();
+        assertEquals(FlightRegions.Status.EMPTY, regions.status(1, -1));
+        var promoted = new LevelChunk(level, row[1], null);
+        visit.invoke(receiver, null, level, promoted.getPos());
+        assertEquals(FlightRegions.Status.VISITED, regions.status(1, -1));
+        assertEquals(FlightRegions.Status.EMPTY, regions.status(2, -1));
     }
 
     @Test void generatedAndQueuedChunkStaysVisitedAcrossUnload() {

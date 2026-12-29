@@ -83,10 +83,12 @@ public final class PlayerFlight {
         }
         if (VSSServerConfig.CONFIG.debugLogging) {
             Track track = tracks.get(player.getUUID());
-            if (status == FlightRegions.Status.VISITED) track.visited++;
-            else if (status == FlightRegions.Status.UNCONFIRMED) track.unconfirmed++;
-            else if (fluid) track.fluids++;
-            else track.blocks++;
+            if (track != null) {
+                if (status == FlightRegions.Status.VISITED) track.visited++;
+                else if (status == FlightRegions.Status.UNCONFIRMED) track.unconfirmed++;
+                else if (fluid) track.fluids++;
+                else track.blocks++;
+            }
         }
         return status == FlightRegions.Status.EMPTY;
     }

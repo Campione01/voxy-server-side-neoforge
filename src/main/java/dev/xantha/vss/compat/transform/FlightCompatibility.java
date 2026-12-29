@@ -12,7 +12,12 @@ public final class FlightCompatibility {
     public static void guardLionfish(ClassNode entity) {
         var methods = dev.xantha.vss.compat.thebeyond.BeyondHandlerPatch.mergedFrom(entity,
                 "com.github.L_Ender.lionfishapi.mixin.EntityMixin");
-        if (methods.isEmpty()) return;
+        if (methods.isEmpty()) {
+            var mods = net.neoforged.fml.loading.LoadingModList.get();
+            if (mods == null || mods.getModFileById("lionfishapi") != null)
+                MixinService.getService().getLogger("vss").warn("Lionfish flight read skipped: no EntityMixin methods merged");
+            return;
+        }
         String vec = "Lnet/minecraft/world/phys/Vec3;";
         String level = "net/minecraft/world/level/Level";
         String fluid = "Lnet/minecraft/world/level/material/FluidState;";
