@@ -20,6 +20,14 @@ import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.commands.PlaceCommand;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import net.neoforged.neoforge.event.EventHooks;
+import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -222,28 +230,32 @@ class PlayerFlightReadTest {
 
     // Mockito inserts interceptors and dispatches each real Level method twice on the stack.
     // Keep the actual MC call chain, including the caller above the public getter.
-    private void coldStorage() {
+    private void coldStorage(StackWalker.StackFrame... context) {
         var access = mock(RegistryAccess.class);
         @SuppressWarnings("unchecked") Registry<Biome> biomes = mock(Registry.class);
         when(level.registryAccess()).thenReturn(access);
         when(access.registryOrThrow(Registries.BIOME)).thenReturn(biomes);
         when(level.getHeight()).thenReturn(568);
         when(level.getSectionsCount()).thenReturn(36);
-        reads = mockStatic(FlightReads.class);
         // The unmodified test world has no RoadWeaver host, even with the optional mod on the classpath.
-        reads.when(() -> FlightReads.caller(any())).thenCallRealMethod();
+        reads = mockStatic(FlightReads.class, call -> call.getMethod().getName().equals("previewing")
+                ? false : call.callRealMethod());
+        var outer = context.length == 0 ? List.of(frame(EventHooks.class, "fireServerTickPre")) : List.of(context);
         reads.when(FlightReads::caller).thenAnswer(call -> StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
                 .walk(frames -> {
                     var chain = new ArrayList<StackWalker.StackFrame>();
                     frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class).forEach(f -> {
                         var type = f.getDeclaringClass();
+                        if (context.length != 0 && type == PlayerFlightReadTest.class) return;
                         if (type != ServerChunkCache.class && type != Level.class && type != LevelReader.class
-                                && type != net.minecraft.world.level.BlockGetter.class && type != PlayerFlightReadTest.class) return;
+                                && type != net.minecraft.world.level.BlockGetter.class && type != StructureTemplate.class
+                                && type != PlayerFlightReadTest.class) return;
                         if (!chain.isEmpty() && chain.getLast().getDeclaringClass() == type
                                 && chain.getLast().getMethodName().equals(f.getMethodName())
                                 && chain.getLast().getDescriptor().equals(f.getDescriptor())) return;
                         chain.add(f);
                     });
+                    chain.addAll(outer);
                     return FlightReads.caller(chain.iterator());
                 }));
     }
@@ -335,6 +347,67 @@ class PlayerFlightReadTest {
         assertTrue(stored.is(Blocks.WATER));
     }
 
+    @Test void structurePlacesDrySlabInWaterWithoutLosingTheSource() {
+        var source = mock(Level.class);
+        var dry = Blocks.OAK_SLAB.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, false);
+        when(source.getBlockState(any())).thenReturn(dry);
+        var template = new StructureTemplate();
+        template.fillFromWorld(source, BlockPos.ZERO, new BlockPos(1, 1, 1), false, null);
+        stored = Blocks.WATER.defaultBlockState();
+        coldStorage();
+        regions.prefetch(region, course);
+        assertTrue(template.placeInWorld(level, pos, pos, new StructurePlaceSettings().setKnownShape(true)
+                .setIgnoreEntities(true), RandomSource.create(1L), 3));
+        assertEquals(1, waits);
+        assertTrue(stored.is(Blocks.OAK_SLAB));
+        assertTrue(stored.getValue(BlockStateProperties.WATERLOGGED));
+        assertTrue(stored.getFluidState().isSource());
+    }
+
+    @Test void thirdPartyFeatureUnderPlaceCommandReadsStoneEvenInsideTick() {
+        coldStorage(frame(getClass(), "place"), frame(PlaceCommand.class, "placeFeature"), frame(ServerPlayer.class, "doTick"));
+        regions.prefetch(region, course);
+        stored = Blocks.STONE.defaultBlockState();
+        if (level.getBlockState(pos).isAir()) level.setBlock(pos, Blocks.ICE.defaultBlockState(), 3);
+        assertTrue(stored.is(Blocks.STONE));
+        assertEquals(1, waits);
+    }
+
+    @Test void modPacketCannotBorrowOuterMovement() {
+        coldStorage(frame(getClass(), "read"), frame(ServerPlayer.class, "tick"), frame(NetworkRegistry.class, "handleModdedPayload"));
+        regions.prefetch(region, course);
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
+    }
+
+    @Test void witherRoseAndWrappedWritesDoNotBorrowMovement() {
+        var tick = frame(ServerPlayer.class, "tick");
+        var read = frame(Level.class, "getBlockState");
+        assertNull(FlightReads.caller(List.of(read, frame(getClass(), "read"),
+                frame(Level.class, "setBlock$mixinextras$wrapped$123"), tick).iterator()));
+        coldStorage(frame(LivingEntity.class, "createWitherRose"), tick);
+        regions.prefetch(region, course);
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
+    }
+
+    @Test void mergedMovementReadKeepsAir() {
+        coldStorage(frame(LivingEntity.class, "localvar$bbja000$winteroverhaul$changeFriction"),
+                frame(ServerGamePacketListenerImpl.class, "handleMovePlayer"));
+        regions.prefetch(region, course);
+        assertTrue(level.getBlockState(pos).isAir());
+        assertEquals(0, waits);
+    }
+
+    @Test void thirdPartyReadRequiresTickOrMovement() {
+        var feet = frame(getClass(), "outputs");
+        assertNull(FlightReads.caller(List.of(frame(Level.class, "getBlockState"), feet).iterator()));
+        coldStorage(feet, frame(EventHooks.class, "fireServerTickPre$mixinlite$scope$0"));
+        regions.prefetch(region, course);
+        assertTrue(level.getBlockState(pos).isAir());
+        assertEquals(0, waits);
+    }
+
     @Test void unknownWrapperAndRayCannotBorrowTheRead() {
         var frames = new ArrayList<StackWalker.StackFrame>();
         frames.add(frame(ServerChunkCache.class, "getChunk"));
@@ -345,11 +418,12 @@ class PlayerFlightReadTest {
         frames.add(frame(Level.class, "getBlockState"));
         var caller = frame(PlayerFlightReadTest.class, "read");
         frames.add(caller);
+        frames.add(frame(ServerPlayer.class, "doTick"));
         assertSame(caller, FlightReads.caller(frames.iterator()));
         frames.add(2, frame(Level.class, "unknownWrapper"));
         assertNull(FlightReads.caller(frames.iterator()));
         frames.remove(2);
-        frames.set(frames.size()-1, frame(net.minecraft.world.level.BlockGetter.class, "lambda$clip$0"));
+        frames.set(frames.size()-2, frame(net.minecraft.world.level.BlockGetter.class, "lambda$clip$0"));
         assertNull(FlightReads.caller(frames.iterator()));
     }
 
@@ -382,6 +456,7 @@ class PlayerFlightReadTest {
     private static StackWalker.StackFrame frame(Class<?> type, String name) {
         var frame = mock(StackWalker.StackFrame.class);
         doReturn(type).when(frame).getDeclaringClass();
+        when(frame.getClassName()).thenReturn(type.getName());
         when(frame.getMethodName()).thenReturn(name);
         return frame;
     }

@@ -12,13 +12,13 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.storage.LevelResource;
 
-/** One bounded low priority sampler shared by vehicles and individual players. */
+/** One bounded sampler shared by vehicles and individual players. */
 final class FlightTerrain {
     private static final ThreadPoolExecutor WORKER = new ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(4), task -> {
                 var thread = new Thread(task, "vss-flight-height");
                 thread.setDaemon(true);
-                thread.setPriority(Thread.NORM_PRIORITY - 1);
+                thread.setPriority(Thread.NORM_PRIORITY);
                 return thread;
             });
 
@@ -59,9 +59,14 @@ final class FlightTerrain {
                     scan.completeExceptionally(failure);
                     return;
                 }
-                // Publish height before I/O and never consume another scan queue slot.
-                if (scan.complete(result) && folder != null)
-                    ((FlightRegions.Owner) level).vss$flightRegions().prefetch(folder, course);
+                // Readers need the header when they see a usable scan. An unknown height need not wait for it.
+                if (result.top() == FlightPolicy.UNKNOWN && !scan.complete(result)) return;
+                try {
+                    if (folder != null && !scan.isCancelled())
+                        ((FlightRegions.Owner) level).vss$flightRegions().prefetch(folder, course);
+                } finally {
+                    if (result.top() != FlightPolicy.UNKNOWN) scan.complete(result);
+                }
             });
             return scan;
         } catch (RejectedExecutionException busy) {

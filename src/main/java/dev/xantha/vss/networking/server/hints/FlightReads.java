@@ -8,12 +8,18 @@ import java.util.Iterator;
 import java.util.Set;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.BlockGetter;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ServerPlayerGameMode;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.LevelWriter;
+import net.neoforged.neoforge.event.EventHooks;
 
 final class FlightReads {
     private FlightReads() {}
@@ -22,7 +28,7 @@ final class FlightReads {
             StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_REFLECT_FRAMES));
 
     static StackFrame caller() {
-        return STACK.walk(frames -> caller(frames.skip(2).iterator()));
+        return STACK.walk(frames -> caller(frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class).iterator()));
     }
 
     // Match the actual getChunk chain up to the public getter. Its wrapper is not its caller.
@@ -48,12 +54,65 @@ final class FlightReads {
             if (!(name.equals("getBlockState") || name.equals("getFluidState")) || !frames.hasNext()) return null;
             StackFrame reader = frames.next();
             Class<?> type = reader.getDeclaringClass();
-            if (type == Level.class || type == ServerLevel.class || type == LevelAccessor.class
-                    || type == LevelWriter.class || type == BlockGetter.class || type == LevelReader.class
-                    || type.getClassLoader() == null) return null;
-            return reader;
+            if (type.getClassLoader() == null || (type.getName().startsWith("net.minecraft.")
+                    && type != Entity.class && type != LivingEntity.class && type != Player.class && type != ServerPlayer.class))
+                return PlayerFlight.refused(reader, reader);
+            boolean movement = false;
+            for (var current = reader; ; current = frames.next()) {
+                Class<?> source = current.getDeclaringClass();
+                String method = current.getMethodName();
+                if (writes(source, method)) return PlayerFlight.refused(reader, current);
+                if (source == ServerGamePacketListenerImpl.class && method.equals("handleMovePlayer")
+                        || source == ServerPlayer.class && (method.equals("tick") || method.equals("doTick"))
+                        || source == EventHooks.class && (method.startsWith("firePlayerTick")
+                        || method.startsWith("fireServerTick") || method.startsWith("fireLevelTick"))) movement = true;
+                if (!frames.hasNext()) return movement ? reader : PlayerFlight.refused(reader, null);
+            }
         }
         return null;
+    }
+
+    private static final String[] WRITE_PATHS = {
+            "net.minecraft.commands.", "net.minecraft.server.commands.", "com.mojang.brigadier.",
+            "net.minecraft.world.level.levelgen.", "net.minecraft.world.level.block.",
+            "net.minecraft.world.level.material.", "net.minecraft.world.level.Explosion",
+            "net.neoforged.neoforge.network."
+    };
+    private static final String[] LEVEL_WRITES = {
+            "setBlock", "setBlockAndUpdate", "removeBlock", "destroyBlock", "setBlockEntity", "removeBlockEntity",
+            "markAndNotifyBlock", "onBlockStateChange", "setBlocksDirty", "sendBlockUpdated", "blockUpdated",
+            "blockEntityChanged", "neighborChanged", "neighborShapeChanged", "updateNeighborsAt",
+            "updateNeighborsAtExceptFromFacing", "updateNeighbourForOutputSignal", "explode", "tickPrecipitation"
+    };
+    private static final String[] INTERACTIONS = {
+            "handleBlockBreakAction", "incrementDestroyProgress", "destroyAndAck", "destroyBlock", "removeBlock",
+            "useItem", "useItemOn", "handlePlayerAction", "handleUseItem", "handleUseItemOn", "handleInteract",
+            "handleSetCommandBlock", "handleSetStructureBlock", "handleSetJigsawBlock", "handleJigsawGenerate",
+            "handleSignUpdate", "handlePlaceRecipe"
+    };
+
+    // MixinExtras preserves the original name as a dollar-delimited part of a bridge or wrapped body.
+    private static boolean named(String name, String part) {
+        int index = name.indexOf(part);
+        int end = index + part.length();
+        return index >= 0 && (index == 0 || name.charAt(index - 1) == '$')
+                && (end == name.length() || name.charAt(end) == '$');
+    }
+
+    private static boolean writes(Class<?> owner, String name) {
+        for (String prefix : WRITE_PATHS) if (owner.getName().startsWith(prefix)) return true;
+        if (owner == Level.class || owner == ServerLevel.class || owner == LevelAccessor.class || owner == LevelWriter.class) {
+            for (String part : LEVEL_WRITES) if (named(name, part)) return true;
+        } else if (owner == ServerGamePacketListenerImpl.class || owner == ServerPlayerGameMode.class) {
+            if (owner == ServerPlayerGameMode.class && named(name, "tick")) return true;
+            for (String part : INTERACTIONS) if (named(name, part)) return true;
+        } else if (owner == LivingEntity.class) {
+            return named(name, "createWitherRose") || named(name, "startSleeping")
+                    || named(name, "stopSleeping") || named(name, "checkBedExists");
+        } else if (owner == ServerPlayer.class) {
+            return named(name, "findRespawnAndUseSpawnBlock") || named(name, "startSleepInBed");
+        }
+        return false;
     }
 
     private interface Preview {

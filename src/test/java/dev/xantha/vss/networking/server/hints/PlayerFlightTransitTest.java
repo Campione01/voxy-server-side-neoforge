@@ -82,7 +82,7 @@ public class PlayerFlightTransitTest {
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
         HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK,
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
-        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN, RIDGE, BELOW_RIDGE }
+        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -142,14 +142,10 @@ public class PlayerFlightTransitTest {
                 when(player.getX()).thenReturn(8.0 * tick);
                 PlayerFlight.tick(server, registry);
             }
-            if (approach == Approach.COLD) {
-                assertFalse(PlayerFlight.skipping(player));
-                verify(chunks, never()).move(player);
-                return;
-            }
             assertTrue(PlayerFlight.skipping(player));
             assertTrue(PlayerFlight.outside(id, level));
             verify(chunks).move(player);
+            if (approach == Approach.COLD) return;
 
             if (approach == Approach.RIDGE || approach == Approach.BELOW_RIDGE) {
                 boolean ridge = approach == Approach.RIDGE;
@@ -195,13 +191,51 @@ public class PlayerFlightTransitTest {
             if (approach == Approach.TURN_DIVE) {
                 when(player.getZ()).thenReturn(8.0);
                 PlayerFlight.moved(player);
-                assertFalse(PlayerFlight.skipping(player));
-                assertEquals(java.util.Set.of(new ChunkPos(4, 0)), held.keySet());
+                assertTrue(PlayerFlight.ridge(player));
+                assertTrue(held.isEmpty());
                 when(player.getZ()).thenReturn(16.0);
                 when(player.getY()).thenReturn(height - 3);
                 PlayerFlight.moved(player);
+                assertFalse(PlayerFlight.ridge(player));
                 assertTrue(held.containsKey(new ChunkPos(4, 11)));
-                verify(chunks, times(2)).move(player);
+                verify(chunks, times(3)).move(player);
+                return;
+            }
+            if (approach == Approach.LOW_CURVE) {
+                var low = new CompletableFuture<FlightPolicy.Scan>();
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
+                    FlightPolicy.Course start = call.getArgument(1);
+                    return start.tick() == 13 ? low : CompletableFuture.completedFuture(new FlightPolicy.Scan(start, 80));
+                });
+                for (int t = 10; t <= 13; t++) {
+                    when(server.getTickCount()).thenReturn(t);
+                    when(player.getX()).thenReturn(8.0 * t);
+                    PlayerFlight.tick(server, registry);
+                }
+                double x = 104, z = 0;
+                when(server.getTickCount()).thenReturn(14);
+                for (int degrees : new int[]{6, 12}) {
+                    if (degrees == 12) low.complete(new FlightPolicy.Scan(
+                            new FlightPolicy.Course(13, 104, height, 0, 8, 0, 0, 0), (int) height - 47));
+                    x += 8 * Math.cos(Math.toRadians(degrees));
+                    z += 8 * Math.sin(Math.toRadians(degrees));
+                    when(player.getX()).thenReturn(x);
+                    when(player.getZ()).thenReturn(z);
+                    PlayerFlight.moved(player);
+                    assertEquals(degrees == 6, PlayerFlight.skipping(player));
+                }
+                PlayerFlight.tick(server, registry);
+                for (int t = 15; t <= 16; t++) {
+                    when(server.getTickCount()).thenReturn(t);
+                    x += 8 * Math.cos(Math.toRadians(12));
+                    z += 8 * Math.sin(Math.toRadians(12));
+                    when(player.getX()).thenReturn(x);
+                    when(player.getZ()).thenReturn(z);
+                    PlayerFlight.tick(server, registry);
+                    assertFalse(PlayerFlight.skipping(player));
+                    assertFalse(PlayerFlight.ridge(player));
+                }
+                terrain.verify(() -> FlightTerrain.predict(eq(level), argThat(c -> c.tick() > 13)), never());
                 return;
             }
             if (approach == Approach.SKY_CURVE) {
@@ -214,8 +248,9 @@ public class PlayerFlightTransitTest {
                     PlayerFlight.moved(player);
                     assertEquals(degrees == 6, PlayerFlight.skipping(player));
                 }
-                terrain.verify(() -> FlightTerrain.predict(eq(level), any()), never());
-                assertFalse(held.isEmpty());
+                assertTrue(PlayerFlight.ridge(player));
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any()));
+                assertTrue(held.isEmpty());
                 return;
             }
             if (approach == Approach.BUSY) {
@@ -362,13 +397,26 @@ public class PlayerFlightTransitTest {
                 verify(chunks).move(player);
                 return;
             }
-            if (approach == Approach.TURN) {
+            if (approach == Approach.TURN_UNPROVEN) {
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
+                        CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), FlightPolicy.UNKNOWN)));
                 when(player.getZ()).thenReturn(8.0);
                 PlayerFlight.moved(player);
-                when(player.getX()).thenReturn(80.0);
-                PlayerFlight.moved(player);
                 assertFalse(PlayerFlight.skipping(player));
+                assertFalse(PlayerFlight.ridge(player));
                 assertFalse(held.isEmpty());
+                return;
+            }
+            if (approach == Approach.TURN) {
+                for (int i = 0; i <= FlightPolicy.playerWarmup(true); i++) {
+                    when(server.getTickCount()).thenReturn(10 + i);
+                    when(player.getZ()).thenReturn(8.0 * (i + 1));
+                    PlayerFlight.moved(player);
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(i < FlightPolicy.playerWarmup(true), PlayerFlight.ridge(player));
+                    assertEquals(i == FlightPolicy.playerWarmup(true), PlayerFlight.skipping(player));
+                }
+                verify(chunks, times(3)).move(player);
                 return;
             }
             if (approach == Approach.STALE || approach == Approach.UNKNOWN || approach == Approach.RESUME
@@ -419,7 +467,9 @@ public class PlayerFlightTransitTest {
             }
 
             if (approach == Approach.LOW) {
-                assertTrue(held.containsKey(new ChunkPos(14,0)));
+                // A steady flight 159 blocks above terrain no longer needs landing tickets.
+                assertTrue(held.isEmpty());
+                verify(chunks, never()).addRegionTicket(any(), any(), anyInt(), any());
                 return;
             }
             verify(chunks, never()).addRegionTicket(any(), any(), anyInt(), any());

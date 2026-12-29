@@ -2,6 +2,7 @@ package dev.xantha.vss.networking.server;
 
 import dev.xantha.vss.networking.server.compat.DcSharpConsent;
 import dev.xantha.vss.networking.server.hints.TerrainHintService;
+import dev.xantha.vss.networking.server.hints.PlayerFlight;
 import dev.xantha.vss.networking.server.sending.ColumnDeliveryService;
 import dev.xantha.vss.networking.server.session.PlayerSessionLookup;
 
@@ -396,6 +397,7 @@ public final class VSSServerNetworking {
     public static void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
             TerrainHintService.forget(player.getUUID());
+            PlayerFlight.loggedOut(player.getUUID());
             SESSION_MANAGER.forgetWorldgenProfile(player.getUUID());
             LostCityHintService.forgetPlayer(player.getUUID());
             dev.xantha.vss.networking.server.session.StructureTemplateService.forgetPlayer(player.getUUID());

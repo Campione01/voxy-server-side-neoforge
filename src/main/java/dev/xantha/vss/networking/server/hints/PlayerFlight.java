@@ -59,6 +59,7 @@ public final class PlayerFlight {
     private static long rescans, rescanNanos, rescanSuccesses;
     private static final int MAX_READERS = 16;
     private static final HashSet<String> readers = new HashSet<>();
+    private static final HashSet<String> refusedReaders = new HashSet<>();
 
     private record RescanWait(long endNanos, long waitedNanos, boolean success) {
         boolean expired(long now) { return now - endNanos >= RESCAN_INTERVAL_NANOS; }
@@ -115,6 +116,15 @@ public final class PlayerFlight {
                 }
             }
             return regions.air(level);
+        }
+        return null;
+    }
+
+    static StackWalker.StackFrame refused(StackWalker.StackFrame reader, StackWalker.StackFrame cause) {
+        if (VSSServerConfig.CONFIG.debugLogging && refusedReaders.size() < MAX_READERS) {
+            String name = reader.getClassName() + "#" + reader.getMethodName();
+            if (refusedReaders.add(name)) VSSLogger.debug("Player flight refused reader=" + name + " by="
+                    + (cause == null ? "NO_MOVE_OR_TICK" : cause.getClassName() + "#" + cause.getMethodName()));
         }
         return null;
     }
@@ -197,6 +207,10 @@ public final class PlayerFlight {
         return flying(player, false);
     }
 
+    static boolean ridge(ServerPlayer player) {
+        return flying(player, true);
+    }
+
     private static boolean flying(ServerPlayer player, boolean ridge) {
         if (active.isEmpty()) return false;
         Window window = active.get(player.getUUID());
@@ -215,7 +229,7 @@ public final class PlayerFlight {
                 && !player.isInWater() && !player.isInLava();
     }
 
-    enum Reason { WARMUP, BUDGET, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE }
+    enum Reason { WARMUP, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE }
 
     private static void publish(UUID id, Window next) {
         Window old = active.put(id, next);
@@ -234,7 +248,8 @@ public final class PlayerFlight {
         final PlayerRequestState session;
         final boolean powered;
         final FlightPolicy.Motion motion;
-        int stable, requested;
+        int stable, requested, turnSample;
+        boolean teleported;
         int outsideMoves, blocks, fluids, visited, unconfirmed, cold;
         Reason reason, interrupted;
         boolean wasSkipping;
@@ -265,6 +280,10 @@ public final class PlayerFlight {
 
         void lost(Reason cause, Course step) {
             Window window = active.get(player.getUUID());
+            if (cause == Reason.CLEARANCE && scan != null) {
+                Reason path = step.path(scan, level.getServer().getTickCount(), nanoTime() - scanNanos);
+                if (path == Reason.COURSE || path == Reason.LATERAL) return;
+            }
             // Held movement already accepts bursts. Only attribute an overrun to backlog
             // when this very batch exceeded the ordinary packet limit.
             if (window == null || !(cause == Reason.STALE || cause == Reason.UNKNOWN
@@ -284,6 +303,12 @@ public final class PlayerFlight {
             Course step = motion.latest();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before || (window == null && interrupted == null)) return;
+            // Both packet moves and tick-only equipment must prove the new heading
+            // before we let Motion accept a segment it rejected for direction.
+            if (window != null && motion.rejection() == FlightPolicy.Motion.Rejection.DIRECTION
+                    && (powered || step.unpoweredRejection(before) == FlightPolicy.Motion.Rejection.NONE)
+                    && rescan(step, level.getServer().getTickCount(), Reason.COURSE, pending) == Reason.RIDGE)
+                motion.acceptTurn();
             if (window != null && VSSServerConfig.CONFIG.debugLogging && !window.course.near(step.x(), step.bottom(), step.z()))
                 outsideMoves++;
             // A dive can invalidate the course before the next tick's scan is evaluated.
@@ -318,8 +343,21 @@ public final class PlayerFlight {
         Reason check(Course last, int now, boolean holding, boolean tick, long nanos) {
             var previous = pending;
             Reason result = evaluate(last, now, holding, tick, nanos);
-            if (!holding || (result != Reason.STALE && result != Reason.AHEAD && result != Reason.UNKNOWN)
-                    || !(skipping(player) || flying(player, true))) return result;
+            if (holding && (result == Reason.STALE || result == Reason.AHEAD || result == Reason.UNKNOWN
+                    || result == Reason.COURSE || result == Reason.LATERAL))
+                result = rescan(last, now, result, previous);
+            // Count accepted positions since the turn, not earlier packets in this batch.
+            if (result == Reason.SKIP && turnSample != 0) {
+                if (motion.latest().tick() - turnSample < FlightPolicy.playerWarmup(powered)) return Reason.RIDGE;
+                turnSample = 0;
+            }
+            return result;
+        }
+
+        Reason rescan(Course last, int now, Reason result, CompletableFuture<Scan> previous) {
+            boolean turn = result == Reason.COURSE || result == Reason.LATERAL;
+            if (turn && (last.dy() < 0 || motion.slowing() || player.hurtTime > 0 || teleported)) return result;
+            if (!(skipping(player) || ridge(player))) return result;
             if (!clearLoaded(last)) return Reason.CLEARANCE;
 
             long start = nanoTime();
@@ -344,10 +382,14 @@ public final class PlayerFlight {
                 if (fresh.top() == FlightPolicy.UNKNOWN) return result;
                 scan = fresh;
                 scanNanos = requestedNanos;
-                if (!last.overRidge(scan)) return Reason.CLEARANCE;
+                if (!last.overRidge(scan)) return turn ? result : Reason.CLEARANCE;
                 Reason path = last.path(scan, now, nanoTime() - scanNanos);
                 success = path == Reason.SKIP;
                 if (success) rescanSuccesses++;
+                if (success && turn) {
+                    turnSample = motion.latest().tick();
+                    return Reason.RIDGE;
+                }
                 return success && !last.highEnough(scan) ? Reason.RIDGE : path;
             } catch (TimeoutException | CancellationException unavailable) {
                 return result;
@@ -470,6 +512,7 @@ public final class PlayerFlight {
                 stable = required;
                 resumes++;
             }
+            if (motion.samples() != 0) teleported = false;
             return new Window(player, level, last, powered, reason == Reason.RIDGE);
         }
     }
@@ -486,7 +529,10 @@ public final class PlayerFlight {
     // A short teleport along the same heading can look just like another accepted step.
     public static void teleported(ServerPlayer player) {
         Track track = tracks.get(player.getUUID());
-        if (track != null && track.player == player && track.resume != null) track.cancelRecovery();
+        if (track != null && track.player == player) {
+            if (track.resume != null) track.cancelRecovery();
+            if (active.containsKey(player.getUUID())) track.teleported = true;
+        }
     }
 
     static void tick(MinecraftServer server, PlayerRequestRegistry registry) {
@@ -507,7 +553,6 @@ public final class PlayerFlight {
             reset();
             return;
         }
-        boolean paused = TerrainHintService.budget(1, FlightPlatform.tickNanos(server), config.generationPauseAboveMspt, 0) == 0;
         tracks.entrySet().removeIf(e -> {
             if (players.getPlayer(e.getKey()) == e.getValue().player) return false;
             active.remove(e.getKey());
@@ -523,11 +568,6 @@ public final class PlayerFlight {
                 continue;
             }
             Track track = tracks.get(id);
-            if (paused && !active.containsKey(id) && (track == null || !track.recovering(nanoTime()))) {
-                Track stopped = tracks.remove(id);
-                debug(player, stopped != null && stopped.interrupted != null ? stopped.interrupted : Reason.BUDGET, stopped);
-                continue;
-            }
             PlayerRequestState session = registry.get(id);
             if (session == null || !session.supportsPredictiveWorldgen()
                     || FlightTransit.blocksMove(player) || !allowsFlight(level, player)) {
@@ -538,10 +578,6 @@ public final class PlayerFlight {
             boolean powered = powered(player);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
                 restore(id);
-                if (paused) {
-                    debug(player, Reason.BUDGET, tracks.remove(id));
-                    continue;
-                }
                 track = new Track(player, level, session, powered);
                 tracks.put(id, track);
             }
@@ -620,11 +656,18 @@ public final class PlayerFlight {
         restore(id, false);
     }
 
+    public static void loggedOut(UUID id) {
+        rescanWaits.remove(id);
+    }
+
     static void reset() {
         if (!active.isEmpty()) for (UUID id : java.util.List.copyOf(active.keySet())) restore(id, false);
         landings.values().forEach(FlightPlatform.Landing::release);
         landings.clear();
         tracks.clear();
+        rescanWaits.clear();
+        readers.clear();
+        refusedReaders.clear();
     }
 
     static String diagnostics() {

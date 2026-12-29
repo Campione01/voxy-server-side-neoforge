@@ -92,7 +92,11 @@ final class FlightPolicy {
             if (!eligible()) return Motion.Rejection.SPEED;
             var rejection = followRejection(old, holding);
             if (rejection != Motion.Rejection.NONE || powered) return rejection;
-            // Avoid treating knockback, falling or a short ballistic arc as sustained thrust.
+            return unpoweredRejection(old);
+        }
+
+        // A change of direction alone must not mask knockback or a short ballistic arc.
+        Motion.Rejection unpoweredRejection(Course old) {
             if (!(speed() >= 2.4)) return Motion.Rejection.SPEED;
             return Math.abs(dy) <= 0.25 && Math.abs(dy - old.dy) <= 0.08
                     ? Motion.Rejection.NONE : Motion.Rejection.VERTICAL;
@@ -163,7 +167,7 @@ final class FlightPolicy {
 
         boolean descending() { return dy < -0.25; }
         boolean low(Scan scan) {
-            return scan != null && scan.top != UNKNOWN && clearance(scan) < SKIP_CLEARANCE_BLOCKS + RIDGE_CLEARANCE_BLOCKS;
+            return scan != null && scan.top != UNKNOWN && clearance(scan) < SKIP_CLEARANCE_BLOCKS;
         }
 
         boolean clear(Scan scan) {
@@ -218,6 +222,8 @@ final class FlightPolicy {
 
         int samples() { return samples; }
         boolean rejected() { return pending != Rejection.NONE; }
+        void acceptTurn() { pending = Rejection.NONE; }
+        boolean slowing() { return slowing > 0; }
         boolean burst() { return (count == 0 ? samples : count) > BURST; }
         Rejection rejection() { return count == 0 ? last : pending; }
         int idleTicks() { return count == 0 ? idle : 0; }
