@@ -9,8 +9,12 @@ import dev.xantha.vss.networking.server.state.PlayerRequestState;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.server.MinecraftServer;
@@ -45,6 +49,11 @@ public final class PlayerFlight {
     private static final Map<UUID, FlightPlatform.Landing> landings = new HashMap<>();
     private static final Map<UUID, Window> active = new ConcurrentHashMap<>();
     private static long entries, restores, resumes, failures;
+    private static final long RESCAN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final long RESCAN_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+    // A track may be replaced several times within one second.
+    private static final Map<UUID, Long> lastRescan = new HashMap<>();
+    private static long rescans, rescanNanos, rescanSuccesses;
 
     // Like getChunk(FULL, false), except that an outstanding FULL request must
     // still visit air shapes without blocking the movement packet.
@@ -180,7 +189,7 @@ public final class PlayerFlight {
         }
 
         boolean recovering(long nanos) {
-            if (resume != null && nanos - lostNanos >= RESUME_NANOS) cancelRecovery();
+            if (resume != null && (player.hurtTime > 0 || nanos - lostNanos >= RESUME_NANOS)) cancelRecovery();
             return resume != null;
         }
 
@@ -191,7 +200,7 @@ public final class PlayerFlight {
             pending = null;
         }
 
-        void lost(Reason cause, Course step, long nanos) {
+        void lost(Reason cause, Course step) {
             Window window = active.get(player.getUUID());
             // Held movement already accepts bursts. Only attribute an overrun to backlog
             // when this very batch exceeded the ordinary packet limit.
@@ -201,7 +210,7 @@ public final class PlayerFlight {
             // Never resume on a scan that was in flight when the player lost the window.
             cancelRecovery();
             resume = window.course;
-            lostNanos = nanos;
+            lostNanos = nanoTime();
         }
 
         void record(long nanos) {
@@ -232,7 +241,7 @@ public final class PlayerFlight {
             else {
                 interrupted = result;
                 if (step.low(scan)) landing(id, level).approach(step, now);
-                lost(result, step, nanos);
+                lost(result, step);
                 restore(id);
             }
         }
@@ -242,6 +251,56 @@ public final class PlayerFlight {
         }
 
         Reason check(Course last, int now, boolean holding, boolean tick, long nanos) {
+            var previous = pending;
+            Reason result = evaluate(last, now, holding, tick, nanos);
+            if (!holding || (result != Reason.STALE && result != Reason.AHEAD && result != Reason.UNKNOWN)
+                    || !skipping(player)) return result;
+            if (!clearLoaded(last)) return Reason.CLEARANCE;
+
+            long start = nanoTime();
+            lastRescan.values().removeIf(sent -> start - sent >= RESCAN_INTERVAL_NANOS);
+            if (lastRescan.putIfAbsent(player.getUUID(), start) != null) return result;
+            rescans++;
+            try {
+                // A regular refresh submitted by this very check already starts at the current position.
+                if (pending != null && pending == previous) {
+                    pending.cancel(false);
+                    pending = null;
+                }
+                if (pending == null && !request(last, now, start)) return result;
+                long left = RESCAN_WAIT_NANOS - (nanoTime() - start);
+                if (left <= 0) return result;
+                Scan fresh = pending.get(left, TimeUnit.NANOSECONDS);
+                if (fresh.top() == FlightPolicy.UNKNOWN) return result;
+                scan = fresh;
+                scanNanos = requestedNanos;
+                if (!last.highEnough(scan)) return Reason.CLEARANCE;
+                Reason path = last.path(scan, now, nanoTime() - scanNanos);
+                if (path == Reason.SKIP) rescanSuccesses++;
+                return path;
+            } catch (TimeoutException | CancellationException unavailable) {
+                return result;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return result;
+            } catch (ExecutionException failed) {
+                if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight rescan failure: " + failed.getCause());
+                return result;
+            } finally {
+                rescanNanos += nanoTime() - start;
+                if (pending != null && !pending.isDone()) pending.cancel(false);
+                pending = null;
+            }
+        }
+
+        boolean clearLoaded(Course last) {
+            var box = player.getBoundingBox();
+            var hull = new FlightPolicy.Hull(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+            if (box.getXsize() > 4 || box.getZsize() > 4 || box.getYsize() > 6) return false;
+            return FlightTerrain.clearLoaded(level, hull, last);
+        }
+
+        Reason evaluate(Course last, int now, boolean holding, boolean tick, long nanos) {
             boolean sky = above();
             if (sky) {
                 pending = null;
@@ -320,16 +379,13 @@ public final class PlayerFlight {
             reason = check(last, now, holding, true, nanos);
             if (reason != Reason.SKIP) {
                 if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
-                if (holding) lost(reason, last, nanos);
+                if (holding) lost(reason, last);
                 else if (resume != null && (reason == Reason.CLEARANCE || reason == Reason.LATERAL || reason == Reason.COURSE))
                     cancelRecovery();
                 return null;
             }
-            var box = player.getBoundingBox();
-            var hull = new FlightPolicy.Hull(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
             reason = Reason.CLEARANCE;
-            if (box.getXsize() > 4 || box.getZsize() > 4 || box.getYsize() > 6
-                    || !FlightTerrain.clearLoaded(level, hull, last)) {
+            if (!clearLoaded(last)) {
                 if (resume != null) cancelRecovery();
                 return null;
             }
@@ -451,7 +507,9 @@ public final class PlayerFlight {
                 + " skipBlocks=" + (track == null ? 0 : track.blocks)
                 + " skipFluids=" + (track == null ? 0 : track.fluids)
                 + " visited=" + (track == null ? 0 : track.visited)
-                + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + " resumes=" + resumes + details);
+                + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + " resumes=" + resumes
+                + " rescans=" + rescans + " rescanMillis=" + TimeUnit.NANOSECONDS.toMillis(rescanNanos)
+                + " rescanSuccesses=" + rescanSuccesses + details);
         if (track != null) {
             track.wasSkipping = reason == Reason.SKIP;
             track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = 0;

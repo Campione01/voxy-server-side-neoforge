@@ -141,8 +141,8 @@ final class FlightPolicy {
             double along = (offsetX * start.dx + offsetZ * start.dz) / start.speed();
             double lateral = (offsetX * start.dz - offsetZ * start.dx) / start.speed();
             if (!(along >= 0)) return Reason.COURSE;
-            if (along > HORIZON * start.speed()) return Reason.AHEAD;
             if (!(Math.abs(lateral) <= 16)) return Reason.LATERAL;
+            if (along > AHEAD_STEPS * start.speed()) return Reason.AHEAD;
             return age < 0 || (age > MAX_AGE && elapsedNanos > MAX_AGE * NANOS_PER_TICK)
                     ? Reason.STALE : Reason.SKIP;
         }
@@ -251,6 +251,9 @@ final class FlightPolicy {
 
     // A sparse forward estimate can veto cruise. It never supplies collision data.
     static final int HORIZON = 20;
+    // Checks run after movement. Reserve two steps for the next packet at the usual +25% speed.
+    // Held flight can accelerate faster, so this is a margin, not a hard speed bound.
+    private static final int AHEAD_STEPS = HORIZON - 2;
     static Scan scan(Course c, Height height) {
         int top = Integer.MIN_VALUE;
         double side = (c.radius == 0 ? 4.0 : 16.0 * c.radius) / c.speed();

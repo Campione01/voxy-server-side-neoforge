@@ -53,9 +53,20 @@ class FlightHoldTest {
         assertTrue(faster.highEnough(scan));
         assertFalse(faster.highEnough(new Scan(start, 189)));
         assertEquals(Reason.LATERAL, new Course(12, 10, 300, 17, 5, 0, 0, 0).path(scan, 20, 1));
-        assertEquals(Reason.AHEAD, new Course(12, 61, 300, 0, 5, 0, 0, 0).path(scan, 20, 1));
         assertEquals(Reason.COURSE, new Course(12, 10, 300, 0, 0, 0, 5, 0).path(scan, 20, 1));
         assertFalse(new Course(11, 17, 300, 0, 17, 0, 0, 0).steadyPlayer(start, true, true));
+    }
+
+    @Test void requestBeforeTheLastTwoSteps() {
+        var scan = new Scan(new Course(10, 0, 300, 0, 3, 0, 0, 0), 188);
+        assertEquals(Reason.SKIP, new Course(12, 54, 300, 0, 5, 0, 0, 0).path(scan, 20, 1));
+        assertEquals(Reason.AHEAD, new Course(12, 55, 300, 0, 5, 0, 0, 0).path(scan, 20, 1));
+        assertEquals(Reason.AHEAD, new Course(12, 61, 300, 0, 5, 0, 0, 0).path(scan, 20, 1));
+    }
+
+    @Test void lateralExitTakesPriorityOverRescanningAhead() {
+        var scan = new Scan(new Course(10, 0, 300, 0, 3, 0, 0, 0), 188);
+        assertEquals(Reason.LATERAL, new Course(12, 61, 300, 17, 5, 0, 0, 0).path(scan, 20, 1));
     }
 
     @Test void bottomMustClearTheCeilingByMoreThanOneMovementPacket() {

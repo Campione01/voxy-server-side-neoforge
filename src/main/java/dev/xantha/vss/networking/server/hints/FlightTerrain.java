@@ -51,7 +51,7 @@ final class FlightTerrain {
                 Scan result;
                 try {
                     result = FlightPolicy.scan(course, (x, z) -> {
-                        if (System.nanoTime() - deadline >= 0) return FlightPolicy.UNKNOWN;
+                        if (scan.isCancelled() || System.nanoTime() - deadline >= 0) return FlightPolicy.UNKNOWN;
                         var point = TerrainHintSampler.estimatePoint(x, z, generator, random, heights);
                         return point == null ? FlightPolicy.UNKNOWN : Math.max(point.floor(), point.liquidY());
                     });
@@ -60,8 +60,7 @@ final class FlightTerrain {
                     return;
                 }
                 // Publish height before I/O and never consume another scan queue slot.
-                scan.complete(result);
-                if (folder != null)
+                if (scan.complete(result) && folder != null)
                     ((FlightRegions.Owner) level).vss$flightRegions().prefetch(folder, course);
             });
             return scan;
