@@ -1,7 +1,9 @@
 package dev.xantha.vss.compat;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.*;
@@ -26,6 +28,49 @@ class VoxyRealSectionHandoffTest {
         }
         commitPublished(engine,task,new Voxels(1,2,3));
         assertTrue(VoxyRealCoverage.of(engine).containsSection(1,2,3));
+    }
+
+    @Test void nativeRemovalsCompleteWhileAnotherThreadHoldsTheCommitLock() throws Exception {
+        var lock=VoxyIngestTracker.class.getDeclaredField("LOCK");
+        lock.setAccessible(true);
+        Object replaced=new Object(),discarded=new Object();
+        VoxyIngestTracker.published(replaced);
+        VoxyIngestTracker.published(discarded);
+        try(var publisher=Executors.newSingleThreadExecutor()) {
+            synchronized(lock.get(null)) {
+                publisher.submit(()->{
+                    VoxyIngestTracker.replaced(replaced);
+                    VoxyIngestTracker.discarded(discarded);
+                }).get(5,TimeUnit.SECONDS);
+            }
+        }
+        commitPublished(engine,replaced,new Voxels(1,2,3));
+        commitPublished(engine,discarded,new Voxels(4,5,6));
+        assertFalse(VoxyRealCoverage.of(engine).containsSection(1,2,3));
+        assertFalse(VoxyRealCoverage.of(engine).containsSection(4,5,6));
+    }
+
+    @Test void replacingABoundTaskSettlesItsColumnOnceEvenIfTheWorkerRunsLater() throws Throwable {
+        Object section=new Object(),task=new Object();
+        var completions=new ArrayList<Boolean>();
+        assertTrue(VoxyIngestTracker.runRawIngest(engine,section,1,3,completions::add,()->{
+            VoxyIngestTracker.submitted(task,section);
+            return true;
+        }));
+        assertEquals(1,VoxyIngestTracker.taskCount());
+        assertTrue(VoxyIngestTracker.pendingColumn(engine,1,3));
+        assertTrue(VoxyIngestTracker.pendingColumn(1,3));
+        VoxyIngestTracker.replaced(task);
+        assertEquals(List.of(false),completions);
+        assertEquals(0,VoxyIngestTracker.taskCount());
+        assertEquals(0,VoxyIngestTracker.pendingTasks());
+        assertEquals(0,VoxyIngestTracker.pendingSection(section));
+        assertFalse(VoxyIngestTracker.pendingColumn(engine,1,3));
+        assertFalse(VoxyIngestTracker.pendingColumn(1,3));
+        assertFalse(VoxyIngestTracker.hasEvictedColumns());
+        commitPublished(engine,task,new Voxels(1,2,3));
+        assertFalse(VoxyRealCoverage.of(engine).containsSection(1,2,3));
+        assertEquals(List.of(false),completions);
     }
 
     @Test void onlyTheNewPublicationCanClaimCoverageWhenBothWorkersStartAfterWorldReset() {

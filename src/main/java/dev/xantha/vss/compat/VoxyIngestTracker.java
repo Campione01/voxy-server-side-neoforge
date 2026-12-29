@@ -16,6 +16,7 @@ import net.minecraft.world.level.Level;
 /** Once-only completion of VSS submissions, keyed by the actual native task. */
 public final class VoxyIngestTracker {
     private static final Object LOCK = new Object();
+    // Read membership under either monitor. Mutations require LOCK then PUBLICATIONS.
     private static final IdentityHashMap<Object, Ticket> TASKS = new IdentityHashMap<>();
     /** A job that slips into a closing queue is never done or reported. One older than this no longer counts as waiting. */
     private static final long DROPPED_JOB_AGE_NANOS = 30_000_000_000L;
@@ -113,7 +114,9 @@ public final class VoxyIngestTracker {
             if (ticket.done) return;
             ticket.done = true;
             ACTIVE_TICKETS.remove(ticket);
-            if (ticket.task != null && TASKS.get(ticket.task) == ticket) TASKS.remove(ticket.task);
+            if (ticket.task != null && TASKS.get(ticket.task) == ticket) {
+                synchronized (PUBLICATIONS) { TASKS.remove(ticket.task); }
+            }
             ticket.task = null;
             // A late old-world callback cannot consume a new-world registration.
             if (ticket.generation != generation) return;
@@ -183,7 +186,7 @@ public final class VoxyIngestTracker {
             if (ticket.done || ticket.bound || ticket.generation != generation) return;
             ticket.task = task;
             ticket.bound = true;
-            TASKS.put(task, ticket);
+            synchronized (PUBLICATIONS) { TASKS.put(task, ticket); }
         }
     }
 
@@ -208,6 +211,14 @@ public final class VoxyIngestTracker {
     public static void discarded(Object task) { settleRemoved(task, false); }
 
     private static void settleRemoved(Object task, boolean replaced) {
+        // Binding precedes queue handoff. A native-only job has no ticket to settle.
+        synchronized (PUBLICATIONS) {
+            if (!TASKS.containsKey(task)) {
+                PUBLICATIONS.remove(task);
+                return;
+            }
+        }
+        // Release the publication monitor before taking LOCK and rechecking the ticket.
         Ticket ticket;
         synchronized (LOCK) {
             ticket = TASKS.get(task);
@@ -465,7 +476,8 @@ public final class VoxyIngestTracker {
                 ticket.task = null;
             }
             ACTIVE_TICKETS.clear();
-            TASKS.clear(); SECTIONS.clear(); COLUMNS.clear(); ENGINE_COLUMNS.clear(); UNSCOPED_COLUMNS.clear();
+            synchronized (PUBLICATIONS) { TASKS.clear(); }
+            SECTIONS.clear(); COLUMNS.clear(); ENGINE_COLUMNS.clear(); UNSCOPED_COLUMNS.clear();
         }
         StrictLodVisibility.workChanged();
         // A same-world renderer reset must not strand native timestamp entries as completed.
