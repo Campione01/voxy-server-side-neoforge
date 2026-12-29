@@ -13,6 +13,8 @@
     "minecraft.FlightTravelMixin",
     "minecraft.FlightRiderMixin",
     "minecraft.PlayerFlightPacketMixin",
+    "minecraft.PlayerFlightReadMixin",
+    "minecraft.PlayerFlightChunkMixin",
     "minecraft.PlayerFlightMovementMixin",
     "minecraft.PlayerFlightCollisionMixin",
     "minecraft.PlayerFlightTravelMixin",

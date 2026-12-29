@@ -8,7 +8,9 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelHeightAccessor;
+import net.minecraft.world.level.storage.LevelResource;
 
 /** One bounded low priority sampler shared by vehicles and individual players. */
 final class FlightTerrain {
@@ -42,11 +44,27 @@ final class FlightTerrain {
         var heights = LevelHeightAccessor.create(FlightPlatform.minY(level), level.getHeight());
         long deadline = System.nanoTime() + 200_000_000L;
         try {
-            return CompletableFuture.supplyAsync(() -> FlightPolicy.scan(course, (x, z) -> {
-                if (System.nanoTime() - deadline >= 0) return FlightPolicy.UNKNOWN;
-                var point = TerrainHintSampler.estimatePoint(x, z, generator, random, heights);
-                return point == null ? FlightPolicy.UNKNOWN : Math.max(point.floor(), point.liquidY());
-            }), WORKER);
+            var scan = new CompletableFuture<Scan>();
+            var folder = course.radius() == 0 && level.dimension() == Level.OVERWORLD
+                    ? level.getServer().getWorldPath(LevelResource.ROOT).resolve("region") : null;
+            WORKER.execute(() -> {
+                Scan result;
+                try {
+                    result = FlightPolicy.scan(course, (x, z) -> {
+                        if (System.nanoTime() - deadline >= 0) return FlightPolicy.UNKNOWN;
+                        var point = TerrainHintSampler.estimatePoint(x, z, generator, random, heights);
+                        return point == null ? FlightPolicy.UNKNOWN : Math.max(point.floor(), point.liquidY());
+                    });
+                } catch (Throwable failure) {
+                    scan.completeExceptionally(failure);
+                    return;
+                }
+                // Publish height before I/O and never consume another scan queue slot.
+                scan.complete(result);
+                if (folder != null && result.top() != FlightPolicy.UNKNOWN)
+                    ((FlightRegions.Owner) level).vss$flightRegions().prefetch(folder, course);
+            });
+            return scan;
         } catch (RejectedExecutionException busy) {
             return null;
         }

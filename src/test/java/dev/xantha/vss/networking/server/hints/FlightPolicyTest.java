@@ -112,6 +112,98 @@ class FlightPolicyTest {
         for (int i = 6; i <= 10; i++) motion.record(i * 3, 240, 0, false);
         assertNull(motion.finish(7));
         assertEquals(0, motion.samples());
+        assertEquals(Motion.Rejection.BURST, motion.rejection());
+    }
+
+    private static Motion heldMotion(int tick, int packets, long nanos) {
+        var motion = new Motion(0, 240, 0);
+        motion.record(6, 240, 0, true, false, nanos - 50_000_000L);
+        assertNull(motion.finish(tick - 1, false, nanos - 50_000_000L));
+        for (int i = 1; i <= packets; i++)
+            motion.record((i + 1) * 6, 240, 0, true, true, nanos);
+        assertNotNull(motion.finish(tick, true, nanos));
+        assertEquals(packets, motion.samples());
+        return motion;
+    }
+
+    @Test void b4aCatchUpTicksDoNotExhaustAnActiveWindow() {
+        // B4A debug lines 118288-92 give tick times, not packet times.
+        // Seed a movement just before the first tick and replay all five as empty.
+        int[] millis = {441, 447, 455, 459, 467};
+        var motion = heldMotion(5562, 1, 441_000_000L);
+        for (int i = 0; i < millis.length; i++) {
+            long nanos = millis[i] * 1_000_000L;
+            motion.record(12, 240, 0, true, true, nanos);
+            assertEquals(6, motion.finish(5563 + i, true, nanos).speed());
+            assertEquals(i + 1, motion.idleTicks());
+            assertEquals(0, motion.samples());
+            assertEquals(Motion.Rejection.NONE, motion.rejection());
+        }
+        assertEquals(26, motion.idleMillis(467_000_000L));
+        motion.record(18, 240, 0, true, true, 491_000_000L);
+        assertNotNull(motion.finish(5568, true, 492_000_000L));
+        assertEquals(0, motion.idleTicks());
+        assertEquals(1, motion.idleMillis(492_000_000L));
+        assertEquals(1, motion.samples());
+    }
+
+    @Test void realStopAtTwentyTpsMatchesTheTickOnlyLimit() {
+        for (int packets : new int[]{1, 5, 10}) {
+            int limit = Math.clamp(packets, 4, 9);
+            var motion = heldMotion(10, packets, 0L);
+            var tickOnly = heldMotion(10, packets, 0L);
+            for (int idle = 1; idle <= limit; idle++) {
+                long nanos = idle * 50_000_000L;
+                Course course = motion.finish(10 + idle, true, nanos);
+                assertEquals(tickOnly.finish(10 + idle), course);
+                assertEquals(idle == limit, course == null);
+                assertEquals(idle, motion.idleTicks());
+                assertEquals(50L * idle, motion.idleMillis(nanos));
+                assertEquals(0, motion.samples());
+            }
+            assertEquals(Motion.Rejection.EMPTY, motion.rejection());
+        }
+    }
+
+    @Test void heldStopNeedsBothLimitsAndEntryStillUsesOnlyTicks() {
+        var delayed = heldMotion(10, 1, 0L);
+        assertNotNull(delayed.finish(11, true, 300_000_000L));
+        assertEquals(1, delayed.idleTicks());
+        var held = heldMotion(10, 5, 0L);
+        var entering = heldMotion(10, 1, 0L);
+        for (int tick = 11; tick <= 14; tick++) {
+            assertNotNull(held.finish(tick, true, (tick - 10) * 50_000_000L));
+            assertEquals(tick == 14, entering.finish(tick, false, tick * 1_000_000L) == null);
+        }
+        assertEquals(Motion.Rejection.EMPTY, entering.rejection());
+        assertNotNull(held.finish(15, true, 249_999_999L));
+        assertNull(held.finish(16, true, 250_000_000L));
+        assertEquals(6, held.idleTicks());
+        assertEquals(Motion.Rejection.EMPTY, held.rejection());
+    }
+
+    @Test void catchUpDoesNotMaskBrakingTurnsVerticalMotionOrTickGaps() {
+        assertRejectedStep(15, 240, 0, Motion.Rejection.SPEED);
+        assertRejectedStep(12, 240, 6, Motion.Rejection.DIRECTION);
+        assertRejectedStep(18, 238, 0, Motion.Rejection.VERTICAL);
+        assertRejectedStep(18, 241.1, 0, Motion.Rejection.VERTICAL);
+        var motion = heldMotion(10, 1, 0L);
+        assertNull(motion.finish(12, true, 1_000_000L));
+        assertEquals(Motion.Rejection.DISCONTINUOUS, motion.rejection());
+    }
+
+    private static void assertRejectedStep(double x, double y, double z, Motion.Rejection reason) {
+        var motion = heldMotion(10, 1, 0L);
+        motion.record(x, y, z, true, true, 1_000_000L);
+        assertTrue(motion.rejected());
+        assertEquals(reason, motion.rejection());
+        motion.record(x, y - 3, z, true, false, 2_000_000L);
+        assertNull(motion.finish(11, false, 3_000_000L));
+        assertEquals(reason, motion.rejection());
+        assertEquals(0, motion.samples());
+        assertEquals(0, motion.idleTicks());
+        assertEquals(1, motion.idleMillis(3_000_000L));
+        assertFalse(motion.rejected());
     }
 
     @Test void cannotHideTurnOrTeleportInsidePacketBatch() {

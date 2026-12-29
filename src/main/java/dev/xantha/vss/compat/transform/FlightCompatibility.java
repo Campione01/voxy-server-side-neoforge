@@ -1,10 +1,44 @@
 package dev.xantha.vss.compat.transform;
 
+import static org.objectweb.asm.Opcodes.*;
+import org.objectweb.asm.tree.*;
 import org.spongepowered.asm.service.MixinService;
 
 /** Decide before transforming Entity or ChunkMap. Do not initialize any game or optional mod classes here. */
 public final class FlightCompatibility {
     private FlightCompatibility() {}
+
+    // Lionfish merges its own helper into Entity. A wrapper on move's vanilla calls cannot see it.
+    public static void guardLionfish(ClassNode entity) {
+        var methods = dev.xantha.vss.compat.thebeyond.BeyondHandlerPatch.mergedFrom(entity,
+                "com.github.L_Ender.lionfishapi.mixin.EntityMixin");
+        if (methods.isEmpty()) return;
+        String vec = "Lnet/minecraft/world/phys/Vec3;";
+        String level = "net/minecraft/world/level/Level";
+        String fluid = "Lnet/minecraft/world/level/material/FluidState;";
+        String pos = "Lnet/minecraft/core/BlockPos;";
+        for (var method : methods) {
+            if ((method.access & ACC_STATIC) != 0 || !method.name.endsWith("$fluidCollision")
+                    || !method.desc.equals("(" + vec + ")" + vec)) continue;
+            MethodInsnNode read = null;
+            for (var insn : method.instructions) {
+                if (insn instanceof MethodInsnNode call && call.getOpcode() == INVOKEVIRTUAL
+                        && call.owner.equals(level) && call.name.equals("getFluidState")
+                        && call.desc.equals("(" + pos + ")" + fluid)) {
+                    if (read != null) { read = null; break; }
+                    read = call;
+                }
+            }
+            if (read == null) break;
+            method.instructions.insertBefore(read, new VarInsnNode(ALOAD, 0));
+            method.instructions.set(read, new MethodInsnNode(INVOKESTATIC,
+                    "dev/xantha/vss/networking/server/hints/PlayerFlight", "collisionFluid",
+                    "(L" + level + ";" + pos + "Lnet/minecraft/world/entity/Entity;)" + fluid, false));
+            method.maxStack++;
+            return;
+        }
+        MixinService.getService().getLogger("vss").warn("Lionfish flight read skipped: unexpected fluidCollision site");
+    }
 
     public static boolean allowHooks() {
         var service = MixinService.getService();

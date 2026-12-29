@@ -12,6 +12,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -19,6 +20,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
 
 /** On-foot flight only. Mounted physics and its terrain tickets belong to the vehicle integration. */
 public final class PlayerFlight {
@@ -51,6 +56,60 @@ public final class PlayerFlight {
 
     public static boolean missing(ServerPlayer player, BlockPos pos) {
         return player.serverLevel().getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null;
+    }
+
+    // Only the entity making this movement read can authorize it. Null delegates to the real operation.
+    public static BlockState movementAir(Entity entity, Level level, BlockPos pos) {
+        if (!empty(entity, level, pos, false)) return null;
+        return (level.isOutsideBuildHeight(pos) ? Blocks.VOID_AIR : Blocks.AIR).defaultBlockState();
+    }
+
+    public static FluidState collisionFluid(Level level, BlockPos pos, Entity entity) {
+        return empty(entity, level, pos, true) ? Fluids.EMPTY.defaultFluidState() : level.getFluidState(pos);
+    }
+
+    private static boolean empty(Entity entity, Level world, BlockPos pos, boolean fluid) {
+        if (!(entity instanceof ServerPlayer player) || active.isEmpty() || player.level() != world
+                || !(world instanceof ServerLevel level) || !level.getServer().isSameThread() || !skipping(player)
+                || Math.abs(pos.getX() - player.getX()) > FlightRegions.HORIZONTAL_BLOCKS
+                || Math.abs(pos.getZ() - player.getZ()) > FlightRegions.HORIZONTAL_BLOCKS
+                || Math.abs(pos.getY() - player.getY()) > FlightRegions.VERTICAL_BLOCKS
+                || Epitaph.inRoom()) return false;
+        var status = FlightRegions.Status.EMPTY;
+        if (!level.isOutsideBuildHeight(pos)) {
+            int x = pos.getX() >> 4, z = pos.getZ() >> 4;
+            if (level.getChunkSource().getChunkNow(x, z) != null) return false;
+            status = ((FlightRegions.Owner) level).vss$flightRegions().status(x, z);
+        }
+        if (VSSServerConfig.CONFIG.debugLogging) {
+            Track track = tracks.get(player.getUUID());
+            if (status == FlightRegions.Status.VISITED) track.visited++;
+            else if (status == FlightRegions.Status.UNCONFIRMED) track.unconfirmed++;
+            else if (fluid) track.fluids++;
+            else track.blocks++;
+        }
+        return status == FlightRegions.Status.EMPTY;
+    }
+
+    // King Crimson may supply a virtual cell before Level ever asks for terrain.
+    private static final class Epitaph {
+        private static final java.util.function.BooleanSupplier IN_ROOM = find();
+
+        static boolean inRoom() { return IN_ROOM.getAsBoolean(); }
+
+        private static java.util.function.BooleanSupplier find() {
+            try {
+                var room = Class.forName("rotp.addons.kingcrimson.epitaph.sandbox.EpitaphSandbox", false,
+                        PlayerFlight.class.getClassLoader());
+                var depth = java.lang.invoke.MethodHandles.publicLookup().findStaticVarHandle(room, "depth", int.class);
+                return () -> (int) depth.get() != 0;
+            } catch (ClassNotFoundException absent) {
+                return () -> false;
+            } catch (ReflectiveOperationException | LinkageError failure) {
+                VSSLogger.warnOnce("Skipping flight cell optimization: Epitaph depth unavailable: " + failure);
+                return () -> true;
+            }
+        }
     }
 
     private record Window(ServerPlayer player, ServerLevel level, Course course, boolean powered) {
@@ -94,8 +153,9 @@ public final class PlayerFlight {
         final boolean powered;
         final FlightPolicy.Motion motion;
         int stable, requested;
-        int outsideMoves;
+        int outsideMoves, blocks, fluids, visited, unconfirmed;
         Reason reason, interrupted;
+        boolean wasSkipping;
         Scan scan;
         CompletableFuture<Scan> pending;
 
@@ -107,10 +167,10 @@ public final class PlayerFlight {
             this.motion = new FlightPolicy.Motion(player.getX(), player.getY(), player.getZ());
         }
 
-        void record() {
+        void record(long nanos) {
             Course before = motion.latest();
             Window window = active.get(player.getUUID());
-            motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null);
+            motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null, nanos);
             Course step = motion.latest();
             if (step == before || (window == null && interrupted == null)) return;
             if (window != null && VSSServerConfig.CONFIG.debugLogging && !window.course.near(step.x(), step.bottom(), step.z()))
@@ -123,7 +183,7 @@ public final class PlayerFlight {
         // Validate each accepted segment against the existing course before renewing it.
         void moved() {
             Course before = motion.latest();
-            record();
+            record(System.nanoTime());
             Course step = motion.latest();
             UUID id = player.getUUID();
             if (step == before || !active.containsKey(id)) return;
@@ -177,8 +237,10 @@ public final class PlayerFlight {
 
         Window advance(int now) {
             // Some equipment moves the player directly on the server.
-            record();
-            Course last = motion.finish(now);
+            long nanos = System.nanoTime();
+            record(nanos);
+            boolean holding = active.containsKey(player.getUUID());
+            Course last = motion.finish(now, holding, nanos);
             if (last == null || interrupted != null) {
                 reason = interrupted == null ? Reason.MOTION : interrupted;
                 interrupted = null;
@@ -189,7 +251,6 @@ public final class PlayerFlight {
             }
             int required = FlightPolicy.playerWarmup(powered);
             stable = Math.min(required, stable + motion.samples());
-            boolean holding = active.containsKey(player.getUUID());
             if (stable < required || (motion.samples() == 0 && !holding)) {
                 reason = Reason.WARMUP;
                 return null;
@@ -298,10 +359,24 @@ public final class PlayerFlight {
 
     private static void debug(ServerPlayer player, Reason reason, Track track) {
         if (!VSSServerConfig.CONFIG.debugLogging) return;
+        String details = "";
+        if (track != null && reason == Reason.MOTION && (track.wasSkipping || active.containsKey(player.getUUID()))) {
+            var motion = track.motion;
+            details = " idleTicks=" + motion.idleTicks() + " idleMillis=" + motion.idleMillis(System.nanoTime())
+                    + " rejected=" + (motion.rejection() == FlightPolicy.Motion.Rejection.NONE
+                    ? "AIRBORNE_OR_WORLD" : motion.rejection().name());
+        }
         VSSLogger.debug("Player flight tick=" + player.serverLevel().getServer().getTickCount()
                 + " player=" + player.getId() + " reason=" + reason
-                + " outsideMoves=" + (track == null ? 0 : track.outsideMoves));
-        if (track != null) track.outsideMoves = 0;
+                + " outsideMoves=" + (track == null ? 0 : track.outsideMoves)
+                + " skipBlocks=" + (track == null ? 0 : track.blocks)
+                + " skipFluids=" + (track == null ? 0 : track.fluids)
+                + " visited=" + (track == null ? 0 : track.visited)
+                + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + details);
+        if (track != null) {
+            track.wasSkipping = reason == Reason.SKIP;
+            track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = 0;
+        }
     }
 
     private static FlightPlatform.Landing landing(UUID id, ServerLevel level) {

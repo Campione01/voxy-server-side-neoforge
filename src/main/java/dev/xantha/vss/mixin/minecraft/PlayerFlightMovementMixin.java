@@ -16,8 +16,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.spongepowered.asm.mixin.injection.At;
 
 @Mixin(Entity.class)
@@ -30,10 +28,13 @@ abstract class PlayerFlightMovementMixin {
         return original.call(level, ray);
     }
 
-    @Inject(method = "isInWall", at = @At("HEAD"), cancellable = true)
-    private void vss$flightWall(CallbackInfoReturnable<Boolean> result) {
-        if ((Object)this instanceof ServerPlayer player && PlayerFlight.skipping(player)
-                && PlayerFlight.missing(player, player.blockPosition())) result.setReturnValue(false);
+    // Test the actual eye cells, not just the chunk containing the player's center.
+    @WrapOperation(method = {"lambda$isInWall$8", "spawnSprintParticle", "getPrimaryStepSoundBlockPos",
+            "getBlockJumpFactor", "checkInsideBlocks"}, at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"))
+    private BlockState vss$movementCell(Level level, BlockPos pos, Operation<BlockState> original) {
+        BlockState air = PlayerFlight.movementAir((Entity)(Object)this, level, pos);
+        return air != null ? air : original.call(level, pos);
     }
 
     // Keep vanilla movement, collision resolution and validation. Only missing cells read as air.

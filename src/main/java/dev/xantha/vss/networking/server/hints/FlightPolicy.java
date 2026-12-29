@@ -79,10 +79,20 @@ final class FlightPolicy {
         }
 
         boolean steadyPlayer(Course old, boolean powered, boolean holding) {
-            if (radius != 0 || old == null || old.radius != 0 || tick - old.tick != 1
-                    || !eligible() || !follows(old, holding) || dy < -0.5 || dy > 1) return false;
+            return playerRejection(old, powered, holding) == Motion.Rejection.NONE;
+        }
+
+        private Motion.Rejection playerRejection(Course old, boolean powered, boolean holding) {
+            if (radius != 0 || old == null || old.radius != 0 || tick - old.tick != 1)
+                return Motion.Rejection.DISCONTINUOUS;
+            if (!(dy >= -0.5 && dy <= 1) || !Double.isFinite(bottom)) return Motion.Rejection.VERTICAL;
+            if (!eligible()) return Motion.Rejection.SPEED;
+            var rejection = followRejection(old, holding);
+            if (rejection != Motion.Rejection.NONE || powered) return rejection;
             // Avoid treating knockback, falling or a short ballistic arc as sustained thrust.
-            return powered || speed() >= 2.4 && Math.abs(dy) <= 0.25 && Math.abs(dy - old.dy) <= 0.08;
+            if (!(speed() >= 2.4)) return Motion.Rejection.SPEED;
+            return Math.abs(dy) <= 0.25 && Math.abs(dy - old.dy) <= 0.08
+                    ? Motion.Rejection.NONE : Motion.Rejection.VERTICAL;
         }
 
         boolean follows(Course old) {
@@ -90,10 +100,15 @@ final class FlightPolicy {
         }
 
         private boolean follows(Course old, boolean holding) {
-            if (old == null || !old.eligible()) return false;
+            return followRejection(old, holding) == Motion.Rejection.NONE;
+        }
+
+        private Motion.Rejection followRejection(Course old, boolean holding) {
+            if (old == null || !old.eligible()) return Motion.Rejection.SPEED;
             double speed = speed(), prior = old.speed();
-            return dx * old.dx + dz * old.dz >= 0.985 * speed * prior
-                    && ((holding && speed >= prior) || Math.abs(prior - speed) <= prior * 0.25);
+            if (!(dx * old.dx + dz * old.dz >= 0.985 * speed * prior)) return Motion.Rejection.DIRECTION;
+            return (holding && speed >= prior) || Math.abs(prior - speed) <= prior * 0.25
+                    ? Motion.Rejection.NONE : Motion.Rejection.SPEED;
         }
 
         // FULL is two ticket levels outside ENTITY_TICKING. Keep a real margin around the hull.
@@ -147,12 +162,17 @@ final class FlightPolicy {
     // Positions are sampled after vanilla has accepted a movement packet. A 30 FPS client
     // can deliver two positions together, followed by a server tick without a packet.
     static final class Motion {
+        enum Rejection { NONE, EMPTY, SPEED, DIRECTION, VERTICAL, DISCONTINUOUS, BURST }
+
         private Course segment;
         // Client input can arrive in four-position bursts. A gap can preserve a
         // confirmed course briefly, but never contributes evidence for entering it.
         private static final int BURST = 4;
+        private static final long NANOS_PER_TICK = 50_000_000L;
         private int count, idle, previousTick, samples, idleLimit = BURST;
-        private boolean rejected;
+        private Rejection pending = Rejection.NONE, last = Rejection.NONE;
+        private boolean hasPosition;
+        private long lastPositionNanos;
         private int slowing;
 
         Motion(double x, double y, double z) {
@@ -164,28 +184,51 @@ final class FlightPolicy {
         }
 
         void record(double x, double y, double z, boolean powered, boolean holding) {
+            record(x, y, z, powered, holding, 0L);
+        }
+
+        void record(double x, double y, double z, boolean powered, boolean holding, long nowNanos) {
             Course old = segment;
             if (x == old.x && y == old.bottom && z == old.z) return;
+            lastPositionNanos = nowNanos;
+            hasPosition = true;
             segment = new Course(old.tick + 1, x, y, z, x - old.x, y - old.bottom, z - old.z, 0);
             slowing = segment.speed() + 1.0e-6 < old.speed() ? slowing + 1 : 0;
             count++;
-            if ((!holding && count > BURST) || !segment.steadyPlayer(old, powered, holding)) rejected = true;
+            if (pending == Rejection.NONE)
+                pending = !holding && count > BURST ? Rejection.BURST : segment.playerRejection(old, powered, holding);
             idleLimit = holding ? Math.clamp(count, BURST, MAX_AGE) : BURST;
         }
 
         int samples() { return samples; }
-        boolean rejected() { return rejected; }
+        boolean rejected() { return pending != Rejection.NONE; }
+        Rejection rejection() { return count == 0 ? last : pending; }
+        int idleTicks() { return count == 0 ? idle : 0; }
+        long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }
         Course latest() { return segment; }
         boolean braking() { return slowing >= 2; }
 
         Course finish(int now) {
+            return finish(now, false, 0L);
+        }
+
+        Course finish(int now, boolean holding, long nowNanos) {
             boolean continuous = now - previousTick == 1;
             previousTick = now;
-            idle = count == 0 ? Math.min(idleLimit, idle + 1) : 0;
-            boolean ready = continuous && !rejected && idle < idleLimit && segment.eligible();
+            if (count != 0) idle = 0;
+            else if (idle < Integer.MAX_VALUE) idle++;
+            // Catch-up ticks can exhaust the packet allowance within one client tick.
+            last = pending;
+            if (last == Rejection.NONE) {
+                if (!continuous) last = Rejection.DISCONTINUOUS;
+                else if (idle >= idleLimit && (!holding || nowNanos - lastPositionNanos >= idleLimit * NANOS_PER_TICK))
+                    last = Rejection.EMPTY;
+                else if (!segment.eligible()) last = Rejection.SPEED;
+            }
+            boolean ready = last == Rejection.NONE;
             if (!ready) idleLimit = BURST;
             samples = ready ? count : 0;
-            rejected = false;
+            pending = Rejection.NONE;
             count = 0;
             if (!ready) return null;
             return segment.atTick(now);
@@ -196,7 +239,7 @@ final class FlightPolicy {
     @FunctionalInterface interface Height { int at(int x, int z); }
 
     // A sparse forward estimate can veto cruise. It never supplies collision data.
-    private static final int HORIZON = 20;
+    static final int HORIZON = 20;
     static Scan scan(Course c, Height height) {
         int top = Integer.MIN_VALUE;
         double side = (c.radius == 0 ? 4.0 : 16.0 * c.radius) / c.speed();
