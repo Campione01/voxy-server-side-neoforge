@@ -20,6 +20,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.LevelWriter;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.neoforged.neoforge.event.EventHooks;
 
 final class FlightReads {
@@ -28,8 +29,28 @@ final class FlightReads {
     private static final StackWalker STACK = StackWalker.getInstance(Set.of(
             StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_REFLECT_FRAMES));
 
-    static StackFrame caller() {
-        return STACK.walk(frames -> caller(frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class).iterator()));
+    static StackFrame caller(boolean playerChunk) {
+        return STACK.walk(frames -> caller(frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class).iterator(), playerChunk));
+    }
+
+    static StackFrame biomeCaller(boolean identifyReader) {
+        return STACK.walk(frames -> biomeCaller(frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class)
+                .dropWhile(f -> f.getDeclaringClass() == ServerChunkCache.class).iterator(), identifyReader));
+    }
+
+    // Only the direct caller of Level.getChunk can authorize the generator fallback.
+    static StackFrame biomeCaller(Iterator<StackFrame> frames, boolean identifyReader) {
+        if (!frames.hasNext()) return null;
+        var access = frames.next();
+        if (access.getDeclaringClass() != Level.class || !access.getMethodName().equals("getChunk") || !frames.hasNext()) return null;
+        var caller = frames.next();
+        if (caller.getDeclaringClass() != LevelReader.class || !caller.getMethodName().equals("getNoiseBiome")) return null;
+        while (identifyReader && frames.hasNext()) {
+            var reader = frames.next();
+            var type = reader.getDeclaringClass();
+            if (type != LevelReader.class && type != BiomeManager.class && !jdk(type)) return reader;
+        }
+        return caller;
     }
 
     private static boolean jdk(Class<?> type) {
@@ -54,8 +75,12 @@ final class FlightReads {
                 .map(f -> f.getClassName() + "#" + f.getMethodName()).collect(java.util.stream.Collectors.joining(" < ")));
     }
 
-    // Match the actual getChunk chain up to the public getter. Its wrapper is not its caller.
     static StackFrame caller(Iterator<StackFrame> frames) {
+        return caller(frames, false);
+    }
+
+    // Match the actual getChunk chain up to the public getter. Its wrapper is not its caller.
+    static StackFrame caller(Iterator<StackFrame> frames, boolean playerChunk) {
         StackFrame accessor = null;
         while (frames.hasNext()) {
             var frame = frames.next();
@@ -100,6 +125,10 @@ final class FlightReads {
                 Class<?> source = current.getDeclaringClass();
                 String method = current.getMethodName();
                 if (writes(source, method)) return PlayerFlight.refused(reader, current, "WRITE_PATH");
+                if (source == EventHooks.class && method.startsWith("fireEntityTick")) {
+                    if (!playerChunk) return PlayerFlight.refused(reader, current, "OTHER_CHUNK");
+                    movement = true;
+                }
                 if (source == ServerGamePacketListenerImpl.class && method.equals("handleMovePlayer")
                         || source == ServerPlayer.class && (method.equals("tick") || method.equals("doTick"))
                         || source == EventHooks.class && (method.startsWith("firePlayerTick")

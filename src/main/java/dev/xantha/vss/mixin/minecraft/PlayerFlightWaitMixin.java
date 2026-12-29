@@ -20,8 +20,12 @@ abstract class PlayerFlightWaitMixin {
     @Inject(method = "getChunk", cancellable = true, at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ServerChunkCache;getChunkFutureMainThread(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Ljava/util/concurrent/CompletableFuture;"))
     private void vss$flightRead(int x, int z, ChunkStatus status, boolean load, CallbackInfoReturnable<ChunkAccess> result) {
-        if (!load || status != ChunkStatus.FULL) return;
-        var chunk = PlayerFlight.coldRead(level, x, z);
-        if (chunk != null) result.setReturnValue(chunk);
+        if (load && status == ChunkStatus.FULL) {
+            var chunk = PlayerFlight.coldRead(level, x, z);
+            if (chunk != null) result.setReturnValue(chunk);
+        } else if (!load && status == ChunkStatus.BIOMES && PlayerFlight.coldBiome(level, x, z)) {
+            // LevelReader will ask the generator, just as it does without a ticket.
+            result.setReturnValue(null);
+        }
     }
 }

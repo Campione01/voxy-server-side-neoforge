@@ -31,6 +31,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.Vec3;
 
 /** On-foot flight only. Mounted physics and its terrain tickets belong to the vehicle integration. */
 public final class PlayerFlight {
@@ -99,34 +100,54 @@ public final class PlayerFlight {
     }
 
     public static LevelChunk coldRead(ServerLevel level, int x, int z) {
+        var regions = coldRegion(level, x, z, false);
+        return regions == null ? null : regions.air(level);
+    }
+
+    public static boolean coldBiome(ServerLevel level, int x, int z) {
+        return coldRegion(level, x, z, true) != null;
+    }
+
+    private static FlightRegions coldRegion(ServerLevel level, int x, int z, boolean biome) {
         if (active.isEmpty()) return denied("INACTIVE");
         if (!level.getServer().isSameThread()) return denied("OFF_THREAD");
         if (Epitaph.inRoom()) return denied("EPITAPH");
+        ServerPlayer nearby = null;
+        boolean playerChunk = false;
         for (var window : active.values()) {
             var player = window.player;
             if (level != window.level || !FlightRegions.near(player.getX(), player.getZ(), x, z)
                     || !flying(player, window.ridge)) continue;
-            if (level.getChunkSource().getChunkNow(x, z) != null) return denied("LOADED");
-            var regions = ((FlightRegions.Owner) level).vss$flightRegions();
-            var status = regions.status(x, z);
-            if (status != FlightRegions.Status.EMPTY) return denied(status.name());
-            if (FlightReads.previewing(level, x, z)) return denied("ROAD_PREVIEW");
-            var reader = FlightReads.caller();
-            if (reader == null) return null;
-            if (VSSServerConfig.CONFIG.debugLogging) {
-                Track track = tracks.get(player.getUUID());
-                if (track != null) track.cold++;
-                if (readers.size() < MAX_READERS) {
-                    String name = reader.getClassName() + "#" + reader.getMethodName();
-                    if (readers.add(name)) VSSLogger.debug("Player flight cold reader=" + name);
-                }
-            }
-            return regions.air(level);
+            nearby = player;
+            if (biome) break;
+            var pos = player.chunkPosition();
+            playerChunk = pos.x == x && pos.z == z;
+            if (playerChunk) break;
         }
-        return denied("NO_NEARBY_FLIGHT");
+        if (nearby == null) return denied("NO_NEARBY_FLIGHT");
+        if (level.getChunkSource().getChunkNow(x, z) != null) return denied("LOADED");
+        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+        var status = regions.status(x, z);
+        if (status != FlightRegions.Status.EMPTY) return denied(status.name());
+        if (FlightReads.previewing(level, x, z)) return denied("ROAD_PREVIEW");
+        boolean debug = VSSServerConfig.CONFIG.debugLogging;
+        var reader = biome ? FlightReads.biomeCaller(debug && readers.size() < MAX_READERS) : FlightReads.caller(playerChunk);
+        if (reader == null) return null;
+        if (debug) {
+            Track track = tracks.get(nearby.getUUID());
+            if (track != null) {
+                if (biome) track.biomeReads++;
+                else track.cold++;
+            }
+            if (readers.size() < MAX_READERS) {
+                String name = reader.getClassName() + "#" + reader.getMethodName();
+                if (readers.add(name)) VSSLogger.debug("Player flight cold reader=" + name);
+            }
+        }
+        return regions;
     }
 
-    private static LevelChunk denied(String reason) {
+    private static FlightRegions denied(String reason) {
         if (VSSServerConfig.CONFIG.debugLogging) refused(null, null, reason);
         return null;
     }
@@ -271,7 +292,7 @@ public final class PlayerFlight {
                 && !player.isInWater() && !player.isInLava();
     }
 
-    enum Reason { WARMUP, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE }
+    enum Reason { WARMUP, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE, DESCENT }
 
     private static void publish(UUID id, Window next) {
         Window old = active.put(id, next);
@@ -285,6 +306,7 @@ public final class PlayerFlight {
     private static final class Track {
         private static final int ABOVE_WORLD = Integer.MIN_VALUE;
         private static final long RESUME_NANOS = 10_000_000_000L;
+        private static final long DESCENT_NANOS = TimeUnit.SECONDS.toNanos(10);
         final ServerPlayer player;
         final ServerLevel level;
         final PlayerRequestState session;
@@ -294,10 +316,14 @@ public final class PlayerFlight {
         String fluidReason;
         boolean triedBatch;
         Course teleportOrigin;
-        int outsideMoves, blocks, fluids, visited, unconfirmed, cold;
+        int outsideMoves, blocks, fluids, visited, unconfirmed, cold, biomeReads;
         Reason reason, interrupted;
         boolean wasSkipping;
         Course resume;
+        Course descentHeading, descentStep;
+        long descentStart;
+        int dropTick;
+        double dropped;
         long lostNanos, scanNanos, requestedNanos;
         Scan scan, turnScan;
         String turnRefused;
@@ -385,8 +411,75 @@ public final class PlayerFlight {
                 landing(player.getUUID(), level).approach(step, level.getServer().getTickCount());
         }
 
+        // Check the actual displacement passed to vanilla, before it asks for collision shapes.
+        void beforeMove(Window window, Vec3 delta) {
+            int now = level.getServer().getTickCount();
+            if (dropTick != now) {
+                dropTick = now;
+                dropped = 0;
+            }
+            dropped += Math.max(0, -delta.y);
+            Course prior = window.course;
+            Course next = new Course(prior.tick() + 1, player.getX() + delta.x, player.getY() + delta.y,
+                    player.getZ() + delta.z, delta.x, delta.y, delta.z, 0);
+            boolean first = descentHeading == null;
+            if (first && dropped <= FlightPolicy.MAX_DROP_PER_TICK && !next.leavesCruise(prior, scan, powered)) return;
+            long nanos = nanoTime();
+            if (first) {
+                descentHeading = prior;
+                descentStart = nanos;
+                discardPending();
+            }
+            // Cover both sides of the first boundary before the player crosses it.
+            var from = new Course(now, prior.x(), prior.bottom(), prior.z(), delta.x, delta.y, delta.z, 0);
+            if (!canDescend(prior, next, now, nanos)) {
+                if (next.descending() && next.speed() <= 16) landing(player.getUUID(), level).approach(from, now);
+                endDescent();
+                return;
+            }
+            descentStep = next;
+            if (first) {
+                reason = Reason.DESCENT;
+                publish(player.getUUID(), new Window(player, level, prior, powered, true));
+            }
+            landing(player.getUUID(), level).approach(from, now);
+        }
+
+        boolean canDescend(Course prior, Course next, int now, long nanos) {
+            if (nanos - descentStart >= DESCENT_NANOS || dropped > FlightPolicy.MAX_DROP_PER_TICK
+                    || teleportOrigin != null || player.hurtTime > 0 || !airborne(player) || powered != powered(player)
+                    || FlightTransit.blocksMove(player) || !allowsFlight(level, player)
+                    || !next.descentClear(prior, descentHeading, scan, now, nanos - scanNanos, level.getMaxBuildHeight())) return false;
+            var feet = player.chunkPosition();
+            var chunks = level.getChunkSource();
+            if (chunks.getChunkNow(feet.x, feet.z) != null) return false;
+            int x = (int)Math.floor(next.x()) >> 4, z = (int)Math.floor(next.z()) >> 4;
+            return feet.x == x && feet.z == z || chunks.getChunkNow(x, z) == null;
+        }
+
+        // Discard flight credit, not the clock that accounts for the next batch of packets.
+        void endDescent() {
+            descentHeading = descentStep = null;
+            reason = interrupted = Reason.MOTION;
+            cancelRecovery();
+            motion.restart();
+            restore(player.getUUID());
+        }
+
+        boolean atDescentStep() {
+            return Math.abs(player.getX() - descentStep.x()) < 1.0e-6
+                    && Math.abs(player.getY() - descentStep.bottom()) < 1.0e-6
+                    && Math.abs(player.getZ() - descentStep.z()) < 1.0e-6;
+        }
+
         // Validate each accepted segment against the existing course before renewing it.
         void moved() {
+            if (descentStep != null) {
+                motion.record(player.getX(), player.getY(), player.getZ(), powered, true, nanoTime());
+                if (!atDescentStep() || !airborne(player) || player.hurtTime > 0) endDescent();
+                else publish(player.getUUID(), new Window(player, level, descentStep, powered, true));
+                return;
+            }
             Course before = motion.latest();
             long nanos = nanoTime();
             record(nanos);
@@ -451,7 +544,8 @@ public final class PlayerFlight {
         Reason check(Course last, int now, boolean holding, boolean tick, long nanos) {
             var previous = pending;
             Reason result = evaluate(last, now, holding, tick, nanos);
-            if (holding && (result == Reason.STALE || result == Reason.AHEAD || result == Reason.UNKNOWN
+            if (holding && (!tick || motion.idleTicks() == 0)
+                    && (result == Reason.STALE || result == Reason.AHEAD || result == Reason.UNKNOWN
                     || result == Reason.COURSE || result == Reason.LATERAL))
                 result = rescan(last, now, result, previous);
             // Count accepted positions since the turn, not earlier packets in this batch.
@@ -623,10 +717,21 @@ public final class PlayerFlight {
         Window advance(int now) {
             // Some equipment moves the player directly on the server.
             long nanos = nanoTime();
+            if (descentStep != null) {
+                motion.finish(now, true, nanos);
+                if (!atDescentStep() || !canDescend(descentStep, descentStep, now, nanos)) {
+                    endDescent();
+                    interrupted = null;
+                    return null;
+                }
+                landing(player.getUUID(), level).approach(descentStep, now);
+                return active.get(player.getUUID());
+            }
             record(nanos);
             boolean holding = active.containsKey(player.getUUID());
             boolean restartWarmup = motion.interruptedBurst();
-            Course last = motion.finish(now, holding || resume != null, nanos);
+            Course last = motion.finish(now, holding || resume != null, nanos,
+                    holding && teleportOrigin == null && player.hurtTime == 0);
             if (!holding && motion.burst() && (player.hurtTime > 0 || teleportOrigin != null || triedBatch)) last = null;
             triedBatch = false;
             if (last == null || interrupted != null) {
@@ -672,6 +777,15 @@ public final class PlayerFlight {
         }
     }
 
+    public static void beforeMove(ServerPlayer player, Vec3 delta) {
+        if (active.isEmpty()) return;
+        UUID id = player.getUUID();
+        Window window = active.get(id);
+        if (window == null || window.player != player || window.level != player.level()) return;
+        Track track = tracks.get(id);
+        if (track != null) track.beforeMove(window, delta);
+    }
+
     public static void moved(ServerPlayer player) {
         if (tracks.isEmpty()) return;
         Track track = tracks.get(player.getUUID());
@@ -685,6 +799,7 @@ public final class PlayerFlight {
     public static void teleported(ServerPlayer player) {
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player) {
+            if (track.descentStep != null) track.endDescent();
             if (track.resume != null) track.cancelRecovery();
             track.teleportOrigin = track.motion.latest();
             track.motion.restart();
@@ -775,6 +890,7 @@ public final class PlayerFlight {
                 + " skipBlocks=" + (track == null ? 0 : track.blocks)
                 + " skipFluids=" + (track == null ? 0 : track.fluids)
                 + " coldReads=" + (track == null ? 0 : track.cold)
+                + " biomeReads=" + (track == null ? 0 : track.biomeReads)
                 + " visited=" + (track == null ? 0 : track.visited)
                 + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + " resumes=" + resumes
                 + " rescans=" + rescans + " rescanMillis=" + TimeUnit.NANOSECONDS.toMillis(rescanNanos)
@@ -782,8 +898,8 @@ public final class PlayerFlight {
                 + (track != null && track.turnRefused != null ? " turnRefused=" + track.turnRefused : ""));
         if (track != null) {
             track.turnRefused = null;
-            track.wasSkipping = reason == Reason.SKIP || reason == Reason.RIDGE;
-            track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = track.cold = 0;
+            track.wasSkipping = reason == Reason.SKIP || reason == Reason.RIDGE || reason == Reason.DESCENT;
+            track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = track.cold = track.biomeReads = 0;
         }
     }
 

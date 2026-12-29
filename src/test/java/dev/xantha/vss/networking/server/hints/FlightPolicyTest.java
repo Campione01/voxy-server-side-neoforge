@@ -221,16 +221,13 @@ class FlightPolicyTest {
         assertEquals(1, motion.samples());
     }
 
-    @Test void realStopAtTwentyTpsMatchesTheTickOnlyLimit() {
+    @Test void heldWindowExpiresAfterTwoSecondsWithoutMovement() {
         for (int packets : new int[]{1, 5, 10}) {
-            int limit = Math.clamp(packets, 4, 9);
             var motion = heldMotion(10, packets, 0L);
-            var tickOnly = heldMotion(10, packets, 0L);
-            for (int idle = 1; idle <= limit; idle++) {
+            for (int idle = 1; idle <= 41; idle++) {
                 long nanos = idle * 50_000_000L;
                 Course course = motion.finish(10 + idle, true, nanos);
-                assertEquals(tickOnly.finish(10 + idle), course);
-                assertEquals(idle == limit, course == null);
+                assertEquals(idle > 40, course == null);
                 assertEquals(idle, motion.idleTicks());
                 assertEquals(50L * idle, motion.idleMillis(nanos));
                 assertEquals(0, motion.samples());
@@ -239,19 +236,19 @@ class FlightPolicyTest {
         }
     }
 
-    @Test void heldStopNeedsBothLimitsAndEntryStillUsesOnlyTicks() {
+    @Test void b4fInputGapKeepsOnlyAnExistingFlightWindow() {
         var delayed = heldMotion(10, 1, 0L);
         assertNotNull(delayed.finish(11, true, 300_000_000L));
         assertEquals(1, delayed.idleTicks());
-        var held = heldMotion(10, 5, 0L);
+        var held = heldMotion(10, 1, 0L);
         var entering = heldMotion(10, 1, 0L);
         for (int tick = 11; tick <= 14; tick++) {
-            assertNotNull(held.finish(tick, true, (tick - 10) * 50_000_000L));
+            assertNotNull(held.finish(tick, true, tick == 14 ? 206_000_000L : (tick - 10) * 50_000_000L));
             assertEquals(tick == 14, entering.finish(tick, false, tick * 1_000_000L) == null);
         }
         assertEquals(Motion.Rejection.EMPTY, entering.rejection());
-        assertNotNull(held.finish(15, true, 249_999_999L));
-        assertNull(held.finish(16, true, 250_000_000L));
+        assertNotNull(held.finish(15, true, 2_000_000_000L));
+        assertNull(held.finish(16, true, 2_000_000_001L));
         assertEquals(6, held.idleTicks());
         assertEquals(Motion.Rejection.EMPTY, held.rejection());
     }

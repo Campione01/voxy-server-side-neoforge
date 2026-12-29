@@ -8,6 +8,7 @@ final class FlightPolicy {
     static final int UNKNOWN = Integer.MAX_VALUE;
     static final int REFRESH = 5, MAX_AGE = 9, STABLE = 6;
     static final long NANOS_PER_TICK = 50_000_000L;
+    static final double MAX_DROP_PER_TICK = 5;
     private static final int ABOVE_CEILING_MARGIN_BLOCKS = 16;
     record Hull(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         // Union of the present hull, rider position and translated hull one tick ahead.
@@ -75,7 +76,7 @@ final class FlightPolicy {
             // position. Its transient fall can approach four blocks even in level flight
             // driven by equipment. Keep this tolerance inside the eight-block scan pad.
             // Actual descent is checked separately on every accepted motion segment.
-            return Math.abs(px - x) <= 18 && Math.abs(pz - z) <= 18 && Math.abs(py - bottom) <= 5;
+            return Math.abs(px - x) <= 18 && Math.abs(pz - z) <= 18 && Math.abs(py - bottom) <= MAX_DROP_PER_TICK;
         }
 
         boolean steadyPlayer(Course old, boolean powered) {
@@ -138,7 +139,37 @@ final class FlightPolicy {
         // Only skip normal tickets above the full margin. Over a ridge keep loading
         // terrain, and stop bypassing even untouched cells below the lower margin.
         private static final int SKIP_CLEARANCE_BLOCKS = 112, RIDGE_CLEARANCE_BLOCKS = 48;
+        private static final double DESCENT_CLEARANCE = SKIP_CLEARANCE_BLOCKS + 2 * MAX_DROP_PER_TICK;
         private double clearance(Scan scan) { return bottom + Math.min(dy, 0) * 40 - scan.top; }
+
+        boolean leavesCruise(Course prior, Scan scan, boolean powered) {
+            var rejection = playerRejection(prior, powered, true);
+            if (rejection == Motion.Rejection.VERTICAL && dy < 0) return true;
+            return speed() < prior.speed() && (rejection == Motion.Rejection.SPEED
+                    || rejection == Motion.Rejection.NONE && scan != null
+                    && speed() < scan.origin.speed() * (1 - SPEED_TOLERANCE));
+        }
+
+        // The landing leg may shorten the old strip, never rotate it or extend its ends.
+        boolean descentClear(Course prior, Course heading, Scan scan, int now, long ageNanos, int ceiling) {
+            if (scan == null || scan.top == UNKNOWN || dy > 0 || speed() > prior.speed() + 1.0e-6) return false;
+            if (speed() > 0 && (dx * heading.dx + dz * heading.dz <= 0
+                    || Math.abs(dx * heading.dz - dz * heading.dx) > 1.0e-6 * heading.speed() * speed())) return false;
+            Course origin = scan.origin;
+            double along = (x - origin.x) * origin.dx + (z - origin.z) * origin.dz;
+            double side = (x - origin.x) * origin.dz - (z - origin.z) * origin.dx;
+            if (!(along >= 0 && Math.abs(side) < 16 * origin.speed())) return false;
+            int top;
+            if (scan.line != null) {
+                top = scan.line.crossedTop(prior, this);
+            } else {
+                int age = now - origin.tick;
+                if (age < 0 || age > MAX_AGE && ageNanos > MAX_AGE * NANOS_PER_TICK
+                        || along > AHEAD_STEPS * origin.speed() * origin.speed()) return false;
+                top = scan.top == Integer.MIN_VALUE ? ceiling : scan.top;
+            }
+            return top != UNKNOWN && Math.min(prior.bottom, bottom) - top >= DESCENT_CLEARANCE;
+        }
 
         boolean canSkip(Scan scan) {
             return clear(scan) && highEnough(scan);
@@ -197,6 +228,7 @@ final class FlightPolicy {
         // Client input can arrive in four-position bursts. A gap can preserve a
         // confirmed course briefly, but never contributes evidence for entering it.
         private static final int BURST = 4;
+        private static final long HELD_IDLE_NANOS = 2_000_000_000L;
         private int count, idle, previousTick, samples, idleLimit = BURST;
         private Rejection pending = Rejection.NONE, last = Rejection.NONE;
         private boolean hasPosition, timed, lastBurst, vertical;
@@ -266,6 +298,10 @@ final class FlightPolicy {
         }
 
         Course finish(int now, boolean holding, long nowNanos) {
+            return finish(now, holding, nowNanos, holding);
+        }
+
+        Course finish(int now, boolean holding, long nowNanos, boolean keepWindow) {
             // A stall after packet processing can strand its packets until the next tick.
             // Carry only the unused part of this tick; a previous carry cannot roll over again.
             long earned = timed ? missed(nowNanos) : 0;
@@ -277,11 +313,12 @@ final class FlightPolicy {
             previousTick = now;
             if (count != 0) idle = 0;
             else if (idle < Integer.MAX_VALUE) idle++;
-            // Catch-up ticks can exhaust the packet allowance within one client tick.
+            // No new position means no new warmup credit. An existing window still needs a valid scan.
             last = pending;
             if (last == Rejection.NONE) {
                 if (!continuous) last = Rejection.DISCONTINUOUS;
-                else if (idle >= idleLimit && (!holding || nowNanos - lastPositionNanos >= idleLimit * NANOS_PER_TICK))
+                else if (keepWindow ? idle > 0 && nowNanos - lastPositionNanos > HELD_IDLE_NANOS
+                        : idle >= idleLimit && (!holding || nowNanos - lastPositionNanos >= idleLimit * NANOS_PER_TICK))
                     last = Rejection.EMPTY;
                 else if (!segment.eligible()) last = Rejection.SPEED;
             }
