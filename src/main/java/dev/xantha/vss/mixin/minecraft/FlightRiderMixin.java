@@ -18,7 +18,8 @@ abstract class FlightRiderMixin {
     private void vss$feet(CallbackInfoReturnable<BlockState> result) {
         // Return before vanilla stores inBlockState and Lithium observes the cache write.
         if ((Object)this instanceof ServerPlayer player && (FlightCruise.overGap(player)
-                || PlayerFlight.skipping(player) && PlayerFlight.missing(player, player.blockPosition())))
+                || PlayerFlight.skipping(player) && PlayerFlight.missing(player, player.blockPosition())
+                || PlayerFlight.ridgeFeet(player)))
             result.setReturnValue(Blocks.AIR.defaultBlockState());
     }
 
@@ -33,6 +34,6 @@ abstract class FlightRiderMixin {
             target = "Lnet/minecraft/world/entity/Entity;isAddedToLevel()Z", remap = false))
     private boolean vss$avoidRiderLoad(boolean added) {
         return added && !((Object)this instanceof ServerPlayer player
-                && (FlightCruise.skipping(player) || PlayerFlight.skipping(player)));
+                && (FlightCruise.skipping(player) || PlayerFlight.skipping(player) || PlayerFlight.ridgeFeet(player)));
     }
 }

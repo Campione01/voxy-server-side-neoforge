@@ -10,6 +10,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.BlockCollisions;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CollisionGetter;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.phys.AABB;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -31,8 +32,10 @@ abstract class PlayerFlightCollisionMixin {
             target = "Lnet/minecraft/world/level/CollisionGetter;getChunkForCollisions(II)Lnet/minecraft/world/level/BlockGetter;"))
     private BlockGetter vss$flightChunk(CollisionGetter world, int x, int z, Operation<BlockGetter> original) {
         if (vss$flyer != null && world instanceof ServerLevel level && level == vss$flyer.level()
-                && level.getServer().isSameThread() && PlayerFlight.skipping(vss$flyer))
-            return PlayerFlight.collisionChunk(level.getChunkSource(), x, z);
+                && level.getServer().isSameThread()) {
+            if (PlayerFlight.skipping(vss$flyer)) return PlayerFlight.collisionChunk(level.getChunkSource(), x, z);
+            if (PlayerFlight.ridgeAir(vss$flyer, x, z)) return EmptyBlockGetter.INSTANCE;
+        }
         return original.call(world, x, z);
     }
 }

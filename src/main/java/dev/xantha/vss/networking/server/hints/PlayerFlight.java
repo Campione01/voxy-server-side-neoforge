@@ -8,6 +8,7 @@ import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
 import dev.xantha.vss.networking.server.state.PlayerRequestState;
 import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -23,6 +24,7 @@ import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Blocks;
@@ -55,6 +57,8 @@ public final class PlayerFlight {
     // A track may be replaced several times within one second.
     private static final Map<UUID, ArrayDeque<RescanWait>> rescanWaits = new HashMap<>();
     private static long rescans, rescanNanos, rescanSuccesses;
+    private static final int MAX_READERS = 16;
+    private static final HashSet<String> readers = new HashSet<>();
 
     private record RescanWait(long endNanos, long waitedNanos, boolean success) {
         boolean expired(long now) { return now - endNanos >= RESCAN_INTERVAL_NANOS; }
@@ -77,6 +81,44 @@ public final class PlayerFlight {
         return player.serverLevel().getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null;
     }
 
+    public static boolean ridgeAir(ServerPlayer player, int x, int z) {
+        if (!flying(player, true) || !FlightRegions.near(player.getX(), player.getZ(), x, z)) return false;
+        var level = player.serverLevel();
+        return level.getServer().isSameThread() && !Epitaph.inRoom()
+                && level.getChunkSource().getChunkNow(x, z) == null
+                && ((FlightRegions.Owner) level).vss$flightRegions().status(x, z) == FlightRegions.Status.EMPTY;
+    }
+
+    public static boolean ridgeFeet(ServerPlayer player) {
+        if (active.isEmpty()) return false;
+        var pos = player.blockPosition();
+        return ridgeAir(player, pos.getX() >> 4, pos.getZ() >> 4);
+    }
+
+    public static LevelChunk coldRead(ServerLevel level, int x, int z) {
+        if (active.isEmpty() || !level.getServer().isSameThread() || Epitaph.inRoom()) return null;
+        for (var window : active.values()) {
+            var player = window.player;
+            if (level != window.level || !FlightRegions.near(player.getX(), player.getZ(), x, z)
+                    || !flying(player, window.ridge)) continue;
+            if (level.getChunkSource().getChunkNow(x, z) != null) return null;
+            var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+            if (regions.status(x, z) != FlightRegions.Status.EMPTY || FlightReads.previewing(level, x, z)) return null;
+            var reader = FlightReads.caller();
+            if (reader == null) return null;
+            if (VSSServerConfig.CONFIG.debugLogging) {
+                Track track = tracks.get(player.getUUID());
+                if (track != null) track.cold++;
+                if (readers.size() < MAX_READERS) {
+                    String name = reader.getClassName() + "#" + reader.getMethodName();
+                    if (readers.add(name)) VSSLogger.debug("Player flight cold reader=" + name);
+                }
+            }
+            return regions.air(level);
+        }
+        return null;
+    }
+
     // Only the entity making this movement read can authorize it. Null delegates to the real operation.
     public static BlockState movementAir(Entity entity, Level level, BlockPos pos) {
         if (!empty(entity, level, pos, false)) return null;
@@ -94,10 +136,10 @@ public final class PlayerFlight {
 
     private static boolean empty(Entity entity, Level world, BlockPos pos, boolean fluid) {
         if (!(entity instanceof ServerPlayer player) || active.isEmpty() || player.level() != world
-                || !(world instanceof ServerLevel level) || !level.getServer().isSameThread() || !skipping(player)
+                || !(world instanceof ServerLevel level) || !level.getServer().isSameThread()
+                || !(skipping(player) || flying(player, true))
                 || Math.abs(pos.getX() - player.getX()) > FlightRegions.HORIZONTAL_BLOCKS
                 || Math.abs(pos.getZ() - player.getZ()) > FlightRegions.HORIZONTAL_BLOCKS
-                || Math.abs(pos.getY() - player.getY()) > FlightRegions.VERTICAL_BLOCKS
                 || Epitaph.inRoom()) return false;
         var status = FlightRegions.Status.EMPTY;
         if (!level.isOutsideBuildHeight(pos)) {
@@ -138,7 +180,7 @@ public final class PlayerFlight {
         }
     }
 
-    private record Window(ServerPlayer player, ServerLevel level, Course course, boolean powered) {
+    private record Window(ServerPlayer player, ServerLevel level, Course course, boolean powered, boolean ridge) {
         boolean inTransit() {
             return level.getServer().isSameThread() && FlightTransit.blocksMove(player);
         }
@@ -148,13 +190,17 @@ public final class PlayerFlight {
     public static boolean outside(UUID id, Level level) {
         if (active.isEmpty()) return false;
         Window window = active.get(id);
-        return window != null && window.level == level && !window.inTransit();
+        return window != null && !window.ridge && window.level == level && !window.inTransit();
     }
 
     public static boolean skipping(ServerPlayer player) {
+        return flying(player, false);
+    }
+
+    private static boolean flying(ServerPlayer player, boolean ridge) {
         if (active.isEmpty()) return false;
         Window window = active.get(player.getUUID());
-        return window != null && window.player == player && window.level == player.level()
+        return window != null && window.ridge == ridge && window.player == player && window.level == player.level()
                 && !window.inTransit() && airborne(player) && window.powered == powered(player)
                 && window.course.near(player.getX(), player.getY(), player.getZ());
     }
@@ -169,7 +215,14 @@ public final class PlayerFlight {
                 && !player.isInWater() && !player.isInLava();
     }
 
-    enum Reason { WARMUP, BUDGET, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP }
+    enum Reason { WARMUP, BUDGET, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE }
+
+    private static void publish(UUID id, Window next) {
+        Window old = active.put(id, next);
+        if (old == null) entries++;
+        // ChunkMap only re-evaluates skipPlayer on move, including transitions within a section.
+        if (old == null || old.ridge != next.ridge) next.level.getChunkSource().move(next.player);
+    }
 
     static long nanoTime() { return System.nanoTime(); }
 
@@ -182,7 +235,7 @@ public final class PlayerFlight {
         final boolean powered;
         final FlightPolicy.Motion motion;
         int stable, requested;
-        int outsideMoves, blocks, fluids, visited, unconfirmed;
+        int outsideMoves, blocks, fluids, visited, unconfirmed, cold;
         Reason reason, interrupted;
         boolean wasSkipping;
         Course resume;
@@ -215,6 +268,7 @@ public final class PlayerFlight {
             // Held movement already accepts bursts. Only attribute an overrun to backlog
             // when this very batch exceeded the ordinary packet limit.
             if (window == null || !(cause == Reason.STALE || cause == Reason.UNKNOWN
+                    || cause == Reason.CLEARANCE && scan != null && scan.top() != FlightPolicy.UNKNOWN && !step.overRidge(scan)
                     || cause == Reason.AHEAD && motion.burst())
                     || !step.sameFlight(window.course)) return;
             // Never resume on a scan that was in flight when the player lost the window.
@@ -247,7 +301,8 @@ public final class PlayerFlight {
             if (step == before || !active.containsKey(id)) return;
             int now = level.getServer().getTickCount();
             Reason result = motion.rejected() ? Reason.MOTION : check(step, now, true, false, nanos);
-            if (result == Reason.SKIP) active.put(id, new Window(player, level, step, powered));
+            if (result == Reason.SKIP || result == Reason.RIDGE)
+                publish(id, new Window(player, level, step, powered, result == Reason.RIDGE));
             else {
                 interrupted = result;
                 if (step.low(scan)) landing(id, level).approach(step, now);
@@ -264,7 +319,7 @@ public final class PlayerFlight {
             var previous = pending;
             Reason result = evaluate(last, now, holding, tick, nanos);
             if (!holding || (result != Reason.STALE && result != Reason.AHEAD && result != Reason.UNKNOWN)
-                    || !skipping(player)) return result;
+                    || !(skipping(player) || flying(player, true))) return result;
             if (!clearLoaded(last)) return Reason.CLEARANCE;
 
             long start = nanoTime();
@@ -289,11 +344,11 @@ public final class PlayerFlight {
                 if (fresh.top() == FlightPolicy.UNKNOWN) return result;
                 scan = fresh;
                 scanNanos = requestedNanos;
-                if (!last.highEnough(scan)) return Reason.CLEARANCE;
+                if (!last.overRidge(scan)) return Reason.CLEARANCE;
                 Reason path = last.path(scan, now, nanoTime() - scanNanos);
                 success = path == Reason.SKIP;
                 if (success) rescanSuccesses++;
-                return path;
+                return success && !last.highEnough(scan) ? Reason.RIDGE : path;
             } catch (TimeoutException | CancellationException unavailable) {
                 return result;
             } catch (InterruptedException interrupted) {
@@ -333,7 +388,7 @@ public final class PlayerFlight {
                     pending = null;
                     // An inconclusive refresh cannot extend the lifetime or reach of the last good scan.
                     if (next.top() == FlightPolicy.UNKNOWN && holding && scan != null) {
-                        if (!last.highEnough(scan)) return Reason.CLEARANCE;
+                        if (!last.overRidge(scan)) return Reason.CLEARANCE;
                         Reason prior = last.path(scan, now, nanos - scanNanos);
                         if (prior == Reason.COURSE || prior == Reason.LATERAL) return prior;
                         if (prior != Reason.SKIP) return Reason.UNKNOWN;
@@ -347,7 +402,7 @@ public final class PlayerFlight {
             }
             if (scan == null) return Reason.WAIT;
             if (scan.top() == FlightPolicy.UNKNOWN) return Reason.UNKNOWN;
-            if (!last.highEnough(scan)) return Reason.CLEARANCE;
+            if (!(holding ? last.overRidge(scan) : last.highEnough(scan))) return Reason.CLEARANCE;
             if (holding || resume != null) {
                 Reason path = last.path(scan, now, holding ? nanos - scanNanos : Long.MAX_VALUE);
                 if (path != Reason.SKIP) return path;
@@ -362,7 +417,7 @@ public final class PlayerFlight {
                     scanNanos = nanos;
                 } else if (!request(last, now, nanos)) requested = scan.origin().tick();
             }
-            return Reason.SKIP;
+            return last.highEnough(scan) ? Reason.SKIP : Reason.RIDGE;
         }
 
         boolean request(Course last, int now, long nanos) {
@@ -395,15 +450,15 @@ public final class PlayerFlight {
                 return null;
             }
             reason = check(last, now, holding, true, nanos);
-            if (reason != Reason.SKIP) {
+            if (reason != Reason.SKIP && reason != Reason.RIDGE) {
                 if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
                 if (holding) lost(reason, last);
-                else if (resume != null && (reason == Reason.CLEARANCE || reason == Reason.LATERAL || reason == Reason.COURSE))
+                else if (resume != null && (reason == Reason.LATERAL || reason == Reason.COURSE))
                     cancelRecovery();
                 return null;
             }
-            reason = Reason.CLEARANCE;
             if (!clearLoaded(last)) {
+                reason = Reason.CLEARANCE;
                 if (resume != null) cancelRecovery();
                 return null;
             }
@@ -415,8 +470,7 @@ public final class PlayerFlight {
                 stable = required;
                 resumes++;
             }
-            reason = Reason.SKIP;
-            return new Window(player, level, last, powered);
+            return new Window(player, level, last, powered, reason == Reason.RIDGE);
         }
     }
 
@@ -503,10 +557,7 @@ public final class PlayerFlight {
                 continue;
             }
             if (next == null) restore(id);
-            else if (active.put(id, next) == null) {
-                entries++;
-                level.getChunkSource().move(player);
-            }
+            else publish(id, next);
         }
     }
 
@@ -524,13 +575,14 @@ public final class PlayerFlight {
                 + " outsideMoves=" + (track == null ? 0 : track.outsideMoves)
                 + " skipBlocks=" + (track == null ? 0 : track.blocks)
                 + " skipFluids=" + (track == null ? 0 : track.fluids)
+                + " coldReads=" + (track == null ? 0 : track.cold)
                 + " visited=" + (track == null ? 0 : track.visited)
                 + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + " resumes=" + resumes
                 + " rescans=" + rescans + " rescanMillis=" + TimeUnit.NANOSECONDS.toMillis(rescanNanos)
                 + " rescanSuccesses=" + rescanSuccesses + details);
         if (track != null) {
-            track.wasSkipping = reason == Reason.SKIP;
-            track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = 0;
+            track.wasSkipping = reason == Reason.SKIP || reason == Reason.RIDGE;
+            track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = track.cold = 0;
         }
     }
 

@@ -10,19 +10,34 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.BitSet;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.chunk.LevelChunk;
 
 /** Owned by one level. A visit permanently overrides even a previously empty region. */
 public final class FlightRegions {
     public interface Owner { FlightRegions vss$flightRegions(); }
     enum Status { EMPTY, VISITED, UNCONFIRMED }
-    static final int HORIZONTAL_BLOCKS = 16, VERTICAL_BLOCKS = 8;
+    static final int HORIZONTAL_BLOCKS = 16;
+    // Beyond the world border. Never use a real preview key for the empty sections.
+    private static final ChunkPos SENTINEL = new ChunkPos(2_000_000, 2_000_000);
+    private LevelChunk air;
+
+    LevelChunk air(ServerLevel level) {
+        if (air == null) air = new LevelChunk(level, SENTINEL);
+        return air;
+    }
+
+    static boolean near(double px, double pz, int x, int z) {
+        return px >= (x << 4) - HORIZONTAL_BLOCKS && px <= (x << 4) + 15 + HORIZONTAL_BLOCKS
+                && pz >= (z << 4) - HORIZONTAL_BLOCKS && pz <= (z << 4) + 15 + HORIZONTAL_BLOCKS;
+    }
     private static final int SECTOR_BYTES = 4096;
     private final LongOpenHashSet visited = new LongOpenHashSet();
     private final Long2ObjectOpenHashMap<BitSet> empty = new Long2ObjectOpenHashMap<>();
 
     // C2ME can construct chunks on several threads. Never hold this lock across file I/O.
     public synchronized void visit(long pos) {
-        visited.add(pos);
+        if (pos != SENTINEL.toLong()) visited.add(pos);
     }
 
     synchronized Status status(int x, int z) {

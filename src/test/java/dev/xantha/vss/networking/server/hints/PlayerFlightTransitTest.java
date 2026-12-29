@@ -82,7 +82,7 @@ public class PlayerFlightTransitTest {
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
         HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK,
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
-        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN }
+        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN, RIDGE, BELOW_RIDGE }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -150,6 +150,30 @@ public class PlayerFlightTransitTest {
             assertTrue(PlayerFlight.skipping(player));
             assertTrue(PlayerFlight.outside(id, level));
             verify(chunks).move(player);
+
+            if (approach == Approach.RIDGE || approach == Approach.BELOW_RIDGE) {
+                boolean ridge = approach == Approach.RIDGE;
+                when(server.getAverageTickTimeNanos()).thenReturn(45_000_000L);
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
+                    FlightPolicy.Course start = call.getArgument(1);
+                    int gap = start.tick() == 13 ? (ridge ? 48 : 47) : 112;
+                    return CompletableFuture.completedFuture(new FlightPolicy.Scan(start, (int) height - gap));
+                });
+                int back = ridge ? 19 : 16;
+                for (int tick = 10; tick <= back; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(8.0 * tick);
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(tick < 14 || tick == back, PlayerFlight.skipping(player));
+                    assertEquals(PlayerFlight.skipping(player), PlayerFlight.outside(id, level));
+                    if (tick == 14) {
+                        assertFalse(held.isEmpty());
+                        verify(chunks, times(2)).move(player);
+                    }
+                }
+                verify(chunks, times(3)).move(player);
+                return;
+            }
 
             if (approach == Approach.ABOVE || approach == Approach.EDGE || approach == Approach.HOLD) {
                 when(server.getAverageTickTimeNanos()).thenReturn(45_000_000L);

@@ -12,6 +12,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.core.BlockPos;
@@ -25,8 +26,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -62,11 +65,13 @@ class PlayerFlightReadTest {
     private final ServerChunkCache chunks = mock(ServerChunkCache.class);
     private final LevelChunk chunk = mock(LevelChunk.class);
     private final UUID id = UUID.randomUUID();
+    private final PlayerRequestRegistry registry = new PlayerRequestRegistry();
     private ServerLevel level;
     private BlockState stored = Blocks.OAK_SLAB.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, true);
     private boolean loaded;
     private int tickets, waits;
     private MockedStatic<FlightTransit> transit;
+    private MockedStatic<FlightReads> reads;
 
     // Run the actual Level read, remove, destroy and set methods. Only the chunk storage is in memory.
     private ServerLevel world() {
@@ -103,6 +108,8 @@ class PlayerFlightReadTest {
         when(chunks.getChunkNow(anyInt(), anyInt())).thenAnswer(a -> loaded ? chunk : null);
         when(chunks.getChunk(anyInt(), anyInt(), eq(ChunkStatus.FULL), eq(true))).thenAnswer(a -> {
             if (!loaded) {
+                var air = PlayerFlight.coldRead(level, a.getArgument(0), a.getArgument(1));
+                if (air != null) return air;
                 tickets++;
                 waits++;
                 regions.visit(ChunkPos.asLong(a.getArgument(0), a.getArgument(1)));
@@ -123,12 +130,13 @@ class PlayerFlightReadTest {
         when(players.getPlayer(id)).thenReturn(player);
         when(player.getUUID()).thenReturn(id);
         when(player.level()).thenReturn(level);
+        when(player.serverLevel()).thenReturn(level);
+        when(player.chunkPosition()).thenAnswer(a -> new ChunkPos((int) player.getX() >> 4, -1));
         when(player.isAlive()).thenReturn(true);
         when(player.isFallFlying()).thenReturn(true);
         when(player.getY()).thenReturn(560.0);
         when(player.getZ()).thenReturn(-1.0);
         when(player.getBoundingBox()).thenReturn(new AABB(8, 560, -1, 9, 562, 0));
-        var registry = new PlayerRequestRegistry();
         var session = new PlayerRequestState();
         session.setClientCapabilities(VSSConstants.CAPABILITY_PREDICTIVE_WORLDGEN);
         registry.put(id, session);
@@ -149,6 +157,7 @@ class PlayerFlightReadTest {
     }
 
     @AfterEach void exit() {
+        if (reads != null) reads.close();
         when(player.isRemoved()).thenReturn(true);
         PlayerFlight.forget(id);
         transit.close();
@@ -211,7 +220,36 @@ class PlayerFlightReadTest {
         assertEquals(0, tickets);
     }
 
+    // Mockito inserts interceptors and dispatches each real Level method twice on the stack.
+    // Keep the actual MC call chain, including the caller above the public getter.
+    private void coldStorage() {
+        var access = mock(RegistryAccess.class);
+        @SuppressWarnings("unchecked") Registry<Biome> biomes = mock(Registry.class);
+        when(level.registryAccess()).thenReturn(access);
+        when(access.registryOrThrow(Registries.BIOME)).thenReturn(biomes);
+        when(level.getHeight()).thenReturn(568);
+        when(level.getSectionsCount()).thenReturn(36);
+        reads = mockStatic(FlightReads.class);
+        // The unmodified test world has no RoadWeaver host, even with the optional mod on the classpath.
+        reads.when(() -> FlightReads.caller(any())).thenCallRealMethod();
+        reads.when(FlightReads::caller).thenAnswer(call -> StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+                .walk(frames -> {
+                    var chain = new ArrayList<StackWalker.StackFrame>();
+                    frames.dropWhile(f -> f.getDeclaringClass() != ServerChunkCache.class).forEach(f -> {
+                        var type = f.getDeclaringClass();
+                        if (type != ServerChunkCache.class && type != Level.class && type != LevelReader.class
+                                && type != net.minecraft.world.level.BlockGetter.class && type != PlayerFlightReadTest.class) return;
+                        if (!chain.isEmpty() && chain.getLast().getDeclaringClass() == type
+                                && chain.getLast().getMethodName().equals(f.getMethodName())
+                                && chain.getLast().getDescriptor().equals(f.getDescriptor())) return;
+                        chain.add(f);
+                    });
+                    return FlightReads.caller(chain.iterator());
+                }));
+    }
+
     @Test void removeWaterloggedSlabKeepsWater() throws IOException {
+        coldStorage();
         persisted();
         assertTrue(level.removeBlock(pos, false));
         assertTrue(stored.is(Blocks.WATER));
@@ -219,6 +257,7 @@ class PlayerFlightReadTest {
     }
 
     @Test void destroyUnloadedSavedBlock() throws IOException {
+        coldStorage();
         stored = Blocks.STONE.defaultBlockState();
         persisted();
         assertTrue(level.destroyBlock(pos, false, null, 512));
@@ -227,10 +266,124 @@ class PlayerFlightReadTest {
     }
 
     @Test void placeOnlyInAirCannotReplaceSavedBlock() throws IOException {
+        coldStorage();
         persisted();
         if (level.getBlockState(pos).isAir()) level.setBlock(pos, Blocks.DIRT.defaultBlockState(), 3);
         assertTrue(stored.is(Blocks.OAK_SLAB));
         assertEquals(1, waits);
+    }
+
+    @Test void savedChestIsReadFromTheRealChunk() throws Exception {
+        coldStorage();
+        persisted();
+        var thread = Level.class.getDeclaredField("thread");
+        thread.setAccessible(true);
+        thread.set(level, Thread.currentThread());
+        doCallRealMethod().when(level).getBlockEntity(pos);
+        var chest = mock(ChestBlockEntity.class);
+        when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
+        assertSame(chest, level.getBlockEntity(pos));
+        assertEquals(1, waits);
+    }
+
+    @Test void setSavedBlockDirectlyUsesStorage() throws IOException {
+        coldStorage();
+        persisted();
+        assertTrue(level.setBlock(pos, Blocks.DIRT.defaultBlockState(), 3));
+        assertTrue(stored.is(Blocks.DIRT));
+        assertEquals(1, waits);
+    }
+
+    @Test void coldReadCannotSupplyTheNextWriterOrHideItsUpdate() {
+        coldStorage();
+        regions.prefetch(region, course);
+        assertTrue(level.getBlockState(pos).isAir());
+        assertTrue(level.getFluidState(pos).isEmpty());
+        assertEquals(0, waits);
+        assertFalse(loaded);
+        var air = regions.air(level);
+        assertTrue(air.getSections().length > 0);
+        for (var section : air.getSections()) assertTrue(section.hasOnlyAir());
+        assertTrue(level.setBlock(pos, Blocks.DIRT.defaultBlockState(), 3));
+        assertSame(chunk, level.getChunkAt(pos));
+        assertTrue(level.getBlockState(pos).is(Blocks.DIRT));
+        assertTrue(air.getBlockState(pos).isAir());
+        assertEquals(1, waits);
+    }
+
+    @Test void activeRoadPreviewGetsTheRealChunk() {
+        coldStorage();
+        regions.prefetch(region, course);
+        reads.when(() -> FlightReads.previewing(level, 1, -1)).thenReturn(true);
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
+    }
+
+    @Test void directGetChunkAfterAirIsRealEvenBeforeAnyWrite() {
+        coldStorage();
+        regions.prefetch(region, course);
+        assertTrue(level.getBlockState(pos).isAir());
+        assertEquals(0, waits);
+        assertSame(chunk, level.getChunk(1, -1));
+        assertEquals(1, waits);
+    }
+
+    @Test void vanillaRemoveMustReadFluidEvenOnAnUntouchedChunk() {
+        coldStorage();
+        regions.prefetch(region, course);
+        assertTrue(level.removeBlock(pos, false));
+        assertTrue(stored.is(Blocks.WATER));
+    }
+
+    @Test void unknownWrapperAndRayCannotBorrowTheRead() {
+        var frames = new ArrayList<StackWalker.StackFrame>();
+        frames.add(frame(ServerChunkCache.class, "getChunk"));
+        frames.add(frame(Level.class, "getChunk"));
+        frames.add(frame(Level.class, "getBlockState$mixinextras$wrapped$289"));
+        frames.add(frame(Level.class, "mixinextras$bridge$getBlockState$mixinextras$wrapped$289$290"));
+        frames.add(frame(Level.class, "wrapMethod$bgl000$confluence$wrap"));
+        frames.add(frame(Level.class, "getBlockState"));
+        var caller = frame(PlayerFlightReadTest.class, "read");
+        frames.add(caller);
+        assertSame(caller, FlightReads.caller(frames.iterator()));
+        frames.add(2, frame(Level.class, "unknownWrapper"));
+        assertNull(FlightReads.caller(frames.iterator()));
+        frames.remove(2);
+        frames.set(frames.size()-1, frame(net.minecraft.world.level.BlockGetter.class, "lambda$clip$0"));
+        assertNull(FlightReads.caller(frames.iterator()));
+    }
+
+    @Test void ridgeKeepsTicketsAndOnlyBypassesProvenEmptyCollisionCells() {
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
+            terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
+                    CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 507)));
+            terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+            for (int tick = 10; tick <= 14; tick++) {
+                when(server.getTickCount()).thenReturn(tick);
+                when(player.getX()).thenReturn(8.0 * tick - 64);
+                PlayerFlight.tick(server, registry);
+            }
+        }
+        assertFalse(PlayerFlight.skipping(player));
+        assertFalse(PlayerFlight.outside(id, level));
+        assertFalse(PlayerFlight.ridgeAir(player, 3, -1));
+        regions.prefetch(region, course);
+        assertTrue(PlayerFlight.ridgeAir(player, 3, -1));
+        assertFalse(PlayerFlight.ridgeAir(player, 1, -1));
+        loaded = true;
+        assertFalse(PlayerFlight.ridgeAir(player, 3, -1));
+        loaded = false;
+        regions.visit(ChunkPos.asLong(3, -1));
+        assertFalse(PlayerFlight.ridgeAir(player, 3, -1));
+    }
+
+    private static StackWalker.StackFrame frame(Class<?> type, String name) {
+        var frame = mock(StackWalker.StackFrame.class);
+        doReturn(type).when(frame).getDeclaringClass();
+        when(frame.getMethodName()).thenReturn(name);
+        return frame;
     }
 
     @Test void fullChunkLeavesEightDependenciesEmptyUntilPromotion() throws Exception {

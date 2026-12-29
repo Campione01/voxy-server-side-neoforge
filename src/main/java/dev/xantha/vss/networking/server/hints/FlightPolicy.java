@@ -124,7 +124,9 @@ final class FlightPolicy {
             return Math.max(0, Math.min(20, (int)Math.floor(16.0 * chunks / Math.max(Math.abs(dx), Math.abs(dz)))));
         }
 
-        private static final int CLEARANCE = 112;
+        // Only skip normal tickets above the full margin. Over a ridge keep loading
+        // terrain, and stop bypassing even untouched cells below the lower margin.
+        private static final int SKIP_CLEARANCE_BLOCKS = 112, RIDGE_CLEARANCE_BLOCKS = 48;
         private double clearance(Scan scan) { return bottom + Math.min(dy, 0) * 40 - scan.top; }
 
         boolean canSkip(Scan scan) {
@@ -152,12 +154,16 @@ final class FlightPolicy {
         }
 
         boolean highEnough(Scan scan) {
-            return dy >= -0.5 && clearance(scan) >= CLEARANCE;
+            return dy >= -0.5 && clearance(scan) >= SKIP_CLEARANCE_BLOCKS;
+        }
+
+        boolean overRidge(Scan scan) {
+            return dy >= -0.5 && clearance(scan) >= RIDGE_CLEARANCE_BLOCKS;
         }
 
         boolean descending() { return dy < -0.25; }
         boolean low(Scan scan) {
-            return scan != null && scan.top != UNKNOWN && clearance(scan) < CLEARANCE + 48;
+            return scan != null && scan.top != UNKNOWN && clearance(scan) < SKIP_CLEARANCE_BLOCKS + RIDGE_CLEARANCE_BLOCKS;
         }
 
         boolean clear(Scan scan) {
