@@ -2,6 +2,7 @@ package dev.xantha.vss.compat;
 
 import dev.xantha.vss.common.VSSLogger;
 import java.io.*;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -19,6 +20,8 @@ import java.util.zip.CRC32;
 public final class VoxyRealCoveragePersistence {
     private static final Map<Object, State> STORAGES = new WeakHashMap<>();
     private static final Map<Object, Binding> ENGINES = new WeakHashMap<>();
+    // Publish a new directory only on insertion or replacement, never on a section read.
+    private static volatile Binding[] bindings = new Binding[0];
     private static final Map<Object, Batch> BATCHES = new WeakHashMap<>();
     private static volatile long generation;
     private static volatile boolean damageReported;
@@ -93,12 +96,14 @@ public final class VoxyRealCoveragePersistence {
     /** Identity keys are weak; state never retains its engine or storage. No disk access. */
     public static boolean bind(Object engine, Object storage) {
         if (engine == null || storage == null) return false;
+        Binding current = binding(engine);
+        if (current != null && current.storage.refersTo(storage)) return true;
         synchronized (STORAGES) {
             State state = STORAGES.get(storage);
             if (state == null) return false;
             Binding existing = ENGINES.get(engine);
             if (existing == null || existing.state != state || existing.generation != generation)
-                ENGINES.put(engine, new Binding(state, generation));
+                install(engine, storage, state);
             return true;
         }
     }
@@ -136,14 +141,24 @@ public final class VoxyRealCoveragePersistence {
             // Old engines may still save during native shutdown. Retain their weakly
             // keyed masks for those saves, but revoke all query/load publication epochs.
             generation++;
+            bindings = new Binding[0];
         }
     }
 
+    // Under STORAGES. Native IO can register an engine before its first ingest.
+    private static Binding install(Object engine, Object storage, State state) {
+        Binding binding = new Binding(engine, storage, state, generation);
+        ENGINES.put(engine, binding);
+        bindings = ENGINES.values().stream().filter(b -> b.generation == generation).toArray(Binding[]::new);
+        return binding;
+    }
+
     static Binding binding(Object engine) {
-        synchronized (STORAGES) {
-            Binding binding = ENGINES.get(engine);
-            return binding == null || binding.generation != generation ? null : binding;
-        }
+        if (engine == null) return null;
+        for (Binding binding : bindings)
+            if (binding.engine.refersTo(engine))
+                return binding.generation == generation ? binding : null;
+        return null;
     }
 
     /** The wrapper holds this stripe across native serialization/write or read/deserialization. */
@@ -162,7 +177,7 @@ public final class VoxyRealCoveragePersistence {
             Binding binding;
             synchronized (STORAGES) {
                 binding = ENGINES.get(engine);
-                if (binding == null) { binding = new Binding(state, generation); ENGINES.put(engine, binding); }
+                if (binding == null) binding = install(engine, storage, state);
             }
             if (binding.state != state) return null;
             Region region = saving ? null : state.region(key);
@@ -353,10 +368,16 @@ public final class VoxyRealCoveragePersistence {
     }
 
     static final class Binding {
+        private final WeakReference<Object> engine, storage;
         final State state; final long generation;
         final ConcurrentHashMap<Long, Node> nodes = new ConcurrentHashMap<>();
         final Set<Long> restoredColumns = ConcurrentHashMap.newKeySet();
-        Binding(State state, long generation) { this.state = state; this.generation = generation; }
+        Binding(Object engine, Object storage, State state, long generation) {
+            this.engine = new WeakReference<>(engine);
+            this.storage = new WeakReference<>(storage);
+            this.state = state;
+            this.generation = generation;
+        }
 
         boolean hasRestoredNode(int sx, int sy, int sz, int lod) {
             if (generation != VoxyRealCoveragePersistence.generation) return false;

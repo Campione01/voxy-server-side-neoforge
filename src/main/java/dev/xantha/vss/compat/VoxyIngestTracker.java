@@ -40,7 +40,7 @@ public final class VoxyIngestTracker {
     // Read under either monitor and advanced under both.
     private static long authorityGeneration;
     private static long evictions;
-    private static Scope scope = new Scope();
+    private static volatile Scope scope = new Scope();
 
     private VoxyIngestTracker() { }
 
@@ -63,8 +63,8 @@ public final class VoxyIngestTracker {
         }
     }
 
-    /** One stay in a dimension, which is null until the first {@link #enterDimension} of a world. Guarded by LOCK. */
-    private static final class Scope { ResourceKey<Level> dimension; }
+    /** The first entry fills the scope already held by early tickets. All writes take LOCK. */
+    private static final class Scope { volatile ResourceKey<Level> dimension; }
     private record LostColumn(ResourceKey<Level> dimension, long column) { }
 
     private static final class RawScope {
@@ -280,13 +280,15 @@ public final class VoxyIngestTracker {
      * Client side, never null.
      */
     public static void enterDimension(ResourceKey<Level> dimension) {
+        if (dimension.equals(scope.dimension)) return;
         synchronized (LOCK) {
             if (scope.dimension == null) scope.dimension = dimension;
             if (scope.dimension.equals(dimension)) return;
             for (long column : EVICTED.keySet()) LOST_ELSEWHERE.add(new LostColumn(scope.dimension, column));
             EVICTED.clear();
-            scope = new Scope();
-            scope.dimension = dimension;
+            Scope next = new Scope();
+            next.dimension = dimension;
+            scope = next;
         }
     }
 

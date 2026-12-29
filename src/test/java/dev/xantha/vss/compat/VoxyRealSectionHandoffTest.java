@@ -1,12 +1,17 @@
 package dev.xantha.vss.compat;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
 
 class VoxyRealSectionHandoffTest {
     private static final long PREDICTED=1L<<27, AIR=15L<<56, REAL=2L<<27;
@@ -16,6 +21,74 @@ class VoxyRealSectionHandoffTest {
         Voxels(int x,int y,int z) { this.x=x;this.y=y;this.z=z; }
     }
     @BeforeEach void reset() { VoxyIngestTracker.resetWorld(); }
+
+    @Test void boundEngineAndCurrentDimensionDoNotQueueBehindWriters(@TempDir Path directory) throws Exception {
+        Object storage = new Object();
+        var dimension = ResourceKey.create(Registries.DIMENSION, ResourceLocation.withDefaultNamespace("overworld"));
+        VoxyIngestTracker.enterDimension(dimension);
+        VoxyRealCoveragePersistence.register(storage, directory, "first");
+        assertTrue(VoxyRealCoveragePersistence.bind(engine, storage));
+        var binding = VoxyRealCoveragePersistence.binding(engine);
+        assertNotNull(binding);
+        var lock = VoxyIngestTracker.class.getDeclaredField("LOCK");
+        var storages = VoxyRealCoveragePersistence.class.getDeclaredField("STORAGES");
+        lock.setAccessible(true);
+        storages.setAccessible(true);
+        try (var render = Executors.newSingleThreadExecutor()) {
+            synchronized (lock.get(null)) {
+                synchronized (storages.get(null)) {
+                    render.submit(() -> {
+                        assertTrue(VoxyRealCoveragePersistence.bind(engine, storage));
+                        assertSame(binding, VoxyRealCoveragePersistence.binding(engine));
+                        VoxyIngestTracker.enterDimension(dimension);
+                    }).get(5, TimeUnit.SECONDS);
+                }
+            }
+        }
+        VoxyStorageRun.flushed(storage);
+        assertSame(binding, VoxyRealCoveragePersistence.binding(engine));
+        Object replacement = new Object();
+        VoxyRealCoveragePersistence.register(replacement, directory, "second");
+        assertTrue(VoxyRealCoveragePersistence.bind(engine, replacement));
+        assertNotNull(VoxyRealCoveragePersistence.binding(engine));
+        assertNotSame(binding, VoxyRealCoveragePersistence.binding(engine));
+    }
+
+    @Test void resettingDuringIngestSettlesOnlyTheOldTicket(@TempDir Path directory) throws Throwable {
+        Object storage = new Object(), section = new Object(), old = new Object(), next = new Object();
+        var completed = new ArrayList<Boolean>();
+        VoxyRealCoveragePersistence.register(storage, directory, "world");
+        assertTrue(VoxyRealCoveragePersistence.bind(engine, storage));
+        var previous = VoxyRealCoveragePersistence.binding(engine);
+        assertTrue(VoxyIngestTracker.runRawIngest(engine, section, 1, 3, completed::add, () -> {
+            VoxyIngestTracker.submitted(old, section);
+            return true;
+        }));
+        Object worker = VoxyIngestTracker.enterWorker();
+        VoxyIngestTracker.workerTask(old);
+        try {
+            VoxyIngestTracker.resetWorld();
+            assertNull(VoxyRealCoveragePersistence.binding(engine));
+            assertTrue(VoxyRealCoveragePersistence.bind(engine, storage));
+            assertNotNull(VoxyRealCoveragePersistence.binding(engine));
+            assertNotSame(previous, VoxyRealCoveragePersistence.binding(engine));
+            assertTrue(VoxyIngestTracker.runRawIngest(engine, section, 1, 3, completed::add, () -> {
+                VoxyIngestTracker.submitted(next, section);
+                return true;
+            }));
+            VoxyIngestTracker.committed(engine, new Voxels(1, 2, 3));
+        } finally {
+            VoxyIngestTracker.finishWorker(worker);
+        }
+        assertEquals(List.of(false), completed);
+        assertFalse(VoxyRealCoverage.of(engine).containsSection(1, 2, 3));
+        assertEquals(1, VoxyIngestTracker.pendingSection(section));
+        commitPublished(engine, next, new Voxels(1, 2, 3));
+        assertTrue(VoxyRealCoverage.of(engine).containsSection(1, 2, 3));
+        assertEquals(List.of(false, true), completed);
+        assertEquals(0, VoxyIngestTracker.pendingTasks());
+        assertFalse(VoxyIngestTracker.pendingColumn(engine, 1, 3));
+    }
 
     @Test void nativePublicationCompletesWhileAnotherThreadHoldsTheCommitLock() throws Exception {
         var lock=VoxyIngestTracker.class.getDeclaredField("LOCK");
