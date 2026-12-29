@@ -82,8 +82,8 @@ public class PlayerFlightTransitTest {
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
         HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK,
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
-        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
-        TICK_TURN_HURT, LONG_DIVE }
+        RESCAN_PAIR, RESCAN_FAILED_CHARGED, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
+        TICK_TURN_HURT, LONG_DIVE, BACKLOG, EARLY_FAN, NO_STALL, HURT_BATCH, NO_BUDGET }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -139,6 +139,10 @@ public class PlayerFlightTransitTest {
                     CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 80)));
             terrain.when(() -> FlightTerrain.predict(eq(level), any(), eq(true))).thenAnswer(call ->
                     CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 80)));
+            terrain.when(() -> FlightTerrain.predict(eq(level), any(), anyBoolean(), anyLong())).thenAnswer(call -> {
+                FlightPolicy.Course start = call.getArgument(1);
+                return (boolean)call.getArgument(2) ? FlightTerrain.predict(level, start, true) : FlightTerrain.predict(level, start);
+            });
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
             if (approach == Approach.COLD) when(server.getAverageTickTimeNanos()).thenReturn(40_000_000L);
             for (int tick = 1; tick <= 9; tick++) {
@@ -150,6 +154,63 @@ public class PlayerFlightTransitTest {
             assertTrue(PlayerFlight.outside(id, level));
             verify(chunks).move(player);
             if (approach == Approach.COLD) return;
+
+            if (approach == Approach.EARLY_FAN) {
+                when(player.getX()).thenReturn(80.0);
+                when(player.getZ()).thenReturn(0.4);
+                PlayerFlight.moved(player);
+                assertTrue(PlayerFlight.skipping(player));
+                terrain.verify(() -> FlightTerrain.anticipate(eq(level), any(), doubleThat(turn -> turn > 0)));
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any(), anyBoolean(), anyLong()), never());
+                return;
+            }
+            if (approach == Approach.BACKLOG || approach == Approach.NO_STALL || approach == Approach.HURT_BATCH) {
+                when(server.getTickCount()).thenReturn(10);
+                // A sharp turn with no proof first tears down the original window.
+                terrain.when(() -> FlightTerrain.predict(eq(level), any(), eq(true))).thenReturn(new CompletableFuture<>());
+                when(player.getZ()).thenReturn(8.0);
+                PlayerFlight.moved(player);
+                assertFalse(PlayerFlight.skipping(player));
+                if (approach != Approach.NO_STALL) policy.when(PlayerFlight::nanoTime).thenReturn(2_500_000_000L);
+                if (approach == Approach.HURT_BATCH) player.hurtTime = 4;
+                for (int n = 1; n <= FlightPolicy.playerWarmup(true) + 2; n++) {
+                    when(player.getZ()).thenReturn(8.0 * (n + 1));
+                    PlayerFlight.moved(player);
+                    assertEquals(approach == Approach.BACKLOG && n >= FlightPolicy.playerWarmup(true),
+                            PlayerFlight.skipping(player), "packet " + n);
+                }
+                PlayerFlight.tick(server, registry);
+                assertEquals(approach == Approach.BACKLOG, PlayerFlight.outside(id, level));
+                verify(chunks, times(approach == Approach.BACKLOG ? 3 : 2)).move(player);
+                return;
+            }
+            if (approach == Approach.NO_BUDGET) {
+                var limits = new java.util.ArrayList<Long>();
+                long[] clock = {2_500_000_000L};
+                policy.when(PlayerFlight::nanoTime).thenAnswer(call -> clock[0]);
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> new CompletableFuture<>());
+                terrain.when(() -> FlightTerrain.predict(eq(level), any(), eq(false), anyLong())).thenAnswer(call -> {
+                    FlightPolicy.Course start = call.getArgument(1);
+                    long deadline = call.getArgument(3);
+                    return new CompletableFuture<FlightPolicy.Scan>() {
+                        @Override public FlightPolicy.Scan get(long timeout, TimeUnit unit) {
+                            limits.add(unit.toNanos(timeout));
+                            assertEquals(deadline, clock[0] + unit.toNanos(timeout));
+                            clock[0] = deadline;
+                            var fresh = new FlightPolicy.Scan(start, 80);
+                            complete(fresh);
+                            return fresh;
+                        }
+                    };
+                });
+                for (int x = 80; x <= 520; x += 8) {
+                    when(player.getX()).thenReturn((double)x);
+                    PlayerFlight.moved(player);
+                    assertEquals(x < 520, PlayerFlight.skipping(player));
+                }
+                assertEquals(List.of(300_000_000L, 200_000_000L), limits);
+                return;
+            }
 
             if (approach == Approach.RIDGE || approach == Approach.BELOW_RIDGE) {
                 boolean ridge = approach == Approach.RIDGE;
@@ -279,7 +340,7 @@ public class PlayerFlightTransitTest {
                     assertEquals(degrees == 6, PlayerFlight.skipping(player));
                 }
                 assertTrue(PlayerFlight.ridge(player));
-                terrain.verify(() -> FlightTerrain.predict(eq(level), any(), eq(true)));
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any(), eq(true)), never());
                 assertTrue(held.isEmpty());
                 return;
             }
@@ -303,9 +364,9 @@ public class PlayerFlightTransitTest {
                 return;
             }
             if (approach == Approach.RESCAN_PACKET || approach == Approach.RESCAN_PAIR
-                    || approach == Approach.RESCAN_FAILED_COOLDOWN) {
+                    || approach == Approach.RESCAN_FAILED_CHARGED) {
                 when(server.getTickCount()).thenReturn(10);
-                boolean failFirst = approach == Approach.RESCAN_FAILED_COOLDOWN;
+                boolean failFirst = approach == Approach.RESCAN_FAILED_CHARGED;
                 long[] clock = {500_000_000L};
                 policy.when(PlayerFlight::nanoTime).thenAnswer(call -> clock[0]);
                 var limits = new java.util.ArrayList<Long>();
@@ -316,7 +377,7 @@ public class PlayerFlightTransitTest {
                     if (start.x() == 224) return CompletableFuture.completedFuture(new FlightPolicy.Scan(start, 80));
                     return new CompletableFuture<FlightPolicy.Scan>() {
                         @Override public FlightPolicy.Scan get(long timeout, TimeUnit unit) {
-                            long wait = approach == Approach.RESCAN_PACKET ? 250_000_000L : 100_000_000L;
+                            long wait = approach == Approach.RESCAN_PACKET && limits.isEmpty() ? 300_000_000L : 100_000_000L;
                             limits.add(unit.toNanos(timeout));
                             assertTrue(unit.toNanos(timeout) >= wait);
                             clock[0] += wait;
@@ -335,7 +396,7 @@ public class PlayerFlightTransitTest {
                 assertTrue(old.isCancelled());
                 terrain.verify(() -> FlightTerrain.predict(level, new FlightPolicy.Course(10, 216, height, 0, 8, 0, 0, 0)));
                 if (failFirst) {
-                    // Recover normally. The next overrun is 1050 ms from submission but 950 ms from failure.
+                    // A failed proof charges its elapsed time, without discarding the remaining budget.
                     PlayerFlight.tick(server, registry);
                     for (int t = 11; t <= 12; t++) {
                         when(server.getTickCount()).thenReturn(t);
@@ -345,17 +406,17 @@ public class PlayerFlightTransitTest {
                     assertTrue(PlayerFlight.skipping(player));
                     clock[0] = 1_550_000_000L;
                 }
-                boolean pair = approach == Approach.RESCAN_PAIR;
                 int end = failFirst ? 376 : 368;
                 for (int x = failFirst ? 240 : 224; x <= end; x += 8) {
                     when(player.getX()).thenReturn((double)x);
                     PlayerFlight.moved(player);
-                    assertEquals(x < end || pair, PlayerFlight.skipping(player));
+                    assertTrue(PlayerFlight.skipping(player));
                 }
-                terrain.verify(() -> FlightTerrain.predict(eq(level), argThat(c -> c.x() == end)), times(pair ? 1 : 0));
-                assertEquals(pair ? List.of(250_000_000L, 150_000_000L) : List.of(250_000_000L), limits);
-                verify(chunks, times(pair ? 1 : failFirst ? 4 : 2)).move(player);
-                if (pair) assertTrue(held.isEmpty());
+                terrain.verify(() -> FlightTerrain.predict(eq(level), argThat(c -> c.x() == end)));
+                assertEquals(approach == Approach.RESCAN_PACKET ? List.of(300_000_000L, 200_000_000L)
+                        : List.of(300_000_000L, 300_000_000L), limits);
+                verify(chunks, times(failFirst ? 3 : 1)).move(player);
+                assertTrue(held.isEmpty());
                 return;
             }
             if (approach == Approach.RESCAN_TICK || approach == Approach.RESCAN_UNKNOWN

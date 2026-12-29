@@ -272,9 +272,14 @@ class PlayerFlightReadTest {
         when(player.getBoundingBox()).thenReturn(new AABB(16, 1300, -1, 17, 1302, 0));
         coldStorage(frame(LivingEntity.class, "localvar$bbja000$winteroverhaul$changeFriction"),
                 frame(ServerPlayer.class, "doTick"));
-        var worker = FlightTerrain.class.getDeclaredField("WORKER");
-        worker.setAccessible(true);
-        var queue = (java.util.concurrent.ExecutorService) worker.get(null);
+        var headers = spy(regions);
+        var ready = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            call.callRealMethod();
+            ready.countDown();
+            return null;
+        }).when(headers).prefetch(any(), any());
+        when(((FlightRegions.Owner) level).vss$flightRegions()).thenReturn(headers);
         try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS)) {
             policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
             for (int i = 1; i <= 9; i++) {
@@ -283,12 +288,11 @@ class PlayerFlightReadTest {
                 PlayerFlight.moved(player);
                 PlayerFlight.tick(server, registry);
                 if (i == 5) {
-                    queue.submit(() -> {}).get();
+                    assertTrue(ready.await(3, java.util.concurrent.TimeUnit.SECONDS));
                     assertFalse(PlayerFlight.skipping(player));
-                    assertEquals(FlightRegions.Status.EMPTY, regions.status(1, -1), "header during warmup");
+                    assertEquals(FlightRegions.Status.EMPTY, headers.status(1, -1), "header during warmup");
                 }
             }
-            queue.submit(() -> {}).get();
             assertTrue(PlayerFlight.skipping(player));
             // Reproduce Lithium's chunk lookup before its height check with the real Level getter.
             BlockPos high = pos.atY(1300);

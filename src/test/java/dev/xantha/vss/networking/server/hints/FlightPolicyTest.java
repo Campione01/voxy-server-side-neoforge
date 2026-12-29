@@ -8,6 +8,80 @@ class FlightPolicyTest {
     final Course start = new Course(10, -0.5, 220, -0.5, 8, 0, 0, 1);
     final Scan safe = new Scan(start, 120);
 
+    @Test void segmentProofAdvancesWithoutAClockOrAnEarlyMountain() {
+        var origin = new Course(1, 0, 560, 0, 7, 0, 0, 0);
+        var line = new FlightPath(origin);
+        int[] heights = new int[line.points(FlightPath.LENGTH).length];
+        java.util.Arrays.fill(heights, 400);
+        heights[3 * 8 + 1] = 512; // middle lane at step 40
+        line.append(heights);
+        assertTrue(origin.highEnough(line.view(origin)));
+        var ridge = new Course(21, 140, 560, 0, 7, 0, 0, 0);
+        assertEquals(512, line.view(ridge).top());
+        assertTrue(ridge.overRidge(line.view(ridge)));
+        assertFalse(ridge.highEnough(line.view(ridge)));
+        var caughtUp = new Course(61, 420, 560, 0, 7, 0, 0, 0);
+        assertTrue(caughtUp.highEnough(line.view(caughtUp)));
+        assertEquals(PlayerFlight.Reason.SKIP, caughtUp.path(line.view(caughtUp), 61, 3_000_000_000L));
+        var beyond = new Course(62, 427, 560, 0, 7, 0, 0, 0);
+        assertEquals(PlayerFlight.Reason.AHEAD, beyond.path(line.view(beyond), 62, 3_050_000_000L));
+        var unknown = new FlightPath(origin);
+        heights[3 * 5] = FlightPolicy.UNKNOWN;
+        unknown.append(heights);
+        assertEquals(FlightPolicy.UNKNOWN, unknown.view(ridge).top());
+    }
+
+    @Test void turnFanCoversTheProjectedArcButDoesNotAuthorizeTheOppositeTurn() {
+        var c = new Course(3, 4, 560, -5, 7, 0, 0, 0);
+        double angle = Math.toRadians(2);
+        var keys = new java.util.HashSet<Long>();
+        for (long point : FlightTerrain.turnPoints(c, angle)) assertTrue(keys.add(point));
+        double x = c.x(), z = c.z();
+        Height sampled = (u,v) -> keys.contains(net.minecraft.world.level.ChunkPos.asLong(u,v)) ? 80 : FlightPolicy.UNKNOWN;
+        for (int n = 1; n <= 9; n++) {
+            double dx = 7 * Math.cos(n * angle), dz = 7 * Math.sin(n * angle);
+            var step = new Course(3+n, x+=dx, 560, z+=dz, dx, 0, dz, 0);
+            assertEquals(80, FlightPolicy.turnScan(step, sampled).top());
+        }
+        assertEquals(FlightPolicy.UNKNOWN, FlightPolicy.turnScan(
+                new Course(4, 4, 560, -5, 0, 0, -7, 0), sampled).top());
+    }
+
+    @Test void elapsedTimeDoesNotFundTwoBursts() {
+        var m = new Motion(0, 560, 0);
+        m.record(7, 560, 0, true, false, 1);
+        m.finish(1, false, 1);
+        for (int n = 2; n <= 10; n++) m.record(n * 7, 560, 0, true, false, 300_000_001L);
+        assertTrue(m.warmed(6));
+        assertNotNull(m.finish(2, false, 300_000_001L));
+        for (int n = 11; n <= 15; n++) m.record(n * 7, 560, 0, true, false, 300_000_001L);
+        assertEquals(Motion.Rejection.BURST, m.rejection());
+    }
+
+    @Test void urgentPointsPassQueuedSpeculativeWork() throws Exception {
+        var busy = new java.util.concurrent.CountDownLatch(2);
+        var release = new java.util.concurrent.Semaphore(0);
+        var order = new java.util.concurrent.atomic.AtomicInteger();
+        var first = FlightSamples.submit(FlightSamples.Priority.FAR, 2, n -> {
+            busy.countDown();
+            assertEquals(Thread.NORM_PRIORITY, Thread.currentThread().getPriority());
+            try { release.acquire(); }
+            catch (InterruptedException ex) { throw new AssertionError(ex); }
+        });
+        java.util.concurrent.CompletableFuture<Void> far, urgent;
+        try {
+            assertTrue(busy.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            far = FlightSamples.submit(FlightSamples.Priority.FAR, 1, n -> order.compareAndSet(0, 2));
+            urgent = FlightSamples.submit(FlightSamples.Priority.URGENT, 1, n -> order.compareAndSet(0, 1));
+            release.release();
+            urgent.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            release.release(2);
+        }
+        java.util.concurrent.CompletableFuture.allOf(first, far, urgent).get(3, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(1, order.get());
+    }
+
     @Test void skipRequiresExtraClearanceAndStopsOnApproach() {
         assertFalse(start.canSkip(safe));
         assertTrue(start.canSkip(new Scan(start, 108)));

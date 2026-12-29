@@ -35,16 +35,23 @@ public final class FlightRegions {
     private static final int SECTOR_BYTES = 4096;
     private final LongOpenHashSet visited = new LongOpenHashSet();
     private final Long2ObjectOpenHashMap<BitSet> empty = new Long2ObjectOpenHashMap<>();
-    // Only FlightTerrain's single worker accesses these world-local estimates.
+    // The two height workers share completed points. Never keep the cache lock across RTF.
     private static final int MAX_TURN_POINTS = 512;
     private final Long2IntLinkedOpenHashMap heights = new Long2IntLinkedOpenHashMap();
 
-    int turnHeight(int x, int z, FlightPolicy.Height sample) {
+    int knownHeight(int x, int z) {
         long key = ChunkPos.asLong(x, z);
-        if (heights.containsKey(key)) return heights.getAndMoveToLast(key);
+        synchronized (heights) {
+            return heights.containsKey(key) ? heights.getAndMoveToLast(key) : FlightPolicy.UNKNOWN;
+        }
+    }
+
+    int turnHeight(int x, int z, FlightPolicy.Height sample) {
+        int known = knownHeight(x, z);
+        if (known != FlightPolicy.UNKNOWN) return known;
         int top = sample.at(x, z);
-        if (top != FlightPolicy.UNKNOWN) {
-            heights.putAndMoveToLast(key, top);
+        if (top != FlightPolicy.UNKNOWN) synchronized (heights) {
+            heights.putAndMoveToLast(ChunkPos.asLong(x, z), top);
             if (heights.size() > MAX_TURN_POINTS) heights.removeFirstInt();
         }
         return top;

@@ -1,6 +1,7 @@
 package dev.xantha.vss.networking.server.hints;
 
 import dev.xantha.vss.networking.server.hints.PlayerFlight.Reason;
+import net.minecraft.world.level.ChunkPos;
 
 /** All speeds are measured from server positions, in blocks per game tick. */
 final class FlightPolicy {
@@ -154,6 +155,7 @@ final class FlightPolicy {
             double lateral = (offsetX * start.dz - offsetZ * start.dx) / start.speed();
             if (!(along >= 0)) return Reason.COURSE;
             if (!(Math.abs(lateral) <= 16)) return Reason.LATERAL;
+            if (scan.line != null) return scan.top == UNKNOWN ? Reason.AHEAD : Reason.SKIP;
             if (along > AHEAD_STEPS * start.speed()) return Reason.AHEAD;
             return age < 0 || (age > MAX_AGE && elapsedNanos > MAX_AGE * NANOS_PER_TICK)
                     ? Reason.STALE : Reason.SKIP;
@@ -197,8 +199,11 @@ final class FlightPolicy {
         private static final int BURST = 4;
         private int count, idle, previousTick, samples, idleLimit = BURST;
         private Rejection pending = Rejection.NONE, last = Rejection.NONE;
-        private boolean hasPosition;
+        private boolean hasPosition, timed;
         private long lastPositionNanos;
+        private long lastFinishNanos, extra, carry;
+        private int consistent;
+        private Course heading;
         private int slowing;
 
         Motion(double x, double y, double z) {
@@ -221,8 +226,20 @@ final class FlightPolicy {
             segment = new Course(old.tick + 1, x, y, z, x - old.x, y - old.bottom, z - old.z, 0);
             slowing = segment.speed() + 1.0e-6 < old.speed() ? slowing + 1 : 0;
             count++;
-            if (pending == Rejection.NONE)
-                pending = !holding && count > BURST ? Rejection.BURST : segment.playerRejection(old, powered, holding);
+            // A delayed server tick earns one additional position per missed client tick.
+            // finish() consumes the interval, including time spent handling its packets.
+            if (timed) extra = carry + missed(nowNanos);
+            Rejection current = !holding && count > BURST + extra ? Rejection.BURST
+                    : segment.playerRejection(old, powered, holding);
+            if (current != Rejection.NONE || segment.dy < 0) restart();
+            else {
+                if (consistent == 0 || !segment.follows(heading)) {
+                    heading = segment;
+                    consistent = 0;
+                }
+                consistent++;
+            }
+            if (pending == Rejection.NONE) pending = current;
             idleLimit = holding ? Math.clamp(count, BURST, MAX_AGE) : BURST;
         }
 
@@ -230,6 +247,10 @@ final class FlightPolicy {
         boolean rejected() { return pending != Rejection.NONE; }
         void acceptTurn() { pending = Rejection.NONE; }
         boolean burst() { return (count == 0 ? samples : count) > BURST; }
+        boolean backlog() { return burst() || extra >= BURST && (count != 0 || samples != 0); }
+        boolean warmed(int required) { return count > BURST && count <= BURST + extra && consistent >= required; }
+        void restart() { consistent = 0; }
+        private long missed(long now) { return Math.max(0, (now - lastFinishNanos) / NANOS_PER_TICK - 1); }
         Rejection rejection() { return count == 0 ? last : pending; }
         int idleTicks() { return count == 0 ? idle : 0; }
         long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }
@@ -241,6 +262,14 @@ final class FlightPolicy {
         }
 
         Course finish(int now, boolean holding, long nowNanos) {
+            // A stall after packet processing can strand its packets until the next tick.
+            // Carry only the unused part of this tick; a previous carry cannot roll over again.
+            long earned = timed ? missed(nowNanos) : 0;
+            carry = Math.max(0, earned - Math.max(0, count - BURST - carry));
+            lastFinishNanos = nowNanos;
+            timed = true;
+            if (count == 0) extra = 0;
+            consistent = 0;
             boolean continuous = now - previousTick == 1;
             previousTick = now;
             if (count != 0) idle = 0;
@@ -263,14 +292,19 @@ final class FlightPolicy {
         }
     }
 
-    record Scan(Course origin, int top) {}
+    record Scan(Course origin, int top, FlightPath line) {
+        Scan(Course origin, int top) { this(origin, top, null); }
+        Scan at(Course step) { return line == null ? this : line.view(step); }
+        void stop() { if (line != null) line.stopped = true; }
+    }
     @FunctionalInterface interface Height { int at(int x, int z); }
 
     // A sparse forward estimate can veto cruise. It never supplies collision data.
     static final int HORIZON = 20;
     // Checks run after movement. Reserve two steps for the next packet at the usual +25% speed.
     // Held flight can accelerate faster, so this is a margin, not a hard speed bound.
-    private static final int AHEAD_STEPS = HORIZON - 2;
+    static final int END_MARGIN_STEPS = 2;
+    private static final int AHEAD_STEPS = HORIZON - END_MARGIN_STEPS;
     private static final double PLAYER_SIDE_BLOCKS = 4.0;
     static final double MIN_GRID_SPEED_BLOCKS_PER_TICK = 2.3;
 
@@ -304,15 +338,20 @@ final class FlightPolicy {
 
     static Scan scan(Course c, Height height) {
         int top = Integer.MIN_VALUE;
-        double side = (c.radius == 0 ? PLAYER_SIDE_BLOCKS : 16.0 * c.radius) / c.speed();
-        for (int ahead = 0; ahead <= HORIZON; ahead += 5) {
+        for (int ahead = 0; ahead <= HORIZON; ahead += FlightPath.ROW_STEPS) {
             for (int lane = -1; lane <= 1; lane++) {
-                int x = (int)Math.floor(c.x + c.dx * ahead - lane * c.dz * side);
-                int z = (int)Math.floor(c.z + c.dz * ahead + lane * c.dx * side);
-                top = Math.max(top, height.at(x, z));
+                long point = point(c, ahead, lane);
+                top = Math.max(top, height.at(ChunkPos.getX(point), ChunkPos.getZ(point)));
                 if (top == UNKNOWN) return new Scan(c, UNKNOWN);
             }
         }
         return new Scan(c, top);
+    }
+
+    static long point(Course c, int ahead, int lane) {
+        double side = (c.radius == 0 ? PLAYER_SIDE_BLOCKS : 16.0 * c.radius) / c.speed();
+        int x = (int)Math.floor(c.x + c.dx * ahead - lane * c.dz * side);
+        int z = (int)Math.floor(c.z + c.dz * ahead + lane * c.dx * side);
+        return ChunkPos.asLong(x, z);
     }
 }
