@@ -93,7 +93,10 @@ final class FlightTerrain {
             if (value == FlightPolicy.UNKNOWN) missing.add(ChunkPos.asLong(x, z));
             return value == FlightPolicy.UNKNOWN ? Integer.MIN_VALUE : value;
         });
-        if (missing.isEmpty()) return CompletableFuture.completedFuture(known);
+        if (missing.isEmpty()) {
+            prefetch(level, course);
+            return CompletableFuture.completedFuture(known);
+        }
         long[] keys = missing.toLongArray();
         var work = FlightSamples.submit(priority, keys.length, i -> {
             if (!result.isCancelled() && System.nanoTime() - until < 0)

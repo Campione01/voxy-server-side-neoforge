@@ -83,7 +83,8 @@ public class PlayerFlightTransitTest {
         HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK,
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
         RESCAN_PAIR, RESCAN_FAILED_CHARGED, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
-        TICK_TURN_HURT, LONG_DIVE, BACKLOG, EARLY_FAN, NO_STALL, HURT_BATCH, NO_BUDGET }
+        TICK_TURN_HURT, LONG_DIVE, BACKLOG, EARLY_FAN, NO_STALL, HURT_BATCH, NO_BUDGET,
+        LINE_ENTRY, TELEPORT_BATCH }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -144,6 +145,51 @@ public class PlayerFlightTransitTest {
                 return (boolean)call.getArgument(2) ? FlightTerrain.predict(level, start, true) : FlightTerrain.predict(level, start);
             });
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+            if (approach == Approach.LINE_ENTRY) {
+                int[] origin = {0};
+                terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
+                    FlightPolicy.Course start = call.getArgument(1);
+                    origin[0] = start.tick();
+                    var line = new FlightPath(start);
+                    int[] tops = new int[line.points(FlightPath.LENGTH).length];
+                    java.util.Arrays.fill(tops, (int)height - 111);
+                    line.append(tops);
+                    return CompletableFuture.completedFuture(line.view(start));
+                });
+                for (int tick = 1; tick <= 21; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(8.0 * tick);
+                    boolean clear = origin[0] != 0 && tick - origin[0] >= 12;
+                    when(player.getY()).thenReturn(clear ? height + 1 : height);
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(clear, PlayerFlight.skipping(player), "tick " + tick);
+                }
+                assertTrue(PlayerFlight.outside(id, level));
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any()), times(1));
+                verify(chunks).move(player);
+                return;
+            }
+            if (approach == Approach.TELEPORT_BATCH) {
+                when(server.getTickCount()).thenReturn(1);
+                PlayerFlight.tick(server, registry);
+                PlayerFlight.teleported(player);
+                when(server.getTickCount()).thenReturn(2);
+                PlayerFlight.tick(server, registry); // No new position yet.
+                for (int batch = 1; batch <= 3; batch++) {
+                    when(server.getTickCount()).thenReturn(batch + 2);
+                    policy.when(PlayerFlight::nanoTime).thenReturn(100_000_000L + batch * 1_050_000_000L);
+                    for (int n = 1; n <= 20; n++) {
+                        when(player.getX()).thenReturn(8.0 * (20 * (batch - 1) + n));
+                        PlayerFlight.moved(player);
+                        boolean in = batch == 3 || batch == 2 && n >= FlightPolicy.playerWarmup(true);
+                        assertEquals(in, PlayerFlight.skipping(player), "batch " + batch + " packet " + n);
+                    }
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(batch >= 2, PlayerFlight.outside(id, level));
+                }
+                verify(chunks).move(player);
+                return;
+            }
             if (approach == Approach.COLD) when(server.getAverageTickTimeNanos()).thenReturn(40_000_000L);
             for (int tick = 1; tick <= 9; tick++) {
                 when(server.getTickCount()).thenReturn(tick);

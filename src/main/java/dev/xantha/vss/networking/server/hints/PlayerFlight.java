@@ -293,7 +293,7 @@ public final class PlayerFlight {
         int stable, requested, turnSample, fanSample, fluidTick;
         String fluidReason;
         boolean triedBatch;
-        boolean teleported;
+        Course teleportOrigin;
         int outsideMoves, blocks, fluids, visited, unconfirmed, cold;
         Reason reason, interrupted;
         boolean wasSkipping;
@@ -354,7 +354,7 @@ public final class PlayerFlight {
             Window window = active.get(player.getUUID());
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
             Course step = motion.latest();
-            if (window == null && (teleported || player.hurtTime > 0)) motion.restart();
+            if (window == null && (teleportOrigin != null || player.hurtTime > 0)) motion.restart();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before) return;
             if (window == null && interrupted == null) return;
@@ -414,7 +414,7 @@ public final class PlayerFlight {
             var config = VSSServerConfig.CONFIG;
             if (!config.playerFlightSkip || !TerrainHintService.enabled(config) || !config.enableMissingTerrainHints
                     || !config.enableChunkGeneration || !session.supportsPredictiveWorldgen()
-                    || !airborne(player) || powered(player) != powered || player.hurtTime > 0 || teleported
+                    || !airborne(player) || powered(player) != powered || player.hurtTime > 0 || teleportOrigin != null
                     || !allowsFlight(level, player) || !clearLoaded(step)) return;
             int now = level.getServer().getTickCount();
             discard();
@@ -464,7 +464,7 @@ public final class PlayerFlight {
                 if (last.dy() < 0) return refused(true, "DESCENT", result);
                 if (!last.turnSpeed(active.get(player.getUUID()).course)) return refused(true, "SPEED", result);
                 if (player.hurtTime > 0) return refused(true, "HURT", result);
-                if (teleported) return refused(true, "TELEPORT", result);
+                if (teleportOrigin != null) return refused(true, "TELEPORT", result);
             }
             if (result != Reason.WAIT && !clearLoaded(last)) return refused(turn, "OBSTACLE", Reason.CLEARANCE);
             if (above()) {
@@ -482,7 +482,7 @@ public final class PlayerFlight {
             while (!waits.isEmpty() && waits.getFirst().expired(start)) waits.removeFirst();
             long remaining = RESCAN_WAIT_NANOS;
             for (var wait : waits) remaining -= wait.charge(start);
-            boolean wait = motion.backlog() && missingAhead(last);
+            boolean wait = missingAhead(last);
             long limit = wait ? Math.min(SINGLE_WAIT_NANOS, remaining) : 0;
             long deadline = start + limit;
             boolean success = false;
@@ -580,7 +580,7 @@ public final class PlayerFlight {
                 return last.path(scan, now, nanos - scanNanos);
             if (scan.top() == FlightPolicy.UNKNOWN) return Reason.UNKNOWN;
             if (!(holding ? last.overRidge(scan) : last.highEnough(scan))) return Reason.CLEARANCE;
-            if (holding || resume != null) {
+            if (holding || resume != null || scan.line() != null) {
                 Reason path = last.path(scan, now, holding ? nanos - scanNanos : Long.MAX_VALUE);
                 if (path != Reason.SKIP) return path;
             } else if (!last.clear(scan)) {
@@ -617,7 +617,7 @@ public final class PlayerFlight {
             record(nanos);
             boolean holding = active.containsKey(player.getUUID());
             Course last = motion.finish(now, holding || resume != null, nanos);
-            if (!holding && motion.burst() && (player.hurtTime > 0 || teleported || triedBatch)) last = null;
+            if (!holding && motion.burst() && (player.hurtTime > 0 || teleportOrigin != null || triedBatch)) last = null;
             triedBatch = false;
             if (last == null || interrupted != null) {
                 if (last == null && resume != null) cancelRecovery();
@@ -657,7 +657,6 @@ public final class PlayerFlight {
                 stable = required;
                 resumes++;
             }
-            if (motion.samples() != 0) teleported = false;
             return new Window(player, level, last, powered, reason == Reason.RIDGE);
         }
     }
@@ -676,7 +675,7 @@ public final class PlayerFlight {
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player) {
             if (track.resume != null) track.cancelRecovery();
-            track.teleported = true;
+            track.teleportOrigin = track.motion.latest();
             track.motion.restart();
         }
     }
@@ -730,6 +729,8 @@ public final class PlayerFlight {
             Window next;
             try {
                 next = track.advance(server.getTickCount());
+                // Keep the veto through the first post-teleport movement batch, even if it fails flight checks.
+                if (track.teleportOrigin != null && track.motion.latest() != track.teleportOrigin) track.teleportOrigin = null;
                 debug(player, track.reason, track);
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);

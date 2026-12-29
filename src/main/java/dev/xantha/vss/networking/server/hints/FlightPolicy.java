@@ -247,7 +247,6 @@ final class FlightPolicy {
         boolean rejected() { return pending != Rejection.NONE; }
         void acceptTurn() { pending = Rejection.NONE; }
         boolean burst() { return (count == 0 ? samples : count) > BURST; }
-        boolean backlog() { return burst() || extra >= BURST && (count != 0 || samples != 0); }
         boolean warmed(int required) { return count > BURST && count <= BURST + extra && consistent >= required; }
         void restart() { consistent = 0; }
         private long missed(long now) { return Math.max(0, (now - lastFinishNanos) / NANOS_PER_TICK - 1); }
