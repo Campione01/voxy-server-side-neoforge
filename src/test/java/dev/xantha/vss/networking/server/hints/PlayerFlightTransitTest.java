@@ -79,7 +79,7 @@ public class PlayerFlightTransitTest {
     }
 
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
-        HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN }
+        HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -105,7 +105,8 @@ public class PlayerFlightTransitTest {
         when(player.level()).thenReturn(level);
         when(player.isAlive()).thenReturn(true);
         when(player.isFallFlying()).thenReturn(true);
-        double height = approach == Approach.LOW ? 239.0 : approach == Approach.ABOVE ? 1300.0 :
+        double height = approach == Approach.LOW ? 239.0 :
+                approach == Approach.ABOVE || approach == Approach.SKY_CURVE ? 1300.0 :
                 approach == Approach.EDGE ? 1217.0 : 340.0;
         when(player.getY()).thenReturn(height);
         when(player.getBoundingBox()).thenReturn(new AABB(0, height, 0, 1, height + 2, 1));
@@ -161,6 +162,50 @@ public class PlayerFlightTransitTest {
                 terrain.verify(() -> FlightTerrain.predict(eq(level), any()),
                         approach == Approach.ABOVE ? never() : atLeastOnce());
                 verify(chunks, times(1)).move(player);
+                return;
+            }
+            if (approach == Approach.TURN_DIVE) {
+                when(player.getZ()).thenReturn(8.0);
+                PlayerFlight.moved(player);
+                assertFalse(PlayerFlight.skipping(player));
+                assertEquals(java.util.Set.of(new ChunkPos(4, 0)), held.keySet());
+                when(player.getZ()).thenReturn(16.0);
+                when(player.getY()).thenReturn(height - 3);
+                PlayerFlight.moved(player);
+                assertTrue(held.containsKey(new ChunkPos(4, 11)));
+                verify(chunks, times(2)).move(player);
+                return;
+            }
+            if (approach == Approach.SKY_CURVE) {
+                double x = 72, z = 0;
+                for (int degrees : new int[]{6, 12}) {
+                    x += 8 * Math.cos(Math.toRadians(degrees));
+                    z += 8 * Math.sin(Math.toRadians(degrees));
+                    when(player.getX()).thenReturn(x);
+                    when(player.getZ()).thenReturn(z);
+                    PlayerFlight.moved(player);
+                    assertEquals(degrees == 6, PlayerFlight.skipping(player));
+                }
+                terrain.verify(() -> FlightTerrain.predict(eq(level), any()), never());
+                assertFalse(held.isEmpty());
+                return;
+            }
+            if (approach == Approach.BURSTS) {
+                double x = 72;
+                for (int tick = 10; tick <= 15; tick++) {
+                    when(server.getTickCount()).thenReturn(tick);
+                    for (int i = 0; i < 4; i++) {
+                        x += 8;
+                        when(player.getX()).thenReturn(x);
+                        PlayerFlight.moved(player);
+                        assertTrue(PlayerFlight.skipping(player));
+                    }
+                    PlayerFlight.tick(server, registry);
+                    if (tick == 12) terrain.verify(() -> FlightTerrain.predict(eq(level),
+                            argThat(course -> course.tick() == 12 && course.x() == 144)));
+                    assertTrue(PlayerFlight.skipping(player));
+                }
+                verify(chunks).move(player);
                 return;
             }
             if (approach == Approach.TURN) {

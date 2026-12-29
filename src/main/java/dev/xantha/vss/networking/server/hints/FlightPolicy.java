@@ -4,6 +4,7 @@ package dev.xantha.vss.networking.server.hints;
 final class FlightPolicy {
     static final int UNKNOWN = Integer.MAX_VALUE;
     static final int REFRESH = 5, MAX_AGE = 9, STABLE = 6;
+    private static final int ABOVE_CEILING_MARGIN_BLOCKS = 16;
     record Hull(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         // Union of the present hull, rider position and translated hull one tick ahead.
         // Include the physics edge even when it straddles a negative chunk boundary.
@@ -45,12 +46,20 @@ final class FlightPolicy {
     static int playerWarmup(boolean powered) { return powered ? STABLE : 16; }
 
     static boolean aboveBuildHeight(double minY, int ceiling) {
-        return Math.floor(minY - 1.0E-7) - 1 >= ceiling;
+        return minY > ceiling + ABOVE_CEILING_MARGIN_BLOCKS;
     }
 
     // A zero radius represents an unmounted player. A vehicle always has positive radius.
     record Course(int tick, double x, double bottom, double z, double dx, double dy, double dz, int radius) {
         double speed() { return Math.hypot(dx, dz); }
+
+        Course atTick(int now) { return new Course(now, x, bottom, z, dx, dy, dz, radius); }
+
+        boolean halfway(Scan scan) {
+            Course start = scan.origin;
+            return (x - start.x) * start.dx + (z - start.z) * start.dz
+                    >= HORIZON * 0.5 * (start.dx * start.dx + start.dz * start.dz);
+        }
 
         boolean eligible() {
             return radius >= 0 && radius <= 3 && speed() >= (radius == 0 ? 1.5 : 4.8) && speed() <= 16
@@ -179,7 +188,7 @@ final class FlightPolicy {
             rejected = false;
             count = 0;
             if (!ready) return null;
-            return new Course(now, segment.x, segment.bottom, segment.z, segment.dx, segment.dy, segment.dz, 0);
+            return segment.atTick(now);
         }
     }
 

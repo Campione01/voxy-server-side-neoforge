@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.BlockCollisions;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CollisionGetter;
@@ -40,9 +42,27 @@ class FlightHoldTest {
         assertFalse(new Course(11, 17, 300, 0, 17, 0, 0, 0).steadyPlayer(start, true, true));
     }
 
-    @Test void expandedBottomMustClearTheLastBlock() {
+    @Test void bottomMustClearTheCeilingByMoreThanOneMovementPacket() {
         assertFalse(FlightPolicy.aboveBuildHeight(1217, 1216));
-        assertTrue(FlightPolicy.aboveBuildHeight(1217.01, 1216));
+        assertFalse(FlightPolicy.aboveBuildHeight(1217.01, 1216));
+        assertFalse(FlightPolicy.aboveBuildHeight(1232, 1216));
+        assertTrue(FlightPolicy.aboveBuildHeight(1232.01, 1216));
+        assertTrue(FlightPolicy.aboveBuildHeight(1300, 1216));
+    }
+
+    @Test void movementNeedsAReadyChunkEvenWithAFullTicket() {
+        var player = mock(ServerPlayer.class);
+        var level = mock(ServerLevel.class);
+        var chunks = mock(ServerChunkCache.class);
+        when(player.serverLevel()).thenReturn(level);
+        when(level.getChunkSource()).thenReturn(chunks);
+        var pos = new BlockPos(-1, 340, 16);
+        when(level.hasChunkAt(pos)).thenReturn(true);
+        when(chunks.hasChunk(-1, 1)).thenReturn(true);
+        assertTrue(PlayerFlight.missing(player, pos));
+        when(chunks.getChunkNow(-1, 1)).thenReturn(mock(LevelChunk.class));
+        assertFalse(PlayerFlight.missing(player, pos));
+        verify(chunks, never()).getChunk(anyInt(), anyInt(), any(), anyBoolean());
     }
 
     @Test void pendingChunkVisitsAirShapesInOrderWithoutWaiting() {

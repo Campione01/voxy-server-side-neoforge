@@ -33,7 +33,7 @@ abstract class PlayerFlightMovementMixin {
     @Inject(method = "isInWall", at = @At("HEAD"), cancellable = true)
     private void vss$flightWall(CallbackInfoReturnable<Boolean> result) {
         if ((Object)this instanceof ServerPlayer player && PlayerFlight.skipping(player)
-                && !player.level().hasChunkAt(player.blockPosition())) result.setReturnValue(false);
+                && PlayerFlight.missing(player, player.blockPosition())) result.setReturnValue(false);
     }
 
     // Keep vanilla movement, collision resolution and validation. Only missing cells read as air.
@@ -41,7 +41,7 @@ abstract class PlayerFlightMovementMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"))
     private BlockState vss$flightBlock(Level level, BlockPos pos, Operation<BlockState> original) {
         if ((Object)this instanceof ServerPlayer player && PlayerFlight.skipping(player)
-                && !level.hasChunkAt(pos)) return Blocks.AIR.defaultBlockState();
+                && PlayerFlight.missing(player, pos)) return Blocks.AIR.defaultBlockState();
         return original.call(level, pos);
     }
 
@@ -49,16 +49,18 @@ abstract class PlayerFlightMovementMixin {
     @WrapOperation(method = "updateSwimming", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/entity/Entity;canStartSwimming()Z", remap = false))
     private boolean vss$flightSwimming(Entity entity, Operation<Boolean> original) {
-        if (entity instanceof ServerPlayer player && (PlayerFlight.skipping(player) || FlightCruise.skipping(player))
-                && !player.level().hasChunkAt(player.blockPosition())) return false;
+        if (entity instanceof ServerPlayer player && (PlayerFlight.skipping(player)
+                ? PlayerFlight.missing(player, player.blockPosition())
+                : FlightCruise.skipping(player) && !player.level().hasChunkAt(player.blockPosition()))) return false;
         return original.call(entity);
     }
 
     @WrapOperation(method = "updateFluidOnEyes",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;"))
     private FluidState vss$flightFluid(Level level, BlockPos pos, Operation<FluidState> original) {
-        if ((Object)this instanceof ServerPlayer player && (PlayerFlight.skipping(player) || FlightCruise.skipping(player))
-                && !level.hasChunkAt(pos)) return Fluids.EMPTY.defaultFluidState();
+        if ((Object)this instanceof ServerPlayer player && (PlayerFlight.skipping(player)
+                ? PlayerFlight.missing(player, pos)
+                : FlightCruise.skipping(player) && !level.hasChunkAt(pos))) return Fluids.EMPTY.defaultFluidState();
         return original.call(level, pos);
     }
 }

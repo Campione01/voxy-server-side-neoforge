@@ -18,7 +18,7 @@ abstract class FlightRiderMixin {
     private void vss$feet(CallbackInfoReturnable<BlockState> result) {
         // Return before vanilla stores inBlockState and Lithium observes the cache write.
         if ((Object)this instanceof ServerPlayer player && (FlightCruise.overGap(player)
-                || PlayerFlight.skipping(player) && !player.level().hasChunkAt(player.blockPosition())))
+                || PlayerFlight.skipping(player) && PlayerFlight.missing(player, player.blockPosition())))
             result.setReturnValue(Blocks.AIR.defaultBlockState());
     }
 

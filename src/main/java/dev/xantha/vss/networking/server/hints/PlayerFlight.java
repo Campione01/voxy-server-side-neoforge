@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -48,6 +49,10 @@ public final class PlayerFlight {
         return chunks.hasChunk(x, z) ? EmptyBlockGetter.INSTANCE : null;
     }
 
+    public static boolean missing(ServerPlayer player, BlockPos pos) {
+        return player.serverLevel().getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null;
+    }
+
     private record Window(ServerPlayer player, ServerLevel level, Course course, boolean powered) {
         boolean inTransit() {
             return level.getServer().isSameThread() && FlightTransit.blocksMove(player);
@@ -82,6 +87,7 @@ public final class PlayerFlight {
     private enum Reason { WARMUP, BUDGET, MOTION, WAIT, UNKNOWN, STALE_OR_OFF_COURSE, CLEARANCE, TRANSIT, SKIP }
 
     private static final class Track {
+        private static final int ABOVE_WORLD = Integer.MIN_VALUE;
         final ServerPlayer player;
         final ServerLevel level;
         final PlayerRequestState session;
@@ -106,28 +112,27 @@ public final class PlayerFlight {
             Window window = active.get(player.getUUID());
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null);
             Course step = motion.latest();
-            if (step == before || window == null) return;
-            if (VSSServerConfig.CONFIG.debugLogging && !window.course.near(step.x(), step.bottom(), step.z()))
+            if (step == before || (window == null && interrupted == null)) return;
+            if (window != null && VSSServerConfig.CONFIG.debugLogging && !window.course.near(step.x(), step.bottom(), step.z()))
                 outsideMoves++;
             // A dive can invalidate the course before the next tick's scan is evaluated.
             if ((step.descending() || motion.braking()) && step.speed() <= 16)
                 landing(player.getUUID(), level).approach(step, level.getServer().getTickCount());
         }
 
-        // Recenter only after vanilla has accepted the segment. Keep the scan's
-        // original position, heading and tick even across a whole batch.
+        // Validate each accepted segment against the existing course before renewing it.
         void moved() {
             Course before = motion.latest();
             record();
             Course step = motion.latest();
             UUID id = player.getUUID();
             if (step == before || !active.containsKey(id)) return;
-            Reason result = motion.rejected() ? Reason.MOTION :
-                    above() ? Reason.SKIP : check(step, level.getServer().getTickCount(), true);
+            int now = level.getServer().getTickCount();
+            Reason result = motion.rejected() ? Reason.MOTION : check(step, now, true, false);
             if (result == Reason.SKIP) active.put(id, new Window(player, level, step, powered));
             else {
                 interrupted = result;
-                if (step.low(scan)) landing(id, level).approach(step, level.getServer().getTickCount());
+                if (step.low(scan)) landing(id, level).approach(step, now);
                 restore(id);
             }
         }
@@ -136,11 +141,38 @@ public final class PlayerFlight {
             return FlightPolicy.aboveBuildHeight(player.getBoundingBox().minY, level.getMaxBuildHeight());
         }
 
-        Reason check(Course last, int now, boolean holding) {
+        Reason check(Course last, int now, boolean holding, boolean tick) {
+            boolean sky = above();
+            if (sky) {
+                pending = null;
+                if (!holding || scan == null) scan = new Scan(last.atTick(now), ABOVE_WORLD);
+                else if (scan.top() != ABOVE_WORLD) scan = new Scan(scan.origin(), ABOVE_WORLD);
+            } else {
+                if (scan != null && scan.top() == ABOVE_WORLD) scan = null;
+                if (tick && pending != null && pending.isDone()) {
+                    scan = pending.getNow(null);
+                    pending = null;
+                }
+                if (tick && pending == null && (scan == null || now - requested >= FlightPolicy.REFRESH)
+                        && !request(last, now)) return Reason.WAIT;
+            }
             if (scan == null) return Reason.WAIT;
             if (scan.top() == FlightPolicy.UNKNOWN) return Reason.UNKNOWN;
             if (!last.highEnough(scan)) return Reason.CLEARANCE;
-            return (holding ? last.onPath(scan, now) : last.clear(scan)) ? Reason.SKIP : Reason.STALE_OR_OFF_COURSE;
+            if (!(holding ? last.onPath(scan, now) : last.clear(scan))) return Reason.STALE_OR_OFF_COURSE;
+            if (holding && pending == null && (last.halfway(scan)
+                    || sky && now - scan.origin().tick() >= FlightPolicy.REFRESH)) {
+                if (sky) scan = new Scan(last.atTick(now), ABOVE_WORLD);
+                else if (!request(last, now)) return Reason.WAIT;
+            }
+            return Reason.SKIP;
+        }
+
+        boolean request(Course last, int now) {
+            // Movement segments are numbered per packet, but scan age uses server ticks.
+            requested = now;
+            pending = FlightTerrain.predict(level, last.atTick(now));
+            return pending != null;
         }
 
         Window advance(int now) {
@@ -162,27 +194,10 @@ public final class PlayerFlight {
                 reason = Reason.WARMUP;
                 return null;
             }
-            if (above()) {
-                scan = null;
-                pending = null;
-            } else {
-                if (pending != null && pending.isDone()) {
-                    scan = pending.getNow(null);
-                    pending = null;
-                }
-                if (pending == null && (scan == null || now - requested >= FlightPolicy.REFRESH)) {
-                    requested = now;
-                    pending = FlightTerrain.predict(level, last);
-                    if (pending == null) {
-                        reason = Reason.WAIT;
-                        return null;
-                    }
-                }
-                reason = check(last, now, holding);
-                if (reason != Reason.SKIP) {
-                    if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
-                    return null;
-                }
+            reason = check(last, now, holding, true);
+            if (reason != Reason.SKIP) {
+                if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
+                return null;
             }
             var box = player.getBoundingBox();
             var hull = new FlightPolicy.Hull(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
