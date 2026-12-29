@@ -82,7 +82,8 @@ public class PlayerFlightTransitTest {
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
         HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK,
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
-        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN }
+        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
+        TICK_TURN_HURT, LONG_DIVE }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -108,7 +109,7 @@ public class PlayerFlightTransitTest {
         when(player.level()).thenReturn(level);
         when(player.isAlive()).thenReturn(true);
         when(player.isFallFlying()).thenReturn(true);
-        double height = approach == Approach.LOW ? 239.0 :
+        double height = approach == Approach.LONG_DIVE ? 333.0 : approach == Approach.LOW ? 239.0 :
                 approach == Approach.ABOVE || approach == Approach.SKY_CURVE ? 1300.0 :
                 approach == Approach.EDGE ? 1217.0 : 340.0;
         when(player.getY()).thenReturn(height);
@@ -187,6 +188,32 @@ public class PlayerFlightTransitTest {
                 terrain.verify(() -> FlightTerrain.predict(eq(level), any()),
                         approach == Approach.ABOVE ? never() : atLeastOnce());
                 verify(chunks, times(1)).move(player);
+                return;
+            }
+            if (approach == Approach.TICK_TURN_HURT) {
+                double x = 72, z = 0;
+                int warmed = 13 + FlightPolicy.playerWarmup(true);
+                for (int tick = 10; tick <= warmed; tick++) {
+                    double angle = Math.toRadians(tick < 12 ? 0 : tick == 12 ? 6 : 12);
+                    x += 8 * Math.cos(angle);
+                    z += 8 * Math.sin(angle);
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(x);
+                    when(player.getZ()).thenReturn(z);
+                    player.hurtTime = tick == 13 ? 1 : 0;
+                    PlayerFlight.tick(server, registry);
+                    assertEquals(tick < 13 || tick == warmed, PlayerFlight.skipping(player), "tick " + tick);
+                    assertFalse(PlayerFlight.ridge(player));
+                }
+                return;
+            }
+            if (approach == Approach.LONG_DIVE) {
+                assertTrue(held.isEmpty());
+                when(player.getX()).thenReturn(92.0);
+                when(player.getY()).thenReturn(height - 3); // 330 - 40 * 3 - 80 = 130 blocks of clearance.
+                PlayerFlight.moved(player);
+                assertFalse(PlayerFlight.skipping(player));
+                assertTrue(held.containsKey(new ChunkPos(30, 0)));
                 return;
             }
             if (approach == Approach.TURN_DIVE) {

@@ -330,7 +330,7 @@ public final class PlayerFlight {
                 publish(id, new Window(player, level, step, powered, result == Reason.RIDGE));
             else {
                 interrupted = result;
-                if (step.low(scan)) landing(id, level).approach(step, now);
+                if (step.descending() || step.low(scan)) landing(id, level).approach(step, now);
                 lost(result, step);
                 restore(id);
             }
@@ -494,8 +494,10 @@ public final class PlayerFlight {
             reason = check(last, now, holding, true, nanos);
             if (reason != Reason.SKIP && reason != Reason.RIDGE) {
                 if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
-                if (holding) lost(reason, last);
-                else if (resume != null && (reason == Reason.LATERAL || reason == Reason.COURSE))
+                if (holding) {
+                    lost(reason, last);
+                    if (resume == null) stable = 0;
+                } else if (resume != null && (reason == Reason.LATERAL || reason == Reason.COURSE))
                     cancelRecovery();
                 return null;
             }
