@@ -3,9 +3,11 @@ package dev.xantha.vss.networking.server.hints;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Course;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
 import dev.xantha.vss.testutil.MinecraftTestBootstrap;
+import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.core.BlockPos;
@@ -14,15 +16,26 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.BlockCollisions;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.CollisionGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.ClassNode;
 
 class FlightHoldTest {
     @BeforeAll static void bootstrap() { MinecraftTestBootstrap.initialize(); }
@@ -63,6 +76,65 @@ class FlightHoldTest {
         when(chunks.getChunkNow(-1, 1)).thenReturn(mock(LevelChunk.class));
         assertFalse(PlayerFlight.missing(player, pos));
         verify(chunks, never()).getChunk(anyInt(), anyInt(), any(), anyBoolean());
+    }
+
+    @Test void fallRayCrossesPendingChunkWithoutReadingTheLevel() {
+        var player = mock(ServerPlayer.class);
+        var level = mock(ServerLevel.class);
+        var chunks = mock(ServerChunkCache.class);
+        when(player.serverLevel()).thenReturn(level);
+        when(level.getChunkSource()).thenReturn(chunks);
+        when(level.hasChunkAt(any(BlockPos.class))).thenReturn(true);
+        when(chunks.hasChunk(1, 0)).thenReturn(true);
+        var view = new FlightClip(player);
+        var pos = new BlockPos(16, 340, 0);
+        var ray = new ClipContext(new Vec3(15.5, 341, 0.5), new Vec3(17.5, 339, 0.5),
+                ClipContext.Block.FALLDAMAGE_RESETTING, ClipContext.Fluid.ANY, CollisionContext.empty());
+        assertEquals(HitResult.Type.MISS, view.clip(ray).getType());
+        assertNull(view.getBlockEntity(pos));
+        verify(chunks, atLeastOnce()).getChunkNow(1, 0);
+        verify(level, never()).getBlockEntity(any());
+        verify(level, never()).getBlockState(any());
+        verify(level, never()).getFluidState(any());
+    }
+
+    @Test void travelSkipsBothOriginalReadsUntilTheTicketIsReady() throws Exception {
+        var player = mock(ServerPlayer.class);
+        var level = mock(ServerLevel.class);
+        var chunks = mock(ServerChunkCache.class);
+        when(player.serverLevel()).thenReturn(level);
+        when(level.getChunkSource()).thenReturn(chunks);
+        var pos = new BlockPos(16, 340, 0);
+        when(level.hasChunkAt(pos)).thenReturn(true);
+        when(chunks.hasChunk(1, 0)).thenReturn(true);
+        var handlers = travelHandlers();
+        try (var flight = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS)) {
+            flight.when(() -> PlayerFlight.skipping(player)).thenReturn(true);
+            for (var name : List.of("vss$flightBlock", "vss$flightFluid")) {
+                var method = handlers.getMethod(name, Object.class, Level.class, BlockPos.class, Operation.class);
+                Operation<?> original = args -> fail("travel tried to read a pending chunk");
+                Object expected = name.endsWith("Block") ? Blocks.AIR.defaultBlockState() : Fluids.EMPTY.defaultFluidState();
+                assertSame(expected, method.invoke(null, player, level, pos, original));
+            }
+            verify(chunks, times(2)).getChunkNow(1, 0);
+        }
+    }
+
+    // Run the compiled wrappers with an explicit receiver in local slot zero, as on LivingEntity.
+    private static Class<?> travelHandlers() throws Exception {
+        var node = new ClassNode();
+        try (var in = FlightHoldTest.class.getResourceAsStream("/dev/xantha/vss/mixin/minecraft/PlayerFlightTravelMixin.class")) {
+            new ClassReader(in).accept(node, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        }
+        var out = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        out.visit(node.version, Opcodes.ACC_PUBLIC, Type.getInternalName(FlightHoldTest.class) + "$Travel",
+                null, "java/lang/Object", null);
+        for (var method : node.methods) {
+            if (method.name.startsWith("vss$")) method.accept(out.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                    method.name, "(Ljava/lang/Object;" + method.desc.substring(1), null, null));
+        }
+        out.visitEnd();
+        return MethodHandles.lookup().defineHiddenClass(out.toByteArray(), true).lookupClass();
     }
 
     @Test void pendingChunkVisitsAirShapesInOrderWithoutWaiting() {

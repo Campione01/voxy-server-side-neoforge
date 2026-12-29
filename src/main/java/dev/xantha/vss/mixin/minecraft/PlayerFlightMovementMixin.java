@@ -26,7 +26,7 @@ abstract class PlayerFlightMovementMixin {
             target = "Lnet/minecraft/world/level/Level;clip(Lnet/minecraft/world/level/ClipContext;)Lnet/minecraft/world/phys/BlockHitResult;"))
     private BlockHitResult vss$flightRay(Level level, ClipContext ray, Operation<BlockHitResult> original) {
         if ((Object)this instanceof ServerPlayer player && PlayerFlight.skipping(player))
-            return new FlightClip(level).clip(ray);
+            return new FlightClip(player).clip(ray);
         return original.call(level, ray);
     }
 

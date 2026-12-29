@@ -21,7 +21,7 @@ abstract class PlayerFlightTravelMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"))
     private BlockState vss$flightBlock(Level level, BlockPos pos, Operation<BlockState> original) {
         if ((Object)this instanceof ServerPlayer player && PlayerFlight.skipping(player)
-                && !level.hasChunkAt(pos)) return Blocks.AIR.defaultBlockState();
+                && PlayerFlight.missing(player, pos)) return Blocks.AIR.defaultBlockState();
         return original.call(level, pos);
     }
 
@@ -29,7 +29,7 @@ abstract class PlayerFlightTravelMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;"))
     private FluidState vss$flightFluid(Level level, BlockPos pos, Operation<FluidState> original) {
         if ((Object)this instanceof ServerPlayer player && PlayerFlight.skipping(player)
-                && !level.hasChunkAt(pos)) return Fluids.EMPTY.defaultFluidState();
+                && PlayerFlight.missing(player, pos)) return Fluids.EMPTY.defaultFluidState();
         return original.call(level, pos);
     }
 }
