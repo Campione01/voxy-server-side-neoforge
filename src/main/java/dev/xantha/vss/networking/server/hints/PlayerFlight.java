@@ -6,6 +6,7 @@ import dev.xantha.vss.networking.server.hints.FlightPolicy.Course;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
 import dev.xantha.vss.networking.server.state.PlayerRequestState;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -52,8 +53,17 @@ public final class PlayerFlight {
     private static final long RESCAN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
     private static final long RESCAN_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
     // A track may be replaced several times within one second.
-    private static final Map<UUID, Long> lastRescan = new HashMap<>();
+    private static final Map<UUID, ArrayDeque<RescanWait>> rescanWaits = new HashMap<>();
     private static long rescans, rescanNanos, rescanSuccesses;
+
+    private record RescanWait(long endNanos, long waitedNanos, boolean success) {
+        boolean expired(long now) { return now - endNanos >= RESCAN_INTERVAL_NANOS; }
+
+        long charge(long now) {
+            // Charge only the overlap with the last second. A failure blocks a full second from completion.
+            return success ? Math.min(waitedNanos, RESCAN_INTERVAL_NANOS - (now - endNanos)) : RESCAN_WAIT_NANOS;
+        }
+    }
 
     // Like getChunk(FULL, false), except that an outstanding FULL request must
     // still visit air shapes without blocking the movement packet.
@@ -258,8 +268,13 @@ public final class PlayerFlight {
             if (!clearLoaded(last)) return Reason.CLEARANCE;
 
             long start = nanoTime();
-            lastRescan.values().removeIf(sent -> start - sent >= RESCAN_INTERVAL_NANOS);
-            if (lastRescan.putIfAbsent(player.getUUID(), start) != null) return result;
+            rescanWaits.values().removeIf(history -> history.getLast().expired(start));
+            var waits = rescanWaits.computeIfAbsent(player.getUUID(), id -> new ArrayDeque<>());
+            while (!waits.isEmpty() && waits.getFirst().expired(start)) waits.removeFirst();
+            long remaining = RESCAN_WAIT_NANOS;
+            for (var wait : waits) remaining -= wait.charge(start);
+            if (remaining <= 0) return result;
+            boolean success = false;
             rescans++;
             try {
                 // A regular refresh submitted by this very check already starts at the current position.
@@ -268,7 +283,7 @@ public final class PlayerFlight {
                     pending = null;
                 }
                 if (pending == null && !request(last, now, start)) return result;
-                long left = RESCAN_WAIT_NANOS - (nanoTime() - start);
+                long left = remaining - (nanoTime() - start);
                 if (left <= 0) return result;
                 Scan fresh = pending.get(left, TimeUnit.NANOSECONDS);
                 if (fresh.top() == FlightPolicy.UNKNOWN) return result;
@@ -276,7 +291,8 @@ public final class PlayerFlight {
                 scanNanos = requestedNanos;
                 if (!last.highEnough(scan)) return Reason.CLEARANCE;
                 Reason path = last.path(scan, now, nanoTime() - scanNanos);
-                if (path == Reason.SKIP) rescanSuccesses++;
+                success = path == Reason.SKIP;
+                if (success) rescanSuccesses++;
                 return path;
             } catch (TimeoutException | CancellationException unavailable) {
                 return result;
@@ -287,7 +303,9 @@ public final class PlayerFlight {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight rescan failure: " + failed.getCause());
                 return result;
             } finally {
-                rescanNanos += nanoTime() - start;
+                long end = nanoTime();
+                rescanNanos += end - start;
+                waits.addLast(new RescanWait(end, end - start, success));
                 if (pending != null && !pending.isDone()) pending.cancel(false);
                 pending = null;
             }

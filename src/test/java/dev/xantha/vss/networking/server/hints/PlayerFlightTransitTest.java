@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -80,7 +81,8 @@ public class PlayerFlightTransitTest {
 
     enum Approach { CRUISE, DESCENT, DIVE, BRAKING, LOW, TRANSIT, LOGOUT, DIMENSION, LEFT,
         HOLD, ABOVE, EDGE, COLD, TURN, STALE, UNKNOWN, TURN_DIVE, SKY_CURVE, BURSTS, BUSY, SAME_TICK,
-        RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY }
+        RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
+        RESCAN_PAIR, RESCAN_FAILED_COOLDOWN }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -211,29 +213,60 @@ public class PlayerFlightTransitTest {
                 assertFalse(held.isEmpty());
                 return;
             }
-            if (approach == Approach.RESCAN_PACKET) {
+            if (approach == Approach.RESCAN_PACKET || approach == Approach.RESCAN_PAIR
+                    || approach == Approach.RESCAN_FAILED_COOLDOWN) {
                 when(server.getTickCount()).thenReturn(10);
+                boolean failFirst = approach == Approach.RESCAN_FAILED_COOLDOWN;
+                long[] clock = {500_000_000L};
+                policy.when(PlayerFlight::nanoTime).thenAnswer(call -> clock[0]);
+                var limits = new java.util.ArrayList<Long>();
                 var old = new CompletableFuture<FlightPolicy.Scan>();
                 terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
                     FlightPolicy.Course start = call.getArgument(1);
                     if (start.x() == 144) return old;
-                    if (start.x() == 296) return new CompletableFuture<FlightPolicy.Scan>();
-                    return CompletableFuture.completedFuture(new FlightPolicy.Scan(start, 80));
+                    if (start.x() == 224) return CompletableFuture.completedFuture(new FlightPolicy.Scan(start, 80));
+                    return new CompletableFuture<FlightPolicy.Scan>() {
+                        @Override public FlightPolicy.Scan get(long timeout, TimeUnit unit) {
+                            long wait = approach == Approach.RESCAN_PACKET ? 250_000_000L : 100_000_000L;
+                            limits.add(unit.toNanos(timeout));
+                            assertTrue(unit.toNanos(timeout) >= wait);
+                            clock[0] += wait;
+                            int top = failFirst && limits.size() == 1 ? FlightPolicy.UNKNOWN : 80;
+                            var result = new FlightPolicy.Scan(start, top);
+                            complete(result);
+                            return result;
+                        }
+                    };
                 });
-                // Reach the last two steps twice in one burst. Only the first approach may wait.
-                for (int x = 80; x <= 368; x += 8) {
+                for (int x = 80; x <= 216; x += 8) {
                     when(player.getX()).thenReturn((double)x);
                     PlayerFlight.moved(player);
-                    assertEquals(x < 368, PlayerFlight.skipping(player));
-                    if (x == 216) {
-                        assertTrue(old.isCancelled());
-                        verify(chunks, times(1)).move(player);
-                        assertTrue(held.isEmpty());
-                    }
+                    assertEquals(x < 216 || !failFirst, PlayerFlight.skipping(player));
                 }
+                assertTrue(old.isCancelled());
                 terrain.verify(() -> FlightTerrain.predict(level, new FlightPolicy.Course(10, 216, height, 0, 8, 0, 0, 0)));
-                terrain.verify(() -> FlightTerrain.predict(eq(level), argThat(c -> c.x() == 368)), never());
-                verify(chunks, times(2)).move(player);
+                if (failFirst) {
+                    // Recover normally. The next overrun is 1050 ms from submission but 950 ms from failure.
+                    PlayerFlight.tick(server, registry);
+                    for (int t = 11; t <= 12; t++) {
+                        when(server.getTickCount()).thenReturn(t);
+                        when(player.getX()).thenReturn(216.0 + 8 * (t - 10));
+                        PlayerFlight.tick(server, registry);
+                    }
+                    assertTrue(PlayerFlight.skipping(player));
+                    clock[0] = 1_550_000_000L;
+                }
+                boolean pair = approach == Approach.RESCAN_PAIR;
+                int end = failFirst ? 376 : 368;
+                for (int x = failFirst ? 240 : 224; x <= end; x += 8) {
+                    when(player.getX()).thenReturn((double)x);
+                    PlayerFlight.moved(player);
+                    assertEquals(x < end || pair, PlayerFlight.skipping(player));
+                }
+                terrain.verify(() -> FlightTerrain.predict(eq(level), argThat(c -> c.x() == end)), times(pair ? 1 : 0));
+                assertEquals(pair ? List.of(250_000_000L, 150_000_000L) : List.of(250_000_000L), limits);
+                verify(chunks, times(pair ? 1 : failFirst ? 4 : 2)).move(player);
+                if (pair) assertTrue(held.isEmpty());
                 return;
             }
             if (approach == Approach.RESCAN_TICK || approach == Approach.RESCAN_UNKNOWN
