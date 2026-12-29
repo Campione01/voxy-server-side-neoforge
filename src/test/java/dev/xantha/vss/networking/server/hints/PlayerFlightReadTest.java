@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.ArrayList;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Stream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -23,6 +24,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.commands.PlaceCommand;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
@@ -250,7 +252,8 @@ class PlayerFlightReadTest {
                         var type = f.getDeclaringClass();
                         if (context.length != 0 && type == PlayerFlightReadTest.class) return;
                         if (type != ServerChunkCache.class && type != Level.class && type != LevelReader.class
-                                && type != net.minecraft.world.level.BlockGetter.class && type != StructureTemplate.class
+                                && type != BlockGetter.class && type != StructureTemplate.class
+                                && !type.getPackageName().equals("java.util.stream")
                                 && type != PlayerFlightReadTest.class) return;
                         if (!chain.isEmpty() && chain.getLast().getDeclaringClass() == type
                                 && chain.getLast().getMethodName().equals(f.getMethodName())
@@ -344,16 +347,63 @@ class PlayerFlightReadTest {
         assertEquals(1, waits);
     }
 
-    private void blockEntityReads() throws ReflectiveOperationException {
-        coldStorage();
+    private void blockEntityReads(StackWalker.StackFrame... context) throws ReflectiveOperationException {
+        coldStorage(context);
         var thread = Level.class.getDeclaredField("thread");
         thread.setAccessible(true);
         thread.set(level, Thread.currentThread());
         doCallRealMethod().when(level).getBlockEntity(pos);
     }
 
+    @Test void showerCoreReadsAtPlayerTickWithoutLoading() throws Exception {
+        blockEntityReads(frame(getClass(), "bathAt"), frame(getClass(), "tick"), frame(EventHooks.class, "firePlayerTickPost"));
+        regions.prefetch(region, course);
+        assertNull(level.getBlockEntity(pos));
+        assertEquals(0, waits);
+        assertFalse(loaded);
+    }
+
+    @Test void worldRotationGetsTheRealBlockEntityAtServerTick() throws Exception {
+        blockEntityReads(frame(getClass(), "tick"), frame(EventHooks.class, "fireServerTickPost"));
+        regions.prefetch(region, course);
+        when(chunks.hasChunk(1, -1)).thenReturn(true);
+        var chest = mock(ChestBlockEntity.class);
+        when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);
+        var result = level.getBlockEntity(pos);
+        assertAll(() -> assertSame(chest, result), () -> assertEquals(1, waits));
+    }
+
+    // Use the real lazy BlockGetter mapping and JDK terminal operation, substituting only the outer consumer.
+    private Stream<BlockState> flightStream(StackWalker.StackFrame... context) {
+        coldStorage(context);
+        regions.prefetch(region, course);
+        stored = Blocks.LAVA.defaultBlockState();
+        doCallRealMethod().when(level).getBlockStates(any(AABB.class));
+        return level.getBlockStates(new AABB(pos).deflate(0.1));
+    }
+
+    @Test void entityMoveStreamReadsAirWithoutLoading() {
+        var blocks = flightStream(frame(Entity.class, "move"), frame(ServerGamePacketListenerImpl.class, "handleMovePlayer"));
+        assertTrue(blocks.noneMatch(state -> state.is(Blocks.LAVA)));
+        verify(level).getBlockState(pos);
+        assertEquals(0, waits);
+    }
+
+    @Test void oasisSurfacingFindsLavaAtLevelTick() {
+        var blocks = flightStream(frame(getClass(), "burns"), frame(getClass(), "bringUp"),
+                frame(getClass(), "tick"), frame(EventHooks.class, "fireLevelTickPost"));
+        boolean burns = blocks.anyMatch(state -> state.is(Blocks.LAVA));
+        assertAll(() -> assertTrue(burns), () -> assertEquals(1, waits));
+    }
+
+    @Test void modStreamFindsLavaEvenAtPlayerTick() {
+        var blocks = flightStream(frame(getClass(), "read"), frame(EventHooks.class, "firePlayerTickPost"));
+        boolean found = blocks.anyMatch(state -> state.is(Blocks.LAVA));
+        assertAll(() -> assertTrue(found), () -> assertEquals(1, waits));
+    }
+
     @Test void immediateLookupLeavesTheSentinelEmptyAndRespectsPromotion() throws Exception {
-        blockEntityReads();
+        blockEntityReads(frame(getClass(), "read"), frame(ServerPlayer.class, "tick"));
         regions.prefetch(region, course);
         assertNull(level.getBlockEntity(pos));
         assertEquals(0, waits);
@@ -370,7 +420,7 @@ class PlayerFlightReadTest {
     }
 
     @Test void savedChestIsReadFromTheRealChunk() throws Exception {
-        blockEntityReads();
+        blockEntityReads(frame(getClass(), "read"), frame(ServerPlayer.class, "doTick"));
         persisted();
         var chest = mock(ChestBlockEntity.class);
         when(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE)).thenReturn(chest);

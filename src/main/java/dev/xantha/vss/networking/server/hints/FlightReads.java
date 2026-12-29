@@ -81,27 +81,36 @@ final class FlightReads {
                     || name.startsWith("wrapMethod$") && name.endsWith("$confluence$wrap")) continue;
             if (!(name.equals("getBlockState") || name.equals("getFluidState") || name.equals("getBlockEntity")))
                 return PlayerFlight.refused(frame, frame, "ENTRY");
+            boolean forwarded = false;
             StackFrame reader;
             Class<?> type;
-            do {
+            while (true) {
                 if (!frames.hasNext()) return PlayerFlight.refused(frame, null, "NO_READER");
                 reader = frames.next();
                 type = reader.getDeclaringClass();
-            } while (jdk(type) || forwards(type, reader.getMethodName()));
-            if (type.getName().startsWith("net.minecraft.")
-                    && type != Entity.class && type != LivingEntity.class && type != Player.class && type != ServerPlayer.class)
-                return PlayerFlight.refused(reader, reader, "VANILLA_READER");
-            boolean movement = false;
+                if (!jdk(type) && !forwards(type, reader.getMethodName())) break;
+                forwarded = true;
+            }
+            if (type != Entity.class && type != LivingEntity.class && type != Player.class && type != ServerPlayer.class) {
+                if (forwarded) return PlayerFlight.refused(reader, reader, "STREAM_READER");
+                if (type.getName().startsWith("net.minecraft."))
+                    return PlayerFlight.refused(reader, reader, "VANILLA_READER");
+            }
+            boolean player = false, worldTick = false;
             for (var current = reader; ; current = frames.next()) {
                 Class<?> source = current.getDeclaringClass();
                 String method = current.getMethodName();
                 if (writes(source, method)) return PlayerFlight.refused(reader, current, "WRITE_PATH");
                 if (source == ServerGamePacketListenerImpl.class && method.equals("handleMovePlayer")
                         || source == ServerPlayer.class && (method.equals("tick") || method.equals("doTick"))
-                        || source == EventHooks.class && (method.startsWith("firePlayerTick")
-                        || method.startsWith("fireServerTick") || method.startsWith("fireLevelTick"))) movement = true;
-                if (!frames.hasNext()) return movement ? reader : PlayerFlight.refused(reader, null, "NO_MOVE_OR_TICK");
+                        || source == EventHooks.class && method.startsWith("firePlayerTick")) player = true;
+                if (source == EventHooks.class && (method.startsWith("fireServerTick") || method.startsWith("fireLevelTick")))
+                    worldTick = true;
+                if (!frames.hasNext()) break;
             }
+            if (player) return reader;
+            if (!worldTick) return PlayerFlight.refused(reader, null, "NO_MOVE_OR_TICK");
+            return name.equals("getBlockEntity") ? PlayerFlight.refused(reader, frame, "PLAYER_ONLY") : reader;
         }
         return PlayerFlight.refused(accessor, null, "NO_ENTRY");
     }
