@@ -311,6 +311,14 @@ class PlayerFlightReadTest {
         assertNull(FlightReads.caller(List.of(read, stream).iterator()));
     }
 
+    @Test void placementAndTeleportPredicatesDoNotBorrowTheOuterTick() {
+        for (String name : List.of("isEmptyBlock", "isWaterAt", "containsAnyLiquid")) {
+            var entry = frame(Level.class, name.equals("isWaterAt") ? "getFluidState" : "getBlockState");
+            assertNull(FlightReads.caller(List.of(entry, frame(LevelReader.class, name),
+                    frame(PlayerFlightReadTest.class, "execute"), frame(ServerPlayer.class, "doTick")).iterator()), name);
+        }
+    }
+
     @Test void removeWaterloggedSlabKeepsWater() throws IOException {
         coldStorage();
         persisted();

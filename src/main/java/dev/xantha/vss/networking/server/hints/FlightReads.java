@@ -42,9 +42,9 @@ final class FlightReads {
         if (type == BlockGetter.class)
             return method.equals("getBlockStates") || method.startsWith("lambda$getBlockStates$")
                     || method.equals("getBlockEntity");
+        // Occupancy and liquid predicates also select targets for placement or teleportation.
         return type == LevelReader.class && (method.equals("getBlockStatesIfLoaded")
-                || method.startsWith("lambda$getBlockStatesIfLoaded$") || method.equals("isEmptyBlock")
-                || method.equals("isWaterAt") || method.equals("containsAnyLiquid"));
+                || method.startsWith("lambda$getBlockStatesIfLoaded$"));
     }
 
     static String context(StackFrame reader) {
