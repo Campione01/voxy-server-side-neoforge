@@ -73,6 +73,15 @@ public final class WorldgenProfileHolder {
         return current == null || current.owner() != server ? null : current.payloads().get(dimension);
     }
 
+    /** Invalidate the changed level and the aggregate that includes it, keeping the other levels and shared sections. */
+    public static synchronized boolean invalidate(ResourceKey<Level> dimension) {
+        if (dimension == null) return false;
+        boolean dropped = payloads.remove(dimension) != null;
+        if (payloads.remove(null) == null && !dropped) return false;
+        finished = new Finished(owner, new java.util.HashMap<>(payloads));
+        return true;
+    }
+
     public static synchronized void clear() {
         WorldgenSectionCache.clear();
         owner = null;

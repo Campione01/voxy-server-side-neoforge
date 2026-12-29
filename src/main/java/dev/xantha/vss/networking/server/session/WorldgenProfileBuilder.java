@@ -35,11 +35,21 @@ public final class WorldgenProfileBuilder {
             for (ServerLevel level : server.getAllLevels()) {
                 if (dimension != null && !dimension.equals(level.dimension())) continue;
                 if (generators.size() >= WorldgenProfileS2CPayload.MAX_DIMENSIONS) break;
-                generators.put(level, WorldgenCodecSnapshot.withDimensionType(WorldgenCodecSnapshot.withLegacyRtf(
-                        WorldgenCodecSnapshot.withRuntimeBiomeSource(WorldgenCodecSnapshot.encodeGenerator(
-                        level.getChunkSource().getGenerator(), server.registryAccess(), references, dependencies,
-                        TerraBlenderRegionSnapshot.regionTypeFor(level)), level.getChunkSource().getGenerator().getBiomeSource(), level.getSeed()),
-                        dev.xantha.vss.common.worldgen.LegacyRtfHydrology.keptOut(level), level.getChunkSource().randomState()), level.dimensionType()));
+                // Preserve the dimension-type call immediately before put: both are extension points.
+                for (boolean exact = WorldgenCodecSnapshot.Budget.exactOnly(); ; exact = true) {
+                    try (var budget = WorldgenCodecSnapshot.Budget.open(exact)) {
+                        generators.put(level, WorldgenCodecSnapshot.withDimensionType(WorldgenCodecSnapshot.withLegacyRtf(
+                                WorldgenCodecSnapshot.withRuntimeBiomeSource(WorldgenCodecSnapshot.encodeGenerator(
+                                level.getChunkSource().getGenerator(), server.registryAccess(), references, dependencies,
+                                TerraBlenderRegionSnapshot.regionTypeFor(level)), level.getChunkSource().getGenerator().getBiomeSource(), level.getSeed()),
+                                dev.xantha.vss.common.worldgen.LegacyRtfHydrology.keptOut(level), level.getChunkSource().randomState()), level.dimensionType()));
+                        Encoded result = generators.get(level);
+                        if (budget.accepts(result)) {
+                            result.publish();
+                            break;
+                        }
+                    }
+                }
             }
         } finally {
             // Drain reads even when a generator fails, before the server can release the packs.

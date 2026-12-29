@@ -105,7 +105,7 @@ final class WorldgenProfileCache {
         WorldgenProfileS2CPayload reference;
         WorldgenSectionCache.bypass(true);
         try {
-            reference = WorldgenProfileBuilder.build(server, revision, dimension);
+            reference = WorldgenCodecSnapshot.Budget.exactly(() -> WorldgenProfileBuilder.build(server, revision, dimension));
         } finally {
             WorldgenSectionCache.bypass(false);
         }
