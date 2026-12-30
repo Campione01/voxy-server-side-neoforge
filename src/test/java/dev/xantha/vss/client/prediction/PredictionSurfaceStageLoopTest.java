@@ -1,9 +1,26 @@
 package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.StructureManager;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.WorldGenerationContext;
+import net.minecraft.world.level.levelgen.WorldOptions;
+import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructureStart;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -11,6 +28,50 @@ import org.junit.jupiter.api.Test;
 class PredictionSurfaceStageLoopTest {
     @BeforeAll static void bootstrap() { PredictionNetherDecorationTest.bootstrap(); }
     @AfterAll static void restore() { PredictionNetherDecorationTest.restore(); }
+
+    @Test void vanillaSurfaceMatchesThePreviousBiomeStageBlockForBlock() {
+        try (var sampler = PredictionNetherDecorationTest.sampler(Biomes.CRIMSON_FOREST, false)) {
+            compareSurface(sampler, new ChunkPos(0, 0), ChunkStatus.BIOMES, chunk -> {
+                for (var pos : BlockPos.betweenClosed(0, 0, 0, 15, 63, 15))
+                    chunk.setBlockState(pos, Blocks.NETHERRACK.defaultBlockState(), false);
+            });
+        }
+    }
+
+    // Give the game's surface entry and the prediction the same blocks at the end of noise filling.
+    static ProtoChunk compareSurface(ClientTerrainSampler sampler, ChunkPos pos, ChunkStatus referenceStatus,
+                                     Consumer<ProtoChunk> fill) {
+        var predicted = new AtomicReference<ProtoChunk>();
+        try (var stage = new PredictionSurfaceStage(sampler, (at, chunk) -> {
+            fill.accept(chunk);
+            predicted.set(chunk);
+        })) {
+            int x = pos.getMinBlockX(), z = pos.getMinBlockZ();
+            var reference = stage.newChunk(pos);
+            var generator = sampler.generatorContext();
+            var random = sampler.randomStateContext();
+            long seed = sampler.profile().seed();
+            var structures = new StructureManager(null, new WorldOptions(seed, false, false), null) {
+                @Override public List<StructureStart> startsForStructure(ChunkPos at, Predicate<Structure> filter) {
+                    return List.of();
+                }
+            };
+            reference.fillBiomesFromNoise((qx, qy, qz, climate) -> sampler.noiseBiome(qx, qy, qz), random.sampler());
+            reference.setPersistedStatus(ChunkStatus.BIOMES);
+            fill.accept(reference);
+            reference.setPersistedStatus(referenceStatus);
+            generator.buildSurface(reference, new WorldGenerationContext(generator, reference), random, structures,
+                    new BiomeManager(sampler::noiseBiome, BiomeManager.obfuscateSeed(seed)),
+                    sampler.decorationAccess().registryOrThrow(Registries.BIOME), Blender.empty());
+            stage.column(x, z);
+            assertEquals(0, stage.failures(), "surface hook fell back to raw terrain");
+            var actual = predicted.get();
+            assertSame(ChunkStatus.NOISE, actual.getPersistedStatus());
+            for (var p : BlockPos.betweenClosed(x, reference.getMinBuildHeight(), z, x + 15, reference.getMaxBuildHeight() - 1, z + 15))
+                assertSame(reference.getBlockState(p), actual.getBlockState(p), p::toString);
+            return actual;
+        }
+    }
 
     @Test void decorationReadsSharePostSurfaceVolumeWithoutBiomeWork() {
         var context = PredictionNetherDecorationTest.sampler(Biomes.CRIMSON_FOREST, false);

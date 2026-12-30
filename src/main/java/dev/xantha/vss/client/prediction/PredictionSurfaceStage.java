@@ -404,9 +404,9 @@ final class PredictionSurfaceStage implements AutoCloseable {
             var page = biomePages.begin(chunk.getPos().getMinBlockX() >> 4, chunk.getPos().getMinBlockZ() >> 4);
             chunk.fillBiomesFromNoise((x,y,z,sampler) -> page.resolve(context,x,y,z), context.randomStateContext().sampler());
             biomePages.publish(page);
-            // Publish the completed palette to transformed surface hooks, including hooks
-            // that consult the chunk directly instead of the supplied BiomeManager.
-            chunk.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES);
+            // Both paths fill terrain before the palette. Surface hooks now see the
+            // same completed noise stage as in world generation.
+            chunk.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.NOISE);
         } finally {
             biomeFillNanos.add(System.nanoTime() - started);
         }

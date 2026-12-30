@@ -32,6 +32,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.DensityFunctions;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
@@ -57,6 +58,12 @@ class RtfWaterIceTest {
     }
 
     @Test void theTemperatureDecidesWhereRtfPlacesNoWater() throws Exception { RtfPreviewNoiseTest.inGame(Scene.class, "sea", false); }
+
+    @Test void predictedChannelRoofMatchesWorldGeneration() throws Exception {
+        Assumptions.assumeTrue(RtfPreviewNoiseTest.released(Scene.WORLD + "surface.fluvial.ChannelRoof"),
+                "this release has no channel roof pass");
+        RtfPreviewNoiseTest.inGame(Scene.class, "roof", false);
+    }
 
     static final class Scene {
         private static final String WORLD = "raccoonman.reterraforged.world.worldgen.";
@@ -104,7 +111,7 @@ class RtfWaterIceTest {
             return TerrainPredictionFixtures.access().registryOrThrow(Registries.BIOME).getHolderOrThrow(key);
         }
 
-        private record Landscape(Object levels, AtomicBoolean inMemory) implements InvocationHandler {
+        private record Landscape(Object levels, AtomicBoolean inMemory, short channelFloor) implements InvocationHandler {
             private float height(int block) throws Exception { return (float) levels.getClass().getMethod("scale", int.class).invoke(levels, block); }
 
             /** What the prediction add-on makes of a read for which RTF would wait. */
@@ -133,7 +140,10 @@ class RtfWaterIceTest {
                                 .newInstance(x, z, WATER - 2, WATER, role.getField(row.name()).get(null));
                         call(marks, null, "rill", cell, column, height(WATER));
                     }
-                    case RIVER -> call(marks, null, "channel", cell, 10.0F);
+                    case RIVER -> {
+                        call(marks, null, "channel", cell, 10.0F);
+                        if (channelFloor != 0) set(cell, "fluvialClass", channelFloor);
+                    }
                     case LAKE, LAKE_IN_WARM_LAND -> call(marks, null, "lake", cell, true, height(WATER));
                     case SEA -> call(marks, null, "dry", cell, type("cell.fluvial.FluvialLandform").getField("SEA").get(null));
                     case LAND -> { }
@@ -178,6 +188,10 @@ class RtfWaterIceTest {
         private record World(Object context, Object overlay, RandomState state, Supplier<FreeTerraForgedTerrainSampler> samplers) { }
 
         static Rtf rtf(boolean realistic) throws Exception {
+            return rtf(realistic, (short) 0);
+        }
+
+        private static Rtf rtf(boolean realistic, short channelFloor) throws Exception {
             TerrainPredictionFixtures.bootstrap();
             FarVanillaTags.bootstrap();
             var loader = Scene.class.getClassLoader();
@@ -190,7 +204,8 @@ class RtfWaterIceTest {
                 Object rivers = call(preset.getClass(), preset, "rivers");
                 var mode = rivers.getClass().getField("hydrologyMode");
                 mode.set(rivers, mode.getType().getField("REALISTIC").get(null));
-                var landscape = new Landscape(type("cell.heightmap.Levels").getConstructor(int.class, int.class).newInstance(resolution, SEA), new AtomicBoolean(true));
+                var landscape = new Landscape(type("cell.heightmap.Levels").getConstructor(int.class, int.class)
+                        .newInstance(resolution, SEA), new AtomicBoolean(true), channelFloor);
                 Class<?> overlayType = type("cell.fluvial.FluvialOverlay"), registry = type("cell.fluvial.FluvialOverlayRegistry");
                 overlay = Proxy.newProxyInstance(loader, new Class<?>[]{overlayType, type("cell.fluvial.FluvialOverlay$Lazy")}, landscape);
                 registry.getMethod("register", overlayType, long.class, String.class, preset.getClass(), Object.class)
@@ -203,7 +218,10 @@ class RtfWaterIceTest {
         }
 
         private static World open(boolean realistic) throws Exception {
-            var rtf = rtf(realistic);
+            return open(rtf(realistic));
+        }
+
+        private static World open(Rtf rtf) throws Exception {
             var vanilla = TerrainPredictionFixtures.access();
             var state = FreeTerraForgedCompat.create(true, true, LegacyRtfRuntimeTest.snapshot(Scene.class.getClassLoader(), rtf.preset), "reterraforged",
                     rtf.settings, true, () -> RandomState.create(rtf.settings, vanilla.lookupOrThrow(Registries.NOISE), SEED));
@@ -219,10 +237,29 @@ class RtfWaterIceTest {
         private static ProtoChunk ground() {
             var chunk = new ProtoChunk(new ChunkPos(X0 >> 4, Z0 >> 4), UpgradeData.EMPTY, LevelHeightAccessor.create(MIN_Y, HEIGHT),
                     TerrainPredictionFixtures.access().registryOrThrow(Registries.BIOME), null);
+            fillGround(chunk);
+            return chunk;
+        }
+
+        private static void fillGround(ProtoChunk chunk) {
             var pos = new BlockPos.MutableBlockPos();
             for (int dx = 0; dx < 16; dx++) for (int dz = 0; dz < 16; dz++)
                 for (int y = MIN_Y; y <= Row.at(dz).ground(); y++) chunk.setBlockState(pos.set(X0 + dx, y, Z0 + dz), Blocks.STONE.defaultBlockState(), false);
-            return chunk;
+        }
+
+        static void roof() throws Exception {
+            short floor = type("hydrology.v2.ColumnClass").getField("CHANNEL_FLOOR").getShort(null);
+            var world = open(rtf(true, floor));
+            var cap = new BlockPos(X0 + 5, WATER + 4, Z0 + 6);
+            try (var sampler = world.samplers.get()) {
+                var result = PredictionSurfaceStageLoopTest.compareSurface(sampler, new ChunkPos(cap), ChunkStatus.NOISE, chunk -> {
+                    fillGround(chunk);
+                    chunk.setBlockState(cap, Blocks.STONE.defaultBlockState(), false);
+                });
+                assertTrue(result.getBlockState(cap).isAir(), "the shell above the river must be removed");
+                var surface = result.getBlockState(cap.below(4));
+                assertTrue(surface.is(Blocks.WATER) || surface.is(Blocks.ICE), "the channel must contain water or ice");
+            }
         }
 
         private static BiomeManager zoom(BiomeManager.NoiseBiomeSource biomes) { return new BiomeManager(biomes, BiomeManager.obfuscateSeed(SEED)); }
