@@ -294,6 +294,19 @@ public final class PlayerFlight {
         return flying(player, false);
     }
 
+    // setPosRaw has moved the entity, but this position has not passed packet validation yet.
+    public static void beforeRiderLoad(ServerPlayer player) {
+        if (active.isEmpty()) return;
+        var id = player.getUUID();
+        var window = active.get(id);
+        if (window == null || window.player != player || window.level != player.level()
+                || !window.course.belowWindow(player.getY()) || !window.level.getServer().isSameThread()
+                || window.inTransit() || !airborne(player)) return;
+        var track = tracks.get(id);
+        if (track != null && track.teleportOrigin == null)
+            landing(id, window.level).beforeDrop(player, window.course, window.level.getServer().getTickCount());
+    }
+
     static boolean ridge(ServerPlayer player) {
         return flying(player, true);
     }

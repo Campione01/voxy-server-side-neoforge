@@ -91,7 +91,6 @@ final class FlightReads {
 
     static StackFrame caller(Iterator<StackFrame> frames, boolean playerChunk, boolean tickRead) {
         StackFrame accessor = null;
-        boolean scoped = false;
         while (frames.hasNext()) {
             var frame = frames.next();
             Class<?> owner = frame.getDeclaringClass();
@@ -110,10 +109,6 @@ final class FlightReads {
                 continue;
             }
             if (owner != Level.class) return PlayerFlight.refused(frame, accessor == null ? frame : accessor, "UNKNOWN_FRAME");
-            if (name.equals("vss$blockChunk") || name.equals("vss$fluidChunk")) {
-                scoped = tickRead;
-                continue;
-            }
             if (name.startsWith("getBlockState$mixinextras$wrapped$")
                     || name.startsWith("mixinextras$bridge$getBlockState$mixinextras$wrapped$")
                     || name.startsWith("wrapMethod$") && name.endsWith("$confluence$wrap")) continue;
@@ -130,7 +125,7 @@ final class FlightReads {
                 forwarded = true;
             }
             if (type != Entity.class && type != LivingEntity.class && type != Player.class && type != ServerPlayer.class) {
-                if (forwarded && !scoped) return PlayerFlight.refused(reader, reader, "STREAM_READER");
+                if (forwarded && !tickRead) return PlayerFlight.refused(reader, reader, "STREAM_READER");
                 if (type.getName().startsWith("net.minecraft."))
                     return PlayerFlight.refused(reader, reader, "VANILLA_READER");
             }
@@ -140,7 +135,7 @@ final class FlightReads {
                 String method = current.getMethodName();
                 if (writes(source, method)) return PlayerFlight.refused(reader, current, "WRITE_PATH");
                 if (source == EventHooks.class && method.startsWith("fireEntityTick")) {
-                    if (!playerChunk && !scoped) return PlayerFlight.refused(reader, current, "OTHER_CHUNK");
+                    if (!playerChunk && !tickRead) return PlayerFlight.refused(reader, current, "OTHER_CHUNK");
                     movement = true;
                 }
                 if (source == ServerGamePacketListenerImpl.class && method.equals("handleMovePlayer")

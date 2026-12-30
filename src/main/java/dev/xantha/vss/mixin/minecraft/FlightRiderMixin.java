@@ -33,7 +33,9 @@ abstract class FlightRiderMixin {
     @ModifyExpressionValue(method = "setPosRaw", require = 0, at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/entity/Entity;isAddedToLevel()Z", remap = false))
     private boolean vss$avoidRiderLoad(boolean added) {
-        return added && !((Object)this instanceof ServerPlayer player
-                && (FlightCruise.skipping(player) || PlayerFlight.skipping(player) || PlayerFlight.ridgeFeet(player)));
+        if (!added || !((Object)this instanceof ServerPlayer player)) return added;
+        if (FlightCruise.skipping(player) || PlayerFlight.skipping(player) || PlayerFlight.ridgeFeet(player)) return false;
+        PlayerFlight.beforeRiderLoad(player);
+        return true;
     }
 }

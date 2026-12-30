@@ -29,6 +29,7 @@ allprojects { p ->
             additionalRuntimeClasspathConfiguration.extendsFrom(serverLibraries)
             gameDirectory = run
             systemProperty 'neoforge.enabledGameTestNamespaces', 'minecraft'
+            if (p.hasProperty('flightWrap')) systemProperty 'flight.wrap', p.file(p.property('flightWrap')).absolutePath
             systemProperty 'io.netty.eventLoopThreads', '2'
             jvmArgument '-Xmx4g'
             jvmArgument '-XX:ActiveProcessorCount=6'

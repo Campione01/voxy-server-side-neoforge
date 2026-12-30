@@ -10,6 +10,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.BitSet;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -26,6 +27,13 @@ public final class FlightRegions {
         int y = Integer.MIN_VALUE;
 
         public Tick(ServerPlayer player) { this.player = player; }
+        public static int enterY(Tick tick, BlockPos pos) {
+            return tick == null ? Integer.MIN_VALUE : tick.swapY(pos.getY());
+        }
+        public static void leaveY(Tick tick, int previous) {
+            if (tick != null) tick.y = previous;
+        }
+
         public int swapY(int next) {
             int old = y;
             y = next;

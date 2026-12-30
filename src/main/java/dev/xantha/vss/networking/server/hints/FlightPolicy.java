@@ -70,12 +70,16 @@ final class FlightPolicy {
                     && Math.abs(dy) <= 1.5 && Double.isFinite(bottom);
         }
 
+        private static final int POSITION_Y_MARGIN_BLOCKS = 5;
+
+        boolean belowWindow(double y) { return bottom - y > POSITION_Y_MARGIN_BLOCKS; }
+
         boolean near(double px, double py, double pz) {
             // During doTick vanilla simulates gravity before returning to the accepted
             // position. Its transient fall can approach four blocks even in level flight
             // driven by equipment. Keep this tolerance inside the eight-block scan pad.
             // Actual descent is checked separately on every accepted motion segment.
-            return Math.abs(px - x) <= 18 && Math.abs(pz - z) <= 18 && Math.abs(py - bottom) <= 5;
+            return Math.abs(px - x) <= 18 && Math.abs(pz - z) <= 18 && Math.abs(py - bottom) <= POSITION_Y_MARGIN_BLOCKS;
         }
 
         boolean steadyPlayer(Course old, boolean powered) {

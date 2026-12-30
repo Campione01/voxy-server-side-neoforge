@@ -21,11 +21,13 @@ final class FlightPlatform {
     // One FULL ticket per crossed chunk. A radius of one would already load three across.
     static final class Landing {
         private static final int LOOKAHEAD = 20, LIMIT = 32;
+        private static final int HANDOFF_TICKS = 20;
         private static final double COLLISION_MARGIN_BLOCKS = 1 + 1.0E-7; // BlockCollisions cursor
         final ServerLevel level;
         private final UUID id;
         private final HashMap<ChunkPos, Integer> held = new HashMap<>();
         private ServerPlayer owner;
+        private int ordinaryTicks;
         private LinkedHashSet<ChunkPos> route = new LinkedHashSet<>();
         private final HashSet<ChunkPos> unfinished = new HashSet<>();
         private final ArrayDeque<Long> completions = new ArrayDeque<>();
@@ -62,35 +64,31 @@ final class FlightPlatform {
 
         boolean following() { return owner != null; }
 
-        // The leading edge adds a row or column at each crossing. Include both at a corner.
+        // Entity.collide queries each whole step's enclosing box, including the two off-axis corners.
         private static LinkedHashSet<ChunkPos> swept(ServerPlayer player, FlightPolicy.Course course) {
             var path = new LinkedHashSet<ChunkPos>();
-            path.add(player.chunkPosition());
+            double x = course.x(), z = course.z();
+            path.add(new ChunkPos(chunk(x), chunk(z)));
             var box = player.getBoundingBox();
-            double x = (box.minX + box.maxX) / 2, z = (box.minZ + box.maxZ) / 2;
             double rx = box.getXsize() / 2 + COLLISION_MARGIN_BLOCKS;
             double rz = box.getZsize() / 2 + COLLISION_MARGIN_BLOCKS;
-            double dx = course.dx() * LOOKAHEAD, dz = course.dz() * LOOKAHEAD;
-            int edgeX = chunk(x + Math.copySign(rx, dx)), edgeZ = chunk(z + Math.copySign(rz, dz));
-            for (double t = 0; t <= 1 && path.size() < LIMIT; ) {
-                double cx = x + dx * t, cz = z + dz * t;
-                int x0 = Math.min(edgeX, chunk(cx - rx)), x1 = Math.max(edgeX, chunk(cx + rx));
-                int z0 = Math.min(edgeZ, chunk(cz - rz)), z1 = Math.max(edgeZ, chunk(cz + rz));
-                for (int ix = x0; ix <= x1 && path.size() < LIMIT; ix++)
-                    for (int iz = z0; iz <= z1 && path.size() < LIMIT; iz++)
+            int sx = course.dx() < 0 ? -1 : 1, sz = course.dz() < 0 ? -1 : 1;
+            for (int step = 0; step < LOOKAHEAD && path.size() < LIMIT; step++) {
+                double nextX = x + course.dx(), nextZ = z + course.dz();
+                int x0 = chunk(x - sx * rx), x1 = chunk(nextX + sx * rx);
+                int z0 = chunk(z - sz * rz), z1 = chunk(nextZ + sz * rz);
+                for (int ix = x0; ix != x1 + sx && path.size() < LIMIT; ix += sx)
+                    for (int iz = z0; iz != z1 + sz && path.size() < LIMIT; iz += sz)
                         path.add(new ChunkPos(ix, iz));
-                double tx = crossing(edgeX, x, rx, dx), tz = crossing(edgeZ, z, rz, dz);
-                t = Math.min(tx, tz);
-                if (tx <= tz) edgeX += dx > 0 ? 1 : -1;
-                if (tz <= tx) edgeZ += dz > 0 ? 1 : -1;
+                x = nextX;
+                z = nextZ;
             }
             return path;
         }
 
         private static int chunk(double coordinate) { return (int)Math.floor(coordinate) >> 4; }
-        private static double crossing(int edge, double origin, double radius, double distance) {
-            return distance == 0 ? Double.POSITIVE_INFINITY
-                    : (16.0 * (edge + (distance > 0 ? 1 : 0)) - origin - Math.copySign(radius, distance)) / distance;
+        void beforeDrop(ServerPlayer player, FlightPolicy.Course accepted, int now) {
+            replace(swept(player, accepted), now);
         }
 
         boolean canFollow(ServerPlayer player) {
@@ -113,6 +111,7 @@ final class FlightPlatform {
                 pause();
                 return;
             }
+            ordinaryTicks = 0;
             route = swept(player, course);
             replace(route, now);
             if (debug) {
@@ -160,8 +159,14 @@ final class FlightPlatform {
 
         boolean maintain(ServerPlayer player, int now) {
             if (!canFollow(player)) return false;
+            // Count only at tick end, never once per packet.
+            if (level.isPositionEntityTicking(player.blockPosition())) {
+                if (!paused()) pause();
+                return ++ordinaryTicks < HANDOFF_TICKS;
+            }
+            ordinaryTicks = 0;
             if (paused()) return true;
-            if (!held.containsKey(player.chunkPosition()) || level.isPositionEntityTicking(player.blockPosition())) pause();
+            if (!held.containsKey(player.chunkPosition())) pause();
             else for (var pos : route) renew(pos, now);
             return true;
         }

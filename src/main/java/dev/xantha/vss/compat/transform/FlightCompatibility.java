@@ -13,11 +13,13 @@ public final class FlightCompatibility {
     private static final String BLOCK = "Lnet/minecraft/world/level/block/state/BlockState;";
     private static final String CHUNK = "Lnet/minecraft/world/level/chunk/LevelChunk;";
     private static final String ENTITY = "Lnet/minecraft/world/entity/Entity;";
+    private static final String REGIONS = "dev/xantha/vss/networking/server/hints/FlightRegions";
+    private static final String TICK = REGIONS + "$Tick";
     private static final java.util.Set<String> warned = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private record Site(MethodNode method, MethodInsnNode call) {}
 
-    // Inspect the final call sites. An existing redirect owns its call, including its return value.
+    // A redirect owns its call. Later MixinExtras injectors still need the original node identity.
     private static Site site(ClassNode node, String name, String desc, String owner, String call, String signature,
                              String helper, String helperDesc) {
         boolean lambda = name.startsWith("lambda$");
@@ -49,20 +51,48 @@ public final class FlightCompatibility {
     }
 
     public static void guardReads(ClassNode node) {
-        // Keep primitive coordinates on the stack. No boxing or Operation on the level read paths.
-        String block = "(L" + LEVEL + ";II" + POS + ")" + CHUNK;
-        Site b = site(node, "getBlockState", "(" + POS + ")" + BLOCK, LEVEL, "getChunk", "(II)" + CHUNK,
-                "vss$blockChunk", block);
-        if (b != null) {
-            b.method.instructions.insertBefore(b.call, new VarInsnNode(ALOAD, 1));
-            b.method.instructions.set(b.call, new MethodInsnNode(INVOKESTATIC, LEVEL, "vss$blockChunk", block, false));
-            b.method.maxStack++;
-        }
-        String fluid = "(L" + LEVEL + ";" + POS + ")" + CHUNK;
-        Site f = site(node, "getFluidState", "(" + POS + ")Lnet/minecraft/world/level/material/FluidState;",
-                LEVEL, "getChunkAt", "(" + POS + ")" + CHUNK, "vss$fluidChunk", fluid);
-        if (f != null)
-            f.method.instructions.set(f.call, new MethodInsnNode(INVOKESTATIC, LEVEL, "vss$fluidChunk", fluid, false));
+        scopeY(site(node, "getBlockState", "(" + POS + ")" + BLOCK, LEVEL, "getChunk", "(II)" + CHUNK, null, null));
+        scopeY(site(node, "getFluidState", "(" + POS + ")Lnet/minecraft/world/level/material/FluidState;",
+                LEVEL, "getChunkAt", "(" + POS + ")" + CHUNK, null, null));
+    }
+
+    // Leave the receiver and primitive arguments in place. Restore the same tick even on nested throws.
+    private static void scopeY(Site site) {
+        if (site == null) return;
+        MethodNode m = site.method;
+        int tick = m.maxLocals++, previous = m.maxLocals++;
+        var start = new LabelNode();
+        var end = new LabelNode();
+        var failed = new LabelNode();
+        var done = new LabelNode();
+        var before = new InsnList();
+        before.add(new VarInsnNode(ALOAD, 0));
+        before.add(new MethodInsnNode(INVOKEINTERFACE, REGIONS + "$Owner", "vss$flightRegions", "()L" + REGIONS + ";", true));
+        before.add(new MethodInsnNode(INVOKEVIRTUAL, REGIONS, "current", "()L" + TICK + ";", false));
+        before.add(new InsnNode(DUP));
+        before.add(new VarInsnNode(ASTORE, tick));
+        before.add(new VarInsnNode(ALOAD, 1));
+        before.add(new MethodInsnNode(INVOKESTATIC, TICK, "enterY", "(L" + TICK + ";" + POS + ")I", false));
+        before.add(new VarInsnNode(ISTORE, previous));
+        before.add(start);
+        m.instructions.insertBefore(site.call, before);
+        var after = new InsnList();
+        after.add(end);
+        leaveY(after, tick, previous);
+        after.add(new JumpInsnNode(GOTO, done));
+        after.add(failed);
+        leaveY(after, tick, previous);
+        after.add(new InsnNode(ATHROW));
+        after.add(done);
+        m.instructions.insert(site.call, after);
+        m.tryCatchBlocks.add(0, new TryCatchBlockNode(start, end, failed, null));
+        m.maxStack += 2;
+    }
+
+    private static void leaveY(InsnList code, int tick, int previous) {
+        code.add(new VarInsnNode(ALOAD, tick));
+        code.add(new VarInsnNode(ILOAD, previous));
+        code.add(new MethodInsnNode(INVOKESTATIC, TICK, "leaveY", "(L" + TICK + ";I)V", false));
     }
 
     public static void guardTick(ClassNode node) {
@@ -82,10 +112,24 @@ public final class FlightCompatibility {
         Site eye = site(node, "lambda$isInWall$", "(Lnet/minecraft/world/phys/AABB;" + POS + ")Z",
                 LEVEL, "getBlockState", "(" + POS + ")" + BLOCK, null, null);
         if (eye == null) return;
-        eye.method.instructions.insertBefore(eye.call, new VarInsnNode(ALOAD, 0));
-        eye.method.instructions.set(eye.call, new MethodInsnNode(INVOKESTATIC,
-                "dev/xantha/vss/networking/server/hints/PlayerFlight", "frictionBlock",
-                "(L" + LEVEL + ";" + POS + ENTITY + ")" + BLOCK, false));
+        int pos = eye.method.maxLocals++, level = eye.method.maxLocals++;
+        var done = new LabelNode();
+        var before = new InsnList();
+        before.add(new VarInsnNode(ASTORE, pos));
+        before.add(new VarInsnNode(ASTORE, level));
+        before.add(new VarInsnNode(ALOAD, 0));
+        before.add(new VarInsnNode(ALOAD, level));
+        before.add(new VarInsnNode(ALOAD, pos));
+        before.add(new MethodInsnNode(INVOKESTATIC,
+                "dev/xantha/vss/networking/server/hints/PlayerFlight", "movementAir",
+                "(" + ENTITY + "L" + LEVEL + ";" + POS + ")" + BLOCK, false));
+        before.add(new InsnNode(DUP));
+        before.add(new JumpInsnNode(IFNONNULL, done));
+        before.add(new InsnNode(POP));
+        before.add(new VarInsnNode(ALOAD, level));
+        before.add(new VarInsnNode(ALOAD, pos));
+        eye.method.instructions.insertBefore(eye.call, before);
+        eye.method.instructions.insert(eye.call, done);
         eye.method.maxStack++;
     }
 

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import dev.xantha.vss.common.VSSConstants;
+import dev.xantha.vss.compat.transform.FlightCompatibility;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
 import dev.xantha.vss.networking.server.state.PlayerRequestState;
 import dev.xantha.vss.testutil.MinecraftTestBootstrap;
@@ -65,6 +66,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.Mixin;
@@ -655,8 +657,8 @@ class PlayerFlightReadTest {
         assertNull(PlayerFlight.coldRead(level, 1, -1));
         tick.swapY(569);
         assertNull(PlayerFlight.coldRead(level, 1, -1));
-        var chain = List.of(frame(Level.class, "vss$blockChunk"),
-                frame(Level.class, "getBlockState"), frame(Stream.class, "map"), reader, event);
+        var chain = List.of(frame(Level.class, "getChunk"), frame(Level.class, "getBlockState"),
+                frame(Stream.class, "map"), reader, event);
         reads.when(() -> FlightReads.tickCaller(false)).thenAnswer(call ->
                 FlightReads.caller(chain.iterator(), false, true));
         tick.swapY(552);
@@ -683,16 +685,16 @@ class PlayerFlightReadTest {
         var access = frame(Level.class, "getChunk");
         var reader = frame(getClass(), "query");
         var event = frame(EventHooks.class, "fireEntityTickPost");
-        var redirect = frame(Level.class, "vss$fluidChunk");
+        var at = frame(Level.class, "getChunkAt");
         var fluid = frame(Level.class, "getFluidState");
         var stream = frame(Stream.class, "map");
         for (String name : List.of("getBlockEntity", "getHeight", "getChunk")) {
             assertNull(FlightReads.caller(List.of(access, frame(Level.class, name), reader, event).iterator(), false, true));
         }
-        assertNull(FlightReads.caller(List.of(access, redirect, fluid, stream, reader,
+        assertNull(FlightReads.caller(List.of(access, at, fluid, stream, reader,
                 frame(Level.class, "setBlock"), event).iterator(), false, true));
-        assertNull(FlightReads.caller(List.of(access, redirect, fluid, stream, reader, event).iterator(), false, false));
-        assertSame(reader, FlightReads.caller(List.of(access, redirect, fluid, stream, reader, event).iterator(), false, true));
+        assertNull(FlightReads.caller(List.of(access, at, fluid, stream, reader, event).iterator(), false, false));
+        assertSame(reader, FlightReads.caller(List.of(access, at, fluid, stream, reader, event).iterator(), false, true));
     }
 
     @Test void losingTheHeightHookOnlyLeavesTheOriginalFeetRule() {
@@ -733,14 +735,31 @@ class PlayerFlightReadTest {
         regions.current(null);
     }
 
+    // Exercise the actual injected try/finally with a receiver whose chunk calls can throw.
+    static class HeightProbe implements FlightRegions.Owner {
+        final Level level;
+        HeightProbe(Level level) { this.level = level; }
+        public FlightRegions vss$flightRegions() { return ((FlightRegions.Owner) level).vss$flightRegions(); }
+        BlockState getBlockState(BlockPos pos) { return level.getChunk(1, -1).getBlockState(pos); }
+        net.minecraft.world.level.material.FluidState getFluidState(BlockPos pos) {
+            return level.getChunkAt(pos).getFluidState(pos);
+        }
+    }
+
     @Test void nestedFluidLookupRestoresTheBlockHeightEvenWhenItThrows() throws Exception {
-        var mixin = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightReadMixin");
+        var node = new ClassNode();
+        try (var in = HeightProbe.class.getResourceAsStream("PlayerFlightReadTest$HeightProbe.class")) {
+            new ClassReader(in).accept(node, 0);
+        }
+        FlightCompatibility.guardReads(node);
+        var writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        node.accept(writer);
+        var type = java.lang.invoke.MethodHandles.lookup().defineHiddenClass(writer.toByteArray(), true).lookupClass();
+        var probe = type.getDeclaredConstructor(Level.class).newInstance(level);
         var tick = new FlightRegions.Tick(player);
         regions.current(tick);
-        var block = mixin.getDeclaredMethod("vss$blockChunk", Level.class, int.class, int.class, BlockPos.class);
-        var fluid = mixin.getDeclaredMethod("vss$fluidChunk", Level.class, BlockPos.class);
-        block.setAccessible(true);
-        fluid.setAccessible(true);
+        var block = type.getDeclaredMethod("getBlockState", BlockPos.class);
+        var fluid = type.getDeclaredMethod("getFluidState", BlockPos.class);
         var inner = pos.below(8);
         doAnswer(call -> {
             assertEquals(552, tick.y);
@@ -748,12 +767,12 @@ class PlayerFlightReadTest {
         }).when(level).getChunkAt(inner);
         doAnswer(call -> {
             assertEquals(567, tick.y);
-            var ex = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> fluid.invoke(null, level, inner));
+            var ex = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> fluid.invoke(probe, inner));
             assertEquals("nested", ex.getCause().getMessage());
             assertEquals(567, tick.y);
             return chunk;
         }).when(level).getChunk(1, -1);
-        assertSame(chunk, block.invoke(null, level, 1, -1, pos.above(7)));
+        assertSame(stored, block.invoke(probe, pos.above(7)));
         assertEquals(Integer.MIN_VALUE, tick.y);
     }
 

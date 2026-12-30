@@ -3,6 +3,7 @@ package flightcheck;
 import com.mojang.authlib.GameProfile;
 import dev.xantha.vss.common.VSSConstants;
 import dev.xantha.vss.config.VSSServerConfig;
+import dev.xantha.vss.networking.server.hints.FlightRegions;
 import dev.xantha.vss.networking.server.VSSServerNetworking;
 import dev.xantha.vss.networking.server.hints.PlayerFlight;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
@@ -108,6 +109,43 @@ public final class TickTest {
             throw new IllegalStateException(e);
         }
     }
+    // Execute the verified conflicting call sites on loaded terrain outside the timed flight.
+    private static void wrappedLookups(ServerLevel level, BlockPos pos) {
+        String folder = System.getProperty("flight.wrap");
+        if (folder == null) return;
+        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+        var prior = regions.current();
+        var tick = new FlightRegions.Tick(player);
+        try {
+            var lookup = java.lang.invoke.MethodHandles.lookup();
+            regions.current(tick);
+            for (String name : java.util.List.of("LevelCalls", "WallCalls")) {
+                var type = lookup.defineClass(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(folder, name + ".class")));
+                int count = 0;
+                for (var method : type.getDeclaredMethods()) {
+                    String op = method.getName();
+                    if (op.equals("getBlockState"))
+                        check(method.invoke(null, level, pos) == level.getBlockState(pos), op);
+                    else if (op.equals("getFluidState"))
+                        check(method.invoke(null, level, pos) == level.getFluidState(pos), op);
+                    else if (op.startsWith("lambda$isInWall$"))
+                        method.invoke(null, player, player.getBoundingBox(), pos);
+                    else continue;
+                    count++;
+                    int ours = type.getField("vss").getInt(null), wrap = type.getField("wrap").getInt(null);
+                    if (ours != count || wrap != count || tick.swapY(Integer.MIN_VALUE) != Integer.MIN_VALUE)
+                        throw new AssertionError(op + " vss=" + ours + " wrap=" + wrap);
+                    System.out.println("A44 conflict " + op + " vss=1 wrap=1");
+                }
+                if (count != (name.equals("LevelCalls") ? 2 : 1)) throw new AssertionError(name + " " + count);
+            }
+        } catch (ReflectiveOperationException | java.io.IOException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            regions.current(prior);
+        }
+    }
+
     private static Channel serverChannel;
     private static boolean clean(ServerLevel level) {
         var chunk = player.chunkPosition();
@@ -160,6 +198,7 @@ public final class TickTest {
                     throw error;
                 }
                 player.getAbilities().flying = true;
+                wrappedLookups(world, helper.absolutePos(BlockPos.ZERO));
                 VSSServerConfig.CONFIG.debugLogging = true;
                 var session = new PlayerRequestState();
                 session.setClientCapabilities(VSSConstants.CAPABILITY_PREDICTIVE_WORLDGEN);
