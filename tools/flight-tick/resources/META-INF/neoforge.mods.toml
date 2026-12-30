@@ -1,0 +1,14 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+
+[[mods]]
+modId="vssflighttest"
+version="1"
+displayName="Flight tick integration test"
+
+[[mixins]]
+config="flight-test.mixins.json"
+
+[[mixins]]
+config="vss.compat.mixins.json"

@@ -643,6 +643,111 @@ class PlayerFlightReadTest {
                 frame(Level.class, "setBlock")).iterator(), true));
     }
 
+    @Test void tickReadRequiresTheCurrentPlayerAndAnExactHeight() {
+        regions.prefetch(region, course);
+        var reader = frame(getClass(), "pure");
+        var event = frame(EventHooks.class, "fireEntityTickPre");
+        coldStorage(reader, event);
+        var tick = new FlightRegions.Tick(player);
+        regions.current(tick);
+        assertNull(PlayerFlight.coldRead(level, 1, -1)); // No Y.
+        tick.swapY(551);
+        assertNull(PlayerFlight.coldRead(level, 1, -1));
+        tick.swapY(569);
+        assertNull(PlayerFlight.coldRead(level, 1, -1));
+        var chain = List.of(frame(Level.class, "redirect$test$vss$blockChunk"),
+                frame(Level.class, "getBlockState"), frame(Stream.class, "map"), reader, event);
+        reads.when(() -> FlightReads.tickCaller(false)).thenAnswer(call ->
+                FlightReads.caller(chain.iterator(), false, true));
+        tick.swapY(552);
+        assertNotNull(PlayerFlight.coldRead(level, 1, -1));
+        tick.swapY(568);
+        assertNotNull(PlayerFlight.coldRead(level, 1, -1));
+        assertNull(PlayerFlight.coldRead(level, 2, -1));
+        assertFalse(PlayerFlight.tickHeight(560, 552, 552, 568));
+        assertFalse(PlayerFlight.tickHeight(560, 552, 553, 568));
+        assertFalse(PlayerFlight.tickHeight(560, 552, FlightPolicy.UNKNOWN, 568));
+        assertFalse(PlayerFlight.tickHeight(569, 567, Integer.MIN_VALUE, 568));
+        var other = mock(ServerPlayer.class);
+        when(other.level()).thenReturn(level);
+        when(other.getUUID()).thenReturn(id);
+        regions.current(new FlightRegions.Tick(other));
+        regions.current().swapY(560);
+        assertNull(PlayerFlight.coldRead(level, 1, -1));
+        regions.current(null);
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
+    }
+
+    @Test void tickReadDoesNotSupplyAChunkToOtherAccessorsOrWriters() {
+        var access = frame(Level.class, "getChunk");
+        var reader = frame(getClass(), "query");
+        var event = frame(EventHooks.class, "fireEntityTickPost");
+        var redirect = frame(Level.class, "redirect$test$vss$fluidChunk");
+        var fluid = frame(Level.class, "getFluidState");
+        var stream = frame(Stream.class, "map");
+        for (String name : List.of("getBlockEntity", "getHeight", "getChunk")) {
+            assertNull(FlightReads.caller(List.of(access, frame(Level.class, name), reader, event).iterator(), false, true));
+        }
+        assertNull(FlightReads.caller(List.of(access, redirect, fluid, stream, reader,
+                frame(Level.class, "setBlock"), event).iterator(), false, true));
+        assertNull(FlightReads.caller(List.of(access, redirect, fluid, stream, reader, event).iterator(), false, false));
+        assertSame(reader, FlightReads.caller(List.of(access, redirect, fluid, stream, reader, event).iterator(), false, true));
+    }
+
+    @Test void rangeAndNestedTicksStayLocalToTheSkippingPlayer() throws Exception {
+        var mixin = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightTickMixin");
+        var target = mock(mixin, withSettings().extraInterfaces(FlightRegions.Owner.class));
+        when(((FlightRegions.Owner) target).vss$flightRegions()).thenReturn(regions);
+        var range = mixin.getDeclaredMethod("vss$flightRange", boolean.class, Entity.class);
+        var wrap = mixin.getDeclaredMethod("vss$flightTick", Entity.class,
+                com.llamalad7.mixinextras.injector.wrapoperation.Operation.class);
+        range.setAccessible(true);
+        wrap.setAccessible(true);
+        var other = mock(ServerPlayer.class);
+        when(other.getUUID()).thenReturn(UUID.randomUUID());
+        assertEquals(true, range.invoke(target, false, player));
+        var outer = new FlightRegions.Tick(player);
+        regions.current(outer);
+        for (Entity entity : List.of(other, mock(Entity.class))) {
+            assertEquals(false, range.invoke(target, false, entity));
+            assertEquals(true, range.invoke(target, true, entity));
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> body = args -> {
+                assertNull(regions.current());
+                assertSame(entity, args[0]);
+                return null;
+            };
+            wrap.invoke(target, entity, body);
+            assertSame(outer, regions.current());
+        }
+        regions.current(null);
+    }
+
+    @Test void nestedFluidLookupRestoresTheBlockHeightEvenWhenItThrows() throws Exception {
+        var mixin = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightReadMixin");
+        var target = mock(mixin, withSettings().useConstructor().defaultAnswer(CALLS_REAL_METHODS));
+        var tick = new FlightRegions.Tick(player);
+        ((FlightRegions.Owner) target).vss$flightRegions().current(tick);
+        var block = mixin.getDeclaredMethod("vss$blockChunk", Level.class, int.class, int.class, BlockPos.class);
+        var fluid = mixin.getDeclaredMethod("vss$fluidChunk", Level.class, BlockPos.class);
+        block.setAccessible(true);
+        fluid.setAccessible(true);
+        var inner = pos.below(8);
+        doAnswer(call -> {
+            assertEquals(552, tick.y);
+            throw new IllegalStateException("nested");
+        }).when(level).getChunkAt(inner);
+        doAnswer(call -> {
+            assertEquals(567, tick.y);
+            var ex = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> fluid.invoke(target, level, inner));
+            assertEquals("nested", ex.getCause().getMessage());
+            assertEquals(567, tick.y);
+            return chunk;
+        }).when(level).getChunk(1, -1);
+        assertSame(chunk, block.invoke(target, level, 1, -1, pos.above(7)));
+        assertEquals(Integer.MIN_VALUE, tick.y);
+    }
+
     @Test void thirdPartyReadRequiresTickOrMovement() {
         var feet = frame(getClass(), "outputs");
         assertNull(FlightReads.caller(List.of(frame(Level.class, "getBlockState"), feet).iterator()));

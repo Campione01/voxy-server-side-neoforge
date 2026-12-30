@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "flightcheck.instrument",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": ["CountTicks", "CountCriteria", "CountPlayers", "CountWaits"],
+  "injectors": { "defaultRequire": 1 }
+}

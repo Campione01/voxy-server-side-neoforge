@@ -111,9 +111,29 @@ public final class PlayerFlight {
         if (active.isEmpty()) return denied("INACTIVE");
         if (!level.getServer().isSameThread()) return denied("OFF_THREAD");
         if (Epitaph.inRoom()) return denied("EPITAPH");
+        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
+        var tick = biome ? null : regions.current();
         ServerPlayer nearby = null;
         boolean playerChunk = false;
-        for (var window : active.values()) {
+        boolean expand = false;
+        if (tick != null) {
+            nearby = tick.player;
+            if (level != nearby.level() || !skipping(nearby)) return denied("NO_NEARBY_FLIGHT");
+            var pos = nearby.chunkPosition();
+            playerChunk = x == pos.x && z == pos.z;
+            Track track = tracks.get(nearby.getUUID());
+            if (Math.abs(x - pos.x) > 1 || Math.abs(z - pos.z) > 1) {
+                if (track != null && VSSServerConfig.CONFIG.debugLogging) track.tickRange++;
+                return denied("TICK_RANGE");
+            }
+            expand = track != null && track.player == nearby && track.scan != null
+                    && tickHeight(nearby.getY(), tick.y, track.scan.top(), level.getMaxBuildHeight());
+            // Outside the proof only the pre-existing, non-stream feet rule can still apply.
+            if (!expand && !playerChunk) {
+                if (track != null && VSSServerConfig.CONFIG.debugLogging) track.tickHeight++;
+                return denied("TICK_HEIGHT");
+            }
+        } else for (var window : active.values()) {
             var player = window.player;
             if (level != window.level || !FlightRegions.near(player.getX(), player.getZ(), x, z)
                     || !flying(player, window.ridge)) continue;
@@ -125,18 +145,19 @@ public final class PlayerFlight {
         }
         if (nearby == null) return denied("NO_NEARBY_FLIGHT");
         if (level.getChunkSource().getChunkNow(x, z) != null) return denied("LOADED");
-        var regions = ((FlightRegions.Owner) level).vss$flightRegions();
         var status = regions.status(x, z);
         if (status != FlightRegions.Status.EMPTY) return denied(status.name());
         if (FlightReads.previewing(level, x, z)) return denied("ROAD_PREVIEW");
         boolean debug = VSSServerConfig.CONFIG.debugLogging;
-        var reader = biome ? FlightReads.biomeCaller(debug && readers.size() < MAX_READERS) : FlightReads.caller(playerChunk);
+        var reader = biome ? FlightReads.biomeCaller(debug && readers.size() < MAX_READERS)
+                : expand ? FlightReads.tickCaller(playerChunk) : FlightReads.caller(playerChunk);
         if (reader == null) return null;
         if (debug) {
             Track track = tracks.get(nearby.getUUID());
             if (track != null) {
                 if (biome) track.biomeReads++;
                 else track.cold++;
+                if (tick != null) track.tickReads++;
             }
             if (readers.size() < MAX_READERS) {
                 String name = reader.getClassName() + "#" + reader.getMethodName();
@@ -144,6 +165,10 @@ public final class PlayerFlight {
             }
         }
         return regions;
+    }
+
+    static boolean tickHeight(double feet, int y, int top, int buildLimit) {
+        return Math.abs(y - feet) <= 8 && (top == Track.ABOVE_WORLD ? y >= buildLimit : y > top);
     }
 
     private static FlightRegions denied(String reason) {
@@ -315,6 +340,7 @@ public final class PlayerFlight {
         boolean triedBatch;
         Course teleportOrigin;
         int outsideMoves, blocks, fluids, visited, unconfirmed, cold, biomeReads;
+        int tickReads, tickHeight, tickRange;
         Reason reason, interrupted;
         boolean wasSkipping;
         Course resume;
@@ -809,6 +835,9 @@ public final class PlayerFlight {
                 + " skipFluids=" + (track == null ? 0 : track.fluids)
                 + " coldReads=" + (track == null ? 0 : track.cold)
                 + " biomeReads=" + (track == null ? 0 : track.biomeReads)
+                + " tickReads=" + (track == null ? 0 : track.tickReads)
+                + " tickHeight=" + (track == null ? 0 : track.tickHeight)
+                + " tickRange=" + (track == null ? 0 : track.tickRange)
                 + " visited=" + (track == null ? 0 : track.visited)
                 + " unconfirmed=" + (track == null ? 0 : track.unconfirmed) + " resumes=" + resumes
                 + " rescans=" + rescans + " rescanMillis=" + TimeUnit.NANOSECONDS.toMillis(rescanNanos)
@@ -820,6 +849,7 @@ public final class PlayerFlight {
             track.left = null;
             track.wasSkipping = holding;
             track.outsideMoves = track.blocks = track.fluids = track.visited = track.unconfirmed = track.cold = track.biomeReads = 0;
+            track.tickReads = track.tickHeight = track.tickRange = 0;
         }
     }
 

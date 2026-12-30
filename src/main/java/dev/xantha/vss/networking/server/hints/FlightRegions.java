@@ -12,11 +12,34 @@ import java.nio.file.StandardOpenOption;
 import java.util.BitSet;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 
 /** Owned by one level. A visit permanently overrides even a previously empty region. */
 public final class FlightRegions {
     public interface Owner { FlightRegions vss$flightRegions(); }
+
+    // Stored on this level for one server-thread tickNonPassenger call only.
+    public static final class Tick {
+        final ServerPlayer player;
+        private final Thread thread = Thread.currentThread();
+        int y = Integer.MIN_VALUE;
+
+        public Tick(ServerPlayer player) { this.player = player; }
+        public int swapY(int next) {
+            int old = y;
+            y = next;
+            return old;
+        }
+    }
+
+    private Tick current;
+    public Tick current() {
+        Tick tick = current;
+        return tick != null && tick.thread == Thread.currentThread() ? tick : null;
+    }
+    public void current(Tick tick) { current = tick; }
+
     enum Status { EMPTY, VISITED, UNCONFIRMED }
     static final int HORIZONTAL_BLOCKS = 16;
     // Beyond the world border. Never use a real preview key for the empty sections.

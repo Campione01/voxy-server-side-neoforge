@@ -1,0 +1,44 @@
+// Offline NeoForge GameTest. This source set is never included in the production jar.
+allprojects { p ->
+    afterEvaluate {
+        def home = p.file('tools/flight-tick')
+        def run = file(providers.gradleProperty('flightRun').get())
+        // The offline artifact repository lacks the transitive runtime metadata.
+        def serverLibraries = configurations.create('flightLibraries')
+        ['net.neoforged.accesstransformers:at-modlauncher:10.0.1', 'net.minecraftforge:srgutils:0.4.15',
+         'com.machinezoo.noexception:noexception:1.7.1', 'io.github.llamalad7:mixinextras-neoforge:0.5.3',
+         'org.antlr:antlr4-runtime:4.13.1', 'org.apache.commons:commons-compress:1.26.0',
+         'commons-codec:commons-codec:1.16.0', 'org.apache.httpcomponents:httpclient:4.5.13',
+         'org.apache.httpcomponents:httpcore:4.4.16'].each { p.dependencies.add(serverLibraries.name, it) }
+        def probe = sourceSets.create('flightTick') {
+            java.srcDir new File(home, 'java')
+            resources.srcDir new File(home, 'resources')
+            compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+            runtimeClasspath += sourceSets.main.runtimeClasspath
+        }
+        // The test server requests the flat preset. Give it real terrain for the VSS scanner.
+        tasks.named('processFlightTickResources') {
+            from(p.zipTree(p.file("build/moddev/artifacts/neoforge-${neo_version}-client-extra-aka-minecraft-resources.jar"))) {
+                include 'data/minecraft/worldgen/world_preset/normal.json'
+                rename 'normal.json', 'flat.json'
+            }
+        }
+        neoForge.mods.create('vssflighttest') { sourceSet probe }
+        neoForge.runs.create('flightTick') {
+            type = 'gameTestServer'
+            additionalRuntimeClasspathConfiguration.extendsFrom(serverLibraries)
+            gameDirectory = run
+            systemProperty 'neoforge.enabledGameTestNamespaces', 'minecraft'
+            systemProperty 'io.netty.eventLoopThreads', '2'
+            jvmArgument '-Xmx4g'
+            jvmArgument '-XX:ActiveProcessorCount=6'
+        }
+        tasks.named('runFlightTick') { dependsOn probe.classesTaskName }
+        // No client assets on a dedicated server. ModDev still expects the two properties.
+        tasks.configureEach { t ->
+            if (t.name.startsWith('prepareFlightTick') && t.hasProperty('assetProperties')) {
+                t.assetProperties.set(new File(home, 'server.properties'))
+            }
+        }
+    }
+}
