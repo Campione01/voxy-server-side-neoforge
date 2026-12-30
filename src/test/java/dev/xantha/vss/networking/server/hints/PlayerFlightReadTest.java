@@ -655,7 +655,7 @@ class PlayerFlightReadTest {
         assertNull(PlayerFlight.coldRead(level, 1, -1));
         tick.swapY(569);
         assertNull(PlayerFlight.coldRead(level, 1, -1));
-        var chain = List.of(frame(Level.class, "redirect$test$vss$blockChunk"),
+        var chain = List.of(frame(Level.class, "vss$blockChunk"),
                 frame(Level.class, "getBlockState"), frame(Stream.class, "map"), reader, event);
         reads.when(() -> FlightReads.tickCaller(false)).thenAnswer(call ->
                 FlightReads.caller(chain.iterator(), false, true));
@@ -683,7 +683,7 @@ class PlayerFlightReadTest {
         var access = frame(Level.class, "getChunk");
         var reader = frame(getClass(), "query");
         var event = frame(EventHooks.class, "fireEntityTickPost");
-        var redirect = frame(Level.class, "redirect$test$vss$fluidChunk");
+        var redirect = frame(Level.class, "vss$fluidChunk");
         var fluid = frame(Level.class, "getFluidState");
         var stream = frame(Stream.class, "map");
         for (String name : List.of("getBlockEntity", "getHeight", "getChunk")) {
@@ -693,6 +693,16 @@ class PlayerFlightReadTest {
                 frame(Level.class, "setBlock"), event).iterator(), false, true));
         assertNull(FlightReads.caller(List.of(access, redirect, fluid, stream, reader, event).iterator(), false, false));
         assertSame(reader, FlightReads.caller(List.of(access, redirect, fluid, stream, reader, event).iterator(), false, true));
+    }
+
+    @Test void losingTheHeightHookOnlyLeavesTheOriginalFeetRule() {
+        coldStorage(frame(getClass(), "query"), frame(EventHooks.class, "fireEntityTickPre"));
+        regions.prefetch(region, course);
+        regions.current(new FlightRegions.Tick(player));
+        assertTrue(level.getBlockState(pos.west(8)).isAir());
+        assertEquals(0, waits);
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
     }
 
     @Test void rangeAndNestedTicksStayLocalToTheSkippingPlayer() throws Exception {
@@ -725,9 +735,8 @@ class PlayerFlightReadTest {
 
     @Test void nestedFluidLookupRestoresTheBlockHeightEvenWhenItThrows() throws Exception {
         var mixin = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightReadMixin");
-        var target = mock(mixin, withSettings().useConstructor().defaultAnswer(CALLS_REAL_METHODS));
         var tick = new FlightRegions.Tick(player);
-        ((FlightRegions.Owner) target).vss$flightRegions().current(tick);
+        regions.current(tick);
         var block = mixin.getDeclaredMethod("vss$blockChunk", Level.class, int.class, int.class, BlockPos.class);
         var fluid = mixin.getDeclaredMethod("vss$fluidChunk", Level.class, BlockPos.class);
         block.setAccessible(true);
@@ -739,12 +748,12 @@ class PlayerFlightReadTest {
         }).when(level).getChunkAt(inner);
         doAnswer(call -> {
             assertEquals(567, tick.y);
-            var ex = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> fluid.invoke(target, level, inner));
+            var ex = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> fluid.invoke(null, level, inner));
             assertEquals("nested", ex.getCause().getMessage());
             assertEquals(567, tick.y);
             return chunk;
         }).when(level).getChunk(1, -1);
-        assertSame(chunk, block.invoke(target, level, 1, -1, pos.above(7)));
+        assertSame(chunk, block.invoke(null, level, 1, -1, pos.above(7)));
         assertEquals(Integer.MIN_VALUE, tick.y);
     }
 

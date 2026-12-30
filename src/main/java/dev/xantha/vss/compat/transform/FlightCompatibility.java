@@ -8,6 +8,87 @@ import org.spongepowered.asm.service.MixinService;
 public final class FlightCompatibility {
     private FlightCompatibility() {}
 
+    private static final String LEVEL = "net/minecraft/world/level/Level";
+    private static final String POS = "Lnet/minecraft/core/BlockPos;";
+    private static final String BLOCK = "Lnet/minecraft/world/level/block/state/BlockState;";
+    private static final String CHUNK = "Lnet/minecraft/world/level/chunk/LevelChunk;";
+    private static final String ENTITY = "Lnet/minecraft/world/entity/Entity;";
+    private static final java.util.Set<String> warned = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private record Site(MethodNode method, MethodInsnNode call) {}
+
+    // Inspect the final call sites. An existing redirect owns its call, including its return value.
+    private static Site site(ClassNode node, String name, String desc, String owner, String call, String signature,
+                             String helper, String helperDesc) {
+        boolean lambda = name.startsWith("lambda$");
+        boolean ready = helper == null;
+        Site site = null;
+        int matches = 0;
+        for (MethodNode m : node.methods) {
+            if ((m.access & ACC_STATIC) != 0) {
+                if (m.name.equals(helper) && m.desc.equals(helperDesc)) ready = true;
+                continue;
+            }
+            if (!m.desc.equals(desc)) continue;
+            if (lambda ? (m.access & ACC_SYNTHETIC) == 0 || !m.name.startsWith(name)
+                    || !m.name.substring(name.length()).matches("[0-9]+")
+                    : !m.name.equals(name) && !m.name.startsWith(name + "$mixinextras$wrapped$")) continue;
+            for (var op : m.instructions) {
+                if (op instanceof MethodInsnNode c && c.getOpcode() == INVOKEVIRTUAL
+                        && c.owner.equals(owner) && c.name.equals(call) && c.desc.equals(signature)) {
+                    site = new Site(m, c);
+                    matches++;
+                }
+            }
+        }
+        if (ready && matches == 1) return site;
+        if (warned.add(name)) org.slf4j.LoggerFactory.getLogger("vss").warn(
+                "[vss] hook unavailable: player-flight-{} -> {}#{}{} ({})",
+                name, node.name.replace('/', '.'), name, desc, ready ? call + " sites=" + matches : "missing " + helper);
+        return null;
+    }
+
+    public static void guardReads(ClassNode node) {
+        // Keep primitive coordinates on the stack. No boxing or Operation on the level read paths.
+        String block = "(L" + LEVEL + ";II" + POS + ")" + CHUNK;
+        Site b = site(node, "getBlockState", "(" + POS + ")" + BLOCK, LEVEL, "getChunk", "(II)" + CHUNK,
+                "vss$blockChunk", block);
+        if (b != null) {
+            b.method.instructions.insertBefore(b.call, new VarInsnNode(ALOAD, 1));
+            b.method.instructions.set(b.call, new MethodInsnNode(INVOKESTATIC, LEVEL, "vss$blockChunk", block, false));
+            b.method.maxStack++;
+        }
+        String fluid = "(L" + LEVEL + ";" + POS + ")" + CHUNK;
+        Site f = site(node, "getFluidState", "(" + POS + ")Lnet/minecraft/world/level/material/FluidState;",
+                LEVEL, "getChunkAt", "(" + POS + ")" + CHUNK, "vss$fluidChunk", fluid);
+        if (f != null)
+            f.method.instructions.set(f.call, new MethodInsnNode(INVOKESTATIC, LEVEL, "vss$fluidChunk", fluid, false));
+    }
+
+    public static void guardTick(ClassNode node) {
+        String helper = "(Z" + ENTITY + ")Z";
+        Site tick = site(node, "lambda$tick$", "(Lnet/minecraft/world/TickRateManager;"
+                + "Lnet/minecraft/util/profiling/ProfilerFiller;" + ENTITY + ")V",
+                "net/minecraft/server/level/DistanceManager", "inEntityTickingRange", "(J)Z", "vss$flightRange", helper);
+        if (tick == null) return;
+        var filter = new InsnList();
+        filter.add(new VarInsnNode(ALOAD, 3));
+        filter.add(new MethodInsnNode(INVOKESTATIC, node.name, "vss$flightRange", helper, false));
+        tick.method.instructions.insert(tick.call, filter);
+        tick.method.maxStack++;
+    }
+
+    public static void guardWall(ClassNode node) {
+        Site eye = site(node, "lambda$isInWall$", "(Lnet/minecraft/world/phys/AABB;" + POS + ")Z",
+                LEVEL, "getBlockState", "(" + POS + ")" + BLOCK, null, null);
+        if (eye == null) return;
+        eye.method.instructions.insertBefore(eye.call, new VarInsnNode(ALOAD, 0));
+        eye.method.instructions.set(eye.call, new MethodInsnNode(INVOKESTATIC,
+                "dev/xantha/vss/networking/server/hints/PlayerFlight", "frictionBlock",
+                "(L" + LEVEL + ";" + POS + ENTITY + ")" + BLOCK, false));
+        eye.method.maxStack++;
+    }
+
     // Lionfish merges its own helper into Entity. A wrapper on move's vanilla calls cannot see it.
     public static void guardLionfish(ClassNode entity) {
         var methods = dev.xantha.vss.compat.thebeyond.BeyondHandlerPatch.mergedFrom(entity,

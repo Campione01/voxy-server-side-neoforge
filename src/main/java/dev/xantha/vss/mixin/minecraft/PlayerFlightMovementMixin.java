@@ -28,8 +28,7 @@ abstract class PlayerFlightMovementMixin {
         return original.call(level, ray);
     }
 
-    // Test the actual eye cells, not just the chunk containing the player's center.
-    @WrapOperation(method = {"lambda$isInWall$8", "spawnSprintParticle", "getPrimaryStepSoundBlockPos",
+    @WrapOperation(method = {"spawnSprintParticle", "getPrimaryStepSoundBlockPos",
             "getBlockJumpFactor", "checkInsideBlocks"}, at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/Level;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"))
     private BlockState vss$movementCell(Level level, BlockPos pos, Operation<BlockState> original) {

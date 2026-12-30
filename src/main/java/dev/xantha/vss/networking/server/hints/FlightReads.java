@@ -110,7 +110,7 @@ final class FlightReads {
                 continue;
             }
             if (owner != Level.class) return PlayerFlight.refused(frame, accessor == null ? frame : accessor, "UNKNOWN_FRAME");
-            if (name.startsWith("redirect$") && (name.endsWith("$vss$blockChunk") || name.endsWith("$vss$fluidChunk"))) {
+            if (name.equals("vss$blockChunk") || name.equals("vss$fluidChunk")) {
                 scoped = tickRead;
                 continue;
             }
