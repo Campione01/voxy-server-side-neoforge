@@ -310,7 +310,7 @@ public final class PlayerFlight {
         return player.isFallFlying() || player.getAbilities().flying;
     }
 
-    private static boolean airborne(ServerPlayer player) {
+    static boolean airborne(ServerPlayer player) {
         return !player.noPhysics && !player.isPassenger() && !player.isSpectator() && player.isAlive() && !player.isRemoved()
                 && !player.onGround() && !player.isSleeping() && !player.isSwimming()
                 && !player.isInWater() && !player.isInLava();
@@ -320,7 +320,11 @@ public final class PlayerFlight {
 
     private static void publish(UUID id, Window next) {
         Window old = active.put(id, next);
-        if (old == null) entries++;
+        if (old == null) {
+            entries++;
+            var landing = landings.get(id);
+            if (landing != null && landing.following()) release(id);
+        }
         // ChunkMap only re-evaluates skipPlayer on move, including transitions within a section.
         if (old == null || old.ridge != next.ridge) next.level.getChunkSource().move(next.player);
     }
@@ -401,7 +405,7 @@ public final class PlayerFlight {
             lostNanos = nanoTime();
         }
 
-        void record(long nanos) {
+        void record(long nanos, boolean acceptedMove) {
             Course before = motion.latest();
             Window window = active.get(player.getUUID());
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
@@ -409,7 +413,15 @@ public final class PlayerFlight {
             if (window == null && (teleportOrigin != null || player.hurtTime > 0)) motion.restart();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before) return;
-            if (window == null && interrupted == null) return;
+            if (window == null) {
+                var landing = landings.get(player.getUUID());
+                if (landing != null && landing.following()) {
+                    if (!landing.canFollow(player)) release(player.getUUID());
+                    else if (acceptedMove || !landing.paused())
+                        landing.follow(player, step, level.getServer().getTickCount(), VSSServerConfig.CONFIG.debugLogging);
+                }
+                return;
+            }
             if (window != null && step.eligible() && !above() && step.tick() - fanSample >= FlightPolicy.REFRESH) {
                 double angle = Math.atan2(before.dx() * step.dz() - before.dz() * step.dx(),
                         before.dx() * step.dx() + before.dz() * step.dz());
@@ -426,16 +438,13 @@ public final class PlayerFlight {
                 motion.acceptTurn();
             if (window != null && VSSServerConfig.CONFIG.debugLogging && !window.course.near(step.x(), step.bottom(), step.z()))
                 outsideMoves++;
-            // A dive can invalidate the course before the next tick's scan is evaluated.
-            if ((step.descending() || motion.braking()) && step.speed() <= 16)
-                landing(player.getUUID(), level).approach(step, level.getServer().getTickCount());
         }
 
         // Validate each accepted segment against the existing course before renewing it.
         void moved() {
             Course before = motion.latest();
             long nanos = nanoTime();
-            record(nanos);
+            record(nanos, true);
             Course step = motion.latest();
             UUID id = player.getUUID();
             if (step == before) return;
@@ -445,13 +454,14 @@ public final class PlayerFlight {
             }
             int now = level.getServer().getTickCount();
             Reason result = motion.rejected() ? Reason.MOTION : check(step, now, true, false, nanos);
-            if (result == Reason.SKIP || result == Reason.RIDGE)
+            if (result == Reason.SKIP || result == Reason.RIDGE) {
+                if ((step.descending() || motion.braking()) && step.speed() <= 16)
+                    landing(id, level).approach(step, now);
                 publish(id, new Window(player, level, step, powered, result == Reason.RIDGE));
-            else {
+            } else {
                 // A later packet in the same tick may already have reopened the window.
                 if (VSSServerConfig.CONFIG.debugLogging && left == null) left = exitReason(result);
                 interrupted = result;
-                if (step.descending() || step.low(scan)) landing(id, level).approach(step, now);
                 lost(result, step);
                 motion.restart();
                 restore(id);
@@ -678,7 +688,7 @@ public final class PlayerFlight {
         Window advance(int now) {
             // Some equipment moves the player directly on the server.
             long nanos = nanoTime();
-            record(nanos);
+            record(nanos, false);
             boolean holding = active.containsKey(player.getUUID());
             boolean restartWarmup = motion.interruptedBurst();
             Course last = motion.finish(now, holding || resume != null, nanos,
@@ -703,7 +713,6 @@ public final class PlayerFlight {
             }
             reason = check(last, now, holding, true, nanos);
             if (reason != Reason.SKIP && reason != Reason.RIDGE) {
-                if (holding && last.low(scan)) landing(player.getUUID(), level).approach(last, now);
                 if (holding) {
                     lost(reason, last);
                     if (resume == null) stable = 0;
@@ -739,6 +748,7 @@ public final class PlayerFlight {
 
     // A short teleport along the same heading can look just like another accepted step.
     public static void teleported(ServerPlayer player) {
+        release(player.getUUID());
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player) {
             if (track.resume != null) track.cancelRecovery();
@@ -756,7 +766,7 @@ public final class PlayerFlight {
             var player = players.getPlayer(id);
             if (player != null && player.level() == landing.level && player.isAlive() && !player.isRemoved()
                     && !player.isSpectator() && !FlightTransit.blocksMove(player)
-                    && (active.containsKey(id) || landing.awaiting(player.chunkPosition(), player.onGround(), server.getTickCount()))) return false;
+                    && (landing.following() ? landing.maintain(player, server.getTickCount()) : active.containsKey(id))) return false;
             landing.release();
             return true;
         });
@@ -800,8 +810,6 @@ public final class PlayerFlight {
             Window next;
             try {
                 next = track.advance(server.getTickCount());
-                // Keep the veto through the first post-teleport movement batch, even if it fails flight checks.
-                if (track.teleportOrigin != null && track.motion.latest() != track.teleportOrigin) track.teleportOrigin = null;
                 debug(player, track.reason, track);
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);
@@ -813,6 +821,8 @@ public final class PlayerFlight {
             }
             if (next == null) restore(id);
             else publish(id, next);
+            // Keep the veto until restore has also declined the post-teleport route.
+            if (track.teleportOrigin != null && track.motion.latest() != track.teleportOrigin) track.teleportOrigin = null;
         }
     }
 
@@ -828,6 +838,8 @@ public final class PlayerFlight {
             details = " idleTicks=" + motion.idleTicks() + " idleMillis=" + motion.idleMillis(System.nanoTime())
                     + " rejected=" + track.exitReason(reason);
         }
+        var landing = landings.get(player.getUUID());
+        if (landing != null && landing.following()) details += landing.progress();
         VSSLogger.debug("Player flight tick=" + player.serverLevel().getServer().getTickCount()
                 + " player=" + player.getId() + " reason=" + reason
                 + " outsideMoves=" + (track == null ? 0 : track.outsideMoves)
@@ -871,13 +883,18 @@ public final class PlayerFlight {
         if (old.player.level() == old.level && !old.player.isRemoved()
                 && old.level.getServer().getPlayerList().getPlayer(id) == old.player
                 && allowsFlight(old.level, old.player)) {
+            Track track = tracks.get(id);
+            // Queue the route before move() restores the ordinary player tickets or any later
+            // reader waits for the first chunk. Only accepted server positions can extend it.
+            if (recover && track != null && track.player == old.player && track.teleportOrigin == null
+                    && !old.inTransit() && airborne(old.player)) {
+                var path = landing(id, old.level);
+                int now = old.level.getServer().getTickCount();
+                path.follow(old.player, track.motion.latest(), now, VSSServerConfig.CONFIG.debugLogging);
+                if (VSSServerConfig.CONFIG.debugLogging)
+                    VSSLogger.debug("Player flight exit tick=" + now + " player=" + old.player.getId() + path.counts());
+            } else release(id);
             old.level.getChunkSource().move(old.player);
-            if (recover && !old.inTransit() && old.player.isAlive() && !old.player.noPhysics && !old.player.isSpectator()) {
-                var feet = old.player.chunkPosition();
-                var path = landings.get(id);
-                if (path != null && !path.contains(feet)) release(id);
-                landing(id, old.level).renew(feet, old.level.getServer().getTickCount());
-            }
         }
     }
 
