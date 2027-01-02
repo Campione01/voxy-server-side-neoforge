@@ -20,6 +20,7 @@ public final class FlightChunkAccess {
 
     /** Only mark calls that survived weaving. Optional injectors may merge an unused handler. */
     public static void markLithium(ClassNode node, boolean sweep) {
+        // Redirect runs before postApply. MixinExtras wrappers are still pending at this point.
         boolean constructor = !sweep;
         boolean read = false;
         for (var method : node.methods) {
