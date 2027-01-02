@@ -15,7 +15,7 @@ abstract class PlayerFlightTickMixin {
     // Keep all the surrounding vanilla checks, including the vehicle and removal checks.
     @Unique
     private static boolean vss$flightRange(boolean ticking, Entity entity) {
-        return ticking || entity instanceof ServerPlayer player && PlayerFlight.skipping(player);
+        return ticking || entity instanceof ServerPlayer player && PlayerFlight.suppressTickets(player);
     }
 
     @WrapMethod(method = "tickNonPassenger")

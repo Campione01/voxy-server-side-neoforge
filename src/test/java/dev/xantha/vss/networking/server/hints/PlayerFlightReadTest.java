@@ -907,6 +907,159 @@ class PlayerFlightReadTest {
         assertNull(FlightReads.caller(frames.iterator()));
     }
 
+    private enum Exit { BRAKE, TURN, STOP, HURT, LAND, MODE, SKIP, BLOCKED, CORRECTION, TELEPORT,
+        LEVEL, LOGOUT, DEATH, SPECTATOR, TIMEOUT }
+
+    private void position(int tick, double x) {
+        when(server.getTickCount()).thenReturn(tick);
+        when(player.getX()).thenReturn(x);
+        PlayerFlight.moved(player);
+        PlayerFlight.tick(server, registry);
+    }
+
+    private void crossPeak(MockedStatic<PlayerFlight> policy, MockedStatic<FlightTerrain> terrain, int top) {
+        policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
+        policy.when(PlayerFlight::nanoTime).thenAnswer(call -> server.getTickCount() * FlightPolicy.NANOS_PER_TICK);
+        terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
+            FlightPolicy.Course start = call.getArgument(1);
+            return CompletableFuture.completedFuture(new FlightPolicy.Scan(start, start.tick() == 13 ? top : 80));
+        });
+        terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+        for (int i = 10; i <= 14; i++) position(i, 8.0 * i - 64);
+        assertFalse(PlayerFlight.skipping(player));
+        assertTrue(PlayerFlight.suppressTickets(player));
+    }
+
+    @ParameterizedTest @EnumSource(Exit.class)
+    void corridorReturnsOnlyTheFlyersTickets(Exit exit) throws Exception {
+        var other = mock(ServerPlayer.class);
+        when(other.getUUID()).thenReturn(UUID.randomUUID());
+        when(other.level()).thenReturn(level);
+        var mapType = Class.forName("dev.xantha.vss.mixin.minecraft.FlightChunkMapMixin");
+        var map = mock(mapType);
+        var callback = org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class;
+        var skip = mapType.getDeclaredMethod("vss$flightTickets", ServerPlayer.class, callback);
+        skip.setAccessible(true);
+        var ordinary = new java.util.HashSet<UUID>();
+        doAnswer(call -> {
+            ServerPlayer p = call.getArgument(0);
+            var decision = new org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean>("skipPlayer", true, false);
+            skip.invoke(map, p, decision);
+            if (decision.getReturnValue()) ordinary.remove(p.getUUID());
+            else ordinary.add(p.getUUID());
+            return null;
+        }).when(chunks).move(any());
+        chunks.move(other);
+        var held = new java.util.HashSet<ChunkPos>();
+        doAnswer(call -> {
+            assertEquals(id, call.getArgument(3));
+            held.add(call.getArgument(1));
+            assertTrue(held.size() <= 32);
+            return null;
+        }).when(chunks).addRegionTicket(any(), any(), eq(0), any());
+        doAnswer(call -> {
+            assertEquals(id, call.getArgument(3));
+            assertTrue(held.remove((ChunkPos)call.getArgument(1)));
+            return null;
+        }).when(chunks).removeRegionTicket(any(), any(), eq(0), any());
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            crossPeak(policy, terrain, 540);
+            assertEquals(java.util.Set.of(other.getUUID()), ordinary);
+            assertTrue(held.contains(new ChunkPos(3, -1)));
+            switch (exit) {
+                case BRAKE -> position(15, 54);
+                case TURN -> { when(player.getZ()).thenReturn(7.0); position(15, 48); }
+                case STOP -> position(15, 48);
+                case HURT -> { player.hurtTime = 5; position(15, 56); }
+                case LAND -> { when(player.onGround()).thenReturn(true); position(15, 56); }
+                case MODE -> {
+                    when(player.getAbilities()).thenReturn(new net.minecraft.world.entity.player.Abilities());
+                    when(player.isFallFlying()).thenReturn(false);
+                    position(15, 56);
+                }
+                case SKIP -> {
+                    position(15, 56);
+                    position(16, 64);
+                    assertTrue(PlayerFlight.skipping(player));
+                }
+                case BLOCKED -> { player.horizontalCollision = true; position(15, 56); }
+                case CORRECTION -> PlayerFlight.blocked(player);
+                case TELEPORT -> PlayerFlight.teleported(player);
+                case LEVEL -> { var next = world(); when(player.level()).thenReturn(next); PlayerFlight.tick(server, registry); }
+                case LOGOUT -> PlayerFlight.forget(id);
+                case DEATH -> { when(player.isAlive()).thenReturn(false); position(15, 56); }
+                case SPECTATOR -> { when(player.isSpectator()).thenReturn(true); position(15, 56); }
+                case TIMEOUT -> position(315, 56);
+            }
+            assertTrue(held.isEmpty(), held.toString());
+            assertEquals(exit == Exit.SKIP, PlayerFlight.suppressTickets(player));
+            if (exit != Exit.LEVEL && exit != Exit.LOGOUT && exit != Exit.SKIP) assertTrue(ordinary.contains(id));
+            chunks.move(other);
+            assertTrue(ordinary.contains(other.getUUID()));
+        }
+    }
+
+    @Test void corridorKeepsEntityTicksWithoutAnAirReadScope() throws Exception {
+        var type = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightTickMixin");
+        var mixin = mock(type, withSettings().extraInterfaces(FlightRegions.Owner.class));
+        when(((FlightRegions.Owner) mixin).vss$flightRegions()).thenReturn(regions);
+        var range = type.getDeclaredMethod("vss$flightRange", boolean.class, Entity.class);
+        var wrap = type.getDeclaredMethod("vss$flightTick", Entity.class,
+                com.llamalad7.mixinextras.injector.wrapoperation.Operation.class);
+        range.setAccessible(true);
+        wrap.setAccessible(true);
+        when(level.getProfiler()).thenReturn(net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+        doCallRealMethod().when(level).tickNonPassenger(player);
+        com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> tick = args -> {
+            assertNull(regions.current());
+            level.tickNonPassenger((Entity)args[0]);
+            return null;
+        };
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            crossPeak(policy, terrain, 507);
+            for (int i = 14; i <= 17; i++) {
+                if (i > 14) position(i, 8.0 * i - 64);
+                assertTrue(PlayerFlight.ridge(player));
+                if ((boolean)range.invoke(null, false, player)) wrap.invoke(mixin, player, tick);
+                assertEquals(i - 13, player.tickCount);
+            }
+            verify(player, times(4)).tick();
+        }
+    }
+
+    @Test void clearanceDoesNotAuthorizeAirForEditsOrCollision() throws Exception {
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            crossPeak(policy, terrain, 540);
+            var target = new BlockPos(48, 560, -1);
+            regions.prefetch(region, course);
+            assertFalse(PlayerFlight.ridgeAir(player, 3, -1));
+            assertNull(PlayerFlight.movementAir(player, level, target));
+            assertTrue(level.removeBlock(target, false));
+            assertTrue(stored.is(Blocks.WATER));
+            assertTrue(level.setBlock(target, Blocks.STONE.defaultBlockState(), 3));
+            assertTrue(stored.is(Blocks.STONE));
+            var type = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightCollisionMixin");
+            var mixin = mock(type);
+            var field = type.getDeclaredField("vss$flyer");
+            field.setAccessible(true);
+            field.set(mixin, player);
+            var collision = type.getDeclaredMethod("vss$flightChunk", net.minecraft.world.level.CollisionGetter.class,
+                    int.class, int.class, com.llamalad7.mixinextras.injector.wrapoperation.Operation.class);
+            collision.setAccessible(true);
+            doCallRealMethod().when(level).getChunkForCollisions(3, -1);
+            when(chunks.getChunk(3, -1, ChunkStatus.FULL, false)).thenReturn(chunk);
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<net.minecraft.world.level.BlockGetter> original =
+                    args -> level.getChunkForCollisions((int)args[1], (int)args[2]);
+            var real = (net.minecraft.world.level.BlockGetter) collision.invoke(mixin, level, 3, -1, original);
+            assertFalse(real.getBlockState(target).getCollisionShape(real, target).isEmpty());
+            assertTrue(level.destroyBlock(target, false, null, 512));
+            assertTrue(stored.isAir());
+        }
+    }
+
     @Test void ridgeKeepsTicketsAndOnlyBypassesProvenEmptyCollisionCells() {
         try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
              var terrain = mockStatic(FlightTerrain.class)) {
@@ -922,6 +1075,7 @@ class PlayerFlightReadTest {
         }
         assertFalse(PlayerFlight.skipping(player));
         assertFalse(PlayerFlight.outside(id, level));
+        assertTrue(PlayerFlight.suppressTickets(player));
         assertFalse(PlayerFlight.ridgeAir(player, 3, -1));
         regions.prefetch(region, course);
         assertTrue(PlayerFlight.ridgeAir(player, 3, -1));

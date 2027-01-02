@@ -22,6 +22,8 @@ abstract class PlayerFlightPacketMixin {
     // Read the authoritative position only after vanilla movement and collision checks.
     @Inject(method = "handleMovePlayer", at = @At("RETURN"))
     private void vss$afterPosition(ServerboundMovePlayerPacket packet, CallbackInfo ci) {
+        if (packet.hasPosition() && (packet.getX(0) != player.getX() || packet.getY(0) != player.getY()
+                || packet.getZ(0) != player.getZ())) PlayerFlight.blocked(player);
         PlayerFlight.moved(player);
     }
 }

@@ -37,6 +37,6 @@ abstract class FlightChunkMapMixin implements FlightCruise.Hook, PlayerFlight.Ho
             vss$observed = true;
             return;
         }
-        if (!result.getReturnValueZ() && (PlayerFlight.skipping(player) || FlightCruise.cruising(player))) result.setReturnValue(true);
+        if (!result.getReturnValueZ() && (PlayerFlight.suppressTickets(player) || FlightCruise.cruising(player))) result.setReturnValue(true);
     }
 }

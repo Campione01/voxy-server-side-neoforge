@@ -294,6 +294,12 @@ public final class PlayerFlight {
         return flying(player, false);
     }
 
+    public static boolean suppressTickets(ServerPlayer player) {
+        if (skipping(player)) return true;
+        Track track = tracks.get(player.getUUID());
+        return track != null && track.player == player && track.level == player.level() && track.corridor.active();
+    }
+
     // setPosRaw has moved the entity, but this position has not passed packet validation yet.
     public static void beforeRiderLoad(ServerPlayer player) {
         if (active.isEmpty()) return;
@@ -332,6 +338,7 @@ public final class PlayerFlight {
     enum Reason { WARMUP, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE }
 
     private static void publish(UUID id, Window next) {
+        if (!next.ridge) tracks.get(id).corridor.stop(false);
         Window old = active.put(id, next);
         if (old == null) {
             entries++;
@@ -353,6 +360,7 @@ public final class PlayerFlight {
         final boolean powered;
         final FlightPolicy.Motion motion;
         final FlightRtf rtf;
+        final FlightCorridor corridor;
         int stable, requested, turnSample, fanSample, fluidTick;
         String fluidReason;
         boolean triedBatch;
@@ -373,6 +381,7 @@ public final class PlayerFlight {
             this.session = session;
             this.powered = powered;
             this.motion = new FlightPolicy.Motion(player.getX(), player.getY(), player.getZ());
+            this.corridor = new FlightCorridor(player, level);
             this.rtf = FlightRtf.of(level.getChunkSource().randomState());
         }
 
@@ -384,6 +393,11 @@ public final class PlayerFlight {
         void cancelRecovery() {
             resume = null;
             stable = 0;
+            discard();
+        }
+
+        void retire() {
+            corridor.restore();
             discard();
         }
 
@@ -425,6 +439,9 @@ public final class PlayerFlight {
             Window window = active.get(player.getUUID());
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
             Course step = motion.latest();
+            if (corridor.active())
+                corridor.follow(step, motion.slowingDown() || teleportOrigin != null || powered(player) != powered
+                        || !acceptedMove && !motion.movedThisTick(), nanos);
             if (window == null && (teleportOrigin != null || player.hurtTime > 0)) motion.restart();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before) return;
@@ -469,8 +486,9 @@ public final class PlayerFlight {
             }
             int now = level.getServer().getTickCount();
             Reason result = motion.rejected() ? Reason.MOTION : check(step, now, true, false, nanos);
+            route(step, result, nanos);
             if (result == Reason.SKIP || result == Reason.RIDGE) {
-                if ((step.descending() || motion.braking()) && step.speed() <= 16)
+                if (!corridor.blocked() && !corridor.active() && (step.descending() || motion.braking()) && step.speed() <= 16)
                     landing(id, level).approach(step, now);
                 publish(id, new Window(player, level, step, powered, result == Reason.RIDGE));
             } else {
@@ -491,6 +509,20 @@ public final class PlayerFlight {
 
         boolean above() {
             return FlightPolicy.aboveBuildHeight(player.getBoundingBox().minY, level.getMaxBuildHeight());
+        }
+
+        void route(Course step, Reason result, long nanos) {
+            if (result != Reason.RIDGE && result != Reason.CLEARANCE) {
+                if (corridor.active() && result != Reason.SKIP) corridor.stop(true);
+                return;
+            }
+            Window old = active.get(player.getUUID());
+            if (old == null || corridor.active() || corridor.blocked() || !step.low(scan) || turnSample != 0
+                    || motion.slowingDown() || teleportOrigin != null || !corridor.straight(step, old.course)
+                    || step.path(scan, level.getServer().getTickCount(), nanos - scanNanos) != Reason.SKIP
+                    || !clearLoaded(step)) return;
+            release(player.getUUID());
+            corridor.start(step, nanos);
         }
 
         // This position already passed handleMovePlayer. No credit for a packet rejected by vanilla.
@@ -729,6 +761,7 @@ public final class PlayerFlight {
                 return null;
             }
             reason = check(last, now, holding, true, nanos);
+            if (holding) route(last, reason, nanos);
             if (reason != Reason.SKIP && reason != Reason.RIDGE) {
                 if (holding) {
                     lost(reason, last);
@@ -738,11 +771,12 @@ public final class PlayerFlight {
                 return null;
             }
             if (!clearLoaded(last)) {
+                corridor.restore();
                 reason = Reason.CLEARANCE;
                 if (resume != null) cancelRecovery();
                 return null;
             }
-            if (last.descending() || last.low(scan) || motion.braking())
+            if (!corridor.active() && !corridor.blocked() && (last.descending() || last.low(scan) || motion.braking()))
                 landing(player.getUUID(), level).approach(last, now);
             else release(player.getUUID());
             if (resume != null) {
@@ -763,11 +797,17 @@ public final class PlayerFlight {
         }
     }
 
+    public static void blocked(ServerPlayer player) {
+        Track track = tracks.get(player.getUUID());
+        if (track != null && track.player == player) track.corridor.restore();
+    }
+
     // A short teleport along the same heading can look just like another accepted step.
     public static void teleported(ServerPlayer player) {
         release(player.getUUID());
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player) {
+            track.corridor.restore();
             if (track.resume != null) track.cancelRecovery();
             track.teleportOrigin = track.motion.latest();
             track.motion.restart();
@@ -794,7 +834,7 @@ public final class PlayerFlight {
         }
         tracks.entrySet().removeIf(e -> {
             if (players.getPlayer(e.getKey()) == e.getValue().player) return false;
-            e.getValue().discard();
+            e.getValue().retire();
             active.remove(e.getKey());
             return true;
         });
@@ -804,7 +844,7 @@ public final class PlayerFlight {
             Track track = tracks.get(id);
             if (!airborne(player) || !(world instanceof ServerLevel level)
                     || level.dimension() != Level.OVERWORLD || level.dimensionType().hasCeiling()) {
-                if (track != null) track.discard();
+                if (track != null) track.retire();
                 tracks.remove(id);
                 debug(player, Reason.MOTION, track);
                 restore(id);
@@ -819,8 +859,8 @@ public final class PlayerFlight {
             }
             boolean powered = powered(player);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
-                if (track != null) track.discard();
-                restore(id);
+                if (track != null) track.retire();
+                restore(id, false);
                 track = new Track(player, level, session, powered);
                 tracks.put(id, track);
             }
@@ -831,7 +871,7 @@ public final class PlayerFlight {
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);
                 debug(player, Reason.UNKNOWN, track);
-                track.discard();
+                track.retire();
                 tracks.remove(id);
                 restore(id);
                 continue;
@@ -904,7 +944,8 @@ public final class PlayerFlight {
                 && allowsFlight(old.level, old.player)) {
             // Queue the route before move() restores the ordinary player tickets or any later
             // reader waits for the first chunk. Only accepted server positions can extend it.
-            if (recover && track != null && track.player == old.player && track.teleportOrigin == null
+            if (recover && track != null && !track.corridor.active() && !track.corridor.blocked()
+                    && track.player == old.player && track.teleportOrigin == null
                     && !old.inTransit() && airborne(old.player)) {
                 var path = landing(id, old.level);
                 int now = old.level.getServer().getTickCount();
@@ -918,7 +959,7 @@ public final class PlayerFlight {
 
     static void forget(UUID id) {
         Track track = tracks.get(id);
-        if (track != null) track.discard();
+        if (track != null) track.retire();
         tracks.remove(id);
         release(id);
         restore(id, false);
@@ -929,7 +970,7 @@ public final class PlayerFlight {
     }
 
     static void reset() {
-        tracks.values().forEach(Track::discard);
+        tracks.values().forEach(Track::retire);
         if (!active.isEmpty()) for (UUID id : java.util.List.copyOf(active.keySet())) restore(id, false);
         landings.values().forEach(FlightPlatform.Landing::release);
         landings.clear();

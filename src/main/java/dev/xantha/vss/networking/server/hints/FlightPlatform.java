@@ -66,6 +66,14 @@ final class FlightPlatform {
 
         // Entity.collide queries each whole step's enclosing box, including the two off-axis corners.
         private static LinkedHashSet<ChunkPos> swept(ServerPlayer player, FlightPolicy.Course course) {
+            return swept(player, course, LOOKAHEAD);
+        }
+
+        void corridor(ServerPlayer player, FlightPolicy.Course course, int steps, int now) {
+            replace(swept(player, course, steps), now);
+        }
+
+        private static LinkedHashSet<ChunkPos> swept(ServerPlayer player, FlightPolicy.Course course, int steps) {
             var path = new LinkedHashSet<ChunkPos>();
             double x = course.x(), z = course.z();
             path.add(new ChunkPos(chunk(x), chunk(z)));
@@ -73,7 +81,7 @@ final class FlightPlatform {
             double rx = box.getXsize() / 2 + COLLISION_MARGIN_BLOCKS;
             double rz = box.getZsize() / 2 + COLLISION_MARGIN_BLOCKS;
             int sx = course.dx() < 0 ? -1 : 1, sz = course.dz() < 0 ? -1 : 1;
-            for (int step = 0; step < LOOKAHEAD && path.size() < LIMIT; step++) {
+            for (int step = 0; step < steps && path.size() < LIMIT; step++) {
                 double nextX = x + course.dx(), nextZ = z + course.dz();
                 int x0 = chunk(x - sx * rx), x1 = chunk(nextX + sx * rx);
                 int z0 = chunk(z - sz * rz), z1 = chunk(nextZ + sz * rz);
