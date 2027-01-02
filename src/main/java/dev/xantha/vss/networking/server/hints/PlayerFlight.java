@@ -411,7 +411,7 @@ public final class PlayerFlight {
             // Held movement already accepts bursts. Only attribute an overrun to backlog
             // when this very batch exceeded the ordinary packet limit.
             if (window == null || !(cause == Reason.STALE || cause == Reason.UNKNOWN
-                    || cause == Reason.CLEARANCE && scan != null && scan.top() != FlightPolicy.UNKNOWN && !step.overRidge(scan)
+                    || cause == Reason.CLEARANCE && scan != null && scan.top() != FlightPolicy.UNKNOWN && !step.overRidge(scan, rtf)
                     || cause == Reason.AHEAD && motion.burst())
                     || !step.sameFlight(window.course)) return;
             // Never resume on a scan that was in flight when the player lost the window.
@@ -594,7 +594,7 @@ public final class PlayerFlight {
                 scan = fresh;
                 pending = null;
                 scanNanos = requestedNanos;
-                if (!last.overRidge(scan)) return turn ? refused(true, "CLEARANCE", result) : Reason.CLEARANCE;
+                if (!last.overRidge(scan, rtf)) return turn ? refused(true, "CLEARANCE", result) : Reason.CLEARANCE;
                 Reason path = last.path(scan, now, nanoTime() - scanNanos);
                 success = path == Reason.SKIP;
                 if (success) rescanSuccesses++;
@@ -651,7 +651,7 @@ public final class PlayerFlight {
                     // An inconclusive refresh cannot extend the lifetime or reach of the last good scan.
                     if (next.top() == FlightPolicy.UNKNOWN && holding && scan != null) {
                         next.stop();
-                        if (scan.top() != FlightPolicy.UNKNOWN && !last.overRidge(scan)) return Reason.CLEARANCE;
+                        if (scan.top() != FlightPolicy.UNKNOWN && !last.overRidge(scan, rtf)) return Reason.CLEARANCE;
                         Reason prior = last.path(scan, now, nanos - scanNanos);
                         if (prior == Reason.COURSE || prior == Reason.LATERAL) return prior;
                         if (prior != Reason.SKIP) return Reason.UNKNOWN;
@@ -669,7 +669,7 @@ public final class PlayerFlight {
             if (scan.line() != null && scan.top() == FlightPolicy.UNKNOWN)
                 return last.path(scan, now, nanos - scanNanos);
             if (scan.top() == FlightPolicy.UNKNOWN) return Reason.UNKNOWN;
-            if (!(holding ? last.overRidge(scan) : last.highEnough(scan))) return Reason.CLEARANCE;
+            if (!(holding ? last.overRidge(scan, rtf) : last.highEnough(scan))) return Reason.CLEARANCE;
             if (holding || resume != null || scan.line() != null) {
                 Reason path = last.path(scan, now, holding ? nanos - scanNanos : Long.MAX_VALUE);
                 if (path != Reason.SKIP) return path;

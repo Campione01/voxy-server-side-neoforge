@@ -142,6 +142,7 @@ final class FlightPolicy {
         // Only skip normal tickets above the full margin. Over a ridge keep loading
         // terrain, and stop bypassing even untouched cells below the lower margin.
         private static final int SKIP_CLEARANCE_BLOCKS = 112, RIDGE_CLEARANCE_BLOCKS = 48;
+        private static final int LATERAL_BLOCKS = 16;
         private double clearance(Scan scan) { return bottom + Math.min(dy, 0) * 40 - scan.top; }
 
         boolean canSkip(Scan scan) {
@@ -158,7 +159,7 @@ final class FlightPolicy {
             double along = (offsetX * start.dx + offsetZ * start.dz) / start.speed();
             double lateral = (offsetX * start.dz - offsetZ * start.dx) / start.speed();
             if (!(along >= 0)) return Reason.COURSE;
-            if (!(Math.abs(lateral) <= 16)) return Reason.LATERAL;
+            if (!(Math.abs(lateral) <= LATERAL_BLOCKS)) return Reason.LATERAL;
             if (scan.line != null) return scan.top == UNKNOWN ? Reason.AHEAD : Reason.SKIP;
             if (along > AHEAD_STEPS * start.speed()) return Reason.AHEAD;
             return age < 0 || (age > MAX_AGE && elapsedNanos > MAX_AGE * NANOS_PER_TICK)
@@ -175,6 +176,16 @@ final class FlightPolicy {
 
         boolean overRidge(Scan scan) {
             return dy >= -0.5 && clearance(scan) >= RIDGE_CLEARANCE_BLOCKS;
+        }
+
+        boolean overRidge(Scan scan, FlightRtf rtf) {
+            if (!overRidge(scan)) return false;
+            if (highEnough(scan) || rtf == FlightRtf.NONE) return true;
+            double endX = x + HORIZON * dx, endZ = z + HORIZON * dz;
+            return !rtf.intersects((int)Math.floor(Math.min(x, endX)) - LATERAL_BLOCKS,
+                    (int)Math.floor(Math.min(z, endZ)) - LATERAL_BLOCKS,
+                    (int)Math.ceil(Math.max(x, endX)) + LATERAL_BLOCKS,
+                    (int)Math.ceil(Math.max(z, endZ)) + LATERAL_BLOCKS);
         }
 
         boolean descending() { return dy < -0.25; }

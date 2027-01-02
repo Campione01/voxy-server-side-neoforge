@@ -11,13 +11,15 @@ import net.minecraft.world.level.levelgen.RandomState;
 /** One player's flight. Only height workers submit tiles, never the server thread. */
 final class FlightRtf {
     private static final int EXTRA_TICKS = 60;
-    static final FlightRtf NONE = new FlightRtf(null);
+    static final FlightRtf NONE = new FlightRtf(null, null);
     private final Tiles tiles;
+    private final Volcanoes volcanoes;
     private final LongOpenHashSet queued = new LongOpenHashSet();
     private volatile int direction;
 
-    private FlightRtf(Tiles tiles) {
+    private FlightRtf(Tiles tiles, Volcanoes volcanoes) {
         this.tiles = tiles;
+        this.volcanoes = volcanoes;
     }
 
     static FlightRtf of(RandomState state) {
@@ -28,13 +30,38 @@ final class FlightRtf {
                     if (!api.getName().equals(LegacyRtfHydrology.STATE)) continue;
                     Object context = api.getMethod("generatorContext").invoke(state);
                     if (context == null) return NONE;
-                    return new FlightRtf(Tiles.of(context));
+                    return new FlightRtf(Tiles.of(context), Volcanoes.of(context));
                 }
             }
         } catch (ReflectiveOperationException | LinkageError failure) {
             VSSLogger.warnOnce("RTF flight context unavailable: " + failure);
         }
         return NONE;
+    }
+
+    private record Volcanoes(Object field, Method intersects) {
+        static Volcanoes of(Object context) {
+            try {
+                Object generator = context.getClass().getField("generator").get(context);
+                Object map = generator.getClass().getMethod("getHeightmap").invoke(generator);
+                Object field = map.getClass().getMethod("volcanoes").invoke(map);
+                return field == null ? null : new Volcanoes(field, field.getClass().getMethod(
+                        "intersects", int.class, int.class, int.class, int.class));
+            } catch (ReflectiveOperationException | LinkageError failure) {
+                VSSLogger.warnOnce("RTF flight volcano field unavailable: " + failure);
+                return null;
+            }
+        }
+    }
+
+    boolean intersects(int x0, int z0, int x1, int z1) {
+        if (volcanoes == null) return false;
+        try {
+            return (boolean)volcanoes.intersects.invoke(volcanoes.field, x0, z0, x1, z1);
+        } catch (ReflectiveOperationException | LinkageError failure) {
+            VSSLogger.warnOnce("RTF flight volcano query failed: " + failure);
+            return false;
+        }
     }
 
     private record Tiles(Object cache, Method chunkToTile, Method queueAtChunk) {
