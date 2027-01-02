@@ -105,6 +105,7 @@ final class FlightPlatform {
 
         // Ordinary loading can catch up for just one tick. Keep the owner for the next accepted move.
         boolean paused() { return held.isEmpty(); }
+        int heldCount() { return held.size(); }
 
         private void pause() {
             release();

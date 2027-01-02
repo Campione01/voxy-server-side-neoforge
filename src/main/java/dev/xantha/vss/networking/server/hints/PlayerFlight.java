@@ -2,6 +2,7 @@ package dev.xantha.vss.networking.server.hints;
 
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.config.VSSServerConfig;
+import dev.xantha.vss.networking.server.hints.FlightCorridor.End;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Course;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
@@ -357,7 +358,7 @@ public final class PlayerFlight {
     enum Reason { WARMUP, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE }
 
     private static void publish(UUID id, Window next) {
-        if (!next.ridge) tracks.get(id).corridor.stop(false);
+        if (!next.ridge) tracks.get(id).corridor.stop(End.SKIP);
         Window old = active.put(id, next);
         if (old == null) {
             entries++;
@@ -417,7 +418,7 @@ public final class PlayerFlight {
         }
 
         void retire() {
-            corridor.restore();
+            corridor.restore(player.level() != level ? End.WORLD : End.MODE);
             discard();
         }
 
@@ -460,8 +461,8 @@ public final class PlayerFlight {
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
             Course step = motion.latest();
             if (corridor.active())
-                corridor.follow(step, teleportOrigin != null || powered(player) != powered
-                        || motion.idleExpired(nanos), nanos);
+                corridor.follow(step, teleportOrigin != null ? End.TELEPORT : powered(player) != powered ? End.MODE
+                        : motion.idleExpired(nanos) ? End.IDLE : null, nanos);
             if (window == null && (teleportOrigin != null || player.hurtTime > 0)) motion.restart();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before) return;
@@ -538,7 +539,7 @@ public final class PlayerFlight {
 
         void route(Course step, Reason result, long nanos) {
             if (result != Reason.RIDGE && result != Reason.CLEARANCE) {
-                if (corridor.active() && result != Reason.SKIP) corridor.stop(true);
+                if (corridor.active() && result != Reason.SKIP) corridor.stop(End.SCAN);
                 return;
             }
             Window old = active.get(player.getUUID());
@@ -627,7 +628,7 @@ public final class PlayerFlight {
         Reason rescan(Course last, int now, Reason result, CompletableFuture<Scan> previous) {
             boolean turn = result == Reason.COURSE || result == Reason.LATERAL;
             if (turn) {
-                corridor.restore();
+                corridor.restore(End.TURN);
                 rtf.stopDirection();
             }
             if (result != Reason.WAIT && !(skipping(player) || ridge(player))) return refused(turn, "WINDOW", result);
@@ -817,7 +818,7 @@ public final class PlayerFlight {
                 return null;
             }
             if (!clearLoaded(last)) {
-                corridor.restore();
+                corridor.restore(End.COLLISION);
                 reason = Reason.CLEARANCE;
                 if (resume != null) cancelRecovery();
                 return null;
@@ -850,7 +851,7 @@ public final class PlayerFlight {
 
     public static void blocked(ServerPlayer player) {
         Track track = tracks.get(player.getUUID());
-        if (track != null && track.player == player) track.corridor.restore();
+        if (track != null && track.player == player) track.corridor.restore(End.COLLISION);
     }
 
     // A short teleport along the same heading can look just like another accepted step.
@@ -858,7 +859,7 @@ public final class PlayerFlight {
         release(player.getUUID());
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player) {
-            track.corridor.restore();
+            track.corridor.restore(End.TELEPORT);
             if (track.resume != null) track.cancelRecovery();
             track.teleportOrigin = track.motion.latest();
             track.motion.restart();

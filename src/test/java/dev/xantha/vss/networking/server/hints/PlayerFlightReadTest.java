@@ -1006,6 +1006,24 @@ class PlayerFlightReadTest {
         }
     }
 
+    @Test void corridorRestoresTheRingAtFortyFiveDegreesOfGradualTurn() {
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            crossPeak(policy, terrain, 540);
+            terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
+                    CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 540)));
+            double x = player.getX(), z = player.getZ();
+            for (int angle = 5; angle <= 45; angle += 5) {
+                x += 8 * Math.cos(Math.toRadians(angle));
+                z += 8 * Math.sin(Math.toRadians(angle));
+                when(player.getZ()).thenReturn(z);
+                position(14 + angle / 5, x);
+                assertEquals(angle < 45, PlayerFlight.inCorridor(player));
+                assertEquals(angle < 45, PlayerFlight.suppressTickets(player), "angle " + angle);
+            }
+        }
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void corridorFollowsFiveHundredBlocksOfMouseAndHeightJitter(boolean elytra) {
         var random = new java.util.Random(20261216L);
