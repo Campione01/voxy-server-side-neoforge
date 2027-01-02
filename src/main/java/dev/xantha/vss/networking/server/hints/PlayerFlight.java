@@ -441,7 +441,7 @@ public final class PlayerFlight {
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
             Course step = motion.latest();
             if (corridor.active())
-                corridor.follow(step, motion.braking() || teleportOrigin != null || powered(player) != powered
+                corridor.follow(step, teleportOrigin != null || powered(player) != powered
                         || motion.idleExpired(nanos), nanos);
             if (window == null && (teleportOrigin != null || player.hurtTime > 0)) motion.restart();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
@@ -524,7 +524,7 @@ public final class PlayerFlight {
             }
             Window old = active.get(player.getUUID());
             if (old == null || corridor.active() || corridor.blocked() || !step.low(scan) || turnSample != 0
-                    || motion.braking() || teleportOrigin != null || !corridor.straight(step, old.course)
+                    || teleportOrigin != null || !corridor.straight(step, old.course)
                     || step.path(scan, level.getServer().getTickCount(), nanos - scanNanos) != Reason.SKIP
                     || !clearLoaded(step)) return;
             release(player.getUUID());
@@ -804,7 +804,7 @@ public final class PlayerFlight {
                 return null;
             }
             Course ridgeStart = reason == Reason.SKIP && scan.line() != null && !corridor.active()
-                    && !motion.braking() && corridor.straight(last, scan.origin())
+                    && corridor.straight(last, scan.origin())
                     ? scan.line().upcomingRidge(last) : null;
             if (ridgeStart != null)
                 landing(player.getUUID(), level).corridor(player, ridgeStart, FlightPolicy.HORIZON, now);

@@ -1002,6 +1002,15 @@ class PlayerFlightReadTest {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void corridorFollowsFiveHundredBlocksOfMouseAndHeightJitter(boolean elytra) {
+        var random = new java.util.Random(20261216L);
+        flyCorridor(elytra, 65, distance -> 65 * (0.99 + 0.02 * random.nextDouble()));
+    }
+
+    @Test void corridorSurvivesGradualSlowdownFrom68To64() {
+        flyCorridor(true, 68, distance -> 68 - 4 * distance / 500);
+    }
+
+    private void flyCorridor(boolean elytra, double initialSpeed, java.util.function.DoubleUnaryOperator speedAt) {
         PlayerFlight.forget(id);
         var abilities = new net.minecraft.world.entity.player.Abilities();
         abilities.flying = !elytra;
@@ -1016,11 +1025,17 @@ class PlayerFlightReadTest {
                 return CompletableFuture.completedFuture(new FlightPolicy.Scan(start, start.tick() < 13 ? 80 : 540));
             });
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
-            for (int i = 1; i <= 14; i++) position(i, 3.25 * i);
-            double x = player.getX(), z = player.getZ(), distance = 0;
+            double x = 0, z = player.getZ(), distance = 0;
+            // Two small decreases just as the low-clearance scan arrives.
+            for (int i = 1; i <= 14; i++) {
+                x += (initialSpeed + Math.min(2, 14 - i) * 0.05) / 20;
+                position(i, x);
+            }
+            assertFalse(PlayerFlight.skipping(player));
+            assertTrue(PlayerFlight.suppressTickets(player));
             for (int tick = 15; distance < 500; tick++) {
                 int sign = (tick & 1) == 0 ? -1 : 1;
-                double speed = 3.25 * (1 + sign * 0.01);
+                double speed = speedAt.applyAsDouble(distance) / 20;
                 x += speed * Math.cos(Math.toRadians(sign * 0.3));
                 z += speed * Math.sin(Math.toRadians(sign * 0.3));
                 when(player.getY()).thenReturn(sign > 0 ? 560.2 : 560.0);
