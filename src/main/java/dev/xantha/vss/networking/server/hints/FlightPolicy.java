@@ -9,6 +9,8 @@ final class FlightPolicy {
     static final int REFRESH = 5, MAX_AGE = 9, STABLE = 6;
     static final long NANOS_PER_TICK = 50_000_000L;
     private static final int ABOVE_CEILING_MARGIN_BLOCKS = 16;
+    private static final double PLAYER_MIN_BLOCKS_PER_TICK = 1.5;
+    private static final double UNPOWERED_MIN_BLOCKS_PER_TICK = 2.4;
     record Hull(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         // Union of the present hull, rider position and translated hull one tick ahead.
         // Include the physics edge even when it straddles a negative chunk boundary.
@@ -66,7 +68,7 @@ final class FlightPolicy {
         }
 
         boolean eligible() {
-            return radius >= 0 && radius <= 3 && speed() >= (radius == 0 ? 1.5 : 4.8) && speed() <= 16
+            return radius >= 0 && radius <= 3 && speed() >= (radius == 0 ? PLAYER_MIN_BLOCKS_PER_TICK : 4.8) && speed() <= 16
                     && Math.abs(dy) <= 1.5 && Double.isFinite(bottom);
         }
 
@@ -102,7 +104,7 @@ final class FlightPolicy {
 
         // A change of direction alone must not mask knockback or a short ballistic arc.
         Motion.Rejection unpoweredRejection(Course old) {
-            if (!(speed() >= 2.4)) return Motion.Rejection.SPEED;
+            if (!(speed() >= UNPOWERED_MIN_BLOCKS_PER_TICK)) return Motion.Rejection.SPEED;
             return Math.abs(dy) <= 0.25 && Math.abs(dy - old.dy) <= 0.08
                     ? Motion.Rejection.NONE : Motion.Rejection.VERTICAL;
         }
@@ -223,6 +225,7 @@ final class FlightPolicy {
         private Course heading;
         private int slowing;
         private double speedBeforeSlowing;
+        private boolean crossingMinimum;
 
         Motion(double x, double y, double z) {
             segment = new Course(0, x, y, z, 0, 0, 0, 0);
@@ -246,6 +249,8 @@ final class FlightPolicy {
             if (segment.speed() + 1.0e-6 < previousSpeed) {
                 if (slowing == 0) speedBeforeSlowing = previousSpeed;
                 slowing++;
+                crossingMinimum = segment.speed() - (previousSpeed - segment.speed())
+                        < (powered ? PLAYER_MIN_BLOCKS_PER_TICK : UNPOWERED_MIN_BLOCKS_PER_TICK);
             } else {
                 slowing = 0;
             }
@@ -286,7 +291,8 @@ final class FlightPolicy {
         long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }
         Course latest() { return segment; }
         boolean braking() {
-            return slowing >= 2 && segment.speed() <= speedBeforeSlowing * (1 - BRAKING_SPEED_LOSS_FRACTION);
+            return slowing >= 2 && (crossingMinimum
+                    || segment.speed() <= speedBeforeSlowing * (1 - BRAKING_SPEED_LOSS_FRACTION));
         }
 
         Course finish(int now) {
