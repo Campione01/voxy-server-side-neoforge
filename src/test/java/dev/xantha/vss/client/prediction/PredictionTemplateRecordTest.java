@@ -387,7 +387,14 @@ class PredictionTemplateRecordTest {
             int marks = raw.length - 9; // Two empty layers follow it.
             assertEquals(1 << 1, raw[marks]);
             raw[marks] = 0;
-            java.nio.ByteBuffer.wrap(raw).putInt(4, 13);
+            // V13 used planting revision 2, before the one-block snow revision in V114.
+            var header = java.nio.ByteBuffer.wrap(raw);
+            header.putInt(4, 13);
+            int settingsOffset = 32 + Integer.BYTES; // Disk header, then voxel axis.
+            int settings = header.getInt(settingsOffset);
+            int plantingMask = 3 << 27;
+            assertEquals(plantingMask, settings & plantingMask);
+            header.putInt(settingsOffset, (settings & ~plantingMask) | (2 << 27));
             var bytes = new java.io.ByteArrayOutputStream();
             try (var output = new java.util.zip.DeflaterOutputStream(bytes)) { output.write(raw); }
             PredictionCacheTestFiles.write(disk, record, bytes.toByteArray());
