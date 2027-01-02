@@ -311,6 +311,17 @@ class PlayerFlightReadTest {
         assertEquals(1, waits);
     }
 
+    @Test void blendedSpawnWithoutRetrogenReadsRealBlock() throws IOException {
+        coldStorage();
+        var tag = record(ChunkStatus.SPAWN);
+        tag.put("blending_data", new CompoundTag());
+        store(tag);
+        regions.prefetch(region, course);
+        assertEquals(FlightRegions.Status.UNCONFIRMED, regions.status(1, -1));
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
+    }
+
     @Test void changedLocationDuringParseReadsRealBlock() throws IOException {
         coldStorage();
         var file = store(record(ChunkStatus.BIOMES));

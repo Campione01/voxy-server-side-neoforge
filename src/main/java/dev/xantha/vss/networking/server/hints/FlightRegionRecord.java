@@ -32,7 +32,7 @@ final class FlightRegionRecord extends CollectToTag {
         switch (name) {
             case "xPos", "zPos", "DataVersion" -> valid = type == IntTag.TYPE;
             case "Status" -> valid = type == StringTag.TYPE;
-            case "below_zero_retrogen" -> valid = false;
+            case "below_zero_retrogen", "blending_data" -> valid = false;
             default -> { return EntryResult.SKIP; }
         }
         if (!valid || ((CompoundTag)getResult()).contains(name)) {
