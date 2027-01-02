@@ -202,7 +202,8 @@ public class PlayerFlightTransitTest {
         RESUME, EXPIRED, TELEPORT, TOWER, HURT, RESCAN_PACKET, RESCAN_TICK, RESCAN_UNKNOWN, RESCAN_LOW, RESCAN_BUSY,
         RESCAN_PAIR, RESCAN_FAILED_CHARGED, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
         TICK_TURN_HURT, LONG_DIVE, BACKLOG, EARLY_FAN, NO_STALL, HURT_BATCH, NO_BUDGET,
-        LINE_ENTRY, TELEPORT_BATCH, DIVE_BATCH, MISSING_EDGE, ORDINARY, ORDINARY_DONE, STEEP_DROP }
+        LINE_ENTRY, TELEPORT_BATCH, DIVE_BATCH, MISSING_EDGE, ORDINARY, ORDINARY_DONE, STEEP_DROP,
+        CRUISE_JITTER, KEY_RELEASE }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -888,6 +889,41 @@ public class PlayerFlightTransitTest {
                 return;
             }
             verify(chunks, never()).addRegionTicket(any(), any(), anyInt(), any());
+            if (approach == Approach.CRUISE_JITTER) {
+                var random = new java.util.Random(20261216L);
+                double x = player.getX(), z = player.getZ(), distance = 0;
+                for (int tick = 10; distance < 500; tick++) {
+                    double speed = 8 * (0.99 + 0.02 * random.nextDouble());
+                    int sign = (tick & 1) == 0 ? 1 : -1;
+                    x += speed * Math.cos(Math.toRadians(sign * 0.3));
+                    z += speed * Math.sin(Math.toRadians(sign * 0.3));
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(x);
+                    when(player.getZ()).thenReturn(z);
+                    when(player.getY()).thenReturn(sign > 0 ? height + 0.2 : height);
+                    PlayerFlight.moved(player);
+                    PlayerFlight.tick(server, registry);
+                    assertTrue(PlayerFlight.skipping(player), "tick " + tick);
+                    distance += speed;
+                }
+                verify(chunks, never()).addRegionTicket(any(), any(), anyInt(), any());
+                return;
+            }
+            if (approach == Approach.KEY_RELEASE) {
+                double x = player.getX(), speed = 8;
+                for (int tick = 10; tick <= 11; tick++) {
+                    speed *= 0.91;
+                    x += speed;
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(x);
+                    PlayerFlight.moved(player);
+                    assertEquals(tick == 11, !held.isEmpty());
+                    PlayerFlight.tick(server, registry);
+                    assertTrue(PlayerFlight.skipping(player));
+                    assertEquals(tick == 11, !held.isEmpty());
+                }
+                return;
+            }
             if (approach == Approach.CRUISE) {
                 for (int tick = 10; tick < 50; tick++) {
                     when(server.getTickCount()).thenReturn(tick);

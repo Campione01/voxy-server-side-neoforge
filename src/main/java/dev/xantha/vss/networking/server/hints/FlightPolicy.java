@@ -212,6 +212,7 @@ final class FlightPolicy {
         // Client input can arrive in four-position bursts. A gap can preserve a
         // confirmed course briefly, but never contributes evidence for entering it.
         private static final int BURST = 4;
+        private static final double BRAKING_SPEED_LOSS_FRACTION = 0.10;
         private static final long HELD_IDLE_NANOS = 2_000_000_000L;
         private int count, idle, previousTick, samples, idleLimit = BURST;
         private Rejection pending = Rejection.NONE, last = Rejection.NONE;
@@ -221,6 +222,7 @@ final class FlightPolicy {
         private int consistent;
         private Course heading;
         private int slowing;
+        private double speedBeforeSlowing;
 
         Motion(double x, double y, double z) {
             segment = new Course(0, x, y, z, 0, 0, 0, 0);
@@ -240,7 +242,13 @@ final class FlightPolicy {
             lastPositionNanos = nowNanos;
             hasPosition = true;
             segment = new Course(old.tick + 1, x, y, z, x - old.x, y - old.bottom, z - old.z, 0);
-            slowing = segment.speed() + 1.0e-6 < old.speed() ? slowing + 1 : 0;
+            double previousSpeed = old.speed();
+            if (segment.speed() + 1.0e-6 < previousSpeed) {
+                if (slowing == 0) speedBeforeSlowing = previousSpeed;
+                slowing++;
+            } else {
+                slowing = 0;
+            }
             count++;
             // A delayed server tick earns one additional position per missed client tick.
             // finish() consumes the interval, including time spent handling its packets.
@@ -277,7 +285,9 @@ final class FlightPolicy {
         int idleTicks() { return count == 0 ? idle : 0; }
         long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }
         Course latest() { return segment; }
-        boolean braking() { return slowing >= 2; }
+        boolean braking() {
+            return slowing >= 2 && segment.speed() <= speedBeforeSlowing * (1 - BRAKING_SPEED_LOSS_FRACTION);
+        }
 
         Course finish(int now) {
             return finish(now, false, 0L);
