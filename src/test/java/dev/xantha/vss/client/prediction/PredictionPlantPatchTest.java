@@ -76,6 +76,29 @@ class PredictionPlantPatchTest {
         }
     }
 
+    @Test void snowOnOneShoreCornerCannotSupportAnEntireTemplateCell() {
+        var base = PredictionJavaTemplatesTest.forest(1);
+        var snowy = new PredictionVoxySource.Column(List.of(
+                new PredictionVoxySource.Run(0,64,Blocks.DIRT.defaultBlockState()),
+                new PredictionVoxySource.Run(64,65,Blocks.SNOW.defaultBlockState())), "minecraft:forest");
+        var boxes = new ArrayList<PredictionVoxySource.Box>();
+        for (int cell = 0; cell < 2; cell++) {
+            int probe = PredictionFarDecoration.probe(base.baseX()/2+cell,base.baseZ()/2,2);
+            int x = cell*2+(probe&65535), z = probe>>>16;
+            for (int dz = 0; dz < 2; dz++) for (int dx = cell*2; dx < cell*2+2; dx++)
+                base.columns()[dz*64+dx] = cell == 1 || dx == x && dz == z ? snowy : ground(2);
+            boxes.add(new PredictionVoxySource.Box(x,64,z,x+1,65,z+1,Blocks.SHORT_GRASS.defaultBlockState()));
+        }
+        try (var source = new PredictionVoxySource()) {
+            source.put(new PredictionVoxySource.Tile(base.key(),base.baseX(),base.baseZ(),64,64,1,
+                    base.columns(),boxes,1024,true,0,null,true));
+            var cells = source.section(VoxyPredictionBridge.position(1,-3,1,4),
+                    (state,biome) -> state.is(Blocks.SHORT_GRASS) ? 1L<<27 : 0L);
+            assertEquals(0, cells[0] & (1L<<27));
+            assertEquals(1L<<27, cells[1] & (1L<<27));
+        }
+    }
+
     @Test void oneDryCornerCannotPaintAnEntireWaterCell() {
         var base = PredictionJavaTemplatesTest.forest(1);
         base.columns()[0] = ground(2);
