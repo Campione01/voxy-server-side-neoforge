@@ -1359,6 +1359,7 @@ class PlayerFlightReadTest {
         java.lang.reflect.Method entry(Path woven) throws Exception {
             for (String name : List.of("movement.ChunkAwareBlockCollisionSweeper", "LithiumEntityCollisions")) {
                 var type = loadClass("net.caffeinemc.mods.lithium.common.entity." + name);
+                assertTrue(PlayerFlight.WaitHook.class.isAssignableFrom(type), name);
                 assertEquals(woven.toUri().toURL(), type.getProtectionDomain().getCodeSource().getLocation());
             }
             var entity = new ClassNode();

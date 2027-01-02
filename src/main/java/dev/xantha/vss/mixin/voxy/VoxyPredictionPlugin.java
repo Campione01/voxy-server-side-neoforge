@@ -294,6 +294,10 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
         // The other mods' mixins of this class are merged by now.
         if (mixin.endsWith(".PlayerFlightWaitMixin"))
             dev.xantha.vss.compat.transform.FlightChunkAccess.apply(node);
+        if (mixin.endsWith(".PlayerFlightLithiumCollisionMixin"))
+            dev.xantha.vss.compat.transform.FlightChunkAccess.markLithium(node, true);
+        if (mixin.endsWith(".PlayerFlightLithiumSupportMixin"))
+            dev.xantha.vss.compat.transform.FlightChunkAccess.markLithium(node, false);
         if (mixin.endsWith(".PlayerFlightReadMixin"))
             dev.xantha.vss.compat.transform.FlightCompatibility.guardReads(node);
         if (mixin.endsWith(".PlayerFlightTickMixin"))

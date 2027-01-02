@@ -18,6 +18,22 @@ public final class FlightChunkAccess {
 
     private record Miss(MethodNode method, AbstractInsnNode start) {}
 
+    /** Only mark calls that survived weaving. Optional injectors may merge an unused handler. */
+    public static void markLithium(ClassNode node, boolean sweep) {
+        boolean constructor = !sweep;
+        boolean read = false;
+        for (var method : node.methods) {
+            for (var op : method.instructions) {
+                if (!(op instanceof MethodInsnNode call) || !call.owner.equals(node.name)) continue;
+                if (sweep && method.name.equals("<init>") && call.name.endsWith("$vss$rememberFlyer"))
+                    constructor = true;
+                if (call.name.endsWith(sweep ? "$vss$flightChunk" : "$vss$flightSupport"))
+                    read = true;
+            }
+        }
+        if (constructor && read) node.interfaces.add(FLIGHT + "$WaitHook");
+    }
+
     public static void apply(ClassNode node) {
         Miss miss = find(node);
         if (miss == null) {

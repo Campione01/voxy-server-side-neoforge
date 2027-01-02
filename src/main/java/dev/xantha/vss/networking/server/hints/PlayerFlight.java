@@ -40,12 +40,37 @@ public final class PlayerFlight {
         boolean vss$allowsFlight(ServerPlayer player);
     }
 
-    /** Present on the server cache only after both cold read exits have been installed. */
+    /** Marks a server cache or optional collision reader with all its flight hooks installed. */
     public interface WaitHook {}
+
+    // Check the merged types once at first use, never during mixin selection.
+    private static final class Lithium {
+        static final boolean READY = ready();
+
+        private static boolean ready() {
+            if (!net.neoforged.fml.ModList.get().isLoaded("lithium")) return true;
+            return marked("movement.ChunkAwareBlockCollisionSweeper", "nextSection()Z")
+                    && marked("LithiumEntityCollisions", "getCollisionShapeBelowEntityFallback");
+        }
+
+        private static boolean marked(String reader, String site) {
+            String name = "net.caffeinemc.mods.lithium.common.entity." + reader;
+            String reason = "missing flight collision hook";
+            try {
+                if (WaitHook.class.isAssignableFrom(Class.forName(name, false, PlayerFlight.class.getClassLoader())))
+                    return true;
+            } catch (ClassNotFoundException | LinkageError failure) {
+                reason = failure.toString();
+            }
+            VSSLogger.warn("[vss] hook unavailable: player-flight-wait -> " + name + "#" + site
+                    + " (" + reason + "; flight skipping disabled)");
+            return false;
+        }
+    }
 
     static boolean allowsFlight(ServerLevel level, ServerPlayer player) {
         var chunks = level.getChunkSource();
-        if (!(chunks instanceof WaitHook) || !(chunks.chunkMap instanceof Hook hook)) return false;
+        if (!(chunks instanceof WaitHook) || !(chunks.chunkMap instanceof Hook hook) || !Lithium.READY) return false;
         try {
             return hook.vss$allowsFlight(player);
         } catch (RuntimeException | LinkageError failure) {
