@@ -484,7 +484,8 @@ public final class PlayerFlight {
             if (!active.containsKey(id)) {
                 int required = FlightPolicy.playerWarmup(powered);
                 boolean batch = motion.warmed(required);
-                if (batch || (!motion.burst() && !motion.rejected() && (stable >= required || resume != null)
+                if (batch || (!motion.burst() && motion.continuousBatch() && !motion.rejected()
+                        && (stable >= required || resume != null)
                         && (scan != null || pending != null && pending.isDone())))
                     enterBatch(step, batch, nanos);
                 return;

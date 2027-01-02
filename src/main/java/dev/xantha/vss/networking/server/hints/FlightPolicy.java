@@ -265,7 +265,8 @@ final class FlightPolicy {
         boolean rejected() { return pending != Rejection.NONE; }
         void acceptTurn() { if (pending == Rejection.DIRECTION && !vertical) pending = Rejection.NONE; }
         boolean burst() { return count == 0 ? lastBurst : count > BURST; }
-        boolean interruptedBurst() { return count > BURST && consistent < count; }
+        boolean continuousBatch() { return consistent == count; }
+        boolean interruptedBurst() { return count > BURST && !continuousBatch(); }
         boolean warmed(int required) {
             return !vertical && (pending == Rejection.NONE || pending == Rejection.DIRECTION)
                     && count > BURST && count <= BURST + extra && consistent >= required;
