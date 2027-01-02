@@ -66,6 +66,21 @@ final class FlightPath {
         return position(now) >= LENGTH / 2 || stopped && last * ROW_STEPS < LENGTH;
     }
 
+    // Only a ticket forecast. Remote rows must never contribute to the current clearance test.
+    Course upcomingRidge(Course now) {
+        double at = position(now);
+        double ahead = FlightPolicy.HORIZON * now.speed() / start.speed();
+        int end = last;
+        for (int row = (int)Math.ceil((at + ahead) / ROW_STEPS) + 1; row <= end; row++) {
+            if (!now.low(new Scan(start, tops[row]))) continue;
+            // view() rounds its endpoint up by as much as one row.
+            double steps = Math.max(0, ((row - 1) * ROW_STEPS - at - ahead) * start.speed() / now.speed());
+            return new Course(now.tick(), now.x() + now.dx() * steps, now.bottom(), now.z() + now.dz() * steps,
+                    now.dx(), now.dy(), now.dz(), 0);
+        }
+        return null;
+    }
+
     Scan view(Course now) {
         double at = position(now);
         int from = Math.max(0, (int)Math.floor(at / ROW_STEPS));

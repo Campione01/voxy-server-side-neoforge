@@ -799,7 +799,12 @@ public final class PlayerFlight {
                 if (resume != null) cancelRecovery();
                 return null;
             }
-            if (!corridor.active() && !corridor.blocked() && (last.descending() || last.low(scan) || motion.braking()))
+            Course ridgeStart = reason == Reason.SKIP && scan.line() != null && !corridor.active()
+                    && !motion.slowingDown() && corridor.straight(last, scan.origin())
+                    ? scan.line().upcomingRidge(last) : null;
+            if (ridgeStart != null)
+                landing(player.getUUID(), level).corridor(player, ridgeStart, FlightPolicy.HORIZON, now);
+            else if (!corridor.active() && !corridor.blocked() && (last.descending() || last.low(scan) || motion.braking()))
                 landing(player.getUUID(), level).approach(last, now);
             else release(player.getUUID());
             if (resume != null) {
