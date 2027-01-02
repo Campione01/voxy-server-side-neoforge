@@ -1116,6 +1116,82 @@ class PlayerFlightReadTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void fluidProbeDoesNotLoadTheNextLaneOverFiveHundredBlocks(boolean ridge) {
+        PlayerFlight.forget(id);
+        when(player.getX()).thenReturn(14.5);
+        doAnswer(a -> new AABB(14.2,560,player.getZ()-0.3,14.8,561.8,player.getZ()+0.3))
+                .when(player).getBoundingBox();
+        doAnswer(a -> BlockPos.containing(14.5,560,player.getZ())).when(player).blockPosition();
+        doAnswer(a -> new ChunkPos(player.blockPosition())).when(player).chunkPosition();
+        var full = new java.util.HashSet<ChunkPos>();
+        doAnswer(a -> full.contains(new ChunkPos(a.getArgument(0), a.getArgument(1))) ? chunk : null)
+                .when(chunks).getChunkNow(anyInt(), anyInt());
+        doAnswer(a -> {
+            full.add(new ChunkPos(a.getArgument(0), a.getArgument(1)));
+            return chunk;
+        }).when(chunks).getChunk(anyInt(), anyInt(), eq(ChunkStatus.FULL), eq(true));
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
+            policy.when(PlayerFlight::nanoTime).thenAnswer(a -> server.getTickCount() * FlightPolicy.NANOS_PER_TICK);
+            terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(a -> {
+                FlightPolicy.Course start = a.getArgument(1);
+                return CompletableFuture.completedFuture(new FlightPolicy.Scan(start,
+                        start.tick() < 13 ? 80 : ridge ? 507 : 540));
+            });
+            terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+            for (int i = 1; i <= 139; i++) {
+                when(server.getTickCount()).thenReturn(i);
+                when(player.getZ()).thenReturn(556.0 - i * 4);
+                PlayerFlight.moved(player);
+                PlayerFlight.tick(server, registry);
+                if (i < 14) continue;
+                assertTrue(PlayerFlight.inCorridor(player));
+                assertEquals(ridge, PlayerFlight.ridge(player));
+                assertTrue(PlayerFlight.fluidColumns(player, level));
+            }
+        }
+        assertTrue(full.size() >= 32);
+        assertTrue(full.stream().allMatch(pos -> pos.x == 0), full::toString);
+    }
+
+    @Test void contactWithWebSurvivesAnUnticketedEmptyNeighbour() throws Exception {
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            crossPeak(policy, terrain, 507);
+        }
+        regions.prefetch(region, course);
+        when(player.getBoundingBox()).thenReturn(new AABB(47.7,560,-1.3,48.3,561.8,-0.7));
+        when(chunks.getChunkNow(2, -1)).thenReturn(chunk);
+        assertTrue(PlayerFlight.ridgeAir(player, 3, -1));
+        assertFalse(level.hasChunksAt(47,-2,48,-1));
+        var web = new BlockPos(47,560,-1);
+        doAnswer(a -> {
+            BlockPos min = a.getArgument(0), max = a.getArgument(1);
+            return PlayerFlight.contactChunks(player, level, min.getX(), min.getZ(), max.getX(), max.getZ());
+        }).when(level).hasChunksAt(any(BlockPos.class), any(BlockPos.class));
+        doAnswer(a -> {
+            BlockPos at = a.getArgument(0);
+            var air = PlayerFlight.movementAir(player,level,at);
+            if (at.getX() == 48) return java.util.Objects.requireNonNull(air);
+            assertNull(air);
+            return (web.equals(at) ? Blocks.COBWEB : Blocks.AIR).defaultBlockState();
+        }).when(level).getBlockState(any(BlockPos.class));
+        var abilities = Player.class.getDeclaredField("abilities");
+        abilities.setAccessible(true);
+        abilities.set(player, new net.minecraft.world.entity.player.Abilities());
+        doCallRealMethod().when(player).makeStuckInBlock(any(), any());
+        var inside = Entity.class.getDeclaredMethod("checkInsideBlocks");
+        inside.setAccessible(true);
+        inside.invoke(doCallRealMethod().when(player));
+        inside.invoke(player);
+        var multiplier = Entity.class.getDeclaredField("stuckSpeedMultiplier");
+        multiplier.setAccessible(true);
+        assertEquals(0.25, ((Vec3)multiplier.get(player)).x);
+        verify(chunks, never()).getChunk(anyInt(), anyInt(), eq(ChunkStatus.FULL), eq(true));
+    }
+
     @ParameterizedTest @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void unticketedSideWallStopsEntityMove(boolean ridge, boolean saved) throws Exception {
         PlayerFlight.forget(id);

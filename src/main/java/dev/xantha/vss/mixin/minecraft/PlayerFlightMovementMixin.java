@@ -24,7 +24,16 @@ abstract class PlayerFlightMovementMixin {
             target = "Lnet/minecraft/world/level/Level;hasChunksAt(IIII)Z"))
     private boolean vss$fluidColumns(Level level, int x0, int z0, int x1, int z1, Operation<Boolean> original) {
         return original.call(level, x0, z0, x1, z1) || (Object)this instanceof ServerPlayer player
-                && PlayerFlight.contactChunks(player, level, x0, z0, x1, z1);
+                && PlayerFlight.fluidColumns(player, level);
+    }
+
+    @WrapOperation(method = "updateFluidHeightAndDoFluidPushing()V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;"))
+    private FluidState vss$contactFluid(Level level, BlockPos pos, Operation<FluidState> original) {
+        if ((Object)this instanceof ServerPlayer player && player.level() == level
+                && PlayerFlight.ridgeAir(player, pos.getX() >> 4, pos.getZ() >> 4)
+                && PlayerFlight.inCorridor(player)) return Fluids.EMPTY.defaultFluidState();
+        return original.call(level, pos);
     }
 
     @WrapOperation(method = "checkInsideBlocks", at = @At(value = "INVOKE",

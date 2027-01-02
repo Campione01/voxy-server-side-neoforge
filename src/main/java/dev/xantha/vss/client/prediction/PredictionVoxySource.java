@@ -2941,7 +2941,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 if(city || template ? selectedOwner!=tile : !vegetationVisible(tile,selectedOwner,
                         bx+x*step+step/2,bz+z*step+step/2))continue;
                 Tile ground = owners[columnIndex];
-                if (!snowOnly && checkSoil && PredictionPlantSupport.rejects(ground,tile,
+                if (checkSoil && (!snowOnly || step == 2) && PredictionPlantSupport.rejects(ground,tile,
                         bx+x*step+step/2,bz+z*step+step/2,state,fy,template,step)) continue;
                 // Dry aligned 2x2 plants keep their anchor. Plants replacing snow share its probe.
                 int qx=fx,qz=fz;
