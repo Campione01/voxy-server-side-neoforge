@@ -33,7 +33,7 @@ abstract class PlayerFlightCollisionMixin {
     private BlockGetter vss$flightChunk(CollisionGetter world, int x, int z, Operation<BlockGetter> original) {
         if (vss$flyer != null && world instanceof ServerLevel level && level == vss$flyer.level()
                 && level.getServer().isSameThread()) {
-            if (PlayerFlight.skipping(vss$flyer)) return PlayerFlight.collisionChunk(level.getChunkSource(), x, z);
+            if (PlayerFlight.skipping(vss$flyer)) return PlayerFlight.collisionChunk(vss$flyer, x, z);
             if (PlayerFlight.ridgeAir(vss$flyer, x, z)) return EmptyBlockGetter.INSTANCE;
             BlockGetter chunk = original.call(world, x, z);
             // A turn can cross an unticketed side column before the packet is accepted.

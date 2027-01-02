@@ -151,22 +151,33 @@ class FlightHoldTest {
         return MethodHandles.lookup().defineHiddenClass(out.toByteArray(), true).lookupClass();
     }
 
-    @Test void pendingChunkVisitsAirShapesInOrderWithoutWaiting() {
+    @Test void pendingChunkVisitsAirShapesInOrderWithoutWaiting(@org.junit.jupiter.api.io.TempDir java.nio.file.Path root) {
+        var player = mock(ServerPlayer.class);
+        var level = mock(ServerLevel.class, withSettings().extraInterfaces(FlightRegions.Owner.class));
+        var server = mock(net.minecraft.server.MinecraftServer.class);
+        var regions = new FlightRegions();
+        regions.prefetch(root, new Course(1, 0, 560, 0, 8, 0, 0, 0));
+        when(player.serverLevel()).thenReturn(level);
+        when(level.getServer()).thenReturn(server);
+        when(server.isSameThread()).thenReturn(true);
+        when(((FlightRegions.Owner) level).vss$flightRegions()).thenReturn(regions);
         var chunks = mock(ServerChunkCache.class);
+        when(level.getChunkSource()).thenReturn(chunks);
         when(chunks.hasChunk(0, 0)).thenReturn(true);
-        var pending = PlayerFlight.collisionChunk(chunks, 0, 0);
+        var pending = PlayerFlight.collisionChunk(player, 0, 0);
         assertSame(EmptyBlockGetter.INSTANCE, pending);
         var loaded = mock(LevelChunk.class);
         when(loaded.getBlockState(any())).thenReturn(Blocks.AIR.defaultBlockState());
         when(chunks.getChunkNow(0, 0)).thenReturn(loaded);
-        var ready = PlayerFlight.collisionChunk(chunks, 0, 0);
+        var ready = PlayerFlight.collisionChunk(player, 0, 0);
         assertSame(loaded, ready);
-        var absent = PlayerFlight.collisionChunk(chunks, 1, 0);
+        var absent = PlayerFlight.collisionChunk(player, 1, 0);
         assertNull(absent);
         var visits = walk(ready);
         assertEquals(List.of(2, 3, 2, 3), visits);
         assertEquals(visits, walk(pending));
         assertTrue(walk(absent).isEmpty());
+        verify(level, never()).getChunk(anyInt(), anyInt());
         verify(chunks, never()).getChunk(anyInt(), anyInt(), any(), anyBoolean());
     }
 

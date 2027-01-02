@@ -25,7 +25,8 @@ abstract class PlayerFlightLithiumSupportMixin {
                                                  Operation<ChunkAccess> original, Level source, Entity entity, AABB box) {
         if (!create && status == ChunkStatus.FULL && world == source && entity instanceof ServerPlayer player
                 && world instanceof ServerLevel level && level == player.level() && level.getServer().isSameThread()) {
-            if (PlayerFlight.skipping(player)) return level.getChunkSource().getChunkNow(x, z);
+            if (PlayerFlight.skipping(player))
+                return PlayerFlight.collisionChunk(player, x, z) instanceof ChunkAccess chunk ? chunk : null;
             if (PlayerFlight.ridgeAir(player, x, z)) return null;
         }
         return original.call(world, x, z, status, create);

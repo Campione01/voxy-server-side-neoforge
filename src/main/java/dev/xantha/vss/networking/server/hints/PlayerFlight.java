@@ -22,7 +22,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
@@ -78,11 +77,13 @@ public final class PlayerFlight {
         }
     }
 
-    // Like getChunk(FULL, false), except that an outstanding FULL request must
-    // still visit air shapes without blocking the movement packet.
-    public static BlockGetter collisionChunk(ServerChunkCache chunks, int x, int z) {
+    /** Collision lookup for a skipping player. A missing ticket is not evidence of empty terrain. */
+    public static BlockGetter collisionChunk(ServerPlayer player, int x, int z) {
+        var level = player.serverLevel();
+        var chunks = level.getChunkSource();
         var loaded = chunks.getChunkNow(x, z);
         if (loaded != null) return loaded;
+        if (!emptyColumn(player, level, x, z)) return level.getChunk(x, z);
         return chunks.hasChunk(x, z) ? EmptyBlockGetter.INSTANCE : null;
     }
 
@@ -91,10 +92,14 @@ public final class PlayerFlight {
     }
 
     public static boolean ridgeAir(ServerPlayer player, int x, int z) {
-        if (!flying(player, true) || !FlightRegions.near(player.getX(), player.getZ(), x, z)) return false;
+        if (!flying(player, true)) return false;
         var level = player.serverLevel();
-        return level.getServer().isSameThread() && !Epitaph.inRoom()
-                && level.getChunkSource().getChunkNow(x, z) == null
+        return emptyColumn(player, level, x, z) && level.getChunkSource().getChunkNow(x, z) == null;
+    }
+
+    private static boolean emptyColumn(ServerPlayer player, ServerLevel level, int x, int z) {
+        return FlightRegions.near(player.getX(), player.getZ(), x, z)
+                && level.getServer().isSameThread() && !Epitaph.inRoom()
                 && ((FlightRegions.Owner) level).vss$flightRegions().status(x, z) == FlightRegions.Status.EMPTY;
     }
 

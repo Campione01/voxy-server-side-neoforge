@@ -36,7 +36,7 @@ abstract class PlayerFlightLithiumCollisionMixin {
                 && level == vss$flyer.level() && level.getServer().isSameThread()) {
             // The sweeper consumes sections directly and advances past a null chunk.
             if (PlayerFlight.skipping(vss$flyer))
-                return PlayerFlight.collisionChunk(level.getChunkSource(), x, z) instanceof ChunkAccess chunk ? chunk : null;
+                return PlayerFlight.collisionChunk(vss$flyer, x, z) instanceof ChunkAccess chunk ? chunk : null;
             if (PlayerFlight.ridgeAir(vss$flyer, x, z)) return null;
             ChunkAccess chunk = original.call(world, x, z, status, create);
             return chunk == null && PlayerFlight.inCorridor(vss$flyer) ? level.getChunk(x, z) : chunk;

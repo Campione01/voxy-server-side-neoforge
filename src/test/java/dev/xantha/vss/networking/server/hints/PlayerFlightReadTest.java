@@ -1295,27 +1295,50 @@ class PlayerFlightReadTest {
 
     @ParameterizedTest @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void unticketedSideWallStopsEntityMove(boolean ridge, boolean saved) throws Exception {
-        checkSideWall(ridge, saved, movement -> {
+        checkSideWall(ridge, saved, false, false, movement -> {
+            installCollisionCallback();
+            player.move(MoverType.PLAYER, movement);
+        });
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void savedTowerStopsSkippingPlayer(boolean ticketed) throws Exception {
+        checkSideWall(false, true, true, ticketed, movement -> {
             installCollisionCallback();
             player.move(MoverType.PLAYER, movement);
         });
     }
 
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "VSS_LITHIUM_WOVEN", matches = ".+")
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void savedTowerStopsSkippingPlayerWithLithium(boolean ticketed) throws Exception {
+        lithiumWall(false, true, true, ticketed);
+    }
+
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "VSS_LITHIUM_WOVEN", matches = ".+")
     @ParameterizedTest @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void unticketedSideWallStopsEntityMoveWithLithium(boolean ridge, boolean saved) throws Exception {
+        lithiumWall(ridge, saved, false, false);
+    }
+
+    private void lithiumWall(boolean ridge, boolean saved, boolean skip, boolean ticketed) throws Exception {
         var woven = Path.of(System.getenv("VSS_LITHIUM_WOVEN"));
         var jar = Path.of(System.getenv("VSS_LITHIUM_JAR"));
         try (var loader = new LithiumCollisions(woven, jar)) {
             var collision = loader.entry(woven);
             // Both the downward shortcut and the sweep must leave pending columns alone during SKIP.
+            var empty = new FlightRegions();
+            empty.prefetch(region, course);
+            assertEquals(FlightRegions.Status.EMPTY, empty.status(0, -1));
+            when(((FlightRegions.Owner) level).vss$flightRegions()).thenReturn(empty);
             when(level.getWorldBorder()).thenReturn(new net.minecraft.world.level.border.WorldBorder());
             when(chunks.hasChunk(0, -1)).thenReturn(true);
             var down = new Vec3(0, -0.25, 0);
             assertEquals(down, collision.invoke(null, player, down, player.getBoundingBox(), level, List.of()));
             verify(chunks, never()).getChunk(anyInt(), anyInt(), eq(ChunkStatus.FULL), anyBoolean());
 
-            checkSideWall(ridge, saved, movement -> {
+            when(((FlightRegions.Owner) level).vss$flightRegions()).thenReturn(regions);
+            checkSideWall(ridge, saved, skip, ticketed, movement -> {
                 // The unit JVM has vanilla Entity. Route only its static collision call to the woven entry.
                 try (var dispatch = mockStatic(Entity.class, call -> call.getMethod().getName().equals("collideBoundingBox")
                         ? collision.invoke(null, call.getArguments()) : call.callRealMethod())) {
@@ -1366,7 +1389,7 @@ class PlayerFlightReadTest {
 
     @FunctionalInterface private interface WallMove { void move(Vec3 movement) throws Exception; }
 
-    private void checkSideWall(boolean ridge, boolean saved, WallMove move) throws Exception {
+    private void checkSideWall(boolean ridge, boolean saved, boolean skip, boolean ticketed, WallMove move) throws Exception {
         PlayerFlight.forget(id);
         when(player.getX()).thenReturn(14.5);
         when(player.getBoundingBox()).thenAnswer(a -> new AABB(14.2, 560, player.getZ() - 0.3,
@@ -1382,7 +1405,7 @@ class PlayerFlightReadTest {
             terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(a -> {
                 FlightPolicy.Course start = a.getArgument(1);
                 return CompletableFuture.completedFuture(new FlightPolicy.Scan(start,
-                        start.tick() < 13 ? 80 : ridge ? 507 : 540));
+                        skip || start.tick() < 13 ? 80 : ridge ? 507 : 540));
             });
             terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
             for (int tick = 1; tick <= 14; tick++) {
@@ -1392,9 +1415,12 @@ class PlayerFlightReadTest {
                 PlayerFlight.tick(server, registry);
             }
             assertEquals(ridge, PlayerFlight.ridge(player));
-            assertTrue(PlayerFlight.inCorridor(player));
+            assertEquals(skip, PlayerFlight.skipping(player));
+            assertEquals(!skip, PlayerFlight.inCorridor(player));
             verify(chunks, never()).addRegionTicket(any(), eq(side), anyInt(), any());
             if (saved) regions.prefetch(region, new FlightPolicy.Course(14, 14.5, 560, -8.5, 0, 0, -8, 0));
+            if (skip) assertEquals(FlightRegions.Status.UNCONFIRMED, regions.status(1, -1));
+            when(chunks.hasChunk(1, -1)).thenReturn(ticketed);
             assertFalse(PlayerFlight.ridgeAir(player, 1, -1));
             when(level.getProfiler()).thenReturn(net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
             when(level.getWorldBorder()).thenReturn(new net.minecraft.world.level.border.WorldBorder());
@@ -1418,6 +1444,7 @@ class PlayerFlightReadTest {
             move.move(new Vec3(3, 0, 0));
             assertTrue(player.horizontalCollision);
             assertEquals(15.7, player.getX(), 1.0e-6);
+            if (skip) assertTrue(PlayerFlight.skipping(player));
             verify(chunks, times(1)).getChunk(1, -1, ChunkStatus.FULL, true);
         }
     }
