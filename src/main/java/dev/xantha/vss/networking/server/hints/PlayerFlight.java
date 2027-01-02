@@ -905,21 +905,23 @@ public final class PlayerFlight {
             PlayerRequestState session = registry.get(id);
             if (session == null || !session.supportsPredictiveWorldgen()
                     || FlightTransit.blocksMove(player) || !allowsFlight(level, player)) {
-                debug(player, Reason.TRANSIT, tracks.get(id));
+                if (track != null) track.corridor.restore(End.TRANSIT);
+                debug(player, Reason.TRANSIT, track);
                 forget(id);
                 continue;
             }
             boolean powered = powered(player);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
+                Track old = track;
                 if (track != null) track.retire();
                 restore(id, false);
                 track = new Track(player, level, session, powered);
+                if (old != null) track.corridor.inheritEnd(old.corridor);
                 tracks.put(id, track);
             }
             Window next;
             try {
                 next = track.advance(server.getTickCount());
-                debug(player, track.reason, track);
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);
                 debug(player, Reason.UNKNOWN, track);
@@ -930,6 +932,7 @@ public final class PlayerFlight {
             }
             if (next == null) restore(id);
             else publish(id, next);
+            debug(player, track.reason, track);
             // Keep the veto until restore has also declined the post-teleport route.
             if (track.teleportOrigin != null && track.motion.latest() != track.teleportOrigin) track.teleportOrigin = null;
         }
@@ -964,7 +967,8 @@ public final class PlayerFlight {
                 + " rescans=" + rescans + " rescanMillis=" + TimeUnit.NANOSECONDS.toMillis(rescanNanos)
                 + " rescanSuccesses=" + rescanSuccesses + details
                 + " left=" + (left == null ? "NONE" : left)
-                + (track != null && track.turnRefused != null ? " turnRefused=" + track.turnRefused : ""));
+                + (track != null && track.turnRefused != null ? " turnRefused=" + track.turnRefused : "")
+                + (track != null ? track.corridor.debug() : ""));
         if (track != null) {
             track.turnRefused = null;
             track.left = null;
