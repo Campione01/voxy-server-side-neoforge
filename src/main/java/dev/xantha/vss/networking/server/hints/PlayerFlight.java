@@ -352,6 +352,7 @@ public final class PlayerFlight {
         final PlayerRequestState session;
         final boolean powered;
         final FlightPolicy.Motion motion;
+        final FlightRtf rtf;
         int stable, requested, turnSample, fanSample, fluidTick;
         String fluidReason;
         boolean triedBatch;
@@ -372,6 +373,7 @@ public final class PlayerFlight {
             this.session = session;
             this.powered = powered;
             this.motion = new FlightPolicy.Motion(player.getX(), player.getY(), player.getZ());
+            this.rtf = FlightRtf.of(level.getChunkSource().randomState());
         }
 
         boolean recovering(long nanos) {
@@ -549,6 +551,7 @@ public final class PlayerFlight {
 
         Reason rescan(Course last, int now, Reason result, CompletableFuture<Scan> previous) {
             boolean turn = result == Reason.COURSE || result == Reason.LATERAL;
+            if (turn) rtf.stopDirection();
             if (result != Reason.WAIT && !(skipping(player) || ridge(player))) return refused(turn, "WINDOW", result);
             if (turn) {
                 if (last.dy() < 0) return refused(true, "DESCENT", result);
@@ -693,7 +696,8 @@ public final class PlayerFlight {
             requested = now;
             requestedNanos = nanos;
             Course at = last.atTick(now);
-            pending = deadline != 0 ? FlightTerrain.predict(level, at, turn, deadline)
+            pending = !turn && rtf != FlightRtf.NONE ? FlightTerrain.predict(level, at, false, deadline, rtf)
+                    : deadline != 0 ? FlightTerrain.predict(level, at, turn, deadline)
                     : turn ? FlightTerrain.predict(level, at, true) : FlightTerrain.predict(level, at);
             return pending != null;
         }
@@ -892,11 +896,12 @@ public final class PlayerFlight {
     private static void restore(UUID id, boolean recover) {
         Window old = active.remove(id);
         if (old == null) return;
+        Track track = tracks.get(id);
+        if (track != null) track.rtf.stopDirection();
         restores++;
         if (old.player.level() == old.level && !old.player.isRemoved()
                 && old.level.getServer().getPlayerList().getPlayer(id) == old.player
                 && allowsFlight(old.level, old.player)) {
-            Track track = tracks.get(id);
             // Queue the route before move() restores the ordinary player tickets or any later
             // reader waits for the first chunk. Only accepted server positions can extend it.
             if (recover && track != null && track.player == old.player && track.teleportOrigin == null

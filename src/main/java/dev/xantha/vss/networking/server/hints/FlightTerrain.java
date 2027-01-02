@@ -66,6 +66,10 @@ final class FlightTerrain {
     }
 
     static CompletableFuture<Scan> predict(ServerLevel level, Course course, boolean turn, long deadline) {
+        return predict(level, course, turn, deadline, FlightRtf.NONE);
+    }
+
+    static CompletableFuture<Scan> predict(ServerLevel level, Course course, boolean turn, long deadline, FlightRtf rtf) {
         boolean urgent = deadline != 0;
         var sample = sampler(level);
         if (sample == null) return null;
@@ -83,7 +87,7 @@ final class FlightTerrain {
         Priority priority = urgent ? Priority.URGENT : Priority.NEAR;
         long until = urgent ? deadline : System.nanoTime() + WORK_NANOS;
         if (!turn) {
-            var line = new FlightPath(course);
+            var line = new FlightPath(course, rtf);
             result.whenComplete((scan, failure) -> {
                 if (result.isCancelled()) FlightSamples.stop(line);
             });
@@ -128,6 +132,7 @@ final class FlightTerrain {
                 heights[i] = FlightPolicy.UNKNOWN;
                 return;
             }
+            if (i == 0) line.queueAhead(offset, end);
             heights[i] = regions.turnHeight(ChunkPos.getX(points[i]), ChunkPos.getZ(points[i]), sample);
         }, () -> {
             if (line.stopped || result.isCancelled()) return;

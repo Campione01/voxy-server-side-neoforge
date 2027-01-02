@@ -9,12 +9,24 @@ final class FlightPath {
     static final int LENGTH = 4 * FlightPolicy.HORIZON;
     private static final int LANES = 3;
     private final Course start;
+    private final FlightRtf rtf;
+    private final int heading;
     private final int[] tops = new int[LENGTH / ROW_STEPS + 1];
     private volatile int last = -1;
     volatile boolean stopped;
 
     FlightPath(Course start) {
+        this(start, FlightRtf.NONE);
+    }
+
+    FlightPath(Course start, FlightRtf rtf) {
         this.start = start;
+        this.rtf = rtf;
+        this.heading = rtf.direction();
+    }
+
+    void queueAhead(int offset, int end) {
+        rtf.queueAhead(this, start, offset, end, heading);
     }
 
     static int nextEnd(int offset, boolean catchingUp) {
