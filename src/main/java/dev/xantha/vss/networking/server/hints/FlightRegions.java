@@ -82,8 +82,9 @@ public final class FlightRegions {
 
 // Background jobs must not retain the level through the sentinel chunk or the visit history.
 final class FlightRegionCache {
-    private static final int SECTOR_BYTES = 4096;
-    private final Long2ObjectOpenHashMap<BitSet> empty = new Long2ObjectOpenHashMap<>();
+    static final int SECTOR_BYTES = 4096;
+    private record Region(BitSet empty, BitSet checked) {}
+    private final Long2ObjectOpenHashMap<Region> regions = new Long2ObjectOpenHashMap<>();
     // The two height workers share completed points. Never keep the cache lock across RTF.
     private static final int MAX_TURN_POINTS = 512;
     private final Long2IntLinkedOpenHashMap heights = new Long2IntLinkedOpenHashMap();
@@ -107,9 +108,11 @@ final class FlightRegionCache {
     }
 
     synchronized boolean empty(int x, int z) {
-        var locations = empty.get(ChunkPos.asLong(x >> 5, z >> 5));
-        return locations != null && locations.get((x & 31) + (z & 31) * 32);
+        var region = regions.get(ChunkPos.asLong(x >> 5, z >> 5));
+        return region != null && region.empty.get(index(x, z));
     }
+
+    private static int index(int x, int z) { return (x & 31) + (z & 31) * 32; }
 
     private static final int REGION_BLOCKS = 512;
     private static int region(double coordinate) { return Math.floorDiv((int)Math.floor(coordinate), REGION_BLOCKS); }
@@ -132,13 +135,39 @@ final class FlightRegionCache {
         int x = tx <= tz ? (course.dx() > 0 ? x1 + 1 : x0 - 1) : region(endX + course.dx() * tz);
         int z = tz <= tx ? (course.dz() > 0 ? z1 + 1 : z0 - 1) : region(endZ + course.dz() * tx);
         prefetch(folder, x, z);
+        // Read only records within reach of a flight read, not the rest of each region.
+        int reach = FlightRegions.HORIZONTAL_BLOCKS >> 4;
+        int lastX = Integer.MIN_VALUE, lastZ = Integer.MIN_VALUE;
+        for (int step = 0; step <= FlightPolicy.HORIZON; step++) {
+            int cx = (int)Math.floor(course.x() + step * course.dx()) >> 4;
+            int cz = (int)Math.floor(course.z() + step * course.dz()) >> 4;
+            if (lastX == cx && lastZ == cz) continue;
+            lastX = cx;
+            lastZ = cz;
+            for (int rx = cx - reach; rx <= cx + reach; rx++)
+                for (int rz = cz - reach; rz <= cz + reach; rz++) inspect(folder, rx, rz);
+        }
+    }
+
+    private void inspect(Path folder, int x, int z) {
+        int index = index(x, z);
+        Region region;
+        synchronized (this) {
+            region = regions.get(ChunkPos.asLong(x >> 5, z >> 5));
+            if (region == null || region.empty.get(index) || region.checked.get(index)) return;
+            region.checked.set(index);
+        }
+        Path file = folder.resolve("r." + (x >> 5) + "." + (z >> 5) + ".mca");
+        if (FlightRegionRecord.unfinished(file, x, z, index)) {
+            synchronized (this) { region.empty.set(index); }
+        }
     }
 
     private void prefetch(Path folder, int x, int z) {
         long key = ChunkPos.asLong(x, z);
-        synchronized (this) { if (empty.containsKey(key)) return; }
+        synchronized (this) { if (regions.containsKey(key)) return; }
         BitSet bits = readHeader(folder.resolve("r." + x + "." + z + ".mca"));
-        if (bits != null) synchronized (this) { empty.put(key, bits); }
+        if (bits != null) synchronized (this) { regions.putIfAbsent(key, new Region(bits, new BitSet())); }
     }
 
     private static BitSet readHeader(Path file) {

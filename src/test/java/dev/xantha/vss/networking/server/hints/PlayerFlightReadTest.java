@@ -10,18 +10,24 @@ import dev.xantha.vss.networking.server.state.PlayerRequestState;
 import dev.xantha.vss.testutil.MinecraftTestBootstrap;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Stream;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.commands.PlaceCommand;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -63,6 +69,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.objectweb.asm.ClassReader;
@@ -238,6 +245,89 @@ class PlayerFlightReadTest {
         Files.write(region.resolve("r.0.-1.mca"), data.array());
         regions.prefetch(region, course);
         assertEquals(0, tickets);
+    }
+
+    private static CompoundTag record(ChunkStatus status) {
+        var tag = new CompoundTag();
+        tag.putInt("xPos", 1);
+        tag.putInt("zPos", -1);
+        tag.putInt("DataVersion", SharedConstants.getCurrentVersion().getDataVersion().getVersion());
+        tag.putString("Status", BuiltInRegistries.CHUNK_STATUS.getKey(status).toString());
+        tag.putByteArray("unused", new byte[128]);
+        return tag;
+    }
+
+    private Path store(CompoundTag tag) throws IOException {
+        Path file = region.resolve("r.0.-1.mca");
+        var info = new RegionStorageInfo("flight", Level.OVERWORLD, "chunk");
+        try (var open = new RegionFile(info, file, region, false);
+             var out = open.getChunkDataOutputStream(new ChunkPos(1, -1))) {
+            NbtIo.write(tag, out);
+        }
+        return file;
+    }
+
+    static Stream<ChunkStatus> partials() {
+        return ChunkStatus.getStatusList().stream().filter(s -> s != ChunkStatus.FULL);
+    }
+
+    @ParameterizedTest @MethodSource("partials")
+    void partialRecordYieldsOnlyUntilFirstVisit(ChunkStatus status) throws IOException {
+        coldStorage();
+        store(record(status));
+        regions.prefetch(region, course);
+        assertEquals(FlightRegions.Status.EMPTY, regions.status(1, -1));
+        assertTrue(level.getBlockState(pos).isAir());
+        assertEquals(0, waits);
+        assertTrue(level.setBlock(pos, Blocks.STONE.defaultBlockState(), 3));
+        assertEquals(FlightRegions.Status.VISITED, regions.status(1, -1));
+        loaded = false;
+        assertTrue(level.getBlockState(pos).is(Blocks.STONE));
+        assertEquals(2, waits);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"full", "position", "old", "retrogen", "unknown", "truncated", "external"})
+    void occupiedRecordNeedsEvidence(String kind) throws IOException {
+        coldStorage();
+        var tag = record(kind.equals("full") ? ChunkStatus.FULL : ChunkStatus.BIOMES);
+        switch (kind) {
+            case "position" -> tag.putInt("xPos", 2);
+            case "old" -> tag.putInt("DataVersion", tag.getInt("DataVersion") - 1);
+            case "retrogen" -> tag.put("below_zero_retrogen", new CompoundTag());
+            case "unknown" -> tag.putString("Status", "test:other");
+        }
+        var file = store(tag);
+        if (kind.equals("external") || kind.equals("truncated")) {
+            var data = ByteBuffer.wrap(Files.readAllBytes(file));
+            int offset = (data.getInt(4 * (31 * 32 + 1)) >>> 8) * 4096;
+            if (kind.equals("external")) {
+                data.put(offset + 4, (byte)(data.get(offset + 4) | 128));
+                Files.write(file, data.array());
+            } else Files.write(file, java.util.Arrays.copyOf(data.array(), offset + 4 + data.getInt(offset) - 1));
+        }
+        regions.prefetch(region, course);
+        assertEquals(FlightRegions.Status.UNCONFIRMED, regions.status(1, -1));
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
+    }
+
+    @Test void changedLocationDuringParseReadsRealBlock() throws IOException {
+        coldStorage();
+        var file = store(record(ChunkStatus.BIOMES));
+        try (var nbt = mockStatic(NbtIo.class, CALLS_REAL_METHODS)) {
+            nbt.when(() -> NbtIo.parse(any(), any(), any())).thenAnswer(call -> {
+                call.callRealMethod();
+                try (var channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+                    channel.write(ByteBuffer.allocate(4), 4 * (31 * 32 + 1));
+                }
+                return null;
+            });
+            regions.prefetch(region, course);
+            nbt.verify(() -> NbtIo.parse(any(), any(), any()));
+        }
+        assertEquals(FlightRegions.Status.UNCONFIRMED, regions.status(1, -1));
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(1, waits);
     }
 
     // Mockito inserts interceptors and dispatches each real Level method twice on the stack.
@@ -441,7 +531,8 @@ class PlayerFlightReadTest {
 
     @Test void removeWaterloggedSlabKeepsWater() throws IOException {
         coldStorage();
-        persisted();
+        store(record(ChunkStatus.FULL));
+        regions.prefetch(region, course);
         assertTrue(level.removeBlock(pos, false));
         assertTrue(stored.is(Blocks.WATER));
         assertEquals(1, waits);
@@ -450,7 +541,8 @@ class PlayerFlightReadTest {
     @Test void destroyUnloadedSavedBlock() throws IOException {
         coldStorage();
         stored = Blocks.STONE.defaultBlockState();
-        persisted();
+        store(record(ChunkStatus.FULL));
+        regions.prefetch(region, course);
         assertTrue(level.destroyBlock(pos, false, null, 512));
         assertTrue(stored.isAir());
         assertEquals(1, waits);
