@@ -118,6 +118,11 @@ final class FlightRegionCache {
     private static int region(double coordinate) { return Math.floorDiv((int)Math.floor(coordinate), REGION_BLOCKS); }
 
     void prefetch(Path folder, FlightPolicy.Course course) {
+        prefetchHeaders(folder, course);
+        inspect(folder, course);
+    }
+
+    void prefetchHeaders(Path folder, FlightPolicy.Course course) {
         double endX = course.x() + course.dx() * FlightPolicy.HORIZON;
         double endZ = course.z() + course.dz() * FlightPolicy.HORIZON;
         int x0 = region(Math.min(course.x(), endX) - FlightRegions.HORIZONTAL_BLOCKS);
@@ -135,6 +140,9 @@ final class FlightRegionCache {
         int x = tx <= tz ? (course.dx() > 0 ? x1 + 1 : x0 - 1) : region(endX + course.dx() * tz);
         int z = tz <= tx ? (course.dz() > 0 ? z1 + 1 : z0 - 1) : region(endZ + course.dz() * tx);
         prefetch(folder, x, z);
+    }
+
+    void inspect(Path folder, FlightPolicy.Course course) {
         // Read only records within reach of a flight read, not the rest of each region.
         int reach = FlightRegions.HORIZONTAL_BLOCKS >> 4;
         int lastX = Integer.MIN_VALUE, lastZ = Integer.MIN_VALUE;

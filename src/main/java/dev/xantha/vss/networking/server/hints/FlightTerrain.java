@@ -5,6 +5,7 @@ import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
 import dev.xantha.vss.networking.server.hints.FlightSamples.Priority;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.server.level.ServerLevel;
@@ -110,9 +111,10 @@ final class FlightTerrain {
                 regions.turnHeight(ChunkPos.getX(keys[i]), ChunkPos.getZ(keys[i]), sample);
         }, () -> {
             if (result.isCancelled()) return;
-            if (folder != null) regions.prefetch(folder, course);
+            if (folder != null) regions.prefetchHeaders(folder, course);
             result.complete(System.nanoTime() - until >= 0 ? new Scan(course, FlightPolicy.UNKNOWN)
                     : FlightPolicy.turnScan(course, regions::knownHeight));
+            if (folder != null && !result.isCancelled()) regions.inspect(folder, course);
         });
         if (work == null) return null;
         if (urgent) result.whenComplete((scan, failure) -> {
@@ -135,10 +137,14 @@ final class FlightTerrain {
             heights[i] = regions.turnHeight(ChunkPos.getX(points[i]), ChunkPos.getZ(points[i]), sample);
         }, () -> {
             if (line.stopped || result.isCancelled()) return;
+            var segments = new ArrayList<Course>(2);
             if (folder != null) {
-                for (int ahead = offset / FlightPolicy.HORIZON * FlightPolicy.HORIZON; ahead < end && !line.stopped; ahead += FlightPolicy.HORIZON)
-                    regions.prefetch(folder, new Course(start.tick(), start.x() + ahead * start.dx(),
-                            start.bottom(), start.z() + ahead * start.dz(), start.dx(), start.dy(), start.dz(), 0));
+                for (int ahead = offset / FlightPolicy.HORIZON * FlightPolicy.HORIZON; ahead < end && !line.stopped; ahead += FlightPolicy.HORIZON) {
+                    var segment = new Course(start.tick(), start.x() + ahead * start.dx(),
+                            start.bottom(), start.z() + ahead * start.dz(), start.dx(), start.dy(), start.dz(), 0);
+                    regions.prefetchHeaders(folder, segment);
+                    segments.add(segment);
+                }
             }
             if (line.stopped) return;
             line.append(heights);
@@ -147,6 +153,11 @@ final class FlightTerrain {
                 if (!result.complete(first) || first.top() == FlightPolicy.UNKNOWN) return;
             }
             line.queueAhead(offset, end);
+            // An unchecked record still requires a real read. Keep decompression off the scan deadline.
+            for (Course segment : segments) {
+                if (line.stopped) return;
+                regions.inspect(folder, segment);
+            }
             if (!line.stopped && end < FlightPath.LENGTH
                     && !extend(start, line, end, regions, folder, sample, result, Priority.FAR, System.nanoTime() + WORK_NANOS))
                 line.stopped = true;
