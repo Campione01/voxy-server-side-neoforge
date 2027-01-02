@@ -364,6 +364,7 @@ public final class PlayerFlight {
         int stable, requested, turnSample, fanSample, fluidTick;
         String fluidReason;
         boolean triedBatch;
+        int retryStep;
         Course teleportOrigin;
         int outsideMoves, blocks, fluids, visited, unconfirmed, cold, biomeReads;
         int tickReads, tickHeight, tickRange;
@@ -481,7 +482,11 @@ public final class PlayerFlight {
             UUID id = player.getUUID();
             if (step == before) return;
             if (!active.containsKey(id)) {
-                if (!triedBatch && motion.warmed(FlightPolicy.playerWarmup(powered))) enterBatch(step);
+                int required = FlightPolicy.playerWarmup(powered);
+                boolean batch = motion.warmed(required);
+                if (batch || (!motion.burst() && !motion.rejected() && (stable >= required || resume != null)
+                        && (scan != null || pending != null && pending.isDone())))
+                    enterBatch(step, batch, nanos);
                 return;
             }
             int now = level.getServer().getTickCount();
@@ -526,16 +531,34 @@ public final class PlayerFlight {
         }
 
         // This position already passed handleMovePlayer. No credit for a packet rejected by vanilla.
-        void enterBatch(Course step) {
-            triedBatch = true;
+        void enterBatch(Course step, boolean batch, long nanos) {
             var config = VSSServerConfig.CONFIG;
             if (!config.playerFlightSkip || !TerrainHintService.enabled(config) || !config.enableMissingTerrainHints
                     || !config.enableChunkGeneration || !session.supportsPredictiveWorldgen()
                     || !airborne(player) || powered(player) != powered || player.hurtTime > 0 || teleportOrigin != null
                     || !allowsFlight(level, player) || !clearLoaded(step)) return;
             int now = level.getServer().getTickCount();
-            discard();
-            if (rescan(step, now, Reason.WAIT, null) != Reason.SKIP) return;
+            // A completed line is still checked at this position, never at its submission point.
+            if (pending != null && pending.isCompletedExceptionally()) discardPending();
+            boolean ready = (scan != null || pending != null && pending.isDone())
+                    && check(step.atTick(now), now, false, false, nanos) == Reason.SKIP;
+            if (!ready) {
+                if (!batch) return;
+                if (triedBatch) {
+                    if (step.tick() >= retryStep && pending == null) {
+                        retryStep = step.tick() + FlightPath.ROW_STEPS;
+                        request(step, now, nanos);
+                    }
+                    return;
+                }
+                triedBatch = true;
+                retryStep = step.tick() + FlightPath.ROW_STEPS;
+                discard();
+                if (rescan(step, now, Reason.WAIT, null) != Reason.SKIP) {
+                    discard();
+                    return;
+                }
+            }
             motion.acceptTurn();
             stable = FlightPolicy.playerWarmup(powered);
             resume = null;
