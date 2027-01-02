@@ -1,6 +1,7 @@
 package dev.xantha.vss.networking.server.storage;
 
 import static org.junit.jupiter.api.Assertions.*;
+import dev.xantha.vss.testutil.IsolatedColumnFilters;
 import static org.mockito.Mockito.*;
 import dev.xantha.vss.api.column.*;
 import dev.xantha.vss.common.processing.EncodedColumnData;
@@ -20,6 +21,7 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+@IsolatedColumnFilters
 class ColumnFilterPipelineTest {
     private static final AtomicInteger calls = new AtomicInteger();
     @BeforeAll static void register() {

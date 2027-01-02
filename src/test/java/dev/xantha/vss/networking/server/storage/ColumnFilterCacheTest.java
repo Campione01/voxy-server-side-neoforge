@@ -1,6 +1,7 @@
 package dev.xantha.vss.networking.server.storage;
 
 import static org.junit.jupiter.api.Assertions.*;
+import dev.xantha.vss.testutil.IsolatedColumnFilters;
 import static org.mockito.Mockito.*;
 import dev.xantha.vss.api.column.ColumnDecision;
 import dev.xantha.vss.api.column.ColumnFilters;
@@ -19,6 +20,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+@IsolatedColumnFilters
 class ColumnFilterCacheTest {
     private static final AtomicInteger calls = new AtomicInteger();
     @TempDir Path world;

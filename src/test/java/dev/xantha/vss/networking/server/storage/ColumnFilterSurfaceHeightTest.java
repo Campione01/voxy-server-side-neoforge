@@ -1,6 +1,7 @@
 package dev.xantha.vss.networking.server.storage;
 
 import static org.junit.jupiter.api.Assertions.*;
+import dev.xantha.vss.testutil.IsolatedColumnFilters;
 import static org.mockito.Mockito.*;
 
 import dev.xantha.vss.api.column.ColumnDecision;
@@ -32,6 +33,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+@IsolatedColumnFilters
 class ColumnFilterSurfaceHeightTest {
     private static final AtomicReference<ColumnInput> observed = new AtomicReference<>();
     private static final int BAND_CHUNK = 32;

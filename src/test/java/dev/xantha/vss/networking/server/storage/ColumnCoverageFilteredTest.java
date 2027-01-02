@@ -1,6 +1,7 @@
 package dev.xantha.vss.networking.server.storage;
 
 import static org.junit.jupiter.api.Assertions.*;
+import dev.xantha.vss.testutil.IsolatedColumnFilters;
 import static org.mockito.Mockito.*;
 
 import dev.xantha.vss.api.column.ColumnCoverage;
@@ -21,6 +22,7 @@ import net.minecraft.world.level.storage.LevelResource;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
+@IsolatedColumnFilters
 class ColumnCoverageFilteredTest {
     private static final AtomicInteger calls = new AtomicInteger();
     private final VSSServerConfig config = new VSSServerConfig();

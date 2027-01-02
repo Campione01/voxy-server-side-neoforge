@@ -24,11 +24,20 @@ class VoxySectionReplayTest {
                     var compact=length==1024 ? VoxySectionData.compactFaceCopy(data):VoxySectionData.compactCopy(data);
                     Arrays.fill(data,0);compact.copyTo(data);assertArrayEquals(expected,data);
                     assertArrayEquals(expected,compact.array());
-                    assertTrue(compact.bytes()<=length*8L+128);return null;
+                    assertEquals(expectedBytes(length,Math.min(runs,length)),compact.bytes());return null;
                 });
             }
             for(var result:pool.invokeAll(tasks))result.get();
         } finally {pool.shutdownNow();}
+    }
+    // Each fixture run has a distinct value. Include the reserved section or face identities.
+    private static long expectedBytes(int length,int runs) {
+        long reserved = length == 1024 ? 144L : 464L;
+        if (runs * 12L >= length * 8L) return reserved + length * 8L;
+        long plain = 16L + runs * 12L;
+        if (runs < 16 || runs > 256 || Boolean.getBoolean("vss.disableSectionPalette")) return reserved + plain;
+        long palette = 48L + runs * 8L + 8L * (Math.ceilDiv(runs,4) + Math.ceilDiv(runs,8));
+        return reserved + Math.min(plain,palette);
     }
     @Test void replayCompressionAndCompareBoundedHotExpansionCost() {
         var threads=(com.sun.management.ThreadMXBean)ManagementFactory.getThreadMXBean();
@@ -74,7 +83,9 @@ class VoxySectionReplayTest {
                 (candidate ? bytes:oldBytes)[trial]=threads.getThreadAllocatedBytes(tid)-before;
             }
             Arrays.sort(times);Arrays.sort(oldTimes);Arrays.sort(bytes);Arrays.sort(oldBytes);
-            assertArrayEquals(oldSink.array(),sink.array());assertEquals(oldSink.bytes(),sink.bytes());
+            assertArrayEquals(oldSink.array(),sink.array());
+            assertEquals(expectedBytes(data.length,runs),sink.bytes());
+            assertTrue(sink.bytes()-464L <= oldSink.bytes()-80L, "encoded storage grew");
             System.out.printf(Locale.ROOT,"SECTION_AB runs=%d builds=256 baselineMs=%.6f candidateMs=%.6f baselineBytes=%d candidateBytes=%d%n",runs,oldTimes[7],times[7],oldBytes[7],bytes[7]);
         }
     }

@@ -191,8 +191,8 @@ class PredictionSamplingWorkTest {
         assertSame(first, level.column(-96, -96));
         assertSame(opposite, level.column(-17, -17));
         assertNotSame(first, opposite, "opposite corners must not alias in the bounded cache");
-        assertThrows(UnsupportedOperationException.class, () -> level.column(-97, -96));
-        assertThrows(UnsupportedOperationException.class, () -> level.column(-17, -16));
+        assertThrows(PredictionDecorationLevel.LocalPlacementFailure.class, () -> level.column(-97, -96));
+        assertThrows(PredictionDecorationLevel.LocalPlacementFailure.class, () -> level.column(-17, -16));
     }
 
     private static ClientTerrainSampler sampler(BiomeSource source, boolean surfaceRules) {

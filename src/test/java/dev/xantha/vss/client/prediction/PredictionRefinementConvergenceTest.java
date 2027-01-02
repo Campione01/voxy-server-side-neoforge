@@ -40,7 +40,8 @@ class PredictionRefinementConvergenceTest {
             var neighborLeaf=new PredictionTileManager.PredictionTileKey(profile.levelKey(),2,0,3);
             var ready=(Map<PredictionTileManager.PredictionTileKey,PredictionTileManager.PredictionTile>)get(manager,"ready");
             for(var key:List.of(child,parent,neighbor)) ready.put(key,new PredictionTileManager.PredictionTile(
-                    key,new int[0],new int[0],new ClientColumnSample[0],null,new PredictionDepthBound(64,64),0,1,8,
+                    key,new int[0],new int[0],new ClientColumnSample[0],
+                    PredictionVoxelFixtures.flat(key,8,manager.layout().tileBlocks(key.lod())/8,64),new PredictionDepthBound(64,64),0,1,8,
                     manager.layout().tileBlocks(key.lod())/8));
             ((Set<Object>)get(manager,"desiredKeys")).addAll(List.of(child,parent,neighbor,neighborLeaf));
             ((Set<Object>)get(manager,"terrainLeaves")).addAll(List.of(child,neighborLeaf));

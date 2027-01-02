@@ -1,9 +1,11 @@
 package dev.xantha.vss.api.column;
 
 import static org.junit.jupiter.api.Assertions.*;
+import dev.xantha.vss.testutil.IsolatedColumnFilters;
 
 import org.junit.jupiter.api.Test;
 
+@IsolatedColumnFilters
 class ColumnFilterCapabilitiesTest {
     @Test void reflectiveDiscoveryDoesNotFreezeRegistrationOrClaimSourcePriority() throws Exception {
         assertFalse(ColumnFilters.isRegistrationFrozen());

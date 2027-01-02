@@ -55,7 +55,7 @@ class PredictionMaterialReplayTest {
                 for(int y=-1;y<5;y++) {
                     pos=VoxyPredictionBridge.position(lod,0,y,0);
                     current.invoke(source,pos,mapper,tiles,data,false,null,null);baseline.invoke(old,pos,mapper,tiles,oldData,false);
-                    assertArrayEquals(oldData,data);
+                    assertArrayEquals(oldData,data,"lod="+lod+", sectionY="+y);
                     for(long value:data)hash=31*hash+value;
                     for(int face=0;face<6;face++)assertArrayEquals(old.face(pos,mapper,face),source.face(pos,mapper,face));
                 }

@@ -35,13 +35,11 @@ import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLPaths;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
-@ExtendWith(PlayerFlightReadTest.UnfilteredColumns.class)
 public class PlayerFlightTransitTest {
     @BeforeAll static void bootstrap() {
         MinecraftTestBootstrap.initialize();

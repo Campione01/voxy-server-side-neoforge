@@ -98,7 +98,9 @@ class PredictionFirstCoverageTest {
                 PredictionFramePace.resetForTesting();
                 long now = System.nanoTime();
                 for (int i = 60; i >= 0; i--) PredictionFramePace.recordFrame(now - i * 10_000_000L);
-                manager.tick(-32, 80, -32, 120, null, 0);
+                // Beyond the 768-block surface band a 64-block tile needs >16 projected pixels
+                // to give a 16-cell ordinary grid a positive idle score.
+                manager.tick(-32, 80, -32, 240, null, 0);
                 Thread.sleep(10);
             }
             assertFalse(((java.util.Map<?, ?>) optionalResidents.get(manager)).isEmpty(), manager.surfaceDiagnostics());
@@ -397,6 +399,15 @@ class PredictionFirstCoverageTest {
         }
     }
 
+    private static PredictionVoxelCache.Data savedGrid(PredictionTileManager manager, PredictionDiskCache disk,
+                                                       PredictionTileKey key) throws Exception {
+        var settings = PredictionTileManager.class.getDeclaredField("surfaceSettings");
+        settings.setAccessible(true);
+        try (var lease = disk.lease(PredictionDiskCache.Key.voxels(key.tileX(), key.tileZ(), key.lod()))) {
+            return disk.readVoxels(lease, key, settings.getInt(manager), manager.voxelContentIdentity());
+        }
+    }
+
     @Test void firstCoveragePublishesBeforeFullSamplingAndUpgradeRetainsItUntilReady() throws Exception {
         AtomicInteger samples = new AtomicInteger();
         CountDownLatch refining = new CountDownLatch(1), release = new CountDownLatch(1);
@@ -416,9 +427,7 @@ class PredictionFirstCoverageTest {
             assertEquals(-preview.spanBlocks(), preview.baseBlockX());
             assertNotNull(preview.data().voxyTile);
             disk.flush();
-            try (var lease = disk.lease(PredictionDiskCache.Key.terrain(-1, -1, root.lod()))) {
-                assertEquals(8, disk.readTerrainData(lease, 0).cellAxis(), "first preview must survive a restart");
-            }
+            assertEquals(8, savedGrid(manager, disk, root).voxels().axis(), "first preview must survive a restart");
             enqueue(manager, root);
             assertTrue(refining.await(10, TimeUnit.SECONDS));
             assertSame(preview, manager.readyTiles().iterator().next(), "keep coverage while final grid is incomplete");
@@ -428,9 +437,7 @@ class PredictionFirstCoverageTest {
             assertEquals(16, intermediate.cellAxis(), "first refinement should publish before the full grid");
             assertEquals(preview.spanBlocks(), intermediate.spanBlocks());
             disk.flush();
-            try (var lease = disk.lease(PredictionDiskCache.Key.terrain(-1, -1, root.lod()))) {
-                assertEquals(16, disk.readTerrainData(lease, 0).cellAxis(), "intermediate detail must survive a restart");
-            }
+            assertEquals(16, savedGrid(manager, disk, root).voxels().axis(), "intermediate detail must survive a restart");
             enqueue(manager, root);
             awaitIdle(manager);
             assertEquals(32, manager.readyTiles().iterator().next().cellAxis());
@@ -443,9 +450,9 @@ class PredictionFirstCoverageTest {
             assertEquals(preview.spanBlocks(), full.spanBlocks());
             assertTrue(full.revision() > preview.revision());
             disk.flush();
-            try (var lease = disk.lease(PredictionDiskCache.Key.terrain(-1, -1, root.lod()))) {
-                assertNotNull(disk.readTerrain(lease, 4356));
-            }
+            var saved = savedGrid(manager, disk, root);
+            assertEquals(64, saved.voxels().axis());
+            assertEquals(full.samples().length, saved.samples().length);
         } finally { release.countDown(); }
         int completed = samples.get();
         try (var disk = new PredictionDiskCache(directory, PROFILE.fingerprint());

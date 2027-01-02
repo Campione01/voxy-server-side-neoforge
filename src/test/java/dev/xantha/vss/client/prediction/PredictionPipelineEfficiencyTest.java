@@ -67,7 +67,8 @@ class PredictionPipelineEfficiencyTest {
             var expected=face.clone();var compact=VoxySectionData.compactFaceCopy(face);
             Arrays.fill(face,0);compact.copyTo(face);assertArrayEquals(expected,face);
             assertArrayEquals(expected,compact.array());
-            assertTrue(compact.bytes()<=8272);
+            // A face reserves 144 bytes for metadata and lazy identities.
+            assertEquals(144L + (trial%2==0 ? 16L + 12L : face.length * 8L),compact.bytes());
         }
     }
     @Test void lazyPageTreesShareAcrossTranslationsAndPreserveExtremeQueries() throws Exception {

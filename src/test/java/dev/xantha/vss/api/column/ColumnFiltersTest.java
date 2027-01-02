@@ -1,6 +1,7 @@
 package dev.xantha.vss.api.column;
 
 import static org.junit.jupiter.api.Assertions.*;
+import dev.xantha.vss.testutil.IsolatedColumnFilters;
 import dev.xantha.vss.common.processing.ColumnCoverage;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -12,6 +13,7 @@ import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+@IsolatedColumnFilters
 class ColumnFiltersTest {
     private static final AtomicInteger calls = new AtomicInteger();
     @BeforeAll static void register() {

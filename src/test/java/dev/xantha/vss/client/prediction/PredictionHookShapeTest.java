@@ -28,14 +28,14 @@ class PredictionHookShapeTest {
             MANAGER+".voxyOwnedTiles", PACKAGE+"PredictionBuildMetrics.captureRefreshDeferrals", MANAGER+".previewOnly",
             MANAGER+".terrainBuildNeeded", MANAGER+".firstMedium", MANAGER+".outerFull", MANAGER+".firstOuter",
             PACKAGE+"PredictionDispatch$Waits.blocked", PACKAGE+"PredictionGridWait$Queue.blocked",
-            PACKAGE+"LegacyGridWait$Ticket.ready");
+            PACKAGE+"LegacyGridWait$Ticket.ready", PACKAGE+"GpuPreviewQueue.yieldToGpu");
     private static final String WORKER = PACKAGE+"PredictionTileBuild";
     private static final String GRID = WORKER+"$TerrainGrid";
     private static final String BUILD = "(L"+MANAGER+";"+KEY+"ZJZZZL"+MANAGER+"$PredictionTile;[BJ)V";
     private static final Set<String> WORKER_GATES = Set.of(
             PACKAGE+"PredictionBuildMetrics.captureRefreshDeferrals", PACKAGE+"PredictionBuildMetrics.viewDeferredAdmissions", MANAGER+".idleTargets",
             MANAGER+".reclaimAdmissionTarget", PACKAGE+"PredictionBuildMetrics.captureEarlyExits", MANAGER+".effectivelyDesired",
-            MANAGER+".holdOuter", PACKAGE+"PredictionBuildLifecycle$Slots.farPreview", PACKAGE+"PredictionDiskCache.forgetTerrain");
+            MANAGER+".holdOuter", MANAGER+".waitForStructures", PACKAGE+"PredictionBuildLifecycle$Slots.farPreview", PACKAGE+"PredictionDiskCache.forgetTerrain");
     private static final Set<String> WORKER_COUNTERS = Set.of("ADMIT_NOT_DESIRED","ADMIT_RELEASED","ADMIT_MEDIUM",
             "ADMIT_TERRAIN_NEEDED","ADMIT_SURFACE_READY","ADMIT_NO_PREVIOUS","ADMIT_CPU_BUDGET","ADMIT_NO_RESERVATION");
 
