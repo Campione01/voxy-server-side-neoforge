@@ -132,7 +132,6 @@ final class FlightTerrain {
                 heights[i] = FlightPolicy.UNKNOWN;
                 return;
             }
-            if (i == 0) line.queueAhead(offset, end);
             heights[i] = regions.turnHeight(ChunkPos.getX(points[i]), ChunkPos.getZ(points[i]), sample);
         }, () -> {
             if (line.stopped || result.isCancelled()) return;
@@ -147,6 +146,7 @@ final class FlightTerrain {
                 Scan first = line.view(start);
                 if (!result.complete(first) || first.top() == FlightPolicy.UNKNOWN) return;
             }
+            line.queueAhead(offset, end);
             if (!line.stopped && end < FlightPath.LENGTH
                     && !extend(start, line, end, regions, folder, sample, result, Priority.FAR, System.nanoTime() + WORK_NANOS))
                 line.stopped = true;
