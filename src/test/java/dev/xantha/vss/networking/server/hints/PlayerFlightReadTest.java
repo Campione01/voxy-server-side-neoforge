@@ -3,6 +3,7 @@ package dev.xantha.vss.networking.server.hints;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import dev.xantha.vss.api.column.ColumnFilters;
 import dev.xantha.vss.common.VSSConstants;
 import dev.xantha.vss.compat.transform.FlightCompatibility;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
@@ -14,6 +15,8 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.UUID;
@@ -66,6 +69,9 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -80,7 +86,30 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.util.Annotations;
 
+@ExtendWith(PlayerFlightReadTest.UnfilteredColumns.class)
 class PlayerFlightReadTest {
+    // Terrain hints require a server without column filters. Other suites freeze their providers for the JVM.
+    static final class UnfilteredColumns implements BeforeAllCallback {
+        @Override public void beforeAll(ExtensionContext context) throws ReflectiveOperationException {
+            var providers = ColumnFilters.class.getDeclaredField("ENTRIES");
+            var frozen = ColumnFilters.class.getDeclaredField("frozen");
+            providers.setAccessible(true);
+            frozen.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            var entries = (Map<String, Object>) providers.get(null);
+            var previous = new LinkedHashMap<>(entries);
+            var snapshot = frozen.get(null);
+            var store = context.getStore(ExtensionContext.Namespace.create(UnfilteredColumns.class));
+            store.put("restore", (ExtensionContext.Store.CloseableResource) () -> {
+                entries.clear();
+                entries.putAll(previous);
+                frozen.set(null, snapshot);
+            });
+            entries.clear();
+            frozen.set(null, null);
+        }
+    }
+
     @BeforeAll static void bootstrap() { MinecraftTestBootstrap.initialize(); }
 
     @TempDir Path region;
