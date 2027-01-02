@@ -19,6 +19,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import net.minecraft.core.BlockPos;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
@@ -304,20 +305,24 @@ public final class PlayerFlight {
         return track != null && track.player == player && track.level == player.level() && track.corridor.active();
     }
 
-    // A missing column suppresses the entire contact check, including blocks in loaded columns.
+    // NeoForge tests an inflated box for availability, but samples the deflated half-open box.
+    public static boolean fluidColumns(ServerPlayer player, Level level) {
+        var box = player.getBoundingBox().deflate(0.001);
+        return contactChunks(player, level, Mth.floor(box.minX), Mth.floor(box.minZ),
+                Mth.ceil(box.maxX) - 1, Mth.ceil(box.maxZ) - 1);
+    }
+
+    // Only the contact loop may proceed. Each read still needs its own air proof.
     public static boolean contactChunks(ServerPlayer player, Level level, int minX, int minZ, int maxX, int maxZ) {
         if (!(level instanceof ServerLevel server) || !server.getServer().isSameThread()
                 || player.level() != level || !inCorridor(player)) return false;
-        boolean loaded = false;
         for (int x = minX >> 4; x <= maxX >> 4; x++) {
             for (int z = minZ >> 4; z <= maxZ >> 4; z++) {
-                if (!server.hasChunk(x, z) && !ridgeAir(player, x, z)) {
+                if (server.getChunkSource().getChunkNow(x, z) == null && !ridgeAir(player, x, z))
                     server.getChunk(x, z);
-                    loaded = true;
-                }
             }
         }
-        return loaded && server.hasChunksAt(minX, minZ, maxX, maxZ);
+        return true;
     }
 
     // setPosRaw has moved the entity, but this position has not passed packet validation yet.
