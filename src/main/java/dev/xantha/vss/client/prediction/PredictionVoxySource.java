@@ -2900,8 +2900,8 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             }
             int fy=features.coordinate(featureIndex,1),ey=features.coordinate(featureIndex,4);
             boolean template = projected || tile.template(featureIndex);
-            if (!city && step > 1 && (template ? PredictionVegetationTraits.groundCover(state)
-                    : PredictionVegetationTraits.omitGroundCover(state,fy,step))) continue;
+            boolean snowOnly = !city && step > 1 && (template ? PredictionVegetationTraits.groundCover(state)
+                    : PredictionVegetationTraits.omitGroundCover(state,fy,step));
             boolean checkSoil = !city && PredictionPlantSupport.needsCheck(state,template);
             boolean compactPreview = template && !tile.templateFits(step);
             if (compactPreview) {
@@ -2919,6 +2919,7 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
             // Sample other non-solid placements at the same point, so a
             // flower or a layer anywhere in the footprint cannot own the whole voxel. Liquids keep their surface.
             boolean probed = !city && probed(state,step);
+            if (snowOnly && !probed) continue;
             // A snow layer colours the voxel of the block it rests on, the exposed top it belongs to.
             boolean layer=probed && ey-fy==1 && state.is(Blocks.SNOW);
             if (layer) {
@@ -2939,16 +2940,24 @@ final class PredictionVoxySource implements VoxyPredictionBridge.Source, XaeroPr
                 Tile selectedOwner=selectedOwners[columnIndex];
                 if(city || template ? selectedOwner!=tile : !vegetationVisible(tile,selectedOwner,
                         bx+x*step+step/2,bz+z*step+step/2))continue;
-                if (checkSoil && PredictionPlantSupport.rejects(owners[columnIndex],tile,
+                Tile ground = owners[columnIndex];
+                if (!snowOnly && checkSoil && PredictionPlantSupport.rejects(ground,tile,
                         bx+x*step+step/2,bz+z*step+step/2,state,fy,template,step)) continue;
-                // An aligned exact plant has already passed the whole 2x2 support check.
-                // Keep its original anchor for biome lookup and the usual solid-cell veto.
+                // Dry aligned 2x2 plants keep their anchor. Plants replacing snow share its probe.
                 int qx=fx,qz=fz;
-                if (probed && !(step == 2 && checkSoil && !template)) {
+                boolean aligned = step == 2 && checkSoil && !template && !snowOnly;
+                if (probed && (!aligned || PredictionPlantSupport.support(probeColumn(ground,
+                        tile.baseX()+fx-ground.baseX(),tile.baseZ()+fz-ground.baseZ()), true) != null)) {
                     // Only boxes containing the column's probe draw it: a sparse crown keeps its share of the area.
                     int probe=scratch.probes[columnIndex];
                     qx=bx+x*step+(probe&0xffff)-tile.baseX();qz=bz+z*step+(probe>>>16)-tile.baseZ();
                     if (qx<fx || qx>=ex || qz<fz || qz>=ez) continue;
+                    if (snowOnly) {
+                        if (ground == null) continue;
+                        var soil = PredictionPlantSupport.support(probeColumn(ground,
+                                tile.baseX()+qx-ground.baseX(),tile.baseZ()+qz-ground.baseZ()), true);
+                        if (soil == null || soil.top() != PredictionVegetationTraits.rootY(state,fy)) continue;
+                    }
                 }
                 for(int y=minY;y<maxY;y++) {
                     int index=outputIndex(width,face,x,y,z);
