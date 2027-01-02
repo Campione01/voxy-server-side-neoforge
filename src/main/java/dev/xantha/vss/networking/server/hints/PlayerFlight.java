@@ -295,9 +295,28 @@ public final class PlayerFlight {
     }
 
     public static boolean suppressTickets(ServerPlayer player) {
-        if (skipping(player)) return true;
+        return skipping(player) || inCorridor(player);
+    }
+
+    public static boolean inCorridor(ServerPlayer player) {
         Track track = tracks.get(player.getUUID());
         return track != null && track.player == player && track.level == player.level() && track.corridor.active();
+    }
+
+    // A missing column suppresses the entire contact check, including blocks in loaded columns.
+    public static boolean contactChunks(ServerPlayer player, Level level, int minX, int minZ, int maxX, int maxZ) {
+        if (!(level instanceof ServerLevel server) || !server.getServer().isSameThread()
+                || player.level() != level || !inCorridor(player)) return false;
+        boolean loaded = false;
+        for (int x = minX >> 4; x <= maxX >> 4; x++) {
+            for (int z = minZ >> 4; z <= maxZ >> 4; z++) {
+                if (!server.hasChunk(x, z) && !ridgeAir(player, x, z)) {
+                    server.getChunk(x, z);
+                    loaded = true;
+                }
+            }
+        }
+        return loaded && server.hasChunksAt(minX, minZ, maxX, maxZ);
     }
 
     // setPosRaw has moved the entity, but this position has not passed packet validation yet.
