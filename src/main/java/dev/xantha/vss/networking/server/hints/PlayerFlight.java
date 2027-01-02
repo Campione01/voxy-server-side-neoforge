@@ -41,8 +41,12 @@ public final class PlayerFlight {
         boolean vss$allowsFlight(ServerPlayer player);
     }
 
+    /** Present on the server cache only after both cold read exits have been installed. */
+    public interface WaitHook {}
+
     static boolean allowsFlight(ServerLevel level, ServerPlayer player) {
-        if (!(level.getChunkSource().chunkMap instanceof Hook hook)) return false;
+        var chunks = level.getChunkSource();
+        if (!(chunks instanceof WaitHook) || !(chunks.chunkMap instanceof Hook hook)) return false;
         try {
             return hook.vss$allowsFlight(player);
         } catch (RuntimeException | LinkageError failure) {
@@ -107,6 +111,12 @@ public final class PlayerFlight {
 
     public static boolean coldBiome(ServerLevel level, int x, int z) {
         return coldRegion(level, x, z, true) != null;
+    }
+
+    /** Keep completed biome data even when the visible chunk does not yet have a FULL ticket. */
+    public static boolean coldBiome(ServerLevel level, int x, int z, net.minecraft.server.level.ChunkHolder visible) {
+        return (visible == null || visible.getChunkIfPresentUnchecked(
+                net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES) == null) && coldBiome(level, x, z);
     }
 
     private static FlightRegions coldRegion(ServerLevel level, int x, int z, boolean biome) {

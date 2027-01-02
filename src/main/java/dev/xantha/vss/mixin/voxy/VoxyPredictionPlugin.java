@@ -292,6 +292,8 @@ public final class VoxyPredictionPlugin implements IMixinConfigPlugin {
     }
     @Override public void postApply(String target, ClassNode node, String mixin, IMixinInfo info) {
         // The other mods' mixins of this class are merged by now.
+        if (mixin.endsWith(".PlayerFlightWaitMixin"))
+            dev.xantha.vss.compat.transform.FlightChunkAccess.apply(node);
         if (mixin.endsWith(".PlayerFlightReadMixin"))
             dev.xantha.vss.compat.transform.FlightCompatibility.guardReads(node);
         if (mixin.endsWith(".PlayerFlightTickMixin"))

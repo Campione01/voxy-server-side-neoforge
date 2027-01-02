@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import dev.xantha.vss.common.VSSConstants;
+import dev.xantha.vss.compat.transform.FlightChunkAccess;
 import dev.xantha.vss.compat.transform.FlightCompatibility;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
 import dev.xantha.vss.networking.server.state.PlayerRequestState;
@@ -41,6 +42,7 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemp
 import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -80,8 +82,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.util.Annotations;
@@ -387,7 +395,113 @@ class PlayerFlightReadTest {
         });
     }
 
-    @Test void pendingBiomesUseTheGeneratorOnlyUntilTheFirstVisit() throws Exception {
+    // Execute the actual merged miss branch. The backing store begins at the original blocking call.
+    static class Miss {
+        ServerLevel level;
+        ChunkHolder visible;
+        LevelChunk chunk;
+        int[] waits;
+
+        Miss(ServerLevel level, ChunkHolder visible, LevelChunk chunk, int[] waits) {
+            this.level = level;
+            this.visible = visible;
+            this.chunk = chunk;
+            this.waits = waits;
+        }
+
+        ChunkHolder getVisibleChunkIfPresent(long key) {
+            assertEquals(ChunkPos.asLong(1, -1), key);
+            return visible;
+        }
+
+        ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean load) {
+            var ready = visible.getChunkIfPresentUnchecked(status);
+            if (ready != null) return ready;
+            waits[0]++;
+            return chunk;
+        }
+    }
+
+    static Stream<String> caches() {
+        return System.getenv("VSS_LITHIUM_WOVEN") == null ? Stream.of("vanilla") : Stream.of("pack", "lithium");
+    }
+
+    private static ClassNode vanillaCache() throws IOException {
+        var cache = new ClassNode();
+        try (var bytes = ServerChunkCache.class.getResourceAsStream("ServerChunkCache.class")) {
+            new ClassReader(bytes).accept(cache, ClassReader.SKIP_FRAMES | ClassReader.SKIP_DEBUG);
+        }
+        return cache;
+    }
+
+    @Test void missingBlockingSiteLeavesCacheUntouchedAndFlightDisabled() throws Exception {
+        var cache = vanillaCache();
+        var method = cache.methods.stream().filter(m -> m.name.equals("getChunk")
+                && m.desc.endsWith("Z)Lnet/minecraft/world/level/chunk/ChunkAccess;")).findFirst().orElseThrow();
+        for (var insn : method.instructions)
+            if (insn instanceof MethodInsnNode call && call.name.equals("getChunkFutureMainThread"))
+                call.name = "unknownMiss";
+        var original = method.instructions.toArray();
+        FlightChunkAccess.apply(cache);
+        assertArrayEquals(original, method.instructions.toArray());
+        assertFalse(cache.interfaces.contains(Type.getInternalName(PlayerFlight.WaitHook.class)));
+        assertFalse(PlayerFlight.allowsFlight(level, player));
+    }
+
+    private void installMiss(String mode, ChunkHolder visible, int[] misses) throws Exception {
+        var cache = new ClassNode();
+        if (mode.equals("vanilla")) {
+            cache = vanillaCache();
+            FlightChunkAccess.apply(cache);
+        } else {
+            var file = mode.equals("pack") ? Path.of(System.getenv("VSS_PACK_CACHE"))
+                    : Path.of(System.getenv("VSS_LITHIUM_WOVEN"), Type.getInternalName(ServerChunkCache.class) + ".class");
+            new ClassReader(Files.readAllBytes(file)).accept(cache, ClassReader.SKIP_FRAMES | ClassReader.SKIP_DEBUG);
+        }
+        assertTrue(cache.interfaces.contains(Type.getInternalName(PlayerFlight.WaitHook.class)));
+        var probe = new ClassNode();
+        try (var bytes = Miss.class.getResourceAsStream("PlayerFlightReadTest$Miss.class")) {
+            new ClassReader(bytes).accept(probe, ClassReader.SKIP_FRAMES | ClassReader.SKIP_DEBUG);
+        }
+        var entry = probe.methods.stream().filter(m -> m.name.equals("getChunk")).findFirst().orElseThrow();
+        int sites = 0;
+        for (var method : cache.methods) for (var op : method.instructions.toArray()) {
+            if (!(op instanceof MethodInsnNode call) || !call.name.equals("coldRead")) continue;
+            assertEquals(entry.desc, method.desc);
+            var compare = op;
+            while (compare.getOpcode() != Opcodes.IF_ACMPNE) compare = compare.getPrevious();
+            var end = ((JumpInsnNode) compare).label;
+            var start = op;
+            while (start.getOpcode() != Opcodes.ILOAD || ((VarInsnNode) start).var != 4)
+                start = start.getPrevious();
+            var blocking = mode.equals("lithium") ? "getChunkBlocking" : "getChunkFutureMainThread";
+            var next = end.getNext();
+            while (!(next instanceof MethodInsnNode)) next = next.getNext();
+            assertEquals(blocking, ((MethodInsnNode) next).name);
+            var branch = new InsnList();
+            for (var insn = start; ; ) {
+                next = insn.getNext();
+                if (insn instanceof FieldInsnNode f && f.owner.equals(cache.name)) f.owner = probe.name;
+                if (insn instanceof MethodInsnNode m && m.owner.equals(cache.name)) m.owner = probe.name;
+                method.instructions.remove(insn);
+                branch.add(insn);
+                if (insn == end) break;
+                insn = next;
+            }
+            entry.instructions.insert(branch);
+            sites++;
+        }
+        assertEquals(1, sites);
+        var writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        probe.accept(writer);
+        var type = java.lang.invoke.MethodHandles.lookup().defineHiddenClass(writer.toByteArray(), true).lookupClass();
+        var receiver = type.getDeclaredConstructors()[0].newInstance(level, visible, chunk, misses);
+        var read = type.getDeclaredMethod("getChunk", int.class, int.class, ChunkStatus.class, boolean.class);
+        doAnswer(call -> read.invoke(receiver, call.getArguments())).when(chunks).getChunk(eq(1), eq(-1), any(), anyBoolean());
+    }
+
+    @ParameterizedTest @MethodSource("caches")
+    void pendingBiomesUseTheGeneratorOnlyUntilTheFirstVisit(String mode) throws Exception {
         coldStorage();
         regions.prefetch(region, course);
         var generated = Holder.direct(mock(Biome.class));
@@ -399,41 +513,28 @@ class PlayerFlightReadTest {
         when(chunks.randomState()).thenReturn(state);
         when(generator.getBiomeSource()).thenReturn(source);
         when(chunks.hasChunk(1, -1)).thenReturn(true);
-        var mixin = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightWaitMixin");
-        var receiver = mock(mixin, CALLS_REAL_METHODS);
-        var field = mixin.getDeclaredField("level");
-        field.setAccessible(true);
-        field.set(receiver, level);
         var visible = mock(ChunkHolder.class);
-        var read = mixin.getDeclaredMethod("vss$flightRead", int.class, int.class, ChunkStatus.class, boolean.class,
-                org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class, ChunkHolder.class);
-        read.setAccessible(true);
-        when(chunks.getChunk(1, -1, ChunkStatus.BIOMES, false)).thenAnswer(call -> {
-            var result = new org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<LevelChunk>("getChunk", true);
-            read.invoke(receiver, 1, -1, ChunkStatus.BIOMES, false, result, visible);
-            if (result.isCancelled()) return result.getReturnValue();
-            var ready = visible.getChunkIfPresentUnchecked(ChunkStatus.BIOMES);
-            if (ready != null) return ready;
-            waits++;
-            return chunk;
-        });
+        var misses = new int[1];
+        installMiss(mode, visible, misses);
+        assertTrue(level.getBlockState(pos).isAir());
         when(chunk.getNoiseBiome(4, 140, -1)).thenReturn(saved);
         doCallRealMethod().when(level).getNoiseBiome(4, 140, -1);
         doCallRealMethod().when(level).getUncachedNoiseBiome(4, 140, -1);
         assertSame(generated, level.getNoiseBiome(4, 140, -1));
-        assertEquals(0, waits);
+        assertEquals(0, misses[0]);
         assertSame(chunk, level.getChunk(1, -1, ChunkStatus.BIOMES, false));
-        assertEquals(1, waits);
+        assertEquals(1, misses[0]);
         var proto = mock(ProtoChunk.class);
         var completed = Holder.direct(mock(Biome.class));
         when(proto.getNoiseBiome(4, 140, -1)).thenReturn(completed);
         when(visible.getChunkIfPresentUnchecked(ChunkStatus.BIOMES)).thenReturn(proto);
         assertSame(completed, level.getNoiseBiome(4, 140, -1));
-        assertEquals(1, waits);
+        assertEquals(1, misses[0]);
         when(visible.getChunkIfPresentUnchecked(ChunkStatus.BIOMES)).thenReturn(null);
         regions.visit(ChunkPos.asLong(1, -1));
         assertSame(saved, level.getNoiseBiome(4, 140, -1));
-        assertEquals(2, waits);
+        assertSame(stored, level.getBlockState(pos));
+        assertEquals(3, misses[0]);
         verify(level).getUncachedNoiseBiome(4, 140, -1);
     }
 
@@ -1194,6 +1295,78 @@ class PlayerFlightReadTest {
 
     @ParameterizedTest @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void unticketedSideWallStopsEntityMove(boolean ridge, boolean saved) throws Exception {
+        checkSideWall(ridge, saved, movement -> {
+            installCollisionCallback();
+            player.move(MoverType.PLAYER, movement);
+        });
+    }
+
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "VSS_LITHIUM_WOVEN", matches = ".+")
+    @ParameterizedTest @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void unticketedSideWallStopsEntityMoveWithLithium(boolean ridge, boolean saved) throws Exception {
+        var woven = Path.of(System.getenv("VSS_LITHIUM_WOVEN"));
+        var jar = Path.of(System.getenv("VSS_LITHIUM_JAR"));
+        try (var loader = new LithiumCollisions(woven, jar)) {
+            var collision = loader.entry(woven);
+            // Both the downward shortcut and the sweep must leave pending columns alone during SKIP.
+            when(level.getWorldBorder()).thenReturn(new net.minecraft.world.level.border.WorldBorder());
+            when(chunks.hasChunk(0, -1)).thenReturn(true);
+            var down = new Vec3(0, -0.25, 0);
+            assertEquals(down, collision.invoke(null, player, down, player.getBoundingBox(), level, List.of()));
+            verify(chunks, never()).getChunk(anyInt(), anyInt(), eq(ChunkStatus.FULL), anyBoolean());
+
+            checkSideWall(ridge, saved, movement -> {
+                // The unit JVM has vanilla Entity. Route only its static collision call to the woven entry.
+                try (var dispatch = mockStatic(Entity.class, call -> call.getMethod().getName().equals("collideBoundingBox")
+                        ? collision.invoke(null, call.getArguments()) : call.callRealMethod())) {
+                    player.move(MoverType.PLAYER, movement);
+                    dispatch.verify(() -> Entity.collideBoundingBox(same(player), eq(movement), any(), same(level), any()));
+                }
+                verify(level, never()).getBlockCollisions(same(player), any());
+            });
+        }
+    }
+
+    // Keep the two static movement methods together without loading unrelated mixins from the woven Entity.
+    private static final class LithiumCollisions extends java.net.URLClassLoader {
+        LithiumCollisions(Path woven, Path jar) throws IOException {
+            super(new java.net.URL[]{woven.toUri().toURL(), jar.toUri().toURL()}, PlayerFlightReadTest.class.getClassLoader());
+        }
+
+        java.lang.reflect.Method entry(Path woven) throws Exception {
+            for (String name : List.of("movement.ChunkAwareBlockCollisionSweeper", "LithiumEntityCollisions")) {
+                var type = loadClass("net.caffeinemc.mods.lithium.common.entity." + name);
+                assertEquals(woven.toUri().toURL(), type.getProtectionDomain().getCodeSource().getLocation());
+            }
+            var entity = new ClassNode();
+            new ClassReader(Files.readAllBytes(woven.resolve(Type.getInternalName(Entity.class) + ".class")))
+                    .accept(entity, ClassReader.SKIP_DEBUG);
+            var writer = new ClassWriter(0);
+            String owner = "WovenFlightCollisions";
+            writer.visit(entity.version, Opcodes.ACC_PUBLIC, owner, null, "java/lang/Object", null);
+            int redirects = 0;
+            for (var method : entity.methods) {
+                if (!method.name.equals("collideBoundingBox") && !method.name.endsWith("lithium$CollideMovement")) continue;
+                for (var op : method.instructions) {
+                    if (op instanceof MethodInsnNode call && call.owner.equals(entity.name)
+                            && call.name.endsWith("lithium$CollideMovement")) {
+                        call.owner = owner;
+                        redirects++;
+                    }
+                }
+                method.accept(writer);
+            }
+            assertEquals(1, redirects, "Lithium movement must own the collision entry");
+            writer.visitEnd();
+            byte[] bytes = writer.toByteArray();
+            return defineClass(owner, bytes, 0, bytes.length).getMethod("collideBoundingBox",
+                    Entity.class, Vec3.class, AABB.class, Level.class, List.class);
+        }
+    }
+
+    @FunctionalInterface private interface WallMove { void move(Vec3 movement) throws Exception; }
+
+    private void checkSideWall(boolean ridge, boolean saved, WallMove move) throws Exception {
         PlayerFlight.forget(id);
         when(player.getX()).thenReturn(14.5);
         when(player.getBoundingBox()).thenAnswer(a -> new AABB(14.2, 560, player.getZ() - 0.3,
@@ -1227,7 +1400,9 @@ class PlayerFlightReadTest {
             when(level.getWorldBorder()).thenReturn(new net.minecraft.world.level.border.WorldBorder());
             doCallRealMethod().when(level).getBlockCollisions(eq(player), any());
             stored = Blocks.AIR.defaultBlockState();
-            when(chunks.getChunk(0, -1, ChunkStatus.FULL, false)).thenReturn(chunk);
+            var center = new LevelChunk(level, wallColumn(new ChunkPos(0, -1)), null);
+            when(chunks.getChunk(0, -1, ChunkStatus.FULL, false)).thenReturn(center);
+            when(chunks.getChunkNow(0, -1)).thenReturn(center);
             var completed = new java.util.concurrent.atomic.AtomicReference<LevelChunk>();
             when(chunks.getChunk(1, -1, ChunkStatus.FULL, false)).thenAnswer(a -> completed.get());
             doAnswer(a -> completed.get()).when(chunks).getChunkNow(1, -1);
@@ -1238,9 +1413,9 @@ class PlayerFlightReadTest {
             assertNull(level.getChunkSource().getChunkNow(1, -1));
             doCallRealMethod().when(level).getChunkForCollisions(1, -1);
             assertNull(level.getChunkForCollisions(1, -1));
-            installCollisionCallback();
+            verify(chunks, never()).getChunk(1, -1, ChunkStatus.FULL, true);
             prepareMove();
-            player.move(MoverType.PLAYER, new Vec3(3, 0, 0));
+            move.move(new Vec3(3, 0, 0));
             assertTrue(player.horizontalCollision);
             assertEquals(15.7, player.getX(), 1.0e-6);
             verify(chunks, times(1)).getChunk(1, -1, ChunkStatus.FULL, true);
@@ -1262,7 +1437,7 @@ class PlayerFlightReadTest {
         store(tag);
     }
 
-    private LevelChunk buildWall(ChunkPos side, boolean saved) throws IOException {
+    private ProtoChunk wallColumn(ChunkPos side) {
         var access = mock(RegistryAccess.class);
         @SuppressWarnings("unchecked") Registry<Biome> biomes = mock(Registry.class);
         when(level.registryAccess()).thenReturn(access);
@@ -1270,7 +1445,11 @@ class PlayerFlightReadTest {
         when(level.getHeight()).thenReturn(576);
         when(level.getSectionsCount()).thenReturn(36);
         var height = net.minecraft.world.level.LevelHeightAccessor.create(0, level.getHeight());
-        var proto = new ProtoChunk(side, UpgradeData.EMPTY, height, biomes, null);
+        return new ProtoChunk(side, UpgradeData.EMPTY, height, biomes, null);
+    }
+
+    private LevelChunk buildWall(ChunkPos side, boolean saved) throws IOException {
+        var proto = wallColumn(side);
         if (saved) {
             var info = new RegionStorageInfo("flight", Level.OVERWORLD, "chunk");
             try (var file = new RegionFile(info, region.resolve("r.0.-1.mca"), region, false);

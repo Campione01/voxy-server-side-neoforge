@@ -19,6 +19,8 @@
     "minecraft.PlayerFlightChunkMixin",
     "minecraft.PlayerFlightMovementMixin",
     "minecraft.PlayerFlightCollisionMixin",
+    "minecraft.PlayerFlightLithiumCollisionMixin",
+    "minecraft.PlayerFlightLithiumSupportMixin",
     "minecraft.PlayerFlightTravelMixin",
     "minecraft.ChunkMapEntityTrackingAccessor",
     "minecraft.LevelBlockEntityTickerCompactionMixin",

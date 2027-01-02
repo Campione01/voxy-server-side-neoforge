@@ -98,7 +98,6 @@ final class FlightReads {
             if (owner == ServerChunkCache.class) {
                 if (name.equals("getChunk") || name.startsWith("getChunk$mixinextras$wrapped$")
                         || name.startsWith("mixinextras$bridge$getChunk$mixinextras$wrapped$")
-                        || name.startsWith("handler$") && name.endsWith("$vss$flightRead")
                         || name.startsWith("wrapMethod$") && (name.endsWith("$c2me_base$instrumentGetChunk")
                         || name.endsWith("$reterraforged$publishWarmRoadWeaverStarts"))) continue;
                 return PlayerFlight.refused(frame, frame, "UNKNOWN_FRAME");
