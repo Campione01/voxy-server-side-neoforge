@@ -2,6 +2,7 @@ package dev.xantha.vss.networking.server.hints;
 
 import dev.xantha.vss.common.VSSLogger;
 import dev.xantha.vss.config.VSSServerConfig;
+import dev.xantha.vss.networking.server.hints.FlightCorridor.End;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Course;
 import dev.xantha.vss.networking.server.hints.FlightPolicy.Scan;
 import dev.xantha.vss.networking.server.state.PlayerRequestRegistry;
@@ -295,9 +296,28 @@ public final class PlayerFlight {
     }
 
     public static boolean suppressTickets(ServerPlayer player) {
-        if (skipping(player)) return true;
+        return skipping(player) || inCorridor(player);
+    }
+
+    public static boolean inCorridor(ServerPlayer player) {
         Track track = tracks.get(player.getUUID());
         return track != null && track.player == player && track.level == player.level() && track.corridor.active();
+    }
+
+    // A missing column suppresses the entire contact check, including blocks in loaded columns.
+    public static boolean contactChunks(ServerPlayer player, Level level, int minX, int minZ, int maxX, int maxZ) {
+        if (!(level instanceof ServerLevel server) || !server.getServer().isSameThread()
+                || player.level() != level || !inCorridor(player)) return false;
+        boolean loaded = false;
+        for (int x = minX >> 4; x <= maxX >> 4; x++) {
+            for (int z = minZ >> 4; z <= maxZ >> 4; z++) {
+                if (!server.hasChunk(x, z) && !ridgeAir(player, x, z)) {
+                    server.getChunk(x, z);
+                    loaded = true;
+                }
+            }
+        }
+        return loaded && server.hasChunksAt(minX, minZ, maxX, maxZ);
     }
 
     // setPosRaw has moved the entity, but this position has not passed packet validation yet.
@@ -338,7 +358,7 @@ public final class PlayerFlight {
     enum Reason { WARMUP, MOTION, WAIT, UNKNOWN, STALE, AHEAD, LATERAL, COURSE, CLEARANCE, TRANSIT, SKIP, RIDGE }
 
     private static void publish(UUID id, Window next) {
-        if (!next.ridge) tracks.get(id).corridor.stop(false);
+        if (!next.ridge) tracks.get(id).corridor.stop(End.SKIP);
         Window old = active.put(id, next);
         if (old == null) {
             entries++;
@@ -398,7 +418,7 @@ public final class PlayerFlight {
         }
 
         void retire() {
-            corridor.restore();
+            corridor.restore(player.level() != level ? End.WORLD : End.MODE);
             discard();
         }
 
@@ -441,8 +461,8 @@ public final class PlayerFlight {
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
             Course step = motion.latest();
             if (corridor.active())
-                corridor.follow(step, teleportOrigin != null || powered(player) != powered
-                        || motion.idleExpired(nanos), nanos);
+                corridor.follow(step, teleportOrigin != null ? End.TELEPORT : powered(player) != powered ? End.MODE
+                        : motion.idleExpired(nanos) ? End.IDLE : null, nanos);
             if (window == null && (teleportOrigin != null || player.hurtTime > 0)) motion.restart();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before) return;
@@ -519,7 +539,7 @@ public final class PlayerFlight {
 
         void route(Course step, Reason result, long nanos) {
             if (result != Reason.RIDGE && result != Reason.CLEARANCE) {
-                if (corridor.active() && result != Reason.SKIP) corridor.stop(true);
+                if (corridor.active() && result != Reason.SKIP) corridor.stop(End.SCAN);
                 return;
             }
             Window old = active.get(player.getUUID());
@@ -608,7 +628,7 @@ public final class PlayerFlight {
         Reason rescan(Course last, int now, Reason result, CompletableFuture<Scan> previous) {
             boolean turn = result == Reason.COURSE || result == Reason.LATERAL;
             if (turn) {
-                corridor.restore();
+                corridor.restore(End.TURN);
                 rtf.stopDirection();
             }
             if (result != Reason.WAIT && !(skipping(player) || ridge(player))) return refused(turn, "WINDOW", result);
@@ -798,7 +818,7 @@ public final class PlayerFlight {
                 return null;
             }
             if (!clearLoaded(last)) {
-                corridor.restore();
+                corridor.restore(End.COLLISION);
                 reason = Reason.CLEARANCE;
                 if (resume != null) cancelRecovery();
                 return null;
@@ -831,7 +851,7 @@ public final class PlayerFlight {
 
     public static void blocked(ServerPlayer player) {
         Track track = tracks.get(player.getUUID());
-        if (track != null && track.player == player) track.corridor.restore();
+        if (track != null && track.player == player) track.corridor.restore(End.COLLISION);
     }
 
     // A short teleport along the same heading can look just like another accepted step.
@@ -839,7 +859,7 @@ public final class PlayerFlight {
         release(player.getUUID());
         Track track = tracks.get(player.getUUID());
         if (track != null && track.player == player) {
-            track.corridor.restore();
+            track.corridor.restore(End.TELEPORT);
             if (track.resume != null) track.cancelRecovery();
             track.teleportOrigin = track.motion.latest();
             track.motion.restart();
@@ -885,21 +905,23 @@ public final class PlayerFlight {
             PlayerRequestState session = registry.get(id);
             if (session == null || !session.supportsPredictiveWorldgen()
                     || FlightTransit.blocksMove(player) || !allowsFlight(level, player)) {
-                debug(player, Reason.TRANSIT, tracks.get(id));
+                if (track != null) track.corridor.restore(End.TRANSIT);
+                debug(player, Reason.TRANSIT, track);
                 forget(id);
                 continue;
             }
             boolean powered = powered(player);
             if (track == null || track.level != level || track.session != session || track.powered != powered) {
+                Track old = track;
                 if (track != null) track.retire();
                 restore(id, false);
                 track = new Track(player, level, session, powered);
+                if (old != null) track.corridor.inheritEnd(old.corridor);
                 tracks.put(id, track);
             }
             Window next;
             try {
                 next = track.advance(server.getTickCount());
-                debug(player, track.reason, track);
             } catch (RuntimeException | LinkageError failure) {
                 if (failures++ == 0) VSSLogger.warn("Restoring player chunk loading after flight scan failure: " + failure);
                 debug(player, Reason.UNKNOWN, track);
@@ -910,6 +932,7 @@ public final class PlayerFlight {
             }
             if (next == null) restore(id);
             else publish(id, next);
+            debug(player, track.reason, track);
             // Keep the veto until restore has also declined the post-teleport route.
             if (track.teleportOrigin != null && track.motion.latest() != track.teleportOrigin) track.teleportOrigin = null;
         }
@@ -944,7 +967,8 @@ public final class PlayerFlight {
                 + " rescans=" + rescans + " rescanMillis=" + TimeUnit.NANOSECONDS.toMillis(rescanNanos)
                 + " rescanSuccesses=" + rescanSuccesses + details
                 + " left=" + (left == null ? "NONE" : left)
-                + (track != null && track.turnRefused != null ? " turnRefused=" + track.turnRefused : ""));
+                + (track != null && track.turnRefused != null ? " turnRefused=" + track.turnRefused : "")
+                + (track != null ? track.corridor.debug() : ""));
         if (track != null) {
             track.turnRefused = null;
             track.left = null;

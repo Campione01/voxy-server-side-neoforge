@@ -3,6 +3,7 @@ package dev.xantha.vss.client.prediction;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.state.BlockState;
 
 /** Additional checks for terrestrial decorations whose placement filters were lost during capture. */
@@ -56,10 +57,24 @@ final class PredictionPlantSupport {
                 || state.is(BlockTags.DIRT)) && state.getFluidState().isEmpty();
     }
 
-    // Runs have exclusive tops. The last material at a tied height owns the cap.
-    static int plantY(PredictionVoxySource.Column column) {
-        if (column.cityGround()) return Integer.MIN_VALUE;
+    // A plant can occupy the layer itself. The last run at the root owns the support.
+    static PredictionVoxySource.Run support(PredictionVoxySource.Column column, boolean snowOnly) {
         var cap = column.exposed();
+        if (column.cityGround() || cap == null) return null;
+        if (cap.state().is(Blocks.SNOW) && cap.top() == cap.bottom() + 1
+                && cap.state().getValue(SnowLayerBlock.LAYERS) == 1) {
+            for (int i = column.runs().size() - 1; i >= 0; i--) {
+                var run = column.runs().get(i);
+                if (run.top() != cap.bottom() || run.state().isAir()) continue;
+                if (soil(run.state())) return run;
+                break;
+            }
+        }
+        return snowOnly ? null : cap;
+    }
+
+    static int plantY(PredictionVoxySource.Column column) {
+        var cap = support(column, false);
         return cap != null && soil(cap.state()) ? cap.top() : Integer.MIN_VALUE;
     }
 
@@ -87,9 +102,8 @@ final class PredictionPlantSupport {
                     || plantY(owner.columns()[i-owner.axis()]) != root
                     || plantY(owner.columns()[i-owner.axis()-1]) != root;
         }
-        var cap = column.exposed();
-        if (column.cityGround() || cap == null
-                || cap.top() + owner.previewOffset(column,x-step/2,z-step/2,step) != root) return true;
+        var cap = support(column, false);
+        if (cap == null || cap.top() + owner.previewOffset(column,x-step/2,z-step/2,step) != root) return true;
         if (soil(cap.state())) return false;
         // An exact feature may itself have replaced a shoreline block with dirt.
         // Only that same terrain revision can supply this extra support.

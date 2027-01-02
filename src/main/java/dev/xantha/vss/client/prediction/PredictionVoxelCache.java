@@ -44,6 +44,8 @@ final class PredictionVoxelCache {
     // Version 113 first wrote revision 3, then 2. All four bit patterns have now been used.
     private static final int INITIAL_113_PLANTING = 3 << 27;
     private static final int PLANTING_VERSION = 2 << 27;
+    // In 114 only the one-block preview scatters ground cover under snow.
+    private static final int SNOW_PLANTING = INITIAL_113_PLANTING;
     static final int FEATURE_PAGE_SIZE = 4096, MAX_FEATURES = 2_097_152;
     private static final int MAX_STATES = 262_144, MAX_RUNS = 1_048_576;
     private static long tagGeneration = -1;
@@ -518,7 +520,8 @@ final class PredictionVoxelCache {
     }
 
     private static int recordSettings(PredictionVoxySource.Tile tile, int settings) {
-        return settings | SPLIT_SAMPLE_FLAGS | (tile.approximateDecorations() ? PLANTING_VERSION : 0);
+        int planting = tile.decorationStep() == 1 ? SNOW_PLANTING : PLANTING_VERSION;
+        return settings | SPLIT_SAMPLE_FLAGS | (tile.approximateDecorations() ? planting : 0);
     }
 
     private static void validateSnapshot(Data data) throws IOException {
@@ -780,7 +783,8 @@ final class PredictionVoxelCache {
         boolean oldPlanting = version == LEGACY_DECORATION_VERSION
                 && (planting == INITIAL_113_PLANTING || planting == PLANTING_VERSION);
         boolean terrainOnly = approximate && (oldPlanting || legacyFlags && planting != PLANTING_VERSION);
-        if (!terrainOnly && planting != (approximate ? PLANTING_VERSION : 0)) {
+        boolean snowPlanting = version == VERSION && approximate && axis == span && planting == SNOW_PLANTING;
+        if (!terrainOnly && !snowPlanting && planting != (approximate ? PLANTING_VERSION : 0)) {
             mismatch(disk, key, "settings");
             throw new Incompatible("voxel settings changed", Mismatch.SETTINGS);
         }
@@ -870,6 +874,14 @@ final class PredictionVoxelCache {
         PredictionFarProjection.Levels levels = null;
         if (approximate) {
             preview = in.readInt();
+            if (!snowPlanting && preview == 1 && !terrainOnly) {
+                for (var column : columns) {
+                    if (PredictionPlantSupport.support(column, true) != null) {
+                        terrainOnly = true;
+                        break;
+                    }
+                }
+            }
             templates = count(in.readInt(), features - cities);
             int marks = in.readUnsignedByte();
             boolean slope = (marks & MARK_SLOPE) != 0, bare = (marks & MARK_NO_LAYERS) != 0;

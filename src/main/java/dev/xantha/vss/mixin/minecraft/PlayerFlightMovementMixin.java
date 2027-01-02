@@ -20,6 +20,21 @@ import org.spongepowered.asm.mixin.injection.At;
 
 @Mixin(Entity.class)
 abstract class PlayerFlightMovementMixin {
+    @WrapOperation(method = "touchingUnloadedChunk", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;hasChunksAt(IIII)Z"))
+    private boolean vss$fluidColumns(Level level, int x0, int z0, int x1, int z1, Operation<Boolean> original) {
+        return original.call(level, x0, z0, x1, z1) || (Object)this instanceof ServerPlayer player
+                && PlayerFlight.contactChunks(player, level, x0, z0, x1, z1);
+    }
+
+    @WrapOperation(method = "checkInsideBlocks", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;hasChunksAt(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)Z"))
+    private boolean vss$insideColumns(Level level, BlockPos min, BlockPos max, Operation<Boolean> original) {
+        return original.call(level, min, max) || (Object)this instanceof ServerPlayer player
+                && max.getY() >= level.getMinBuildHeight() && min.getY() < level.getMaxBuildHeight()
+                && PlayerFlight.contactChunks(player, level, min.getX(), min.getZ(), max.getX(), max.getZ());
+    }
+
     @WrapOperation(method = "move", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/Level;clip(Lnet/minecraft/world/level/ClipContext;)Lnet/minecraft/world/phys/BlockHitResult;"))
     private BlockHitResult vss$flightRay(Level level, ClipContext ray, Operation<BlockHitResult> original) {

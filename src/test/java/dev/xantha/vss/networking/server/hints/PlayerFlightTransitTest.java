@@ -203,7 +203,7 @@ public class PlayerFlightTransitTest {
         RESCAN_PAIR, RESCAN_FAILED_CHARGED, RIDGE, BELOW_RIDGE, LOW_CURVE, TURN_UNPROVEN,
         TICK_TURN_HURT, LONG_DIVE, BACKLOG, EARLY_FAN, NO_STALL, HURT_BATCH, NO_BUDGET,
         LINE_ENTRY, TELEPORT_BATCH, DIVE_BATCH, MISSING_EDGE, ORDINARY, ORDINARY_DONE, STEEP_DROP,
-        CRUISE_JITTER, KEY_RELEASE }
+        CRUISE_JITTER, KEY_RELEASE, CROSS_MINIMUM }
 
     @ParameterizedTest @EnumSource(Approach.class)
     void landingOverlap(Approach approach) { exercise(false, approach); }
@@ -427,13 +427,27 @@ public class PlayerFlightTransitTest {
             if (approach == Approach.LONG_DIVE) when(player.getZ()).thenReturn(8.0);
             for (int tick = 1; tick <= 9; tick++) {
                 when(server.getTickCount()).thenReturn(tick);
-                when(player.getX()).thenReturn(8.0 * tick);
+                when(player.getX()).thenReturn((approach == Approach.CROSS_MINIMUM ? 1.58 : 8.0) * tick);
                 PlayerFlight.tick(server, registry);
             }
             assertTrue(PlayerFlight.skipping(player));
             assertTrue(PlayerFlight.outside(id, level));
             verify(chunks).move(player);
             if (approach == Approach.COLD) return;
+            if (approach == Approach.CROSS_MINIMUM) {
+                double x = player.getX();
+                for (int tick = 10; tick <= 12; tick++) {
+                    x += 1.58 - (tick - 9) * 0.03;
+                    when(server.getTickCount()).thenReturn(tick);
+                    when(player.getX()).thenReturn(x);
+                    when(player.getY()).thenReturn(height - (tick - 9) * 0.2);
+                    PlayerFlight.moved(player);
+                    assertEquals(tick < 12, PlayerFlight.skipping(player));
+                    if (tick < 12) assertEquals(tick == 11, !held.isEmpty());
+                    PlayerFlight.tick(server, registry);
+                }
+                return;
+            }
 
             if (approach == Approach.DIVE_BATCH) {
                 when(player.getY()).thenReturn(height - 3);

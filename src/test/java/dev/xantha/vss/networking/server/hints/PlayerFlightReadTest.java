@@ -34,6 +34,8 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.MoverType;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 import net.neoforged.neoforge.event.EventHooks;
@@ -56,6 +58,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -65,10 +69,12 @@ import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
@@ -1000,6 +1006,24 @@ class PlayerFlightReadTest {
         }
     }
 
+    @Test void corridorRestoresTheRingAtFortyFiveDegreesOfGradualTurn() {
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            crossPeak(policy, terrain, 540);
+            terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call ->
+                    CompletableFuture.completedFuture(new FlightPolicy.Scan(call.getArgument(1), 540)));
+            double x = player.getX(), z = player.getZ();
+            for (int angle = 5; angle <= 45; angle += 5) {
+                x += 8 * Math.cos(Math.toRadians(angle));
+                z += 8 * Math.sin(Math.toRadians(angle));
+                when(player.getZ()).thenReturn(z);
+                position(14 + angle / 5, x);
+                assertEquals(angle < 45, PlayerFlight.inCorridor(player));
+                assertEquals(angle < 45, PlayerFlight.suppressTickets(player), "angle " + angle);
+            }
+        }
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void corridorFollowsFiveHundredBlocksOfMouseAndHeightJitter(boolean elytra) {
         var random = new java.util.Random(20261216L);
@@ -1090,6 +1114,145 @@ class PlayerFlightReadTest {
             }
             verify(player, times(4)).tick();
         }
+    }
+
+    @ParameterizedTest @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void unticketedSideWallStopsEntityMove(boolean ridge, boolean saved) throws Exception {
+        PlayerFlight.forget(id);
+        when(player.getX()).thenReturn(14.5);
+        when(player.getBoundingBox()).thenAnswer(a -> new AABB(14.2, 560, player.getZ() - 0.3,
+                14.8, 561.8, player.getZ() + 0.3));
+        doAnswer(a -> new ChunkPos(player.blockPosition())).when(player).chunkPosition();
+        doAnswer(a -> BlockPos.containing(player.getX(), 560, player.getZ())).when(player).blockPosition();
+        var side = new ChunkPos(1, -1);
+        if (saved) saveWall(side);
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
+            policy.when(PlayerFlight::nanoTime).thenAnswer(a -> server.getTickCount() * FlightPolicy.NANOS_PER_TICK);
+            terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(a -> {
+                FlightPolicy.Course start = a.getArgument(1);
+                return CompletableFuture.completedFuture(new FlightPolicy.Scan(start,
+                        start.tick() < 13 ? 80 : ridge ? 507 : 540));
+            });
+            terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+            for (int tick = 1; tick <= 14; tick++) {
+                when(server.getTickCount()).thenReturn(tick);
+                when(player.getZ()).thenReturn(103.5 - 8 * tick);
+                PlayerFlight.moved(player);
+                PlayerFlight.tick(server, registry);
+            }
+            assertEquals(ridge, PlayerFlight.ridge(player));
+            assertTrue(PlayerFlight.inCorridor(player));
+            verify(chunks, never()).addRegionTicket(any(), eq(side), anyInt(), any());
+            if (saved) regions.prefetch(region, new FlightPolicy.Course(14, 14.5, 560, -8.5, 0, 0, -8, 0));
+            assertFalse(PlayerFlight.ridgeAir(player, 1, -1));
+            when(level.getProfiler()).thenReturn(net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+            when(level.getWorldBorder()).thenReturn(new net.minecraft.world.level.border.WorldBorder());
+            doCallRealMethod().when(level).getBlockCollisions(eq(player), any());
+            stored = Blocks.AIR.defaultBlockState();
+            when(chunks.getChunk(0, -1, ChunkStatus.FULL, false)).thenReturn(chunk);
+            var completed = new java.util.concurrent.atomic.AtomicReference<LevelChunk>();
+            when(chunks.getChunk(1, -1, ChunkStatus.FULL, false)).thenAnswer(a -> completed.get());
+            doAnswer(a -> completed.get()).when(chunks).getChunkNow(1, -1);
+            doAnswer(a -> {
+                completed.set(buildWall(side, saved));
+                return completed.get();
+            }).when(chunks).getChunk(1, -1, ChunkStatus.FULL, true);
+            assertNull(level.getChunkSource().getChunkNow(1, -1));
+            doCallRealMethod().when(level).getChunkForCollisions(1, -1);
+            assertNull(level.getChunkForCollisions(1, -1));
+            installCollisionCallback();
+            prepareMove();
+            player.move(MoverType.PLAYER, new Vec3(3, 0, 0));
+            assertTrue(player.horizontalCollision);
+            assertEquals(15.7, player.getX(), 1.0e-6);
+            verify(chunks, times(1)).getChunk(1, -1, ChunkStatus.FULL, true);
+        }
+    }
+
+    private static com.mojang.serialization.Codec<PalettedContainer<BlockState>> wallCodec() {
+        return PalettedContainer.codecRW(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY, BlockState.CODEC,
+                PalettedContainer.Strategy.SECTION_STATES, Blocks.AIR.defaultBlockState());
+    }
+
+    private void saveWall(ChunkPos side) throws IOException {
+        var states = new PalettedContainer<>(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY,
+                Blocks.AIR.defaultBlockState(), PalettedContainer.Strategy.SECTION_STATES);
+        for (int y = 0; y < 3; y++)
+            states.set(0, y, -9 - side.getMinBlockZ(), Blocks.BRICKS.defaultBlockState());
+        var tag = record(ChunkStatus.FULL);
+        tag.put("block_states", wallCodec().encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, states).getOrThrow());
+        store(tag);
+    }
+
+    private LevelChunk buildWall(ChunkPos side, boolean saved) throws IOException {
+        var access = mock(RegistryAccess.class);
+        @SuppressWarnings("unchecked") Registry<Biome> biomes = mock(Registry.class);
+        when(level.registryAccess()).thenReturn(access);
+        when(access.registryOrThrow(Registries.BIOME)).thenReturn(biomes);
+        when(level.getHeight()).thenReturn(576);
+        when(level.getSectionsCount()).thenReturn(36);
+        var height = net.minecraft.world.level.LevelHeightAccessor.create(0, level.getHeight());
+        var proto = new ProtoChunk(side, UpgradeData.EMPTY, height, biomes, null);
+        if (saved) {
+            var info = new RegionStorageInfo("flight", Level.OVERWORLD, "chunk");
+            try (var file = new RegionFile(info, region.resolve("r.0.-1.mca"), region, false);
+                 var in = file.getChunkDataInputStream(side)) {
+                var states = wallCodec().parse(net.minecraft.nbt.NbtOps.INSTANCE,
+                        NbtIo.read(in).getCompound("block_states")).getOrThrow();
+                proto.getSections()[35] = new LevelChunkSection(states, proto.getSection(35).getBiomes());
+            }
+        } else {
+            for (int y = 544; y < 564; y++)
+                proto.setBlockState(new BlockPos(16, y, -9), Blocks.STONE.defaultBlockState(), false);
+        }
+        return new LevelChunk(level, proto, null);
+    }
+
+    // Run vanilla's iterator. The unit JVM supplies the same operation at the call site as MixinExtras.
+    private void installCollisionCallback() throws Exception {
+        var type = Class.forName("dev.xantha.vss.mixin.minecraft.PlayerFlightCollisionMixin");
+        var mixin = mock(type);
+        var field = type.getDeclaredField("vss$flyer");
+        field.setAccessible(true);
+        field.set(mixin, player);
+        var collision = type.getDeclaredMethod("vss$flightChunk", net.minecraft.world.level.CollisionGetter.class,
+                int.class, int.class, com.llamalad7.mixinextras.injector.wrapoperation.Operation.class);
+        collision.setAccessible(true);
+        doAnswer(a -> {
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<BlockGetter> original =
+                    args -> level.getChunk((int)args[1], (int)args[2], ChunkStatus.FULL, false);
+            return collision.invoke(mixin, level, a.getArgument(0), a.getArgument(1), original);
+        }).when(level).getChunkForCollisions(anyInt(), anyInt());
+    }
+
+    private void prepareMove() throws Exception {
+        var start = new Vec3(player.getX(), player.getY(), player.getZ());
+        var fields = java.util.Map.of("level", level, "stuckSpeedMultiplier", Vec3.ZERO, "position", start,
+                "blockPosition", player.blockPosition(), "chunkPosition", player.chunkPosition(),
+                "levelCallback", net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
+        for (var entry : fields.entrySet()) {
+            var field = Entity.class.getDeclaredField(entry.getKey());
+            field.setAccessible(true);
+            field.set(player, entry.getValue());
+        }
+        var abilities = Player.class.getDeclaredField("abilities");
+        abilities.setAccessible(true);
+        abilities.set(player, new net.minecraft.world.entity.player.Abilities());
+        var edge = Player.class.getDeclaredMethod("maybeBackOffFromEdge", Vec3.class, MoverType.class);
+        edge.setAccessible(true);
+        edge.invoke(doCallRealMethod().when(player), any(Vec3.class), eq(MoverType.PLAYER));
+        var emission = Player.class.getDeclaredMethod("getMovementEmission");
+        emission.setAccessible(true);
+        emission.invoke(doCallRealMethod().when(player));
+        when(player.getOnPosLegacy()).thenReturn(new BlockPos(14, 559, -9));
+        when(player.getOnPos()).thenReturn(new BlockPos(14, 559, -9));
+        when(player.getDeltaMovement()).thenReturn(Vec3.ZERO);
+        doCallRealMethod().when(player).getX();
+        doCallRealMethod().when(player).setPosRaw(anyDouble(), anyDouble(), anyDouble());
+        doCallRealMethod().when(player).setPos(anyDouble(), anyDouble(), anyDouble());
+        doCallRealMethod().when(player).move(any(), any());
     }
 
     @Test void clearanceDoesNotAuthorizeAirForEditsOrCollision() throws Exception {
