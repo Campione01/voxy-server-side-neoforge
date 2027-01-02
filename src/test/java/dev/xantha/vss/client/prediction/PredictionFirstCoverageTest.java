@@ -1,6 +1,7 @@
 package dev.xantha.vss.client.prediction;
 
 import static org.junit.jupiter.api.Assertions.*;
+import dev.xantha.vss.compat.VoxyPredictionBridge;
 import dev.xantha.vss.config.VSSClientConfig;
 import dev.xantha.vss.networking.payloads.WorldgenProfileS2CPayload.DimensionProfile;
 import java.nio.file.Path;
@@ -235,24 +236,33 @@ class PredictionFirstCoverageTest {
         var source = new ClientTerrainSampler(PROFILE.seed(), PROFILE) {
             @Override int initialTerrainCellAxis(int lod) { return blocking.get() ? 8 : 64; }
             @Override public ClientColumnSample sampleForLod(int x, int z, int step) { return base.sample(x,z); }
-            @Override public int surfaceColor(int x, int y, int z) {
-                if (blocking.get() && (x < -8192 || z < -8192)) {
+            @Override SamplingScope terrainRequest() {
+                // Voxy maps tints after publication. Hold the two surface builds in their sampler scopes.
+                if (blocking.get() && bothEntered.getCount() > 0) {
                     firstEntered.countDown(); bothEntered.countDown();
                     try { if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("surface worker stalled"); }
                     catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new java.util.concurrent.CancellationException(); }
                 }
-                return 0x70aa30;
+                return super.terrainRequest();
             }
         };
         try (var manager = new PredictionTileManager(PROFILE.levelKey(), source,
                 new PredictionMemoryBudget(1024L*PredictionMemoryBudget.MIB,0,()->Long.MAX_VALUE,System::nanoTime,4),null)) {
             int lod = manager.layout().levelCount()-1;
             assertEquals(8192, manager.layout().tileBlocks(lod));
-            var first = new PredictionTileKey(PROFILE.levelKey(), -1, 0, lod);
-            var second = new PredictionTileKey(PROFILE.levelKey(), 0, -1, lod);
+            int surfaceLod = lod;
+            while (manager.layout().tileBlocks(surfaceLod) > PredictionWorkOrder.MAX_SURFACE_TILE_BLOCKS) surfaceLod--;
+            var first = new PredictionTileKey(PROFILE.levelKey(), -1, 0, surfaceLod);
+            var second = new PredictionTileKey(PROFILE.levelKey(), 0, -1, surfaceLod);
             var preview = new PredictionTileKey(PROFILE.levelKey(), 0, 0, lod);
+            // Non-root terrain is admitted only while its parent is resident.
+            for (var key : java.util.List.of(first, second)) {
+                var parent = PredictionVoxelFixtures.tile(key.tileX() >> 1, key.tileZ() >> 1, surfaceLod + 1, manager.layout());
+                manager.ready.put(parent.key(), parent);
+            }
             desire(manager, first, true); desire(manager, second, true);
             enqueue(manager, first); awaitIdle(manager); enqueue(manager, second); awaitIdle(manager);
+            assertTrue(manager.ready.keySet().containsAll(Set.of(first, second)));
             assertTrue(manager.readyTiles().stream().allMatch(t -> t.cellAxis() == 64));
             var desired = PredictionTileManager.class.getDeclaredField("surfaceDesired"); desired.setAccessible(true);
             ((Set<PredictionTileKey>)desired.get(manager)).addAll(Set.of(first,second));
@@ -260,14 +270,13 @@ class PredictionFirstCoverageTest {
             waiting.setBoolean(manager,true);
             var nearby = PredictionTileManager.class.getDeclaredField("surfacePreviewWorkPending"); nearby.setAccessible(true);
             nearby.setBoolean(manager,nearbyPreview);
-            var submit = PredictionTileManager.class.getDeclaredMethod("enqueue",PredictionTileKey.class,int.class,int.class,boolean.class);
-            submit.setAccessible(true);
             blocking.set(true);
             try {
-                submit.invoke(manager,first,0,0,true); assertTrue(firstEntered.await(5,TimeUnit.SECONDS));
+                assertEquals(PredictionTileManager.Admission.QUEUED, manager.enqueue(first,0,0,true), manager::surfaceDiagnostics);
+                assertTrue(firstEntered.await(5,TimeUnit.SECONDS), manager::surfaceDiagnostics);
                 long frameNow = System.nanoTime();
                 for (int i=50;i>=0;i--) PredictionFramePace.recordFrame(frameNow-i*(nearbyPreview ? 10_000_000L : 66_666_667L));
-                submit.invoke(manager,second,0,0,true);
+                assertEquals(PredictionTileManager.Admission.QUEUED, manager.enqueue(second,0,0,true), manager::surfaceDiagnostics);
                 assertTrue(bothEntered.await(5,TimeUnit.SECONDS), "spare worker must be allowed to start the second surface");
                 desire(manager,preview,true);
                 // Actual uncovered horizon work uses the coverage lane, which
@@ -641,6 +650,21 @@ class PredictionFirstCoverageTest {
         }
     }
 
+    private static long[] mappedPreview(PredictionTileManager manager, PredictionTileKey key, int biomeId) {
+        var tile = manager.ready.get(key).data().voxyTile;
+        for (var column : tile.columns()) assertEquals("minecraft:forest", column.biome());
+        try (var voxels = new PredictionVoxySource()) {
+            voxels.put(tile);
+            // Map the last section below the surface inside the negative root.
+            var section = voxels.section(VoxyPredictionBridge.position(0,-1,1,-1),
+                    (state, biome) -> PredictionVoxyPreparationTest.MAPPER.map(state,biome)
+                            | (state.isAir() || !biome.equals("minecraft:forest") ? 0L : (long)biomeId << 47));
+            assertNotNull(section);
+            assertTrue(java.util.Arrays.stream(section).anyMatch(cell -> ((cell >>> 47) & 511) == biomeId));
+            return section;
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints={8,16,32})
     void restartRestoresEveryPreviewAndColorsThenStillRefines(int axis) throws Exception {
@@ -649,45 +673,51 @@ class PredictionFirstCoverageTest {
         var base=sampler(samples,null,null);
         var source=new ClientTerrainSampler(PROFILE.seed(),PROFILE) {
             @Override int initialTerrainCellAxis(int lod) {return 8;}
+            @Override java.util.List<String> cacheBiomes() {return java.util.List.of("minecraft:forest");}
             @Override long colorCacheFingerprint() {return appearance.get();}
             @Override public ClientColumnSample sampleForLod(int x,int z,int step) {return base.sample(x,z);}
             @Override public int surfaceColor(int x,int y,int z) {colors.incrementAndGet();return 0xff70aa30;}
             @Override public int foliageColor(int x,int y,int z) {colors.incrementAndGet();return 0xff50bb20;}
         };
         PredictionTileKey root;
+        long[] cold;
         long coldStart=System.nanoTime();
         try(var disk=new PredictionDiskCache(directory,PROFILE.fingerprint());var manager=manager(source,disk)) {
             root=new PredictionTileKey(PROFILE.levelKey(),-1,-1,manager.layout().levelCount()-1);
             desire(manager,root,true);
             for(int stage=8;stage<=axis;stage*=2){enqueue(manager,root);awaitIdle(manager);}
             assertEquals(axis,manager.readyTiles().iterator().next().cellAxis());
+            cold=mappedPreview(manager,root,1);
             disk.flush();
         }
         double coldMs=(System.nanoTime()-coldStart)/1e6;
-        assertTrue(samples.getAndSet(0)>0);assertTrue(colors.getAndSet(0)>0);
+        assertTrue(samples.getAndSet(0)>0);
+        assertEquals(0,colors.get(),"tints belong to the Voxy mapper");
         long warmStart=System.nanoTime();
         try(var disk=new PredictionDiskCache(directory,PROFILE.fingerprint());var manager=manager(source,disk)) {
             desire(manager,root,true);enqueue(manager,root);awaitIdle(manager);
             assertEquals(axis,manager.readyTiles().iterator().next().cellAxis());
             assertEquals(0,samples.get(),"warm previews must not resample heights");
             assertEquals(0,colors.get(),"warm previews must not resample biome tints");
-            assertTrue(disk.hits()>0);
+            assertTrue(((Number)disk.voxelStorageStats().get("readHits")).longValue()>0);
+            assertArrayEquals(cold,mappedPreview(manager,root,1));
         }
         System.out.printf("PREVIEW_RESTART axis=%d coldMs=%.2f warmMs=%.2f warmHeightCalls=0 warmTintCalls=0%n",axis,coldMs,(System.nanoTime()-warmStart)/1e6);
         appearance.incrementAndGet();
         try(var disk=new PredictionDiskCache(directory,PROFILE.fingerprint());var manager=manager(source,disk)) {
             desire(manager,root,true);enqueue(manager,root);awaitIdle(manager);
             assertEquals(0,samples.get(),"resource colormap changes keep stored terrain reusable");
-            assertTrue(colors.get()>0,"new resource colormaps must replace cached colors");
+            assertEquals(0,colors.get(),"a new mapper must not resample legacy tints");
+            var remapped=mappedPreview(manager,root,2);
+            for(int i=0;i<cold.length;i++)
+                assertEquals((cold[i] & (1L<<47))==0 ? cold[i] : cold[i]+(1L<<47),remapped[i]);
             enqueue(manager,root);awaitIdle(manager);
             assertEquals(axis*2,manager.readyTiles().iterator().next().cellAxis(),"restored previews must not block the next refinement");
             assertTrue(samples.get()>0);
             manager.invalidate(root.tileX()*manager.layout().tileBlocks(root.lod())/16,
                     root.tileZ()*manager.layout().tileBlocks(root.lod())/16);
             disk.flush();
-            try(var lease=disk.lease(PredictionDiskCache.Key.terrain(root.tileX(),root.tileZ(),root.lod()))) {
-                assertNull(disk.readTerrainData(lease,0),"dirty columns invalidate persisted previews as well");
-            }
+            assertNull(savedGrid(manager,disk,root),"dirty columns invalidate persisted previews as well");
         }
     }
 

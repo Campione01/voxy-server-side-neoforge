@@ -721,6 +721,25 @@ final class PredictionMaterialBaselineSource implements VoxyPredictionBridge.Sou
         } catch(Throwable failure) {future.completeExceptionally(failure);throw failure;}
         finally {columnBuildNanos.add(System.nanoTime()-started);reducingColumns.remove(key,future);}
     }
+    private static boolean water(Run run) {
+        var fluid = run.state().getFluidState().getType();
+        return fluid == net.minecraft.world.level.material.Fluids.WATER
+                || fluid == net.minecraft.world.level.material.Fluids.FLOWING_WATER;
+    }
+
+    // Use world heights rather than the clipped section edge as the light source.
+    private static int waterLine(List<Run> runs, int at) {
+        int line = runs.get(at).top();
+        while (++at < runs.size() && runs.get(at).bottom() == line && water(runs.get(at)))
+            line = runs.get(at).top();
+        return line;
+    }
+
+    private static long shaded(long cell, int depth) {
+        long sky = Math.min((cell >>> 56) & 15, Math.max(0, 15 - depth));
+        return (cell & ~(15L << 56)) | (sky << 56);
+    }
+
     private PredictionVoxyColumnRuns.Page reduceColumn(Tile tile,ColumnKey key,VoxyPredictionBridge.Mapper mapper,PredictionMaterialBaselinePalette materials) {
         var already=reducedColumns.get(key);if(already!=null)return already.runs;
         int step=key.step;
@@ -740,16 +759,6 @@ final class PredictionMaterialBaselineSource implements VoxyPredictionBridge.Sou
             int maxX=paged ? Math.min(key.maxX,minX+stride-1) : key.maxX;
             int maxZ=paged ? Math.min(key.maxZ,minZ+stride-1) : key.maxZ;
             builder.reset();
-        if(minX==maxX && minZ==maxZ) {
-            var column=tile.columns()[minZ*tile.axis()+minX];
-            for(var run:column.runs()) {
-                int bottom=Math.floorDiv(run.bottom(),step),top=-Math.floorDiv(-run.top(),step);
-                long value=dev.xantha.vss.compat.VoxyFluidSurface.body(materials.map(run.state(),column.biome()),run.state(),step);
-                long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
-                if(surface==value)builder.put(bottom,top,value);
-                else {builder.put(bottom,top-1,value);builder.put(top-1,top,surface);}
-            }
-        } else {
             var coverage=scratch.coverage;coverage.reset();
             Column previous=null;
             int width=maxX-minX+1,height=maxZ-minZ+1,count=width*height;
@@ -759,17 +768,29 @@ final class PredictionMaterialBaselineSource implements VoxyPredictionBridge.Sou
                 if(column==previous)continue;
                 previous=column;
                 var runs=column.runs();
-                for(int i=0;i<runs.size();i++) {
-                    var run=runs.get(runs.size()-1-i);
+                for(int i=runs.size()-1;i>=0;i--) {
+                    var run=runs.get(i);
                     int bottom=Math.floorDiv(run.bottom(),step),top=-Math.floorDiv(-run.top(),step);
                     if(coverage.covers(bottom,top))continue;
+                    int line=waterLine(runs,i);
                     long value=dev.xantha.vss.compat.VoxyFluidSurface.body(materials.map(run.state(),column.biome()),run.state(),step);
                     long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
+                    if(water(run)) {
+                        // A solid bed owns a mixed cell unless that would remove the last water cell.
+                        if(i>0 && runs.get(i-1).top()==run.bottom() && runs.get(i-1).state().canOcclude()
+                                && !water(runs.get(i-1)) && Math.floorMod(run.bottom(),step)!=0
+                                && (bottom+1)*step<line) bottom++;
+                        for(int y=top-1;y>=bottom;y--) {
+                            int highest=Math.min(run.top(),(y+1)*step)-1;
+                            coverage.put(builder,y,y+1,shaded(y==top-1?surface:value,line-highest));
+                        }
+                        continue;
+                    }
+                    if(line>run.top())surface=shaded(surface,line-run.top());
                     if(surface==value)coverage.put(builder,bottom,top,value);
                     else {coverage.put(builder,top-1,top,surface);coverage.put(builder,bottom,top-1,value);}
                 }
             }
-        }
             page.append(builder);
         }
         var result=page.build();columnBuilds.add(result.columns);columnPageBuilds.increment();
@@ -1061,9 +1082,13 @@ final class PredictionMaterialBaselineSource implements VoxyPredictionBridge.Sou
                     long value = dev.xantha.vss.compat.VoxyFluidSurface.body(materials[r],run.state(),step);
                     int surfaceY=Math.floorDiv(run.top()-1-by,step);
                     long surface=dev.xantha.vss.compat.VoxyFluidSurface.top(value,run.state(),run.top(),step);
+                    int line=waterLine(column.runs(),r);
+                    if(lighting==null && !water(run) && line>run.top())surface=shaded(surface,line-run.top());
                     byte opacity = lighting == null ? 0 : lighting.opacity(run.state());
                     for (int y = bottom; y < top; y++) {
                         int index = outputIndex(width,face,x,y,z); result[index] = y==surfaceY ? surface : value;
+                        if(lighting==null && water(run))
+                            result[index]=shaded(result[index],line-Math.min(run.top(),by+(y+1)*step)+1);
                         if (lighting != null) lighting.opacity[index] = opacity;
                     }
                 }
@@ -1109,7 +1134,10 @@ final class PredictionMaterialBaselineSource implements VoxyPredictionBridge.Sou
             byte opacity = lighting == null ? 0 : lighting.opacity(state);
             for(int z=minZ;z<maxZ;z++) for(int x=minX;x<maxX;x++) if(selectedOwners[(z-z0)*(x1-x0)+x-x0]==tile) {
                 for(int y=minY;y<maxY;y++) {
-                    int index=outputIndex(width,face,x,y,z); result[index]=y==surfaceY ? surface : value;
+                    int index=outputIndex(width,face,x,y,z);
+                    long cell=y==surfaceY ? surface : value;
+                    // Placed blocks cannot restore skylight lost under water.
+                    result[index]=lighting==null ? shaded(cell,15-(int)((result[index]>>>56)&15)) : cell;
                     if(lighting!=null) lighting.opacity[index]=opacity;
                 }
             }
