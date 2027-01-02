@@ -10,12 +10,12 @@ import java.util.concurrent.TimeUnit;
 final class FlightCorridor {
     // Cover the cold start even when a single row takes longer than a second.
     private static final int LEAD_TICKS = 60;
-    private static final long MAX_DURATION_NANOS = TimeUnit.SECONDS.toNanos(15);
+    private static final long MAX_DURATION_NANOS = TimeUnit.SECONDS.toNanos(60);
     private final ServerPlayer player;
     private final ServerLevel level;
     private final boolean gliding;
     private final FlightPlatform.Landing tickets;
-    private Course heading;
+    private Course previous, fastest;
     private long started;
     private boolean blocked;
 
@@ -26,18 +26,17 @@ final class FlightCorridor {
         tickets = new FlightPlatform.Landing(level, player.getUUID());
     }
 
-    boolean active() { return heading != null; }
+    boolean active() { return previous != null; }
     boolean blocked() { return blocked; }
 
     boolean straight(Course step, Course prior) {
         return player.level() == level && PlayerFlight.airborne(player) && player.hurtTime == 0
                 && !player.horizontalCollision && !player.verticalCollision && player.isFallFlying() == gliding
-                && step.sameFlight(prior)
-                && Math.abs(prior.dx() * step.dz() - prior.dz() * step.dx()) < 1.0e-6;
+                && step.eligible() && step.follows(prior);
     }
 
     void start(Course step, long nanos) {
-        heading = step;
+        previous = fastest = step;
         started = nanos;
         queue(step);
     }
@@ -47,9 +46,13 @@ final class FlightCorridor {
     }
 
     void follow(Course step, boolean interrupted, long nanos) {
-        if (interrupted || nanos - started >= MAX_DURATION_NANOS || !straight(step, heading)) {
+        if (interrupted || nanos - started >= MAX_DURATION_NANOS || !straight(step, previous) || !step.turnSpeed(fastest)) {
             restore();
-        } else queue(step);
+        } else {
+            previous = step;
+            if (step.speed() > fastest.speed()) fastest = step;
+            queue(step);
+        }
     }
 
     void restore() {
@@ -61,7 +64,7 @@ final class FlightCorridor {
 
     void stop(boolean block) {
         if (active()) tickets.release();
-        heading = null;
+        previous = fastest = null;
         blocked = block;
     }
 }

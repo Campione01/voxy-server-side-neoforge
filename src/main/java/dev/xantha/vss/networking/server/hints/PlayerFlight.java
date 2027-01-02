@@ -441,8 +441,8 @@ public final class PlayerFlight {
             motion.record(player.getX(), player.getY(), player.getZ(), powered, window != null || recovering(nanos), nanos);
             Course step = motion.latest();
             if (corridor.active())
-                corridor.follow(step, motion.slowingDown() || teleportOrigin != null || powered(player) != powered
-                        || !acceptedMove && !motion.movedThisTick(), nanos);
+                corridor.follow(step, motion.braking() || teleportOrigin != null || powered(player) != powered
+                        || motion.idleExpired(nanos), nanos);
             if (window == null && (teleportOrigin != null || player.hurtTime > 0)) motion.restart();
             if (resume != null && (motion.rejected() || !step.sameFlight(resume))) cancelRecovery();
             if (step == before) return;
@@ -523,7 +523,7 @@ public final class PlayerFlight {
             }
             Window old = active.get(player.getUUID());
             if (old == null || corridor.active() || corridor.blocked() || !step.low(scan) || turnSample != 0
-                    || motion.slowingDown() || teleportOrigin != null || !corridor.straight(step, old.course)
+                    || motion.braking() || teleportOrigin != null || !corridor.straight(step, old.course)
                     || step.path(scan, level.getServer().getTickCount(), nanos - scanNanos) != Reason.SKIP
                     || !clearLoaded(step)) return;
             release(player.getUUID());
@@ -606,7 +606,10 @@ public final class PlayerFlight {
 
         Reason rescan(Course last, int now, Reason result, CompletableFuture<Scan> previous) {
             boolean turn = result == Reason.COURSE || result == Reason.LATERAL;
-            if (turn) rtf.stopDirection();
+            if (turn) {
+                corridor.restore();
+                rtf.stopDirection();
+            }
             if (result != Reason.WAIT && !(skipping(player) || ridge(player))) return refused(turn, "WINDOW", result);
             if (turn) {
                 if (last.dy() < 0) return refused(true, "DESCENT", result);
@@ -800,7 +803,7 @@ public final class PlayerFlight {
                 return null;
             }
             Course ridgeStart = reason == Reason.SKIP && scan.line() != null && !corridor.active()
-                    && !motion.slowingDown() && corridor.straight(last, scan.origin())
+                    && !motion.braking() && corridor.straight(last, scan.origin())
                     ? scan.line().upcomingRidge(last) : null;
             if (ridgeStart != null)
                 landing(player.getUUID(), level).corridor(player, ridgeStart, FlightPolicy.HORIZON, now);

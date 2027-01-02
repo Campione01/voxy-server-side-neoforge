@@ -261,7 +261,7 @@ final class FlightPolicy {
         }
 
         int samples() { return samples; }
-        boolean movedThisTick() { return count != 0; }
+        boolean idleExpired(long nanos) { return count == 0 && nanos - lastPositionNanos > HELD_IDLE_NANOS; }
         boolean rejected() { return pending != Rejection.NONE; }
         void acceptTurn() { if (pending == Rejection.DIRECTION && !vertical) pending = Rejection.NONE; }
         boolean burst() { return count == 0 ? lastBurst : count > BURST; }
@@ -277,7 +277,6 @@ final class FlightPolicy {
         long idleMillis(long nowNanos) { return hasPosition ? (nowNanos - lastPositionNanos) / 1_000_000L : -1; }
         Course latest() { return segment; }
         boolean braking() { return slowing >= 2; }
-        boolean slowingDown() { return slowing != 0; }
 
         Course finish(int now) {
             return finish(now, false, 0L);

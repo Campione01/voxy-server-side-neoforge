@@ -968,9 +968,9 @@ class PlayerFlightReadTest {
             assertEquals(java.util.Set.of(other.getUUID()), ordinary);
             assertTrue(held.contains(new ChunkPos(3, -1)));
             switch (exit) {
-                case BRAKE -> position(15, 54);
-                case TURN -> { when(player.getZ()).thenReturn(7.0); position(15, 48); }
-                case STOP -> position(15, 48);
+                case BRAKE -> position(15, 53);
+                case TURN -> { when(player.getZ()).thenReturn(3.0); position(15, 48 + 8 * Math.cos(Math.toRadians(30))); }
+                case STOP -> position(55, 48);
                 case HURT -> { player.hurtTime = 5; position(15, 56); }
                 case LAND -> { when(player.onGround()).thenReturn(true); position(15, 56); }
                 case MODE -> {
@@ -990,13 +990,61 @@ class PlayerFlightReadTest {
                 case LOGOUT -> PlayerFlight.forget(id);
                 case DEATH -> { when(player.isAlive()).thenReturn(false); position(15, 56); }
                 case SPECTATOR -> { when(player.isSpectator()).thenReturn(true); position(15, 56); }
-                case TIMEOUT -> position(315, 56);
+                case TIMEOUT -> position(1215, 56);
             }
             assertTrue(held.isEmpty(), held.toString());
             assertEquals(exit == Exit.SKIP, PlayerFlight.suppressTickets(player));
             if (exit != Exit.LEVEL && exit != Exit.LOGOUT && exit != Exit.SKIP) assertTrue(ordinary.contains(id));
             chunks.move(other);
             assertTrue(ordinary.contains(other.getUUID()));
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void corridorFollowsFiveHundredBlocksOfMouseAndHeightJitter(boolean elytra) {
+        PlayerFlight.forget(id);
+        var abilities = new net.minecraft.world.entity.player.Abilities();
+        abilities.flying = !elytra;
+        when(player.getAbilities()).thenReturn(abilities);
+        when(player.isFallFlying()).thenReturn(elytra);
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            policy.when(() -> PlayerFlight.allowsFlight(level, player)).thenReturn(true);
+            policy.when(PlayerFlight::nanoTime).thenAnswer(call -> server.getTickCount() * FlightPolicy.NANOS_PER_TICK);
+            terrain.when(() -> FlightTerrain.predict(eq(level), any())).thenAnswer(call -> {
+                FlightPolicy.Course start = call.getArgument(1);
+                return CompletableFuture.completedFuture(new FlightPolicy.Scan(start, start.tick() < 13 ? 80 : 540));
+            });
+            terrain.when(() -> FlightTerrain.clearLoaded(eq(level), any(), any())).thenReturn(true);
+            for (int i = 1; i <= 14; i++) position(i, 3.25 * i);
+            double x = player.getX(), z = player.getZ(), distance = 0;
+            for (int tick = 15; distance < 500; tick++) {
+                int sign = (tick & 1) == 0 ? -1 : 1;
+                double speed = 3.25 * (1 + sign * 0.01);
+                x += speed * Math.cos(Math.toRadians(sign * 0.3));
+                z += speed * Math.sin(Math.toRadians(sign * 0.3));
+                when(player.getY()).thenReturn(sign > 0 ? 560.2 : 560.0);
+                when(player.getZ()).thenReturn(z);
+                position(tick, x);
+                assertFalse(PlayerFlight.skipping(player));
+                assertTrue(PlayerFlight.suppressTickets(player), "tick " + tick);
+                distance += speed;
+            }
+        }
+    }
+
+    @Test void corridorSurvivesIdleCatchUpTicksAfterStall() {
+        try (var policy = mockStatic(PlayerFlight.class, CALLS_REAL_METHODS);
+             var terrain = mockStatic(FlightTerrain.class)) {
+            crossPeak(policy, terrain, 540);
+            policy.when(PlayerFlight::nanoTime).thenReturn(3_700_000_000L);
+            position(15, 56);
+            for (int tick = 16; tick <= 22; tick++) {
+                when(server.getTickCount()).thenReturn(tick);
+                PlayerFlight.tick(server, registry);
+                assertTrue(PlayerFlight.suppressTickets(player));
+                assertFalse(PlayerFlight.skipping(player));
+            }
         }
     }
 
